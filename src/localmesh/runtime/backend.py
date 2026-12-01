@@ -445,7 +445,10 @@ class LlamaServerBackend(InferenceBackend):
             ],
             "max_tokens": effective_max_tokens,
             "temperature": temperature,
+            "top_p": 0.9,
+            "min_p": 0.05,
             "repeat_penalty": 1.15,
+            "presence_penalty": 0.25,
             "stream": on_token is not None,
         }
 

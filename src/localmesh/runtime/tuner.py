@@ -8,7 +8,7 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 from localmesh.hardware.profiler import HardwareProfile, HardwareTier
-from localmesh.registry.catalog import ModelRegistry, ModelSpec
+from localmesh.registry.catalog import ModelRegistry, ModelSpec, SpecialistRole
 
 
 class ContextBudget(BaseModel):
@@ -109,7 +109,11 @@ class RuntimeTuner:
         headroom_gb = round(profile.safe_memory_budget_gb - est_mem, 2)
 
         # 1. Dynamic KV-cache quantization based on tier and memory headroom
-        if profile.tier == HardwareTier.TIER_0_ULTRALIGHT or headroom_gb < 1.5:
+        # Vision models (mmproj) degrade severely with q4_0 KV-cache -> keep at least q8_0
+        if model.role == SpecialistRole.VISION or model.mmproj_filename:
+            kv_quant = "q8_0"
+            notes.append("KV cache kept at q8_0 for Vision stability (avoids visual token degeneration).")
+        elif profile.tier == HardwareTier.TIER_0_ULTRALIGHT or headroom_gb < 1.5:
             kv_quant = "q4_0"
             notes.append("KV cache set to q4_0 to save memory on a tight budget.")
         else:
