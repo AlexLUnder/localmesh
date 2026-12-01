@@ -284,8 +284,12 @@ class LlamaServerBackend(InferenceBackend):
             cmd.extend(["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)])
         if model.mmproj_filename:
             mmproj_path = self.models_dir / model.mmproj_filename
-            if mmproj_path.exists():
-                cmd.extend(["--mmproj", str(mmproj_path)])
+            if not (mmproj_path.exists() and mmproj_path.stat().st_size > 0):
+                raise FileNotFoundError(
+                    f"Vision projector '{model.mmproj_filename}' is missing for '{model.id}'. "
+                    "Run `localmesh pull --roles vision` (or click Download on Vision in System & Models)."
+                )
+            cmd.extend(["--mmproj", str(mmproj_path)])
 
         binary_path = Path(self.server_binary)
         server_cwd = str(binary_path.parent) if binary_path.exists() else None

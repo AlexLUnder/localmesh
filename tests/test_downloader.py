@@ -91,3 +91,31 @@ def test_find_llama_server_discovers_local_bin_dir(tmp_path: Path) -> None:
 
     backend = LlamaServerBackend(bin_dir=tmp_path, models_dir=tmp_path)
     assert backend.server_binary == str(fake_bin)
+
+
+def test_download_vision_model_fetches_mmproj_even_if_base_gguf_exists(tmp_path: Path) -> None:
+    registry = ModelRegistry.load_default()
+    vision = registry.get("gemma-3-4b-vision")
+    assert vision.mmproj_filename is not None
+
+    # Pre-create the shared base GGUF (as if gemma-3-4b-writer was already downloaded)
+    base_file = tmp_path / vision.filename
+    base_file.write_bytes(b"EXISTING_BASE_GGUF")
+
+    fetched_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        fetched_urls.append(str(request.url))
+        return httpx.Response(200, content=b"MMPROJ_DATA", headers={"content-length": "11"})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        res = download_model(vision, models_dir=tmp_path, client=client)
+        assert res.already_downloaded is False
+        assert (tmp_path / vision.mmproj_filename).read_bytes() == b"MMPROJ_DATA"
+        assert len(fetched_urls) == 1
+        assert vision.mmproj_filename in fetched_urls[0]
+
+        # Now both exist -> second call skips cleanly
+        res2 = download_model(vision, models_dir=tmp_path, client=client)
+        assert res2.already_downloaded is True
+        assert len(fetched_urls) == 1

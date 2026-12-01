@@ -218,12 +218,18 @@ def download_model(
     progress_callback: Optional[ProgressCallback] = None,
     client: Optional[httpx.Client] = None,
 ) -> ModelDownloadResult:
-    """Download a GGUF model from HuggingFace atomically (via .part file)."""
+    """Download a GGUF model (and optional mmproj projector) from HuggingFace atomically."""
     target_dir = models_dir or default_models_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     dest = target_dir / model.filename
 
-    if dest.exists() and dest.stat().st_size > 0 and not force:
+    main_exists = dest.exists() and dest.stat().st_size > 0 and not force
+    mmproj_dest = (target_dir / model.mmproj_filename) if model.mmproj_filename else None
+    mmproj_needed = bool(
+        mmproj_dest is not None and (force or not (mmproj_dest.exists() and mmproj_dest.stat().st_size > 0))
+    )
+
+    if main_exists and not mmproj_needed:
         return ModelDownloadResult(
             model_id=model.id,
             file_path=dest,
@@ -231,8 +237,6 @@ def download_model(
             already_downloaded=True,
         )
 
-    url = hf_download_url(model)
-    part_path = target_dir / f"{model.filename}.part"
     owns_client = client is None
     http = client or httpx.Client(
         timeout=httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0),
@@ -240,42 +244,33 @@ def download_model(
         headers={"User-Agent": "localmesh/0.1"},
     )
 
-    try:
-        with http.stream("GET", url) as resp:
-            resp.raise_for_status()
-            total = int(resp.headers.get("content-length", "0") or 0)
-            downloaded = 0
-            with part_path.open("wb") as f:
-                for chunk in resp.iter_bytes(chunk_size=1024 * 256):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    downloaded += len(chunk)
-                    if progress_callback:
-                        progress_callback(downloaded, total)
-        part_path.replace(dest)
+    def _stream_file(url: str, target_path: Path, *, report_progress: bool) -> None:
+        part_path = target_dir / f"{target_path.name}.part"
+        try:
+            with http.stream("GET", url) as resp:
+                resp.raise_for_status()
+                total = int(resp.headers.get("content-length", "0") or 0)
+                downloaded = 0
+                with part_path.open("wb") as f:
+                    for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        downloaded += len(chunk)
+                        if report_progress and progress_callback:
+                            progress_callback(downloaded, total)
+            part_path.replace(target_path)
+        except Exception:
+            if part_path.exists():
+                part_path.unlink(missing_ok=True)
+            raise
 
-        if model.mmproj_filename:
-            mmproj_dest = target_dir / model.mmproj_filename
-            if force or not (mmproj_dest.exists() and mmproj_dest.stat().st_size > 0):
-                mmproj_url = f"https://huggingface.co/{model.hf_repo}/resolve/main/{model.mmproj_filename}"
-                mmproj_part = target_dir / f"{model.mmproj_filename}.part"
-                try:
-                    with http.stream("GET", mmproj_url) as mresp:
-                        mresp.raise_for_status()
-                        with mmproj_part.open("wb") as mf:
-                            for chunk in mresp.iter_bytes(chunk_size=1024 * 256):
-                                if chunk:
-                                    mf.write(chunk)
-                    mmproj_part.replace(mmproj_dest)
-                except Exception:
-                    if mmproj_part.exists():
-                        mmproj_part.unlink(missing_ok=True)
-                    raise
-    except Exception:
-        if part_path.exists():
-            part_path.unlink(missing_ok=True)
-        raise
+    try:
+        if not main_exists:
+            _stream_file(hf_download_url(model), dest, report_progress=True)
+        if mmproj_needed and mmproj_dest is not None and model.mmproj_filename:
+            mmproj_url = f"https://huggingface.co/{model.hf_repo}/resolve/main/{model.mmproj_filename}"
+            _stream_file(mmproj_url, mmproj_dest, report_progress=main_exists)
     finally:
         if owns_client:
             http.close()
