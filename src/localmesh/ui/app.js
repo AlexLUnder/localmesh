@@ -1124,6 +1124,10 @@ async function sendPrompt(text) {
 
   const chips = {};
   let streamedText = "";
+  let activeChip = null;
+  let activeStepLabel = "";
+  let liveTokCount = 0;
+  let liveWindowStart = 0;
 
   try {
     const response = await fetch("/api/run/stream", {
@@ -1164,13 +1168,30 @@ async function sendPrompt(text) {
           }
           const chip = document.createElement("span");
           chip.className = "step-chip running";
-          chip.textContent = `${payload.role} (${payload.model_id})`;
+          activeStepLabel = `${payload.role} (${payload.model_id})`;
+          chip.textContent = activeStepLabel;
           timeline.appendChild(chip);
           chips[payload.index] = chip;
+          activeChip = chip;
+          liveTokCount = 0;
+          liveWindowStart = performance.now();
         } else if (eventType === "token") {
           streamedText += payload.text;
           answerEl.style.color = "var(--text)";
           answerEl.innerHTML = escapeHtml(streamedText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
+          liveTokCount += 1;
+          const now = performance.now();
+          if (!liveWindowStart) liveWindowStart = now;
+          const dtSec = (now - liveWindowStart) / 1000;
+          if (dtSec >= 0.35 && liveTokCount >= 2) {
+            const instTps = Math.round((liveTokCount / dtSec) * 10) / 10;
+            tpsHistory.push(instTps);
+            if (tpsHistory.length > 24) tpsHistory.shift();
+            renderThroughputSpark();
+            if (activeChip) activeChip.textContent = `${activeStepLabel} · ${instTps.toFixed(1)} tok/s`;
+            liveTokCount = 0;
+            liveWindowStart = now;
+          }
         } else if (eventType === "step_done") {
           const chip = chips[payload.index];
           if (chip) {
