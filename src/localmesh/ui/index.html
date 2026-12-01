@@ -225,6 +225,16 @@
           </div>
           <div id="contextBudgetInfo" style="font-size:0.74rem;color:var(--muted);margin-bottom:12px;"></div>
           <div id="specialistList" class="spec-grid"></div>
+          <div id="diskStorageSection" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <div>
+                <strong style="font-size:0.84rem;">Local Disk Storage</strong>
+                <span id="diskTotalBadge" style="font-size:0.74rem;color:var(--muted);margin-left:8px;">0 GB used</span>
+              </div>
+              <button id="cleanUnusedBtn" class="btn-ghost" type="button" style="display:none;color:var(--warn);"><span data-ico="trash" data-ico-size="13"></span> Clean Unused</button>
+            </div>
+            <div id="diskFilesList" style="display:flex;flex-direction:column;gap:6px;"></div>
+          </div>
         </div>
 
         <div class="modal-tab-panel" data-panel="diag" style="display:none;">

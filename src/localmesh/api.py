@@ -615,6 +615,62 @@ def create_app(
     def system_info() -> dict:
         return _build_system_payload()
 
+    @app.get("/api/models/disk")
+    def list_disk_models() -> dict:
+        catalog_files: dict[str, list[str]] = {}
+        for m in registry.models:
+            catalog_files.setdefault(m.filename, []).append(m.id)
+            local_mm = m.local_mmproj_filename()
+            if local_mm:
+                catalog_files.setdefault(local_mm, []).append(m.id)
+
+        items: list[dict[str, Any]] = []
+        total_bytes = 0
+        if resolved_models_dir.exists():
+            for p in sorted(resolved_models_dir.iterdir(), key=lambda x: x.name.lower()):
+                if not p.is_file():
+                    continue
+                if not (p.name.endswith(".gguf") or p.name.endswith(".part")):
+                    continue
+                sz = p.stat().st_size
+                total_bytes += sz
+                linked_ids = catalog_files.get(p.name, [])
+                items.append(
+                    {
+                        "filename": p.name,
+                        "size_gb": round(sz / (1024**3), 2),
+                        "size_mb": round(sz / (1024**2), 1),
+                        "in_catalog": bool(linked_ids),
+                        "model_ids": linked_ids,
+                    }
+                )
+        items.sort(key=lambda x: (x["in_catalog"], -x["size_mb"]))
+        return {
+            "models_dir": str(resolved_models_dir),
+            "total_gb": round(total_bytes / (1024**3), 2),
+            "files": items,
+        }
+
+    @app.delete("/api/models/disk/{filename}")
+    def delete_disk_model(filename: str) -> dict:
+        if not filename or Path(filename).name != filename or ".." in filename or "/" in filename or "\\" in filename:
+            raise HTTPException(status_code=400, detail="Invalid filename.")
+        if not (filename.endswith(".gguf") or filename.endswith(".part")):
+            raise HTTPException(status_code=400, detail="Only .gguf and .part model files can be deleted.")
+        target = resolved_models_dir / filename
+        if not target.exists() or not target.is_file():
+            raise HTTPException(status_code=404, detail=f"Model file '{filename}' not found.")
+
+        # Unload any active model in VRAM before deleting to avoid file locks on Windows
+        state["pool"].unload_all()
+        size_bytes = target.stat().st_size
+        target.unlink()
+        return {
+            "status": "deleted",
+            "filename": filename,
+            "freed_gb": round(size_bytes / (1024**3), 2),
+        }
+
     @app.post("/api/tier")
     def switch_tier(req: TierSwitchRequest) -> dict:
         new_tier = HardwareTier(req.tier) if req.tier is not None else None

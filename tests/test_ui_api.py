@@ -182,3 +182,34 @@ def test_optional_bearer_token_auth_protects_api(tmp_path: Path) -> None:
         auth_token="secret-token-123",
     )
     assert len(app.user_middleware) >= 1
+
+
+def test_disk_models_list_and_delete(tmp_path: Path) -> None:
+    import pytest
+    from fastapi import HTTPException
+
+    (tmp_path / "Qwen3.5-4B-Q4_K_M.gguf").write_bytes(b"A" * 1024)
+    (tmp_path / "old-legacy-model.gguf").write_bytes(b"B" * 2048)
+
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    listing = routes["/api/models/disk"]()
+    by_name = {f["filename"]: f for f in listing["files"]}
+    assert by_name["Qwen3.5-4B-Q4_K_M.gguf"]["in_catalog"] is True
+    assert by_name["old-legacy-model.gguf"]["in_catalog"] is False
+
+    # Delete legacy file cleanly
+    del_resp = routes["/api/models/disk/{filename}"]("old-legacy-model.gguf")
+    assert del_resp["status"] == "deleted"
+    assert not (tmp_path / "old-legacy-model.gguf").exists()
+
+    # Path traversal must be rejected
+    with pytest.raises(HTTPException) as exc:
+        routes["/api/models/disk/{filename}"]("../secret.gguf")
+    assert exc.value.status_code == 400

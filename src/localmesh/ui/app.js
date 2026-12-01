@@ -222,7 +222,7 @@ function applySystemData(data) {
     item.className = "spec-item";
     item.dataset.role = s.role;
     const action = s.downloaded
-      ? `<span class="badge-ok">● Ready</span>`
+      ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="badge-ok">● Ready</span><button class="btn-ghost btn-del-model" type="button" style="padding:2px 6px;" title="Delete GGUF to free disk space" data-filename="${escapeHtml(s.filename || "")}" data-model-name="${escapeHtml(s.name)}">${icon("trash", 12)}</button></span>`
       : `<button class="btn-pull" type="button" data-model-id="${s.model_id}">↓ Download</button>`;
     item.innerHTML = `
       <div class="spec-top"><span class="spec-role-wrap">${s.role}</span>${action}</div>
@@ -236,6 +236,10 @@ function applySystemData(data) {
     list.appendChild(item);
     const btn = item.querySelector(".btn-pull");
     if (btn) btn.addEventListener("click", () => pullModelInUI(s.model_id, btn, item));
+    const delBtn = item.querySelector(".btn-del-model");
+    if (delBtn && delBtn.dataset.filename) {
+      delBtn.addEventListener("click", () => deleteDiskFile(delBtn.dataset.filename, delBtn.dataset.modelName));
+    }
   });
 
   if (downloadAllBtn) {
@@ -332,6 +336,80 @@ async function loadSystemInfo() {
   try {
     const res = await fetch("/api/system");
     applySystemData(await res.json());
+  } catch (_) {}
+  loadDiskModels();
+}
+
+async function deleteDiskFile(filename, label = null, skipConfirm = false) {
+  if (!skipConfirm && !window.confirm(`Delete ${label || filename} from disk to free space?`)) return false;
+  try {
+    const res = await fetch(`/api/models/disk/${encodeURIComponent(filename)}`, { method: "DELETE" });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.detail || `Could not delete ${filename}`);
+      return false;
+    }
+    const d = await res.json();
+    showToast(`Deleted ${filename} (${d.freed_gb} GB freed)`);
+    await loadSystemInfo();
+    await loadDiagnostics();
+    return true;
+  } catch (err) {
+    showToast(`Delete error: ${err}`);
+    return false;
+  }
+}
+
+async function loadDiskModels() {
+  const listEl = document.getElementById("diskFilesList");
+  const totalEl = document.getElementById("diskTotalBadge");
+  const cleanBtn = document.getElementById("cleanUnusedBtn");
+  if (!listEl || !totalEl) return;
+  try {
+    const res = await fetch("/api/models/disk");
+    const data = await res.json();
+    const files = data.files || [];
+    totalEl.textContent = `${data.total_gb ?? 0} GB used · ${files.length} files`;
+
+    const unused = files.filter((f) => !f.in_catalog);
+    if (cleanBtn) {
+      cleanBtn.style.display = unused.length ? "inline-flex" : "none";
+      const unusedGb = unused.reduce((acc, f) => acc + (f.size_gb || 0), 0).toFixed(2);
+      cleanBtn.innerHTML = `${icon("trash", 13)} Clean Unused (${unusedGb} GB)`;
+      cleanBtn.onclick = async () => {
+        if (!window.confirm(`Delete ${unused.length} unused/legacy GGUF files (${unusedGb} GB)?`)) return;
+        for (const f of unused) {
+          await deleteDiskFile(f.filename, f.filename, true);
+        }
+      };
+    }
+
+    if (!files.length) {
+      listEl.innerHTML = `<div style="font-size:0.76rem;color:var(--muted);">No GGUF models downloaded on disk yet.</div>`;
+      return;
+    }
+
+    listEl.innerHTML = files
+      .map((f) => {
+        const badge = f.in_catalog
+          ? `<span style="font-size:0.68rem;color:var(--ok);margin-left:6px;">Active</span>`
+          : `<span style="font-size:0.68rem;color:var(--warn);margin-left:6px;">Unused / Legacy</span>`;
+        const sizeLabel = f.size_gb >= 0.1 ? `${f.size_gb} GB` : `${f.size_mb} MB`;
+        return `
+          <div class="mesh-row">
+            <div style="min-width:0;overflow:hidden;">
+              <div style="font-size:0.78rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}${badge}</div>
+              <div style="font-size:0.7rem;color:var(--muted);">${sizeLabel}${f.model_ids && f.model_ids.length ? " · " + escapeHtml(f.model_ids.join(", ")) : ""}</div>
+            </div>
+            <button class="btn-ghost disk-del-btn" type="button" style="color:var(--err);padding:4px 8px;" data-filename="${escapeHtml(f.filename)}">${icon("trash", 13)} Delete</button>
+          </div>
+        `;
+      })
+      .join("");
+
+    listEl.querySelectorAll(".disk-del-btn").forEach((btn) => {
+      btn.addEventListener("click", () => deleteDiskFile(btn.dataset.filename));
+    });
   } catch (_) {}
 }
 
