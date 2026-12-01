@@ -21,6 +21,7 @@ def test_ui_home_serves_html(tmp_path: Path) -> None:
         override_tier=HardwareTier.TIER_0_ULTRALIGHT,
         models_dir=tmp_path,
         bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
     )
     routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
     resp = routes["/"]()
@@ -29,12 +30,22 @@ def test_ui_home_serves_html(tmp_path: Path) -> None:
     assert "LocalMesh" in body
     assert "/assets/styles.css" in body
     assert "/assets/app.js" in body
+    assert "/manifest.json" in body
+    assert 'data-ux="casual"' in body
 
     assets_route = routes["/assets/{filename}"]
-    for asset_name in ("styles.css", "app.js", "canvas.js"):
+    for asset_name in ("styles.css", "app.js", "canvas.js", "visuals.js", "icon.svg"):
         asset_resp = assets_route(asset_name)
         assert asset_resp.status_code == 200
         assert len(asset_resp.body) > 100
+
+    manifest_resp = routes["/manifest.json"]()
+    assert manifest_resp.status_code == 200
+    assert "LocalMesh" in manifest_resp.body.decode("utf-8")
+
+    sw_resp = routes["/sw.js"]()
+    assert sw_resp.status_code == 200
+    assert "localmesh" in sw_resp.body.decode("utf-8").lower()
 
 
 def test_system_info_endpoint(tmp_path: Path) -> None:
@@ -43,6 +54,7 @@ def test_system_info_endpoint(tmp_path: Path) -> None:
         override_tier=HardwareTier.TIER_0_ULTRALIGHT,
         models_dir=tmp_path,
         bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
     )
     routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
     info = routes["/api/system"]()
@@ -100,6 +112,7 @@ def test_live_tier_switch_and_mesh_endpoint(tmp_path: Path) -> None:
         override_tier=HardwareTier.TIER_0_ULTRALIGHT,
         models_dir=tmp_path,
         bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
     )
     routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
     switched = routes["/api/tier"](TierSwitchRequest(tier=1))

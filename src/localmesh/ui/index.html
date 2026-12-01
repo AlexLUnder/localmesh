@@ -2,11 +2,17 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LocalMesh — Multi-Specialist Local AI</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#10b981" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="LocalMesh" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="/assets/icon.svg" />
+  <title>LocalMesh — Local AI Workspace</title>
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
-<body>
+<body data-ux="casual">
   <div class="ambient" aria-hidden="true">
     <div class="orb orb-1"></div>
     <div class="orb orb-2"></div>
@@ -59,7 +65,11 @@
           </select>
         </div>
         <div class="topbar-right">
-          <button id="exportChatBtn" class="btn-ghost" type="button" title="Export conversation as Markdown">⬇ Export</button>
+          <div class="ux-switch" role="group" aria-label="Experience Mode">
+            <button id="uxCasualBtn" class="ux-pill active" type="button" title="Clean everyday experience">Casual</button>
+            <button id="uxProBtn" class="ux-pill" type="button" title="Power-user telemetry, Mesh topology, Deep Think, KB &amp; overrides">Pro</button>
+          </div>
+          <button id="exportChatBtn" class="btn-ghost pro-only" type="button" title="Export conversation as Markdown">⬇ Export</button>
           <button id="toggleCanvasBtn" class="btn-ghost" type="button">◫ Canvas (0)</button>
         </div>
       </header>
@@ -109,16 +119,16 @@
               <input type="checkbox" id="webSearchToggle" />
               🌐 Web
             </label>
-            <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Deep Think allows longer reasoning chains (off = Fast mode)">
+            <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Deep Think allows longer reasoning chains (off = Fast mode)">
               <input type="checkbox" id="deepThinkToggle" />
               🧠 Deep
             </label>
-            <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
+            <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
               <input type="checkbox" id="useKbToggle" />
               📚 KB
             </label>
-            <button id="compactBtn" class="btn-ghost" type="button" title="Compact earlier turns">🗜️ Compact (<span id="ctxPct">0%</span>)</button>
-            <button id="advToggleBtn" class="btn-ghost" type="button">⚙️ Advanced</button>
+            <button id="compactBtn" class="btn-ghost pro-only" type="button" title="Compact earlier turns">🗜️ Compact (<span id="ctxPct">0%</span>)</button>
+            <button id="advToggleBtn" class="btn-ghost pro-only" type="button">⚙️ Advanced</button>
           </div>
           <div id="advBox" class="adv-box">
             <label>
@@ -195,12 +205,15 @@
         <div class="modal-tab-panel" data-panel="models">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
             <span style="font-size:0.82rem;color:var(--muted);">Hardware Tier:</span>
-            <select id="tierSelect">
-              <option value="0">Tier 0 · Ultra-Light (4 GB)</option>
-              <option value="1">Tier 1 · Consumer (8 GB)</option>
-              <option value="2">Tier 2 · Prosumer (18 GB+)</option>
-              <option value="auto">Auto-Detect</option>
-            </select>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select id="tierSelect">
+                <option value="0">Tier 0 · Ultra-Light (4 GB)</option>
+                <option value="1">Tier 1 · Consumer (8 GB)</option>
+                <option value="2">Tier 2 · Prosumer (18 GB+)</option>
+                <option value="auto">Auto-Detect</option>
+              </select>
+              <button id="downloadAllBtn" class="btn-pull" type="button" title="Download all missing specialists for this tier">↓ Setup All</button>
+            </div>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
             <span style="font-size:0.82rem;color:var(--muted);">Context Window:</span>
@@ -219,6 +232,8 @@
             <span style="font-size:0.82rem;color:var(--muted);">Detected Specs &amp; Live Telemetry</span>
             <button id="unloadVramBtn" class="btn-ghost" type="button">🧹 Free VRAM</button>
           </div>
+          <div id="diagGauges" class="gauges-grid"></div>
+          <div id="diagSpark"></div>
           <div id="hwGrid" class="hw-grid" style="margin-bottom:10px;"></div>
           <div id="diagLive"></div>
         </div>
@@ -231,6 +246,7 @@
               <button id="pairPinBtn" class="btn-ghost" type="button">🔑 Pair PIN</button>
             </div>
           </div>
+          <div id="meshTopology"></div>
           <div id="pairPinBox" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-bright);font-size:0.8rem;"></div>
           <div id="meshList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"></div>
           <div id="lanDiscoveredList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;"></div>
@@ -246,6 +262,14 @@
       </div>
     </div>
   </div>
+
+  <!-- Mobile Bottom Navigation Bar (PWA) -->
+  <nav class="mobile-nav" aria-label="Mobile Navigation">
+    <button id="mNavChat" class="mobile-nav-btn active" type="button"><span class="ico">💬</span><span>Chat</span></button>
+    <button id="mNavCanvas" class="mobile-nav-btn" type="button"><span class="ico">◫</span><span>Canvas</span></button>
+    <button id="mNavMesh" class="mobile-nav-btn" type="button"><span class="ico">🌐</span><span>Mesh</span></button>
+    <button id="mNavSystem" class="mobile-nav-btn" type="button"><span class="ico">⚙️</span><span>System</span></button>
+  </nav>
 
   <div id="toastWrap" class="toast-wrap"></div>
 

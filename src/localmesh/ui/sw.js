@@ -1,0 +1,34 @@
+// Lightweight PWA Service Worker for instant mobile shell loading
+const CACHE = "localmesh-shell-v2";
+const ASSETS = ["/", "/assets/styles.css", "/assets/app.js", "/assets/canvas.js", "/assets/visuals.js", "/assets/icon.svg"];
+
+self.addEventListener("install", (event) => {
+  event.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).catch(() => {}));
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+  );
+  self.clients.claim();
+});
+
+self.addEventListener("fetch", (event) => {
+  const url = new URL(event.request.url);
+  // Never cache API, SSE streams, or inference calls
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/") || url.pathname === "/mcp" || url.pathname === "/health") {
+    return;
+  }
+  event.respondWith(
+    fetch(event.request)
+      .then((resp) => {
+        if (resp.ok && event.request.method === "GET") {
+          const clone = resp.clone();
+          caches.open(CACHE).then((c) => c.put(event.request, clone)).catch(() => {});
+        }
+        return resp;
+      })
+      .catch(() => caches.match(event.request))
+  );
+});

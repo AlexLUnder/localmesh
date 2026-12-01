@@ -150,6 +150,10 @@ _ALLOWED_UI_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "canvas.js": "application/javascript; charset=utf-8",
+    "visuals.js": "application/javascript; charset=utf-8",
+    "icon.svg": "image/svg+xml",
+    "manifest.json": "application/manifest+json; charset=utf-8",
+    "sw.js": "application/javascript; charset=utf-8",
 }
 
 
@@ -544,6 +548,20 @@ def create_app(
         if not index_file.exists():
             raise HTTPException(status_code=404, detail="UI index.html not found.")
         return HTMLResponse(content=index_file.read_text(encoding="utf-8"))
+
+    @app.get("/manifest.json")
+    def pwa_manifest() -> Response:
+        p = _ui_dir() / "manifest.json"
+        if not p.exists():
+            raise HTTPException(status_code=404, detail="manifest.json not found.")
+        return Response(content=p.read_text(encoding="utf-8"), media_type="application/manifest+json; charset=utf-8")
+
+    @app.get("/sw.js")
+    def pwa_sw() -> Response:
+        p = _ui_dir() / "sw.js"
+        if not p.exists():
+            raise HTTPException(status_code=404, detail="sw.js not found.")
+        return Response(content=p.read_text(encoding="utf-8"), media_type="application/javascript; charset=utf-8")
 
     @app.get("/assets/{filename}")
     def ui_asset(filename: str) -> Response:

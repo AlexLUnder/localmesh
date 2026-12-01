@@ -1,4 +1,5 @@
 import { ARTIFACT_ICONS, CanvasController, escapeHtml, renderMarkdown } from "/assets/canvas.js";
+import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/visuals.js";
 
 const ROLE_FRIENDLY = {
   router: "🧭 Selecting specialists...",
@@ -55,6 +56,13 @@ const themeToggleBtn = document.getElementById("themeToggleBtn");
 const unloadVramBtn = document.getElementById("unloadVramBtn");
 const exportChatBtn = document.getElementById("exportChatBtn");
 const toastWrap = document.getElementById("toastWrap");
+const uxCasualBtn = document.getElementById("uxCasualBtn");
+const uxProBtn = document.getElementById("uxProBtn");
+const downloadAllBtn = document.getElementById("downloadAllBtn");
+const mNavChat = document.getElementById("mNavChat");
+const mNavCanvas = document.getElementById("mNavCanvas");
+const mNavMesh = document.getElementById("mNavMesh");
+const mNavSystem = document.getElementById("mNavSystem");
 
 let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
 let attachedFiles = [];
@@ -63,6 +71,7 @@ let chatTranscript = [];
 let budgetGb = 4.0;
 let currentRunAbort = null;
 let lastSystemData = null;
+let tpsHistory = [];
 
 function showToast(msg) {
   const t = document.createElement("div");
@@ -96,16 +105,36 @@ const canvas = new CanvasController(
   showToast
 );
 
-// Theme & Nerd Mode Persistence
+// Theme, Experience Mode (Casual | Pro) & Telemetry Persistence
+function setUxMode(mode, notify = false) {
+  const ux = mode === "pro" ? "pro" : "casual";
+  document.body.dataset.ux = ux;
+  localStorage.setItem("lm_ux", ux);
+  if (uxCasualBtn) uxCasualBtn.classList.toggle("active", ux === "casual");
+  if (uxProBtn) uxProBtn.classList.toggle("active", ux === "pro");
+  const nerd = ux === "pro";
+  nerdToggle.checked = nerd;
+  localStorage.setItem("lm_nerd", nerd ? "1" : "0");
+  document.body.classList.toggle("nerd-mode", nerd);
+  if (ux === "casual" && advBox) advBox.classList.remove("open");
+  if (notify) showToast(ux === "pro" ? "Pro Mode: full telemetry & controls" : "Casual Mode: clean workspace");
+}
+
 function initPreferences() {
   const theme = localStorage.getItem("lm_theme") || "dark";
   document.documentElement.setAttribute("data-theme", theme);
   themeToggleBtn.textContent = theme === "light" ? "🌙" : "☀️";
 
-  const nerd = localStorage.getItem("lm_nerd") === "1";
-  nerdToggle.checked = nerd;
-  document.body.classList.toggle("nerd-mode", nerd);
+  const savedUx = localStorage.getItem("lm_ux");
+  if (savedUx === "pro" || savedUx === "casual") {
+    setUxMode(savedUx, false);
+  } else {
+    const nerd = localStorage.getItem("lm_nerd") === "1";
+    setUxMode(nerd ? "pro" : "casual", false);
+  }
 }
+if (uxCasualBtn) uxCasualBtn.addEventListener("click", () => setUxMode("casual", true));
+if (uxProBtn) uxProBtn.addEventListener("click", () => setUxMode("pro", true));
 themeToggleBtn.addEventListener("click", () => {
   const cur = document.documentElement.getAttribute("data-theme") || "dark";
   const next = cur === "dark" ? "light" : "dark";
@@ -133,6 +162,9 @@ function openModal(tabName = "models") {
 }
 function closeModal() {
   systemModal.classList.remove("open");
+  if (typeof setMobileNavActive === "function") {
+    setMobileNavActive(appShell.classList.contains("canvas-open") ? mNavCanvas : mNavChat);
+  }
 }
 function switchModalTab(tabName) {
   document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
@@ -204,6 +236,37 @@ function applySystemData(data) {
     const btn = item.querySelector(".btn-pull");
     if (btn) btn.addEventListener("click", () => pullModelInUI(s.model_id, btn, item));
   });
+
+  if (downloadAllBtn) {
+    const missing = data.specialists.filter((s) => !s.downloaded).length;
+    downloadAllBtn.style.display = missing > 0 ? "inline-flex" : "none";
+    downloadAllBtn.textContent = missing > 0 ? `↓ Setup All (${missing})` : "✓ All Ready";
+  }
+}
+
+if (downloadAllBtn) {
+  downloadAllBtn.addEventListener("click", async () => {
+    const buttons = Array.from(document.querySelectorAll("#specialistList .btn-pull"));
+    if (!buttons.length) {
+      showToast("All specialists for this tier are already ready");
+      return;
+    }
+    downloadAllBtn.disabled = true;
+    const seenModels = new Set();
+    let idx = 0;
+    for (const btn of buttons) {
+      const modelId = btn.dataset.modelId;
+      if (!modelId || seenModels.has(modelId)) continue;
+      seenModels.add(modelId);
+      idx += 1;
+      downloadAllBtn.textContent = `Downloading ${idx}/${buttons.length}...`;
+      const card = btn.closest(".spec-item");
+      if (card) await pullModelInUI(modelId, btn, card);
+    }
+    downloadAllBtn.disabled = false;
+    await loadSystemInfo();
+    showToast("All specialists ready!");
+  });
 }
 
 onboardingBtn.addEventListener("click", () => openModal("models"));
@@ -271,27 +334,70 @@ async function loadSystemInfo() {
   } catch (_) {}
 }
 
+function renderThroughputSpark() {
+  const sparkEl = document.getElementById("diagSpark");
+  if (sparkEl) sparkEl.innerHTML = renderSparkline(tpsHistory);
+}
+
 async function loadDiagnostics() {
   const box = document.getElementById("diagLive");
+  const gaugesEl = document.getElementById("diagGauges");
   try {
     const res = await fetch("/api/diagnostics");
     const d = await res.json();
     const n = d.node;
-    let html = `<div class="hw-grid">
-      <div class="hw-stat"><div class="hw-stat-k">CPU</div><div class="hw-stat-v">${n.cpu_pct}%</div></div>
-      <div class="hw-stat"><div class="hw-stat-k">RAM</div><div class="hw-stat-v">${n.ram_used_gb}/${n.ram_total_gb} GB</div></div>
-      <div class="hw-stat"><div class="hw-stat-k">Free Disk</div><div class="hw-stat-v">${n.disk_free_gb} GB</div></div>
-    `;
-    if (n.gpus && n.gpus.length) {
-      const g = n.gpus[0];
-      html += `
-        <div class="hw-stat"><div class="hw-stat-k">GPU Temp / Util</div><div class="hw-stat-v">${g.temp_c ?? "-"}°C · ${g.util_pct ?? "-"}%</div></div>
-        <div class="hw-stat"><div class="hw-stat-k">Live VRAM</div><div class="hw-stat-v">${g.vram_used_gb}/${g.vram_total_gb} GB</div></div>
-      `;
+    const ramPct = n.ram_total_gb ? (n.ram_used_gb / n.ram_total_gb) * 100 : 0;
+
+    if (gaugesEl) {
+      const gauges = [
+        renderRadialGauge({
+          label: "CPU Load",
+          pct: n.cpu_pct,
+          valueText: `${n.cpu_pct}%`,
+          subText: `${n.disk_free_gb} GB free disk`,
+          color: "var(--accent-2)",
+        }),
+        renderRadialGauge({
+          label: "System RAM",
+          pct: ramPct,
+          valueText: `${n.ram_used_gb}/${n.ram_total_gb} GB`,
+          subText: "Unified / Host",
+          color: "var(--accent)",
+        }),
+      ];
+      if (n.gpus && n.gpus.length) {
+        const g = n.gpus[0];
+        const vramPct = g.vram_total_gb ? (g.vram_used_gb / g.vram_total_gb) * 100 : 0;
+        gauges.push(
+          renderRadialGauge({
+            label: "GPU VRAM",
+            pct: vramPct,
+            valueText: `${g.vram_used_gb}/${g.vram_total_gb} GB`,
+            subText: g.temp_c != null ? `${g.temp_c}°C` : "Active GPU",
+            color: vramPct > 88 ? "var(--warn)" : "var(--accent)",
+          })
+        );
+        if (g.util_pct != null) {
+          gauges.push(
+            renderRadialGauge({
+              label: "GPU Compute",
+              pct: g.util_pct,
+              valueText: `${g.util_pct}%`,
+              subText: g.temp_c != null ? `Temp ${g.temp_c}°C` : "",
+              color: "#38bdf8",
+            })
+          );
+        }
+      }
+      gaugesEl.innerHTML = gauges.join("");
     }
-    html += `</div>`;
+    renderThroughputSpark();
+
+    let html = "";
     if (d.loaded_models && d.loaded_models.length) {
-      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:8px;">Loaded in VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
+      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">Loaded in VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
+    } else {
+      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">No models currently pinned in VRAM (lazy-loads on first prompt).</div>`;
     }
     box.innerHTML = html;
   } catch (_) {}
@@ -299,9 +405,19 @@ async function loadDiagnostics() {
 
 async function loadMeshInfo() {
   const box = document.getElementById("meshList");
+  const topoEl = document.getElementById("meshTopology");
   try {
     const res = await fetch("/api/mesh");
     const data = await res.json();
+    if (topoEl) {
+      const hw = lastSystemData?.hardware;
+      const localLabel = hw?.gpus?.length
+        ? hw.gpus[0].name.replace("NVIDIA GeForce ", "")
+        : hw
+          ? `CPU · Tier ${hw.tier}`
+          : "Local Node";
+      topoEl.innerHTML = renderMeshTopology(localLabel, data.peers || []);
+    }
     if (!data.enabled || !data.peers.length) {
       box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
       return;
@@ -845,6 +961,12 @@ async function sendPrompt(text) {
             chip.className = "step-chip done";
             chip.textContent = `✓ ${payload.role} · ${payload.tokens_per_second} tok/s · swap ${(payload.swap_time_ms / 1000).toFixed(2)}s`;
           }
+          const tps = Number(payload.tokens_per_second);
+          if (Number.isFinite(tps) && tps > 0) {
+            tpsHistory.push(tps);
+            if (tpsHistory.length > 24) tpsHistory.shift();
+            renderThroughputSpark();
+          }
         } else if (eventType === "done") {
           shimmerBar.style.display = "none";
           const totalSec = ((payload.total_generation_time_ms + payload.total_swap_time_ms) / 1000).toFixed(1);
@@ -1006,9 +1128,51 @@ if (micBtn) {
   });
 }
 
+// Mobile Bottom Navigation Bar (PWA)
+function setMobileNavActive(activeBtn) {
+  [mNavChat, mNavCanvas, mNavMesh, mNavSystem].forEach((b) => {
+    if (b) b.classList.toggle("active", b === activeBtn);
+  });
+}
+if (mNavChat) {
+  mNavChat.addEventListener("click", () => {
+    closeModal();
+    appShell.classList.remove("canvas-open", "mobile-drawer-open");
+    setMobileNavActive(mNavChat);
+  });
+}
+if (mNavCanvas) {
+  mNavCanvas.addEventListener("click", () => {
+    closeModal();
+    appShell.classList.remove("mobile-drawer-open");
+    appShell.classList.toggle("canvas-open");
+    setMobileNavActive(appShell.classList.contains("canvas-open") ? mNavCanvas : mNavChat);
+  });
+}
+if (mNavMesh) {
+  mNavMesh.addEventListener("click", () => {
+    appShell.classList.remove("mobile-drawer-open");
+    openModal("mesh");
+    loadMeshInfo();
+    setMobileNavActive(mNavMesh);
+  });
+}
+if (mNavSystem) {
+  mNavSystem.addEventListener("click", () => {
+    appShell.classList.remove("mobile-drawer-open");
+    openModal("diag");
+    loadDiagnostics();
+    setMobileNavActive(mNavSystem);
+  });
+}
+
+// Register PWA Service Worker (installable on iOS & Android via Tailscale / LAN)
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js").catch(() => {});
+}
+
 initPreferences();
-loadSystemInfo();
+loadSystemInfo().then(() => loadMeshInfo());
 loadSessions();
 loadDiagnostics();
-loadMeshInfo();
 setInterval(loadDiagnostics, 10000);
