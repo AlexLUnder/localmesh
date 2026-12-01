@@ -517,6 +517,7 @@ def create_app(
                     "ctx_size": model.ctx_size,
                     "downloaded": downloaded,
                     "filename": model.filename,
+                    "has_mmproj": bool(model.mmproj_filename),
                 }
             )
 

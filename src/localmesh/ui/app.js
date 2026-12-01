@@ -217,17 +217,29 @@ function applySystemData(data) {
 
   const list = document.getElementById("specialistList");
   list.innerHTML = "";
+  const fileRoles = {};
+  data.specialists.forEach((s) => {
+    if (!s.filename) return;
+    fileRoles[s.filename] = fileRoles[s.filename] || [];
+    fileRoles[s.filename].push(s.role);
+  });
+
   data.specialists.forEach((s) => {
     const item = document.createElement("div");
     item.className = "spec-item";
     item.dataset.role = s.role;
+    const sharedWith = (fileRoles[s.filename] || []).filter((r) => r !== s.role);
+    const sharedBadge = sharedWith.length
+      ? `<div style="font-size:0.68rem;color:var(--accent-2);margin-top:2px;">Shared GGUF with ${escapeHtml(sharedWith.join(", "))}${s.has_mmproj ? " + Vision projector" : ""}</div>`
+      : "";
     const action = s.downloaded
       ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="badge-ok">● Ready</span><button class="btn-ghost btn-del-model" type="button" style="padding:2px 6px;" title="Delete GGUF to free disk space" data-filename="${escapeHtml(s.filename || "")}" data-model-name="${escapeHtml(s.name)}">${icon("trash", 12)}</button></span>`
-      : `<button class="btn-pull" type="button" data-model-id="${s.model_id}">↓ Download</button>`;
+      : `<button class="btn-pull" type="button" data-model-id="${s.model_id}" data-filename="${escapeHtml(s.filename || "")}" data-has-mmproj="${s.has_mmproj ? "1" : "0"}">${icon("download", 13)} Download</button>`;
     item.innerHTML = `
       <div class="spec-top"><span class="spec-role-wrap">${s.role}</span>${action}</div>
       <div class="spec-name">${escapeHtml(s.name)}</div>
       <div class="spec-meta"><span>${s.params_b}B · ${s.quantization}</span><span>~${s.est_memory_gb} GB</span></div>
+      ${sharedBadge}
       <div class="dl-bar-wrap">
         <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
         <div class="meter"><div class="meter-fill dl-fill"></div></div>
@@ -243,30 +255,41 @@ function applySystemData(data) {
   });
 
   if (downloadAllBtn) {
-    const missing = data.specialists.filter((s) => !s.downloaded).length;
-    downloadAllBtn.style.display = missing > 0 ? "inline-flex" : "none";
-    downloadAllBtn.textContent = missing > 0 ? `↓ Setup All (${missing})` : "✓ All Ready";
+    const uniqueMissing = new Set(data.specialists.filter((s) => !s.downloaded).map((s) => s.filename || s.model_id));
+    const count = uniqueMissing.size;
+    downloadAllBtn.style.display = count > 0 ? "inline-flex" : "none";
+    downloadAllBtn.innerHTML = count > 0 ? `${icon("download", 14)} Setup All (${count})` : `${icon("check", 14)} All Ready`;
   }
 }
 
 if (downloadAllBtn) {
   downloadAllBtn.addEventListener("click", async () => {
-    const buttons = Array.from(document.querySelectorAll("#specialistList .btn-pull"));
-    if (!buttons.length) {
+    const missingSpecs = (lastSystemData?.specialists || []).filter((s) => !s.downloaded);
+    if (!missingSpecs.length) {
       showToast("All specialists for this tier are already ready");
       return;
     }
+    // Prefer models with mmproj first so a single download satisfies shared Coder/Reasoner/Vision cards at once
+    const sorted = [...missingSpecs].sort((a, b) => Number(Boolean(b.has_mmproj)) - Number(Boolean(a.has_mmproj)));
+    const seenFiles = new Set();
+    const queue = [];
+    for (const s of sorted) {
+      const key = s.filename || s.model_id;
+      if (seenFiles.has(key)) continue;
+      seenFiles.add(key);
+      queue.push(s);
+    }
+
     downloadAllBtn.disabled = true;
-    const seenModels = new Set();
     let idx = 0;
-    for (const btn of buttons) {
-      const modelId = btn.dataset.modelId;
-      if (!modelId || seenModels.has(modelId)) continue;
-      seenModels.add(modelId);
+    for (const s of queue) {
       idx += 1;
-      downloadAllBtn.textContent = `Downloading ${idx}/${buttons.length}...`;
-      const card = btn.closest(".spec-item");
-      if (card) await pullModelInUI(modelId, btn, card);
+      downloadAllBtn.textContent = `Downloading ${idx}/${queue.length}...`;
+      const liveBtn = document.querySelector(`#specialistList .btn-pull[data-model-id="${CSS.escape(s.model_id)}"]`);
+      const liveCard = liveBtn ? liveBtn.closest(".spec-item") : null;
+      if (liveBtn && liveCard) {
+        await pullModelInUI(s.model_id, liveBtn, liveCard);
+      }
     }
     downloadAllBtn.disabled = false;
     await loadSystemInfo();
@@ -277,8 +300,16 @@ if (downloadAllBtn) {
 onboardingBtn.addEventListener("click", () => openModal("models"));
 
 async function pullModelInUI(modelId, btn, cardEl) {
+  const filename = btn.dataset.filename || "";
+  const siblingBtns = filename
+    ? Array.from(document.querySelectorAll(`#specialistList .btn-pull[data-filename="${CSS.escape(filename)}"]`)).filter((b) => b !== btn)
+    : [];
   btn.disabled = true;
   btn.textContent = "Downloading...";
+  siblingBtns.forEach((b) => {
+    b.disabled = true;
+    b.textContent = "Shared download...";
+  });
   const barWrap = cardEl.querySelector(".dl-bar-wrap");
   const pctEl = cardEl.querySelector(".dl-pct");
   const mbEl = cardEl.querySelector(".dl-mb");
@@ -321,14 +352,22 @@ async function pullModelInUI(modelId, btn, cardEl) {
         } else if (ev === "error") {
           showToast(`Download error: ${p.message}`);
           btn.disabled = false;
-          btn.textContent = "↓ Retry";
+          btn.textContent = "Retry";
+          siblingBtns.forEach((b) => {
+            b.disabled = false;
+            b.innerHTML = `${icon("download", 13)} Download`;
+          });
         }
       }
     }
   } catch (err) {
     showToast(`Network error: ${err}`);
     btn.disabled = false;
-    btn.textContent = "↓ Retry";
+    btn.textContent = "Retry";
+    siblingBtns.forEach((b) => {
+      b.disabled = false;
+      b.innerHTML = `${icon("download", 13)} Download`;
+    });
   }
 }
 
