@@ -231,6 +231,8 @@ def iter_pipeline_sse(
                 )
 
             def _on_done(idx: int, total: int, step: StepResult) -> None:
+                tuned = getattr(pipeline.pool.backend, "last_tuned_config", None)
+                tuning_notes = list(tuned.notes) if (tuned and tuned.model_id == step.model_id) else []
                 event_queue.put(
                     _format_sse(
                         "step_done",
@@ -244,6 +246,7 @@ def iter_pipeline_sse(
                             "generation_time_ms": step.generation_time_ms,
                             "tokens_per_second": step.tokens_per_second,
                             "ttft_ms": step.ttft_ms,
+                            "tuning_notes": tuning_notes,
                         },
                     )
                 )

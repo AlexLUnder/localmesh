@@ -184,3 +184,86 @@ def test_context_budget_caps_on_tight_memory_and_backend_fits_context() -> None:
     assert "TAIL_TASK" in fitted
     assert eff_max >= 128
     assert est_total <= 2048
+
+
+def test_tier2_tight_headroom_preserves_8k_context_and_no_truncation() -> None:
+    """Guardrail: a 24GB GPU with a 17.3GB model must keep >=8192 ctx (never clamp to 2048)."""
+    registry = ModelRegistry.load_default()
+    gemma26 = registry.get("gemma-4-26b-a4b-writer")
+    rtx4090 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=24,
+        ram_total_gb=32.0,
+        ram_available_gb=20.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.4)],
+    )
+    tuned = RuntimeTuner.tune(gemma26, rtx4090)
+    assert tuned.gpu_layers == -1
+    assert tuned.ctx_size >= 8192
+
+
+def test_qwen38_fast_mode_disables_thinking_and_auto_continues_on_length(tmp_path: Path, monkeypatch) -> None:
+    """Guardrail: Qwen 3.8 disables thinking in Fast mode and auto-continues if finish_reason=='length'."""
+    import httpx
+    from localmesh.runtime.backend import _RunningServer
+
+    registry = ModelRegistry.load_default()
+    qwen = registry.get("qwen3.8-27b-coder")
+    backend = LlamaServerBackend(models_dir=tmp_path, bin_dir=tmp_path, registry=registry)
+    backend._servers[qwen.id] = _RunningServer(process=None, port=9999, model=qwen, ctx_size=16384)  # type: ignore[arg-type]
+
+    seen_payloads: list[dict] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self.status_code = 200
+            self._payload = payload
+            self.content = b""
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, json: dict):
+            seen_payloads.append(json)
+            if len(seen_payloads) == 1:
+                return _FakeResp(
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {"content": "<!DOCTYPE html><html><body>" + ("x" * 120)},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 100},
+                    }
+                )
+            return _FakeResp(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": "</body></html>"},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 10},
+                }
+            )
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    res = backend.generate(qwen, "Write HTML", "Make a Pomodoro timer", max_tokens=512)
+    assert len(seen_payloads) == 2
+    assert seen_payloads[0].get("chat_template_kwargs") == {"enable_thinking": False}
+    assert res.content.startswith("<!DOCTYPE html>")
+    assert res.content.endswith("</body></html>")

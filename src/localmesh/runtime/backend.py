@@ -467,45 +467,74 @@ class LlamaServerBackend(InferenceBackend):
             prompt_tokens = max(1, len((system_prompt + " " + fitted_prompt).split()) * 4 // 3)
             completion_tokens = 0
             timings: dict = {}
+            finish_reason: Optional[str] = None
 
-            with httpx.Client(timeout=180.0) as client:
-                with client.stream("POST", url, json=payload) as resp:
-                    if resp.status_code >= 400:
-                        detail = self._extract_http_error(resp, resp.read())
-                        raise RuntimeError(f"llama-server HTTP {resp.status_code} ({model.id}): {detail}")
-                    for line in resp.iter_lines():
-                        if cancel_event is not None and cancel_event.is_set():
-                            break
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            chunk = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        if "timings" in chunk and isinstance(chunk["timings"], dict):
-                            timings = chunk["timings"]
-                        if "usage" in chunk and isinstance(chunk["usage"], dict):
-                            prompt_tokens = int(chunk["usage"].get("prompt_tokens", prompt_tokens))
-                            completion_tokens = int(chunk["usage"].get("completion_tokens", completion_tokens))
-                        choices = chunk.get("choices") or []
-                        if choices:
-                            delta_obj = choices[0].get("delta", {})
-                            delta = delta_obj.get("content")
-                            r_delta = delta_obj.get("reasoning_content")
-                            if r_delta:
-                                reasoning_chunks.append(r_delta)
-                            if delta:
-                                if first_token_t is None:
-                                    first_token_t = time.perf_counter()
-                                chunks.append(delta)
-                                completion_tokens += 1
-                                on_token(delta)
+            def _stream_once(req_payload: dict[str, object]) -> Optional[str]:
+                nonlocal first_token_t, prompt_tokens, completion_tokens, timings
+                local_finish: Optional[str] = None
+                with httpx.Client(timeout=180.0) as client:
+                    with client.stream("POST", url, json=req_payload) as resp:
+                        if resp.status_code >= 400:
+                            detail = self._extract_http_error(resp, resp.read())
+                            raise RuntimeError(f"llama-server HTTP {resp.status_code} ({model.id}): {detail}")
+                        for line in resp.iter_lines():
+                            if cancel_event is not None and cancel_event.is_set():
+                                break
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                chunk = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            if "timings" in chunk and isinstance(chunk["timings"], dict):
+                                timings = chunk["timings"]
+                            if "usage" in chunk and isinstance(chunk["usage"], dict):
+                                prompt_tokens = int(chunk["usage"].get("prompt_tokens", prompt_tokens))
+                                completion_tokens = int(chunk["usage"].get("completion_tokens", completion_tokens))
+                            choices = chunk.get("choices") or []
+                            if choices:
+                                if choices[0].get("finish_reason"):
+                                    local_finish = str(choices[0]["finish_reason"])
+                                delta_obj = choices[0].get("delta", {})
+                                delta = delta_obj.get("content")
+                                r_delta = delta_obj.get("reasoning_content")
+                                if r_delta:
+                                    reasoning_chunks.append(r_delta)
+                                if delta:
+                                    if first_token_t is None:
+                                        first_token_t = time.perf_counter()
+                                    chunks.append(delta)
+                                    completion_tokens += 1
+                                    on_token(delta)
+                return local_finish
+
+            finish_reason = _stream_once(payload)
+            content = "".join(chunks)
+
+            # Auto-continuation if generation hit max_tokens mid-output (e.g. truncated HTML/code)
+            if (
+                finish_reason == "length"
+                and len(content.strip()) >= 100
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                cont_payload = dict(payload)
+                cont_payload["messages"] = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                    {"role": "assistant", "content": content},
+                    {
+                        "role": "user",
+                        "content": "Continue seamlessly from the exact character where you stopped. Do not repeat any text already written.",
+                    },
+                ]
+                cont_payload["max_tokens"] = min(2048, effective_max_tokens)
+                _stream_once(cont_payload)
+                content = "".join(chunks)
 
             total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-            content = "".join(chunks)
             if not content.strip() and reasoning_chunks:
                 content = f"<think>\n{''.join(reasoning_chunks).strip()}\n</think>"
             ttft_ms = round(
@@ -537,12 +566,37 @@ class LlamaServerBackend(InferenceBackend):
                 detail = self._extract_http_error(resp, resp.content)
                 raise RuntimeError(f"llama-server HTTP {resp.status_code} ({model.id}): {detail}")
             data = resp.json()
-        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        msg = data["choices"][0]["message"]
-        content = msg.get("content") or ""
-        if not content.strip() and msg.get("reasoning_content"):
-            content = f"<think>\n{str(msg['reasoning_content']).strip()}\n</think>"
+            choice0 = data["choices"][0]
+            msg = choice0["message"]
+            content = msg.get("content") or ""
+            if not content.strip() and msg.get("reasoning_content"):
+                content = f"<think>\n{str(msg['reasoning_content']).strip()}\n</think>"
+
+            # Auto-continuation for non-streaming calls truncated at max_tokens
+            if (
+                choice0.get("finish_reason") == "length"
+                and len(content.strip()) >= 100
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                cont_payload = dict(payload)
+                cont_payload["messages"] = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
+                    {"role": "assistant", "content": content},
+                    {
+                        "role": "user",
+                        "content": "Continue seamlessly from the exact character where you stopped. Do not repeat any text already written.",
+                    },
+                ]
+                cont_payload["max_tokens"] = min(2048, effective_max_tokens)
+                cont_resp = client.post(url, json=cont_payload)
+                if cont_resp.status_code < 400:
+                    cont_msg = cont_resp.json()["choices"][0]["message"]
+                    extra = cont_msg.get("content") or ""
+                    if extra:
+                        content += extra
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         usage = data.get("usage", {})
         prompt_tokens = int(usage.get("prompt_tokens", 0))
         completion_tokens = int(usage.get("completion_tokens", 0))

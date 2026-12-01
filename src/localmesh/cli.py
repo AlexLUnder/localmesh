@@ -67,6 +67,7 @@ def _build_backend(
 @app.command()
 def doctor(
     tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    smoke: bool = typer.Option(False, "--smoke", help="Run a live llama-server smoke test on the recommended Coder model."),
 ) -> None:
     """Inspect local hardware and recommend optimal open-weight specialists."""
     profile = HardwareProfiler.detect(override_tier=_parse_tier(tier))
@@ -113,6 +114,42 @@ def doctor(
         )
 
     console.print(table)
+
+    if smoke:
+        target = lineup.get(SpecialistRole.CODER) or lineup.get(SpecialistRole.WRITER)
+        if target is None:
+            console.print("[red]No specialist available for smoke test.[/red]")
+            raise typer.Exit(code=1)
+        console.print(f"\n[bold cyan]Running live smoke test on {target.id}...[/bold cyan]")
+        backend = LlamaServerBackend(registry=registry)
+        try:
+            load_ms = backend.load(target, profile)
+            tuned = backend.last_tuned_config
+            gen = backend.generate(
+                target,
+                target.system_prompt,
+                "Reply with a 1-line Python function `def add(a, b): return a + b`.",
+                max_tokens=96,
+                temperature=0.0,
+            )
+            ok_non_empty = bool(gen.content.strip())
+            ok_ctx = tuned is not None and tuned.ctx_size >= (8192 if profile.tier == HardwareTier.TIER_2_PROSUMER else 2048)
+            status = "[bold green]PASS[/bold green]" if (ok_non_empty and ok_ctx) else "[bold red]WARN[/bold red]"
+            notes_txt = "; ".join(tuned.notes) if (tuned and tuned.notes) else "None"
+            console.print(
+                Panel.fit(
+                    f"Status: {status}\n"
+                    f"Model: {target.id} | Load: {load_ms/1000:.2f}s | Speed: {gen.tokens_per_second:.1f} tok/s\n"
+                    f"Effective ctx_size: {tuned.ctx_size if tuned else '-'} | gpu_layers: {tuned.gpu_layers if tuned else '-'}\n"
+                    f"Tuning notes: {notes_txt}\n"
+                    f"Sample output: {gen.content.strip()[:140]}",
+                    title="LocalMesh Smoke Test",
+                )
+            )
+            if not ok_non_empty:
+                raise typer.Exit(code=1)
+        finally:
+            backend.close()
 
 
 @app.command()

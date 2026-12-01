@@ -1177,6 +1177,15 @@ async function sendPrompt(text) {
             chip.className = "step-chip done";
             chip.textContent = `✓ ${payload.role} · ${payload.tokens_per_second} tok/s · swap ${(payload.swap_time_ms / 1000).toFixed(2)}s`;
           }
+          if (payload.tuning_notes && payload.tuning_notes.length) {
+            const warn = document.createElement("span");
+            warn.className = "step-chip nerd-only";
+            warn.style.borderColor = "var(--warn)";
+            warn.style.color = "var(--warn)";
+            warn.title = payload.tuning_notes.join(" | ");
+            warn.textContent = `⚠ ${payload.tuning_notes[0].slice(0, 48)}`;
+            timeline.appendChild(warn);
+          }
           const tps = Number(payload.tokens_per_second);
           if (Number.isFinite(tps) && tps > 0) {
             tpsHistory.push(tps);
