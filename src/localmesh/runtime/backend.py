@@ -282,11 +282,12 @@ class LlamaServerBackend(InferenceBackend):
             cmd.extend(["-fa", "on"])
         if tuned.draft_model_path is not None:
             cmd.extend(["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)])
-        if model.mmproj_filename:
-            mmproj_path = self.models_dir / model.mmproj_filename
+        local_mmproj = model.local_mmproj_filename()
+        if local_mmproj:
+            mmproj_path = self.models_dir / local_mmproj
             if not (mmproj_path.exists() and mmproj_path.stat().st_size > 0):
                 raise FileNotFoundError(
-                    f"Vision projector '{model.mmproj_filename}' is missing for '{model.id}'. "
+                    f"Vision projector '{local_mmproj}' is missing for '{model.id}'. "
                     "Run `localmesh pull --roles vision` (or click Download on Vision in System & Models)."
                 )
             cmd.extend(["--mmproj", str(mmproj_path)])

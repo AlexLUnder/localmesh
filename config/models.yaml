@@ -1,8 +1,8 @@
-# LocalMesh Model Registry
-# Future-proof catalog mapping specialist roles to open-weight GGUF models across hardware tiers.
+# LocalMesh Model Registry (2026 Quality-First Lineup)
+# Declarative catalog mapping specialist roles to open-weight GGUF models across hardware tiers.
 # Add any newly released open-weight model here and run `localmesh bench` to compare it.
 
-version: "1.0"
+version: "2.0"
 
 models:
   # --- ROUTER / PLANNER ---
@@ -43,177 +43,163 @@ models:
       of required specialist roles chosen from: reasoner, coder, writer, summarizer.
 
   # --- CODER ---
-  - id: "qwen2.5-coder-1.5b"
-    name: "Qwen 2.5 Coder 1.5B"
+  - id: "qwen3.5-4b-coder"
+    name: "Qwen 3.5 4B (Coder)"
     role: "coder"
-    family: "qwen2.5"
-    hf_repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF"
-    mlx_repo: "mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit"
-    filename: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
+    family: "qwen3.5"
+    hf_repo: "unsloth/Qwen3.5-4B-GGUF"
+    filename: "Qwen3.5-4B-Q4_K_M.gguf"
     quantization: "Q4_K_M"
-    params_b: 1.5
-    est_ram_gb: 1.8
-    est_vram_gb: 1.5
+    params_b: 4.0
+    est_ram_gb: 3.4
+    est_vram_gb: 3.1
     min_tier: 0
-    ctx_size: 4096
-    gpu_layers: -1
-    kv_quant: "q8_0"
-    system_prompt: >
-      You are a specialized software engineer. Produce clean, accurate, runnable code
-      with only strictly necessary technical explanations.
-
-  - id: "qwen2.5-coder-7b"
-    name: "Qwen 2.5 Coder 7B"
-    role: "coder"
-    family: "qwen2.5"
-    hf_repo: "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
-    mlx_repo: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
-    filename: "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
-    quantization: "Q4_K_M"
-    params_b: 7.6
-    est_ram_gb: 5.8
-    est_vram_gb: 5.2
-    min_tier: 1
     ctx_size: 8192
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
-      You are a senior software engineer. Write modular, testable, and well-structured code.
+      You are a specialized software engineer. Produce clean, accurate, runnable code
+      and complete interactive apps with only strictly necessary technical explanations.
 
-  - id: "qwen2.5-coder-14b"
-    name: "Qwen 2.5 Coder 14B"
+  - id: "qwen3.5-9b-coder"
+    name: "Qwen 3.5 9B (Coder)"
     role: "coder"
-    family: "qwen2.5"
-    hf_repo: "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF"
-    filename: "qwen2.5-coder-14b-instruct-q4_k_m.gguf"
+    family: "qwen3.5"
+    hf_repo: "unsloth/Qwen3.5-9B-GGUF"
+    mlx_repo: "mlx-community/Qwen3.5-9B-4bit"
+    filename: "Qwen3.5-9B-Q4_K_M.gguf"
     quantization: "Q4_K_M"
-    params_b: 14.7
-    est_ram_gb: 10.5
-    est_vram_gb: 9.8
-    min_tier: 2
+    params_b: 9.0
+    est_ram_gb: 6.8
+    est_vram_gb: 6.4
+    min_tier: 1
     ctx_size: 16384
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
-      You are a senior software architect. Write robust, idiomatic, production-ready code.
+      You are a senior software engineer. Write modular, testable, bug-free production code
+      and polished interactive HTML5/JS applications.
 
-  - id: "qwen2.5-coder-32b"
-    name: "Qwen 2.5 Coder 32B"
+  - id: "qwen3.8-27b-coder"
+    name: "Qwen 3.8 27B (Coder)"
     role: "coder"
-    family: "qwen2.5"
-    hf_repo: "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF"
-    filename: "qwen2.5-coder-32b-instruct-q4_k_m.gguf"
-    quantization: "Q4_K_M"
-    params_b: 32.5
-    est_ram_gb: 21.0
-    est_vram_gb: 19.5
+    family: "qwen3.8"
+    hf_repo: "unsloth/Qwen3.8-27B-GGUF"
+    filename: "Qwen3.8-27B-UD-Q4_K_M.gguf"
+    quantization: "UD-Q4_K_M"
+    params_b: 27.0
+    est_ram_gb: 18.0
+    est_vram_gb: 17.0
     min_tier: 2
-    ctx_size: 16384
+    ctx_size: 32768
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
-      You are a principal software engineer. Write complete, polished, bug-free production code and interactive apps.
+      You are a principal software engineer. Write complete, polished, bug-free production code,
+      architectures, and high-craft interactive applications.
 
   # --- REASONER ---
-  - id: "deepseek-r1-distill-1.5b"
-    name: "DeepSeek-R1 Distill Qwen 1.5B"
+  - id: "qwen3.5-4b-reasoner"
+    name: "Qwen 3.5 4B (Reasoner)"
     role: "reasoner"
-    hf_repo: "bartowski/DeepSeek-R1-Distill-Qwen-1.5B-GGUF"
-    filename: "DeepSeek-R1-Distill-Qwen-1.5B-Q4_K_M.gguf"
+    family: "qwen3.5"
+    hf_repo: "unsloth/Qwen3.5-4B-GGUF"
+    filename: "Qwen3.5-4B-Q4_K_M.gguf"
     quantization: "Q4_K_M"
-    params_b: 1.5
-    est_ram_gb: 1.8
-    est_vram_gb: 1.5
+    params_b: 4.0
+    est_ram_gb: 3.4
+    est_vram_gb: 3.1
     min_tier: 0
-    ctx_size: 4096
+    ctx_size: 8192
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
       You are an analytical reasoning specialist. Break problems down into clear steps,
       verify constraints, and produce structured conclusions for the next specialist.
 
-  - id: "deepseek-r1-distill-7b"
-    name: "DeepSeek-R1 Distill Qwen 7B"
+  - id: "qwen3.5-9b-reasoner"
+    name: "Qwen 3.5 9B (Reasoner)"
     role: "reasoner"
-    hf_repo: "bartowski/DeepSeek-R1-Distill-Qwen-7B-GGUF"
-    filename: "DeepSeek-R1-Distill-Qwen-7B-Q4_K_M.gguf"
+    family: "qwen3.5"
+    hf_repo: "unsloth/Qwen3.5-9B-GGUF"
+    filename: "Qwen3.5-9B-Q4_K_M.gguf"
     quantization: "Q4_K_M"
-    params_b: 7.6
-    est_ram_gb: 5.8
-    est_vram_gb: 5.2
+    params_b: 9.0
+    est_ram_gb: 6.8
+    est_vram_gb: 6.4
     min_tier: 1
-    ctx_size: 8192
+    ctx_size: 16384
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
       You are an analytical reasoning specialist. Break problems down into clear steps,
       verify constraints, and produce structured conclusions.
 
-  - id: "deepseek-r1-distill-14b"
-    name: "DeepSeek-R1 Distill Qwen 14B"
+  - id: "qwen3.8-27b-reasoner"
+    name: "Qwen 3.8 27B (Reasoner)"
     role: "reasoner"
-    hf_repo: "bartowski/DeepSeek-R1-Distill-Qwen-14B-GGUF"
-    filename: "DeepSeek-R1-Distill-Qwen-14B-Q4_K_M.gguf"
-    quantization: "Q4_K_M"
-    params_b: 14.7
-    est_ram_gb: 10.5
-    est_vram_gb: 9.8
+    family: "qwen3.8"
+    hf_repo: "unsloth/Qwen3.8-27B-GGUF"
+    filename: "Qwen3.8-27B-UD-Q4_K_M.gguf"
+    quantization: "UD-Q4_K_M"
+    params_b: 27.0
+    est_ram_gb: 18.0
+    est_vram_gb: 17.0
     min_tier: 2
-    ctx_size: 16384
+    ctx_size: 32768
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
       You are a deep reasoning specialist. Evaluate trade-offs, edge cases, and produce rigorous plans.
 
   # --- WRITER / COMMUNICATION ---
-  - id: "gemma-3-1b-writer"
-    name: "Gemma 3 1B Instruct"
+  - id: "gemma-4-e2b-writer"
+    name: "Gemma 4 E2B Instruct"
     role: "writer"
-    family: "gemma3"
-    hf_repo: "bartowski/google_gemma-3-1b-it-GGUF"
-    mlx_repo: "mlx-community/gemma-3-1b-it-4bit"
-    filename: "google_gemma-3-1b-it-Q4_K_M.gguf"
+    family: "gemma4"
+    hf_repo: "unsloth/gemma-4-E2B-it-GGUF"
+    filename: "gemma-4-E2B-it-Q4_K_M.gguf"
     quantization: "Q4_K_M"
-    params_b: 1.0
-    est_ram_gb: 1.2
-    est_vram_gb: 1.0
+    params_b: 2.3
+    est_ram_gb: 3.5
+    est_vram_gb: 3.3
     min_tier: 0
-    ctx_size: 4096
+    ctx_size: 8192
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
       You are a clear and accessible communicator. Turn technical outputs into well-formatted,
       easy-to-read explanations in the same language as the user's request.
 
-  - id: "gemma-3-4b-writer"
-    name: "Gemma 3 4B Instruct"
+  - id: "gemma-4-e4b-writer"
+    name: "Gemma 4 E4B Instruct"
     role: "writer"
-    family: "gemma3"
-    hf_repo: "bartowski/google_gemma-3-4b-it-GGUF"
-    filename: "google_gemma-3-4b-it-Q4_K_M.gguf"
+    family: "gemma4"
+    hf_repo: "unsloth/gemma-4-E4B-it-GGUF"
+    filename: "gemma-4-E4B-it-Q4_K_M.gguf"
     quantization: "Q4_K_M"
-    params_b: 4.0
-    est_ram_gb: 3.6
-    est_vram_gb: 3.2
+    params_b: 4.5
+    est_ram_gb: 6.0
+    est_vram_gb: 5.6
     min_tier: 1
-    ctx_size: 8192
+    ctx_size: 16384
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
       You are an experienced editor. Write clearly, naturally, and concisely in the user's language.
 
-  - id: "gemma-3-12b-writer"
-    name: "Gemma 3 12B Instruct"
+  - id: "gemma-4-26b-a4b-writer"
+    name: "Gemma 4 26B-A4B MoE"
     role: "writer"
-    family: "gemma3"
-    hf_repo: "bartowski/google_gemma-3-12b-it-GGUF"
-    filename: "google_gemma-3-12b-it-Q4_K_M.gguf"
-    quantization: "Q4_K_M"
-    params_b: 12.0
-    est_ram_gb: 8.8
-    est_vram_gb: 8.0
+    family: "gemma4"
+    hf_repo: "unsloth/gemma-4-26B-A4B-it-GGUF"
+    filename: "gemma-4-26B-A4B-it-UD-Q4_K_M.gguf"
+    quantization: "UD-Q4_K_M"
+    params_b: 26.0
+    est_ram_gb: 18.3
+    est_vram_gb: 17.3
     min_tier: 2
-    ctx_size: 16384
+    ctx_size: 32768
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
@@ -223,6 +209,7 @@ models:
   - id: "llama-3.2-1b-summarizer"
     name: "Llama 3.2 1B Instruct"
     role: "summarizer"
+    family: "llama3.2"
     hf_repo: "bartowski/Llama-3.2-1B-Instruct-GGUF"
     filename: "Llama-3.2-1B-Instruct-Q4_K_M.gguf"
     quantization: "Q4_K_M"
@@ -240,6 +227,7 @@ models:
   - id: "llama-3.2-3b-summarizer"
     name: "Llama 3.2 3B Instruct"
     role: "summarizer"
+    family: "llama3.2"
     hf_repo: "bartowski/Llama-3.2-3B-Instruct-GGUF"
     filename: "Llama-3.2-3B-Instruct-Q4_K_M.gguf"
     quantization: "Q4_K_M"
@@ -255,17 +243,17 @@ models:
       results while minimizing token count.
 
   # --- VISION / MULTIMODAL ---
-  - id: "qwen2.5-vl-3b-vision"
-    name: "Qwen 2.5 VL 3B Instruct"
+  - id: "qwen3.5-4b-vision"
+    name: "Qwen 3.5 4B Vision"
     role: "vision"
-    family: "qwen2.5-vl"
-    hf_repo: "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF"
-    filename: "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
-    mmproj_filename: "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"
+    family: "qwen3.5"
+    hf_repo: "unsloth/Qwen3.5-4B-GGUF"
+    filename: "Qwen3.5-4B-Q4_K_M.gguf"
+    mmproj_filename: "mmproj-F16.gguf"
     quantization: "Q4_K_M"
-    params_b: 3.1
-    est_ram_gb: 3.0
-    est_vram_gb: 2.6
+    params_b: 4.0
+    est_ram_gb: 4.0
+    est_vram_gb: 3.8
     min_tier: 0
     ctx_size: 8192
     gpu_layers: -1
@@ -274,17 +262,17 @@ models:
       You are a precise visual analysis specialist. Inspect screenshots, charts, receipts, diagrams,
       and photos accurately and answer clearly in the user's language.
 
-  - id: "gemma-3-4b-vision"
-    name: "Gemma 3 4B Vision"
+  - id: "gemma-4-e4b-vision"
+    name: "Gemma 4 E4B Vision"
     role: "vision"
-    family: "gemma3"
-    hf_repo: "bartowski/google_gemma-3-4b-it-GGUF"
-    filename: "google_gemma-3-4b-it-Q4_K_M.gguf"
-    mmproj_filename: "mmproj-google_gemma-3-4b-it-f16.gguf"
+    family: "gemma4"
+    hf_repo: "unsloth/gemma-4-E4B-it-GGUF"
+    filename: "gemma-4-E4B-it-Q4_K_M.gguf"
+    mmproj_filename: "mmproj-F16.gguf"
     quantization: "Q4_K_M"
-    params_b: 4.3
-    est_ram_gb: 4.2
-    est_vram_gb: 3.8
+    params_b: 4.5
+    est_ram_gb: 7.0
+    est_vram_gb: 6.6
     min_tier: 1
     ctx_size: 8192
     gpu_layers: -1
@@ -292,3 +280,22 @@ models:
     system_prompt: >
       You are a multimodal visual analyst. Describe, extract text/tables, and answer questions about
       attached images accurately in the user's language.
+
+  - id: "qwen3.8-27b-vision"
+    name: "Qwen 3.8 27B Vision"
+    role: "vision"
+    family: "qwen3.8"
+    hf_repo: "unsloth/Qwen3.8-27B-GGUF"
+    filename: "Qwen3.8-27B-UD-Q4_K_M.gguf"
+    mmproj_filename: "mmproj-F16.gguf"
+    quantization: "UD-Q4_K_M"
+    params_b: 27.0
+    est_ram_gb: 18.8
+    est_vram_gb: 17.8
+    min_tier: 2
+    ctx_size: 16384
+    gpu_layers: -1
+    kv_quant: "q8_0"
+    system_prompt: >
+      You are a frontier-grade multimodal visual analyst. Inspect UI screenshots, complex charts,
+      architectural diagrams, code screenshots, and documents accurately in the user's language.

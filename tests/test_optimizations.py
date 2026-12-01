@@ -15,8 +15,8 @@ from localmesh.runtime.tuner import RuntimeTuner
 
 def test_runtime_tuner_kv_quant_and_hybrid_gpu_offload() -> None:
     registry = ModelRegistry.load_default()
-    coder_1_5b = registry.get("qwen2.5-coder-1.5b")
-    coder_14b = registry.get("qwen2.5-coder-14b")
+    coder_4b = registry.get("qwen3.5-4b-coder")
+    coder_27b = registry.get("qwen3.8-27b-coder")
 
     tier0 = HardwareProfiler.classify(
         os_name="Windows",
@@ -26,13 +26,13 @@ def test_runtime_tuner_kv_quant_and_hybrid_gpu_offload() -> None:
         ram_total_gb=8.0,
         ram_available_gb=5.0,
     )
-    tuned_t0 = RuntimeTuner.tune(coder_1_5b, tier0)
+    tuned_t0 = RuntimeTuner.tune(coder_4b, tier0)
     assert tuned_t0.kv_quant == "q4_0"
     assert tuned_t0.gpu_layers == 0
     assert tuned_t0.flash_attn is False
     assert tuned_t0.batch_size == 512
 
-    # 8 GB GPU trying to run a 14B model (~9.8 GB VRAM) -> partial GPU offload
+    # 8 GB GPU trying to run a 27B model (~18.0 GB VRAM) -> partial GPU offload
     gpu_8gb = HardwareProfiler.classify(
         os_name="Windows",
         cpu_arch="AMD64",
@@ -42,7 +42,7 @@ def test_runtime_tuner_kv_quant_and_hybrid_gpu_offload() -> None:
         ram_available_gb=24.0,
         gpus=[GPUInfo(name="RTX 4060", vendor="nvidia", vram_total_gb=8.0, vram_free_gb=7.5)],
     )
-    tuned_hybrid = RuntimeTuner.tune(coder_14b, gpu_8gb)
+    tuned_hybrid = RuntimeTuner.tune(coder_27b, gpu_8gb)
     assert 1 <= tuned_hybrid.gpu_layers < 32
     assert tuned_hybrid.kv_quant == "q4_0"
     assert tuned_hybrid.flash_attn is True
@@ -50,9 +50,9 @@ def test_runtime_tuner_kv_quant_and_hybrid_gpu_offload() -> None:
 
 def test_runtime_tuner_speculative_decoding_same_family(tmp_path: Path) -> None:
     registry = ModelRegistry.load_default()
-    draft = registry.get("qwen2.5-0.5b-router")
-    target_qwen = registry.get("qwen2.5-coder-7b")
-    target_gemma = registry.get("gemma-3-12b-writer")
+    draft = registry.get("gemma-4-e2b-writer")
+    target_gemma = registry.get("gemma-4-26b-a4b-writer")
+    target_qwen = registry.get("qwen3.8-27b-coder")
 
     # Place fake downloaded draft GGUF on disk
     draft_file = tmp_path / draft.filename
@@ -63,22 +63,11 @@ def test_runtime_tuner_speculative_decoding_same_family(tmp_path: Path) -> None:
         cpu_arch="AMD64",
         cpu_cores_physical=16,
         cpu_cores_logical=24,
-        ram_total_gb=32.0,
-        ram_available_gb=20.0,
-        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.0)],
+        ram_total_gb=64.0,
+        ram_available_gb=48.0,
+        gpus=[GPUInfo(name="RTX 5090", vendor="nvidia", vram_total_gb=32.0, vram_free_gb=30.0)],
     )
 
-    tuned_qwen = RuntimeTuner.tune(
-        target_qwen,
-        prosumer,
-        registry=registry,
-        models_dir=tmp_path,
-        enable_speculative=True,
-    )
-    assert tuned_qwen.draft_model_id == draft.id
-    assert tuned_qwen.draft_model_path == draft_file
-
-    # Different model family (gemma3) must NOT pair with qwen2.5 draft
     tuned_gemma = RuntimeTuner.tune(
         target_gemma,
         prosumer,
@@ -86,7 +75,18 @@ def test_runtime_tuner_speculative_decoding_same_family(tmp_path: Path) -> None:
         models_dir=tmp_path,
         enable_speculative=True,
     )
-    assert tuned_gemma.draft_model_id is None
+    assert tuned_gemma.draft_model_id == draft.id
+    assert tuned_gemma.draft_model_path == draft_file
+
+    # Different model family (qwen3.8) must NOT pair with gemma4 draft
+    tuned_qwen = RuntimeTuner.tune(
+        target_qwen,
+        prosumer,
+        registry=registry,
+        models_dir=tmp_path,
+        enable_speculative=True,
+    )
+    assert tuned_qwen.draft_model_id is None
 
 
 def test_quality_evaluator_python_ast_and_repetition() -> None:

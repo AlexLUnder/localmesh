@@ -105,7 +105,7 @@ def test_mesh_coordinator_delegates_to_online_peer_and_falls_back_when_offline()
     with ModelPoolManager(MockBackend(), tier0) as pool:
         pipeline = CollaborationPipeline(registry, tier0, pool, mesh=offline_mesh)
         run_res = pipeline.run("Write Python code", explicit_roles=[SpecialistRole.CODER])
-    assert run_res.steps[0].model_id == "qwen2.5-coder-1.5b"
+    assert run_res.steps[0].model_id == "qwen3.5-4b-coder"
 
 
 def test_smart_mesh_prefers_warm_and_idle_peer_over_busy_cold_peer() -> None:

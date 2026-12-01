@@ -356,7 +356,7 @@ def test_mlx_backend_repo_resolution_and_availability() -> None:
     from localmesh.runtime.mlx_backend import MLXBackend
 
     registry = ModelRegistry.load_default()
-    coder = registry.get("qwen2.5-coder-7b")
-    assert MLXBackend.resolve_mlx_repo(coder) == "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+    coder = registry.get("qwen3.5-9b-coder")
+    assert MLXBackend.resolve_mlx_repo(coder) == "mlx-community/Qwen3.5-9B-4bit"
     summarizer = registry.get("llama-3.2-1b-summarizer")
     assert MLXBackend.resolve_mlx_repo(summarizer) == summarizer.hf_repo

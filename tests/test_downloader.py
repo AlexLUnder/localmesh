@@ -95,10 +95,12 @@ def test_find_llama_server_discovers_local_bin_dir(tmp_path: Path) -> None:
 
 def test_download_vision_model_fetches_mmproj_even_if_base_gguf_exists(tmp_path: Path) -> None:
     registry = ModelRegistry.load_default()
-    vision = registry.get("gemma-3-4b-vision")
+    vision = registry.get("gemma-4-e4b-vision")
     assert vision.mmproj_filename is not None
+    local_mmproj = vision.local_mmproj_filename()
+    assert local_mmproj is not None
 
-    # Pre-create the shared base GGUF (as if gemma-3-4b-writer was already downloaded)
+    # Pre-create the shared base GGUF (as if gemma-4-e4b-writer was already downloaded)
     base_file = tmp_path / vision.filename
     base_file.write_bytes(b"EXISTING_BASE_GGUF")
 
@@ -111,7 +113,7 @@ def test_download_vision_model_fetches_mmproj_even_if_base_gguf_exists(tmp_path:
     with httpx.Client(transport=httpx.MockTransport(handler)) as client:
         res = download_model(vision, models_dir=tmp_path, client=client)
         assert res.already_downloaded is False
-        assert (tmp_path / vision.mmproj_filename).read_bytes() == b"MMPROJ_DATA"
+        assert (tmp_path / local_mmproj).read_bytes() == b"MMPROJ_DATA"
         assert len(fetched_urls) == 1
         assert vision.mmproj_filename in fetched_urls[0]
 

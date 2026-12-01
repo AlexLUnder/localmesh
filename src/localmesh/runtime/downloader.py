@@ -224,7 +224,8 @@ def download_model(
     dest = target_dir / model.filename
 
     main_exists = dest.exists() and dest.stat().st_size > 0 and not force
-    mmproj_dest = (target_dir / model.mmproj_filename) if model.mmproj_filename else None
+    local_mmproj = model.local_mmproj_filename()
+    mmproj_dest = (target_dir / local_mmproj) if local_mmproj else None
     mmproj_needed = bool(
         mmproj_dest is not None and (force or not (mmproj_dest.exists() and mmproj_dest.stat().st_size > 0))
     )

@@ -49,6 +49,15 @@ class ModelSpec(BaseModel):
         """Return estimated memory footprint based on execution target."""
         return self.est_vram_gb if use_gpu else self.est_ram_gb
 
+    def local_mmproj_filename(self) -> Optional[str]:
+        """Return a collision-free local filename for mmproj projectors."""
+        if not self.mmproj_filename:
+            return None
+        generic = {"mmproj-f16.gguf", "mmproj-bf16.gguf", "mmproj-f32.gguf", "mmproj-q8_0.gguf"}
+        if self.mmproj_filename.lower() in generic:
+            return f"{self.id}-{self.mmproj_filename}"
+        return self.mmproj_filename
+
 
 class CatalogFile(BaseModel):
     """Schema of models.yaml."""

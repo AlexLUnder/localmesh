@@ -500,8 +500,9 @@ def create_app(
             local_file = resolved_models_dir / model.filename
             try:
                 downloaded = local_file.exists() and local_file.stat().st_size > 0
-                if downloaded and model.mmproj_filename:
-                    mmproj_file = resolved_models_dir / model.mmproj_filename
+                local_mmproj = model.local_mmproj_filename()
+                if downloaded and local_mmproj:
+                    mmproj_file = resolved_models_dir / local_mmproj
                     downloaded = mmproj_file.exists() and mmproj_file.stat().st_size > 0
             except OSError:
                 downloaded = False
