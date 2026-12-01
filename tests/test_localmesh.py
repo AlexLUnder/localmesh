@@ -159,7 +159,7 @@ def test_heuristic_router_zero_overhead() -> None:
     assert plan.used_router_model is False
 
     game_plan = TaskRouter.heuristic_plan("Develop a 2D game playable here with keyboard")
-    assert game_plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
+    assert game_plan.steps == [SpecialistRole.CODER]
 
     it_dev_plan = TaskRouter.heuristic_plan("Perfetto, sviluppalo")
     assert it_dev_plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
@@ -282,7 +282,7 @@ def test_short_followup_inherits_routing_context() -> None:
     short_ctx = mem.build_routing_context("s-follow", "Ok, do it!")
     assert "2D platformer game" in short_ctx
     plan = TaskRouter.heuristic_plan(short_ctx)
-    assert plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
+    assert plan.steps == [SpecialistRole.CODER]
 
     # Longer unrelated prompts should NOT inherit the previous turn
     long_prompt = "Write a short email thanking the team for the Q2 launch"

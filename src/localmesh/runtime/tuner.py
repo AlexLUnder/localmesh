@@ -122,7 +122,10 @@ class RuntimeTuner:
         # 2. Adaptive context window so KV cache never triggers OOM
         ctx_size = model.ctx_size
         if headroom_gb < 0.8:
-            ctx_size = min(ctx_size, 2048)
+            if profile.tier == HardwareTier.TIER_2_PROSUMER and est_mem <= profile.safe_memory_budget_gb:
+                ctx_size = min(ctx_size, 8192)
+            else:
+                ctx_size = min(ctx_size, 2048)
             notes.append(f"Context window reduced to {ctx_size} to maintain RAM/VRAM safety headroom.")
         elif profile.tier == HardwareTier.TIER_0_ULTRALIGHT:
             ctx_size = min(ctx_size, 4096)

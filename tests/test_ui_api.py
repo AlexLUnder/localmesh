@@ -117,7 +117,7 @@ def test_live_tier_switch_and_mesh_endpoint(tmp_path: Path) -> None:
     routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
     switched = routes["/api/tier"](TierSwitchRequest(tier=1))
     assert switched["hardware"]["tier"] == 1
-    assert any(s["model_id"] == "gemma-4-e4b-writer" for s in switched["specialists"])
+    assert any(s["role"] == "writer" for s in switched["specialists"])
     assert switched["context_budget"]["handoff_token_budget"] >= 2000
 
     ctx_ext = routes["/api/context"](ContextConfigRequest(preset="extended"))

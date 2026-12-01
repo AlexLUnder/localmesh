@@ -197,13 +197,37 @@ class TaskRouter:
             )
         )
 
-        if needs_reasoning:
+        is_self_contained_app = any(
+            k in text
+            for k in (
+                "html",
+                "mini-app",
+                "single-file",
+                "single complete",
+                "pomodoro",
+                "playable",
+                "giocabile",
+                "game",
+                "gioco",
+                "widget",
+                "dashboard",
+                "webapp",
+                "web app",
+                "snake",
+                "tetris",
+                "pong",
+                "flappy",
+                "breakout",
+            )
+        )
+
+        if needs_reasoning and not is_self_contained_app:
             steps.append(SpecialistRole.REASONER)
         if needs_code:
             steps.append(SpecialistRole.CODER)
         if needs_summary:
             steps.append(SpecialistRole.SUMMARIZER)
-        if needs_writing or (not steps) or (SpecialistRole.CODER in steps and SpecialistRole.WRITER not in steps):
+        if needs_writing or (not steps) or (SpecialistRole.CODER in steps and not is_self_contained_app and SpecialistRole.WRITER not in steps):
             steps.append(SpecialistRole.WRITER)
 
         return RoutePlan(

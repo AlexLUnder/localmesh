@@ -440,7 +440,9 @@ class LlamaServerBackend(InferenceBackend):
             ]
 
         url = f"http://127.0.0.1:{srv.port}/v1/chat/completions"
-        payload = {
+        is_hybrid_thinking = model.family in {"qwen3.5", "qwen3.8"}
+        wants_deep = "think step-by-step" in system_prompt.lower() or "deep" in system_prompt.lower()
+        payload: dict[str, object] = {
             "model": model.id,
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -454,10 +456,13 @@ class LlamaServerBackend(InferenceBackend):
             "presence_penalty": 0.25,
             "stream": on_token is not None,
         }
+        if is_hybrid_thinking and not wants_deep:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         t0 = time.perf_counter()
         if on_token is not None:
             chunks: list[str] = []
+            reasoning_chunks: list[str] = []
             first_token_t: Optional[float] = None
             prompt_tokens = max(1, len((system_prompt + " " + fitted_prompt).split()) * 4 // 3)
             completion_tokens = 0
@@ -487,7 +492,11 @@ class LlamaServerBackend(InferenceBackend):
                             completion_tokens = int(chunk["usage"].get("completion_tokens", completion_tokens))
                         choices = chunk.get("choices") or []
                         if choices:
-                            delta = choices[0].get("delta", {}).get("content")
+                            delta_obj = choices[0].get("delta", {})
+                            delta = delta_obj.get("content")
+                            r_delta = delta_obj.get("reasoning_content")
+                            if r_delta:
+                                reasoning_chunks.append(r_delta)
                             if delta:
                                 if first_token_t is None:
                                     first_token_t = time.perf_counter()
@@ -497,6 +506,8 @@ class LlamaServerBackend(InferenceBackend):
 
             total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             content = "".join(chunks)
+            if not content.strip() and reasoning_chunks:
+                content = f"<think>\n{''.join(reasoning_chunks).strip()}\n</think>"
             ttft_ms = round(
                 float(timings.get("prompt_ms", ((first_token_t - t0) * 1000.0) if first_token_t else total_ms)),
                 2,
@@ -528,7 +539,10 @@ class LlamaServerBackend(InferenceBackend):
             data = resp.json()
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
-        content = data["choices"][0]["message"]["content"]
+        msg = data["choices"][0]["message"]
+        content = msg.get("content") or ""
+        if not content.strip() and msg.get("reasoning_content"):
+            content = f"<think>\n{str(msg['reasoning_content']).strip()}\n</think>"
         usage = data.get("usage", {})
         prompt_tokens = int(usage.get("prompt_tokens", 0))
         completion_tokens = int(usage.get("completion_tokens", 0))

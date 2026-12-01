@@ -1233,3 +1233,66 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
   align-items: center;
   gap: 6px;
 }
+
+/* =====================================================================
+   Foldable Optimization (Samsung Galaxy Z Fold 8 / Dual-Screen / Flex)
+   ===================================================================== */
+
+/* Cover Screen (folded narrow display <= 420px) */
+@media (max-width: 420px) {
+  .topbar { padding: 8px 10px; gap: 6px; }
+  .composer { padding: 8px 10px; border-radius: 14px; }
+  .composer-controls { gap: 4px; }
+  .btn-ghost { padding: 5px 8px; font-size: 0.74rem; }
+  .ux-pill { padding: 3px 8px; font-size: 0.7rem; }
+  .mobile-nav { height: calc(54px + env(safe-area-inset-bottom, 0px)); }
+}
+
+/* Unfolded Inner Screen (Z Fold square/tablet viewport 660px - 1120px)
+   Side-by-side 50/50 Chat + Live Canvas with drawer sidebar */
+@media (min-width: 660px) and (max-width: 1120px) {
+  .app-shell.canvas-open {
+    grid-template-columns: 1fr 1fr !important;
+  }
+  .app-shell.canvas-open .canvas-pane {
+    position: relative !important;
+    inset: auto !important;
+    width: auto !important;
+    height: 100dvh !important;
+    border-left: 1px solid var(--border-bright);
+    z-index: 5;
+  }
+  .mobile-nav {
+    display: none !important;
+  }
+  .center-stage {
+    padding-bottom: 0 !important;
+  }
+}
+
+/* Hinge-Aware Dual-Screen Spanning (W3C CSS Viewport Segments on Galaxy Z Fold) */
+@media (horizontal-viewport-segments: 2) {
+  .app-shell.canvas-open {
+    display: grid !important;
+    grid-template-columns: env(viewport-segment-width 0 0, 50%) 1fr !important;
+    column-gap: calc(env(viewport-segment-left 1 0, 50%) - env(viewport-segment-right 0 0, 50%));
+  }
+  .app-shell.canvas-open .canvas-pane {
+    position: relative !important;
+    inset: auto !important;
+    height: 100dvh !important;
+    border-left: 1px solid var(--border-bright);
+  }
+}
+
+/* Flex Mode (Z Fold bent horizontally at 90 deg: top = Feed/Canvas, bottom = Composer) */
+@media (vertical-viewport-segments: 2) {
+  .center-stage {
+    display: grid !important;
+    grid-template-rows: auto calc(env(viewport-segment-height 0 0, 50%) - 54px) 1fr !important;
+  }
+  .composer-wrap {
+    align-self: end;
+    padding-bottom: max(14px, env(safe-area-inset-bottom, 14px));
+  }
+}
