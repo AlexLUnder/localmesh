@@ -2,20 +2,19 @@
 
 **Hardware-aware multi-specialist orchestrator for local open-weight AI models.**
 
-LocalMesh makes fast, practical local AI accessible on everyday consumer hardware—from 8 GB mini-PCs and laptops up to dedicated GPU workstations—by automatically profiling your system, hot-swapping compact specialist models within a safe RAM/VRAM budget, executing Python data analysis and charts locally in a sandbox, and optionally offloading heavy specialists to a stronger machine on your Tailscale or LAN Mesh.
+LocalMesh makes fast, practical local AI accessible on everyday consumer hardware—from 8 GB mini-PCs, laptops, and Apple Silicon Macs to NVIDIA/AMD/Intel GPU workstations—by automatically profiling your system, hot-swapping specialized models within a safe RAM/VRAM budget, executing Python data analysis and charts locally in a sandbox, and seamlessly pooling multiple devices over LAN or Tailscale.
 
 ---
 
 ## Key Features
 
-- **Automatic Hardware Profiling (`Tier 0 / 1 / 2`)**: Detects CPU, RAM, Apple Silicon unified memory, and NVIDIA VRAM, calculating a safe memory budget (`TIER_0_ULTRALIGHT`, `TIER_1_CONSUMER`, `TIER_2_PROSUMER`) with dynamic `ContextBudget` scaling (`compact`, `auto`, `extended`).
-- **LRU Model Pool & Hot-Swapping**: Loads and unloads GGUF models via `llama-server` (`llama.cpp`) within your RAM/VRAM ceiling, with automatic KV-cache quantization (`q4_0` / `q8_0`), adaptive context sizing, hybrid GPU+CPU layer offloading, and optional same-family **Speculative Decoding** (`--speculative`).
-- **Multi-Specialist Collaboration + Context Handoff**: Routes requests across focused roles (`router`, `reasoner`, `coder`, `writer`, `summarizer`) passing compact structured `HandoffPacket` state instead of bloated raw transcripts.
-- **Zero-Touch Engine & GGUF Setup (`localmesh pull`)**: Automatically installs the appropriate `llama-server` release binary (CUDA/Vulkan/CPU) and downloads recommended GGUF weights from Hugging Face atomically.
-- **Sandboxed Python Execution & Chart Capture**: Runs Coder-generated Python scripts on attached CSV/Excel/PDF files in an isolated temporary directory with AST safety checks, 1-retry self-healing on errors, and automatic `matplotlib` PNG/SVG chart capture.
-- **Consumer Web UI + Right-Side Artifacts Canvas**: Dark/Light glassmorphic interface featuring Work Profiles (`Auto`, `Data Analyst`, `Developer`, `Writer`), live streaming responses, interactive HTML mini-app previews (`iframe` sandbox), searchable CSV tables, GFM Markdown tables, SQLite session history, and one-click VRAM unload.
-- **Tailscale / LAN Multi-Node Mesh**: Offload heavy specialist steps (`reasoner`, `coder`) from lightweight edge devices to a GPU peer (`--peer http://100.x.y.z:8000`) with sub-second health probing and seamless automatic fallback to local models when offline.
-- **Reproducible Benchmarking (`bench` / `compare`)**: Evaluates throughput (`tok/s`), swap latency, peak memory, AST syntax validity, and repetition loops, exporting JSON & Markdown comparison reports.
+- **Automatic Hardware Profiling (`Tier 0 / 1 / 2`)**: Detects CPU, RAM, NVIDIA CUDA, Apple Silicon Metal, and AMD/Intel Vulkan GPUs, automatically scaling `ContextBudget` (`compact` / `auto` / `extended`), `ctx_size` clamping, KV-cache quantization (`q4_0` / `q8_0`), hybrid GPU+CPU offload, and same-family **Speculative Decoding**.
+- **Multi-Specialist Pipeline + Agentic MCP Loop**: Orchestrates focused roles (`router`, `reasoner`, `coder`, `writer`, `summarizer`, `vision`) with compact `HandoffPacket` context passing, direct single-step `writer` pass-through, short follow-up routing context, collapsible `<think>` reasoning blocks (**Fast / Deep** mode), and autonomous `<mcp_call>` tool execution.
+- **Deterministic Data & Visual Sandbox**: CSV Top-3 stats pre-processor, PDF/Excel parsing, isolated Python AST sandbox with 1-retry self-healing, automatic `matplotlib` PNG/SVG chart capture, live HTML5 interactive mini-apps, and client-side `1024 px` Retina image auto-resize for Vision.
+- **Persistent Local Knowledge Base (Zero-VRAM Folder RAG)**: Index entire local folders of Markdown, PDF, Excel, CSV, and code into SQLite FTS5 (`bm25`) via `localmesh kb-add <folder>` and toggle **📚 KB** in chat.
+- **Consumer Web UI + Right-Side Artifacts Canvas**: Dark/Light glassmorphic UI with Work Profiles, live streaming, `⏹ Stop` cancel, `✎ Edit`, `↻ Regenerate`, `📋 Copy`, `⬇ Export` Markdown, `Ctrl+V`/`Cmd+V` screenshot paste, opt-in **🌐 Web** search (offline by default), SQLite history, and Mobile Drawer.
+- **Smart Mesh v2 (Tailscale + LAN + External Engines)**: Warm-model affinity (`0s` swap), workload/burst-aware scheduling, parallel `invoke_parallel()` fan-out, UDP LAN auto-discovery + 6-digit PIN pairing, and support for heterogeneous **Ollama / LM Studio / vLLM / NVIDIA PAIR** peers with automatic local fallback.
+- **Universal Ecosystem APIs**: Drop-in **OpenAI** (`/v1/chat/completions`), **Anthropic Messages** (`/v1/messages` + `x-api-key`), and **MCP (Model Context Protocol)** both as **MCP Server** (`localmesh mcp` stdio & `POST /mcp` Streamable HTTP) and **MCP Client** (`config/mcp.yaml`).
 
 ---
 
@@ -23,7 +22,7 @@ LocalMesh makes fast, practical local AI accessible on everyday consumer hardwar
 
 ### One-Command Install
 
-**Linux / macOS:**
+**Linux / macOS / Omarchy (Arch Linux):**
 ```bash
 git clone <YOUR_REPO_URL> localmesh && cd localmesh && bash scripts/install.sh
 ```
@@ -33,30 +32,18 @@ git clone <YOUR_REPO_URL> localmesh && cd localmesh && bash scripts/install.sh
 git clone <YOUR_REPO_URL> localmesh; cd localmesh; .\scripts\install.ps1
 ```
 
-### Manual Installation
-
-Requires **Python 3.11+**.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -e ".[data]"         # Includes pypdf, openpyxl, and matplotlib
-```
-
 ### Pull Engine & Models, Then Launch
 
 ```bash
 # 1. Inspect hardware and recommended specialist lineup
-localmesh doctor
+.venv/bin/localmesh doctor
 
-# 2. Download llama-server and recommended GGUF models for your Tier
-localmesh pull
+# 2. Download llama-server and recommended GGUF models (add --roles vision for multimodal)
+.venv/bin/localmesh pull
 
-# 3. Start the Consumer Web UI and OpenAI-compatible API server
-localmesh serve --real --host 127.0.0.1 --port 8000
+# 3. Launch in 1-click desktop mode (starts server and opens browser automatically)
+.venv/bin/localmesh app --real
 ```
-
-Open **http://127.0.0.1:8000** in your browser.
 
 ---
 
@@ -64,41 +51,51 @@ Open **http://127.0.0.1:8000** in your browser.
 
 | Command | Description |
 | :--- | :--- |
-| `localmesh doctor [--tier 0\|1\|2]` | Inspect hardware, memory budget, and recommended models |
-| `localmesh pull [--tier 0\|1\|2] [--roles coder,writer]` | Install `llama-server` and download GGUF models from Hugging Face |
+| `localmesh app [--real] [--peer URL]` | 1-click desktop launcher (binds free port & opens Web UI) |
+| `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET]` | Start Web UI, OpenAI, Anthropic `/v1/messages`, and `/mcp` server |
+| `localmesh doctor [--tier 0\|1\|2]` | Inspect CPU/RAM/GPU (NVIDIA, Apple, AMD/Intel Vulkan) and recommended models |
+| `localmesh pull [--tier 0\|1\|2] [--roles coder,writer,vision]` | Install `llama-server` and download GGUF + `mmproj` weights |
 | `localmesh status` | Show local status of `llama-server` and downloaded GGUF files |
-| `localmesh run "<prompt>" [--real] [--speculative]` | Run a single prompt through the specialist pipeline in CLI |
-| `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET]` | Start Web UI (`/`) and OpenAI-compatible API (`/v1/chat/completions`) |
-| `localmesh mesh-status [--peer URL \| --config mesh.yaml]` | Probe online status and latency of Tailscale/LAN Mesh peers |
-| `localmesh bench [--real] [--tier 0\|1\|2] [--out benchmarks]` | Run reproducible benchmark suite and save JSON + Markdown reports |
-| `localmesh compare baseline.json candidate.json` | Compare throughput, swap overhead, memory, and quality across two runs |
+| `localmesh mesh-status [--peer URL \| --config mesh.yaml]` | Probe online status, latency, and backend of Tailscale/LAN peers |
+| `localmesh mcp [--real] [--peer URL]` | Run LocalMesh as a stdio MCP Server for Claude Desktop, Cursor, or VS Code |
+| `localmesh kb-add <folder>` / `localmesh kb-search "<query>"` | Index local folders into SQLite FTS5 Knowledge Base and search via BM25 |
+| `localmesh bench [--real]` / `localmesh compare a.json b.json` | Run reproducible benchmarks and compare models/tiers |
 
 ---
 
-## Tailscale / LAN Multi-Node Mesh
+## Multi-Node Mesh, Always-On Linux (`systemd`), and Docker
 
-LocalMesh lets a lightweight machine (e.g., an 8 GB mini-PC or laptop) run fast local routing/writing while delegating heavy `reasoner` or `coder` steps to a GPU node over your private Tailscale network:
+### Tailscale / LAN Mesh
+```bash
+# On GPU node:
+localmesh serve --real --tier 1 --speculative --host 0.0.0.0 --port 8000
 
-1. **On the GPU node** (listening on Tailscale/LAN with optional auth):
-   ```bash
-   localmesh serve --real --tier 2 --speculative --host 0.0.0.0 --port 8000
-   ```
-   *(If you bind `0.0.0.0` on a shared LAN, protect API routes with `--token YOUR_SECRET` or `LOCALMESH_TOKEN`.)*
+# On lightweight edge node (Mac / mini-PC / laptop):
+localmesh app --real --tier 0 --peer http://<GPU_NODE_TAILSCALE_IP>:8000
+```
+You can also discover LAN peers with **🔍 Scan LAN** or add external **Ollama / LM Studio / NVIDIA PAIR** peers in [`config/mesh.yaml`](config/mesh.yaml).
 
-2. **On the lightweight edge node**:
-   ```bash
-   localmesh mesh-status --peer http://100.x.y.z:8000
-   localmesh serve --real --peer http://100.x.y.z:8000 --host 127.0.0.1 --port 8000
-   ```
-   You can also configure persistent peers in [`config/mesh.yaml`](config/mesh.yaml) and pass `--mesh-config config/mesh.yaml`. If the remote peer goes offline, LocalMesh automatically falls back to your local Tier models.
+### Always-On Service on Omarchy / Linux (`systemd`)
+```bash
+LOCALMESH_PEER="http://<GPU_NODE_TAILSCALE_IP>:8000" bash scripts/install_systemd.sh
+```
 
----
+### Docker
+```bash
+docker compose up -d --build
+```
 
-## Security & Privacy
-
-- **100% Local Data**: Uploaded CSV, Excel, PDF, and code files are processed locally and stored under `~/.localmesh/` (`sessions.db` and `uploads/`).
-- **Isolated Python Sandbox**: Coder-generated scripts run in an isolated temporary directory with AST validation blocking network (`socket`, `urllib`, `requests`, `httpx`), shell (`subprocess`, `os.system`), and dynamic code execution primitives.
-- **Optional Bearer Auth**: Pass `--token <secret>` (or set `LOCALMESH_TOKEN`) when exposing the server beyond `127.0.0.1` to require `Authorization: Bearer <secret>` or `X-LocalMesh-Token` on all `/api/*` and `/v1/*` endpoints.
+### MCP Server in Claude Desktop / Cursor / VS Code
+```json
+{
+  "mcpServers": {
+    "localmesh": {
+      "command": "/path/to/localmesh/.venv/bin/localmesh",
+      "args": ["mcp", "--real", "--peer", "http://<GPU_NODE_TAILSCALE_IP>:8000"]
+    }
+  }
+}
+```
 
 ---
 
@@ -107,15 +104,8 @@ LocalMesh lets a lightweight machine (e.g., an 8 GB mini-PC or laptop) run fast 
 ```bash
 pip install -e ".[dev,data]"
 pytest -v
+node --check src/localmesh/ui/canvas.js && node --check src/localmesh/ui/app.js
 ```
-
-Syntax-check Web UI modules with Node:
-```bash
-node --check src/localmesh/ui/canvas.js
-node --check src/localmesh/ui/app.js
-```
-
----
 
 ## License
 
