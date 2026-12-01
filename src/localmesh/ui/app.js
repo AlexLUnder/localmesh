@@ -1018,6 +1018,74 @@ function setRunningButton(running) {
   }
 }
 
+let wakeLockSentinel = null;
+async function acquireWakeLock() {
+  try {
+    if ("wakeLock" in navigator && !wakeLockSentinel) {
+      wakeLockSentinel = await navigator.wakeLock.request("screen");
+      wakeLockSentinel.addEventListener("release", () => {
+        wakeLockSentinel = null;
+      });
+    }
+  } catch (_) {}
+}
+async function releaseWakeLock() {
+  try {
+    if (wakeLockSentinel) {
+      await wakeLockSentinel.release();
+      wakeLockSentinel = null;
+    }
+  } catch (_) {}
+}
+
+async function recoverCompletedAnswer(sid, prevAssistantCount, ribbonRow, answerEl, shimmerBar) {
+  ribbonRow.innerHTML = `<span class="spinner"></span><span>Reconnecting after sleep — recovering answer...</span>`;
+  const waitVisible = () =>
+    document.visibilityState === "visible"
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          const onVis = () => {
+            if (document.visibilityState === "visible") {
+              document.removeEventListener("visibilitychange", onVis);
+              resolve();
+            }
+          };
+          document.addEventListener("visibilitychange", onVis);
+        });
+
+  for (let attempt = 0; attempt < 45; attempt++) {
+    await waitVisible();
+    try {
+      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+      if (res.ok) {
+        const data = await res.json();
+        const msgs = data.messages || [];
+        const assistants = msgs.filter((m) => m.role === "assistant");
+        if (assistants.length > prevAssistantCount) {
+          const last = assistants[assistants.length - 1];
+          shimmerBar.style.display = "none";
+          ribbonRow.classList.add("done");
+          ribbonRow.innerHTML = `<span>✓</span><span>Recovered after background sleep</span>`;
+          answerEl.style.color = "var(--text)";
+          answerEl.innerHTML = "";
+          answerEl.appendChild(renderMarkdown(last.content || "", showToast));
+          chatTranscript.push({ role: "assistant", content: last.content || "" });
+          if (last.artifacts && last.artifacts.length) {
+            canvas.register(last.artifacts, true);
+            appendArtifactCards(answerEl, last.artifacts);
+          }
+          loadSessions();
+          loadDiagnostics();
+          showToast("Response recovered from server");
+          return true;
+        }
+      }
+    } catch (_) {}
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  return false;
+}
+
 async function stopCurrentRun() {
   if (currentRunAbort) currentRunAbort.abort();
   try {
@@ -1109,6 +1177,8 @@ async function sendPrompt(text) {
 
   currentRunAbort = new AbortController();
   setRunningButton(true);
+  acquireWakeLock();
+  const prevAssistantCount = chatTranscript.filter((m) => m.role === "assistant").length;
 
   const preset = presetSelect.value;
   const body = {
@@ -1273,13 +1343,19 @@ async function sendPrompt(text) {
       }
     }
   } catch (err) {
-    shimmerBar.style.display = "none";
     if (err.name === "AbortError") {
+      shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
     } else {
-      answerEl.innerHTML = `<div class="err-box">Connection error: ${escapeHtml(String(err))}</div>`;
+      // Mobile sleep / network switch drops SSE stream while server finishes & saves to SQLite
+      const recovered = await recoverCompletedAnswer(sessionId, prevAssistantCount, ribbonRow, answerEl, shimmerBar);
+      if (!recovered) {
+        shimmerBar.style.display = "none";
+        answerEl.innerHTML = `<div class="err-box">Connection interrupted: ${escapeHtml(String(err))}. Reopen the chat from History to check if it finished.</div>`;
+      }
     }
   } finally {
+    releaseWakeLock();
     currentRunAbort = null;
     setRunningButton(false);
   }
