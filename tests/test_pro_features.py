@@ -239,3 +239,47 @@ def test_session_store_persists_uploaded_files_on_disk(tmp_path: Path) -> None:
 
     store.delete_session("sess-files")
     assert store.load_session_files("sess-files") == {}
+
+
+def test_vision_image_upload_and_pipeline_auto_routes_to_vision(tmp_path: Path) -> None:
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_1_CONSUMER,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    # Minimal 1x1 PNG bytes
+    tiny_png = base64.b64encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR").decode("ascii")
+    up = routes["/api/upload/binary"](
+        UploadBinaryRequest(
+            session_id="s-vis",
+            filename="screen.png",
+            content_base64=tiny_png,
+        )
+    )
+    assert up["status"] == "ok"
+    assert up["ui_artifact"]["kind"] == "image"
+    assert up["ui_artifact"]["content"].startswith("data:image/png;base64,")
+
+    # Pipeline with attached image must auto-route to SpecialistRole.VISION
+    profile = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        ram_total_gb=16.0,
+        ram_available_gb=12.0,
+    )
+    registry = ModelRegistry.load_default()
+    from localmesh.runtime.backend import MockBackend
+
+    with ModelPoolManager(MockBackend(), profile) as pool:
+        pipeline = CollaborationPipeline(registry, profile, pool)
+        res = pipeline.run(
+            "What is in this screenshot?",
+            attached_images=[up["ui_artifact"]["content"]],
+        )
+    assert res.steps[0].role == SpecialistRole.VISION
+    assert "Visual analysis" in res.final_answer

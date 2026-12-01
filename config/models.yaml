@@ -233,3 +233,42 @@ models:
     system_prompt: >
       You are a high-fidelity context compressor. Preserve all constraints, variables, and critical
       results while minimizing token count.
+
+  # --- VISION / MULTIMODAL ---
+  - id: "qwen2.5-vl-3b-vision"
+    name: "Qwen 2.5 VL 3B Instruct"
+    role: "vision"
+    family: "qwen2.5-vl"
+    hf_repo: "ggml-org/Qwen2.5-VL-3B-Instruct-GGUF"
+    filename: "Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf"
+    mmproj_filename: "mmproj-Qwen2.5-VL-3B-Instruct-f16.gguf"
+    quantization: "Q4_K_M"
+    params_b: 3.1
+    est_ram_gb: 3.0
+    est_vram_gb: 2.6
+    min_tier: 0
+    ctx_size: 4096
+    gpu_layers: -1
+    kv_quant: "q8_0"
+    system_prompt: >
+      You are a precise visual analysis specialist. Inspect screenshots, charts, receipts, diagrams,
+      and photos accurately and answer clearly in the user's language.
+
+  - id: "gemma-3-4b-vision"
+    name: "Gemma 3 4B Vision"
+    role: "vision"
+    family: "gemma3"
+    hf_repo: "bartowski/google_gemma-3-4b-it-GGUF"
+    filename: "google_gemma-3-4b-it-Q4_K_M.gguf"
+    mmproj_filename: "mmproj-google_gemma-3-4b-it-f16.gguf"
+    quantization: "Q4_K_M"
+    params_b: 4.3
+    est_ram_gb: 4.2
+    est_vram_gb: 3.8
+    min_tier: 1
+    ctx_size: 8192
+    gpu_layers: -1
+    kv_quant: "q8_0"
+    system_prompt: >
+      You are a multimodal visual analyst. Describe, extract text/tables, and answer questions about
+      attached images accurately in the user's language.

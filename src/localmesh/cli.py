@@ -15,6 +15,7 @@ from rich.table import Table
 from localmesh.api import create_app
 from localmesh.benchmark.comparator import compare_reports, load_report
 from localmesh.benchmark.runner import BenchmarkRunner
+from localmesh.desktop import launch_desktop_app
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mesh.coordinator import MeshCoordinator
 from localmesh.orchestrator.pipeline import CollaborationPipeline
@@ -482,6 +483,29 @@ def serve(
         advertise_port=port,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command(name="app")
+def desktop_app_cmd(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address (use 0.0.0.0 to share on LAN/Tailscale)."),
+    port: int = typer.Option(8000, "--port", help="Preferred HTTP port (falls back to a free port if busy)."),
+    mock: bool = typer.Option(False, "--mock/--real", help="Use real GGUF inference (--real) or MockBackend (--mock)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    peer: Optional[list[str]] = typer.Option(None, "--peer", help="Remote LocalMesh peer URL over Tailscale/LAN."),
+    token: Optional[str] = typer.Option(None, "--token", envvar="LOCALMESH_TOKEN", help="Optional Bearer token."),
+) -> None:
+    """Launch LocalMesh in 1-click desktop mode (starts server and opens your browser automatically)."""
+    mesh = MeshCoordinator.from_peer_urls(peer) if peer else None
+    console.print(f"[bold green]Launching LocalMesh Desktop App...[/bold green] (http://{host}:{port})")
+    launch_desktop_app(
+        host=host,
+        port=port,
+        mock=mock,
+        override_tier=_parse_tier(tier),
+        mesh=mesh,
+        auth_token=token,
+        open_browser=True,
+    )
 
 
 if __name__ == "__main__":

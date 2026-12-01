@@ -254,6 +254,24 @@ def download_model(
                     if progress_callback:
                         progress_callback(downloaded, total)
         part_path.replace(dest)
+
+        if model.mmproj_filename:
+            mmproj_dest = target_dir / model.mmproj_filename
+            if force or not (mmproj_dest.exists() and mmproj_dest.stat().st_size > 0):
+                mmproj_url = f"https://huggingface.co/{model.hf_repo}/resolve/main/{model.mmproj_filename}"
+                mmproj_part = target_dir / f"{model.mmproj_filename}.part"
+                try:
+                    with http.stream("GET", mmproj_url) as mresp:
+                        mresp.raise_for_status()
+                        with mmproj_part.open("wb") as mf:
+                            for chunk in mresp.iter_bytes(chunk_size=1024 * 256):
+                                if chunk:
+                                    mf.write(chunk)
+                    mmproj_part.replace(mmproj_dest)
+                except Exception:
+                    if mmproj_part.exists():
+                        mmproj_part.unlink(missing_ok=True)
+                    raise
     except Exception:
         if part_path.exists():
             part_path.unlink(missing_ok=True)

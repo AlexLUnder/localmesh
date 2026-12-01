@@ -107,17 +107,23 @@ class ModelPoolManager:
         temperature: float = 0.2,
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        images: Optional[list[str]] = None,
     ) -> tuple[GenerationResult, float]:
         """Acquire the model (hot-swapping if necessary) and run inference."""
         _, load_ms = self.acquire(model)
+        kwargs: dict = {
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "on_token": on_token,
+            "cancel_event": cancel_event,
+        }
+        if images:
+            kwargs["images"] = images
         result = self.backend.generate(
             model,
             system_prompt,
             user_prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-            on_token=on_token,
-            cancel_event=cancel_event,
+            **kwargs,
         )
         return result, load_ms
 

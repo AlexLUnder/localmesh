@@ -216,6 +216,7 @@ def iter_pipeline_sse(
                 )
 
             raw_files = memory.get_raw_documents(req.session_id) if memory is not None else {}
+            raw_images = memory.get_images(req.session_id) if memory is not None else []
             routing_text = (
                 memory.build_routing_context(req.session_id, req.prompt)
                 if memory is not None and req.session_id
@@ -225,6 +226,7 @@ def iter_pipeline_sse(
                 enriched_prompt,
                 routing_prompt=routing_text,
                 attached_files=raw_files,
+                attached_images=raw_images,
                 use_router_model=req.use_router_model,
                 explicit_roles=explicit_roles,
                 token_budget=token_budget,
@@ -748,6 +750,33 @@ def create_app(
             raise HTTPException(status_code=400, detail="Invalid Base64 payload.") from exc
         if len(raw_bytes) > 8 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="File too large (max 8 MB).")
+
+        lower_name = req.filename.lower()
+        img_mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".gif": "image/gif",
+        }
+        img_ext = next((ext for ext in img_mime_map if lower_name.endswith(ext)), None)
+        if img_ext is not None:
+            data_url = f"data:{img_mime_map[img_ext]};base64,{req.content_base64}"
+            memory.add_image(req.session_id, req.filename, data_url)
+            artifact = UIArtifact(
+                id=f"img-{uuid.uuid4().hex[:8]}",
+                title=req.filename,
+                kind="image",
+                language=img_ext.lstrip("."),
+                content=data_url,
+                filename=req.filename,
+            )
+            return {
+                "status": "ok",
+                "filename": req.filename,
+                "size_bytes": len(raw_bytes),
+                "ui_artifact": artifact.model_dump(),
+            }
         try:
             extracted_text, kind = parse_binary_document(req.filename, raw_bytes)
         except Exception as exc:

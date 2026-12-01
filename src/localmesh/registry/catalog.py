@@ -20,6 +20,7 @@ class SpecialistRole(str, Enum):
     REASONER = "reasoner"
     WRITER = "writer"
     SUMMARIZER = "summarizer"
+    VISION = "vision"
 
 
 class ModelSpec(BaseModel):
@@ -31,6 +32,7 @@ class ModelSpec(BaseModel):
     family: str = ""
     hf_repo: str
     filename: str
+    mmproj_filename: Optional[str] = None
     quantization: str = "Q4_K_M"
     params_b: float = Field(gt=0.0)
     est_ram_gb: float = Field(gt=0.0)

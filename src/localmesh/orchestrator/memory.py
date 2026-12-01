@@ -37,6 +37,7 @@ class SessionState(BaseModel):
     session_id: str
     turns: list[TurnRecord] = Field(default_factory=list)
     documents: list[AttachedDocument] = Field(default_factory=list)
+    images: dict[str, str] = Field(default_factory=dict)
     compacted_turns: int = 0
     compacted_summary: str = ""
 
@@ -80,6 +81,15 @@ class ConversationMemory:
         if not session_id or session_id not in self._sessions:
             return {}
         return {d.name: (d.raw_content or d.content) for d in self._sessions[session_id].documents}
+
+    def add_image(self, session_id: str, name: str, data_url: str) -> None:
+        state = self.get_or_create(session_id)
+        state.images[name] = data_url
+
+    def get_images(self, session_id: Optional[str]) -> list[str]:
+        if not session_id or session_id not in self._sessions:
+            return []
+        return list(self._sessions[session_id].images.values())
 
     @staticmethod
     def _preprocess_document(name: str, content: str) -> str:

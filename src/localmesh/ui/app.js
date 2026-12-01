@@ -6,6 +6,7 @@ const ROLE_FRIENDLY = {
   coder: "⚡ Writing and executing code...",
   writer: "✍️ Drafting response...",
   summarizer: "🗜️ Compacting context...",
+  vision: "👁️ Inspecting image...",
 };
 
 const appShell = document.getElementById("appShell");
@@ -48,11 +49,13 @@ const contextBudgetInfo = document.getElementById("contextBudgetInfo");
 const nerdToggle = document.getElementById("nerdToggle");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
 const unloadVramBtn = document.getElementById("unloadVramBtn");
+const exportChatBtn = document.getElementById("exportChatBtn");
 const toastWrap = document.getElementById("toastWrap");
 
 let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
 let attachedFiles = [];
 let allSessions = [];
+let chatTranscript = [];
 let budgetGb = 4.0;
 let currentRunAbort = null;
 let lastSystemData = null;
@@ -489,6 +492,7 @@ async function restoreSession(sid) {
   canvas.clear();
 
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
+  chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
   if (emptyState) emptyState.style.display = data.messages.length ? "none" : "block";
 
   data.messages.forEach((m) => {
@@ -515,6 +519,7 @@ async function restoreSession(sid) {
 async function startNewChat(notify = true) {
   sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
   attachedFiles = [];
+  chatTranscript = [];
   renderAttachments();
   canvas.clear();
   ctxPctEl.textContent = "0%";
@@ -540,7 +545,14 @@ function renderAttachments() {
 async function uploadFileObj(file) {
   if (!file) return;
   const lower = file.name.toLowerCase();
-  const isBinary = lower.endsWith(".pdf") || lower.endsWith(".xlsx");
+  const isBinary =
+    lower.endsWith(".pdf") ||
+    lower.endsWith(".xlsx") ||
+    lower.endsWith(".png") ||
+    lower.endsWith(".jpg") ||
+    lower.endsWith(".jpeg") ||
+    lower.endsWith(".webp") ||
+    lower.endsWith(".gif");
   try {
     let res;
     if (isBinary) {
@@ -649,13 +661,24 @@ async function sendPrompt(text) {
 
   const userEl = document.createElement("div");
   userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label">You</div><div>${escapeHtml(text)}</div>`;
+  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">✎ Edit</button></span></div><div>${escapeHtml(text)}</div>`;
+  userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
+    promptInput.value = text;
+    promptInput.focus();
+  });
   feedInner.appendChild(userEl);
+  chatTranscript.push({ role: "user", content: text });
 
   const botEl = document.createElement("div");
   botEl.className = "msg";
   botEl.innerHTML = `
-    <div class="msg-label">LocalMesh</div>
+    <div class="msg-label">
+      <span>LocalMesh</span>
+      <span class="msg-actions">
+        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response">↻ Regenerate</button>
+        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response">📋 Copy</button>
+      </span>
+    </div>
     <div class="status-ribbon">
       <div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">Starting local AI team...</span></div>
       <div class="shimmer-bar"></div>
@@ -664,6 +687,16 @@ async function sendPrompt(text) {
     <div class="answer" style="color:var(--muted);"></div>
     <div class="telemetry"></div>
   `;
+  let finalAnswerText = "";
+  botEl.querySelector(".regen-msg-btn").addEventListener("click", () => {
+    if (!sendBtn.classList.contains("stop-mode")) sendPrompt(text);
+  });
+  botEl.querySelector(".copy-msg-btn").addEventListener("click", () => {
+    if (finalAnswerText) {
+      navigator.clipboard?.writeText(finalAnswerText);
+      showToast("Response copied");
+    }
+  });
   feedInner.appendChild(botEl);
   feedEl.scrollTop = feedEl.scrollHeight;
 
@@ -752,7 +785,9 @@ async function sendPrompt(text) {
 
           answerEl.style.color = "var(--text)";
           answerEl.innerHTML = "";
-          answerEl.appendChild(renderMarkdown(payload.final_answer, showToast));
+          finalAnswerText = payload.final_answer || "";
+          chatTranscript.push({ role: "assistant", content: finalAnswerText });
+          answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
 
           if (payload.ui_artifacts && payload.ui_artifacts.length) {
             canvas.register(payload.ui_artifacts, true);
@@ -830,6 +865,38 @@ promptInput.addEventListener("keydown", (e) => {
     if (!sendBtn.classList.contains("stop-mode")) composer.requestSubmit();
   }
 });
+promptInput.addEventListener("paste", async (e) => {
+  const items = e.clipboardData?.items || [];
+  for (const item of items) {
+    if (item.type && item.type.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) {
+        const ext = item.type.split("/")[1] || "png";
+        const named = new File([f], `screenshot_${Date.now()}.${ext}`, { type: item.type });
+        await uploadFileObj(named);
+      }
+    }
+  }
+});
+if (exportChatBtn) {
+  exportChatBtn.addEventListener("click", () => {
+    if (!chatTranscript.length) {
+      showToast("No messages to export yet");
+      return;
+    }
+    const md = chatTranscript
+      .map((m) => (m.role === "user" ? `## You\n\n${m.content}` : `## LocalMesh\n\n${m.content}`))
+      .join("\n\n---\n\n");
+    const blob = new Blob([`# LocalMesh Conversation Export\n\n${md}\n`], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `localmesh_${sessionId}.md`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast("Conversation exported as Markdown");
+  });
+}
 document.querySelectorAll(".example-btn").forEach((btn) => {
   btn.addEventListener("click", () => sendPrompt(btn.dataset.prompt));
 });

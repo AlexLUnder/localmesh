@@ -456,6 +456,34 @@ body {
   letter-spacing: 0.08em;
   color: var(--muted);
   margin-bottom: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.msg-actions {
+  display: inline-flex;
+  gap: 4px;
+  opacity: 0.4;
+  transition: opacity 0.16s var(--ease);
+}
+.msg:hover .msg-actions { opacity: 1; }
+.msg-act-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 2px 6px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.msg-act-btn:hover {
+  border-color: var(--border-bright);
+  color: var(--text);
+  background: var(--surface-2);
 }
 
 /* Status Ribbon + Hot-Swap Shimmer */

@@ -59,6 +59,7 @@ class CollaborationPipeline:
         *,
         routing_prompt: Optional[str] = None,
         attached_files: Optional[dict[str, str]] = None,
+        attached_images: Optional[list[str]] = None,
         execute_coder_python: bool = True,
         use_router_model: bool = True,
         explicit_roles: Optional[list[SpecialistRole]] = None,
@@ -74,6 +75,12 @@ class CollaborationPipeline:
             plan = RoutePlan(
                 steps=explicit_roles,
                 rationale="Explicitly specified specialist sequence.",
+                used_router_model=False,
+            )
+        elif attached_images:
+            plan = RoutePlan(
+                steps=[SpecialistRole.VISION],
+                rationale="Image attached; routing directly to the multimodal Vision specialist.",
                 used_router_model=False,
             )
         else:
@@ -206,6 +213,7 @@ class CollaborationPipeline:
                     max_tokens=max_tokens,
                     on_token=step_token_cb,
                     cancel_event=cancel_event,
+                    images=attached_images if role == SpecialistRole.VISION else None,
                 )
 
                 step_result = StepResult(

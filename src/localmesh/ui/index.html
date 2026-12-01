@@ -59,6 +59,7 @@
           </select>
         </div>
         <div class="topbar-right">
+          <button id="exportChatBtn" class="btn-ghost" type="button" title="Export conversation as Markdown">⬇ Export</button>
           <button id="toggleCanvasBtn" class="btn-ghost" type="button">◫ Canvas (0)</button>
         </div>
       </header>
@@ -101,8 +102,8 @@
       <div class="composer-wrap">
         <form id="composer" class="composer">
           <div class="composer-controls">
-            <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
-            <button id="attachBtn" class="btn-ghost" type="button">📎 Attach file</button>
+            <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
+            <button id="attachBtn" class="btn-ghost" type="button">📎 Attach file / image</button>
             <button id="compactBtn" class="btn-ghost" type="button" title="Compact earlier turns">🗜️ Compact (<span id="ctxPct">0%</span>)</button>
             <button id="advToggleBtn" class="btn-ghost" type="button">⚙️ Advanced</button>
           </div>

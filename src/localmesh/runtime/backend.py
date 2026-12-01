@@ -62,6 +62,7 @@ class InferenceBackend(ABC):
         temperature: float = 0.2,
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        images: Optional[list[str]] = None,
     ) -> GenerationResult:
         """Run inference on an already-loaded model."""
 
@@ -100,11 +101,12 @@ class MockBackend(InferenceBackend):
         temperature: float = 0.2,
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        images: Optional[list[str]] = None,
     ) -> GenerationResult:
         if model.id not in self._loaded:
             raise RuntimeError(f"Model '{model.id}' is not loaded.")
 
-        content = self._synthesize_response(model.role, user_prompt)
+        content = self._synthesize_response(model.role, user_prompt, has_images=bool(images))
         if on_token is not None:
             words = content.split(" ")
             for i, w in enumerate(words):
@@ -131,8 +133,13 @@ class MockBackend(InferenceBackend):
         self._loaded.clear()
 
     @staticmethod
-    def _synthesize_response(role: SpecialistRole, prompt: str) -> str:
+    def _synthesize_response(role: SpecialistRole, prompt: str, *, has_images: bool = False) -> str:
         lower = prompt.lower()
+        if role == SpecialistRole.VISION or has_images:
+            return (
+                "Visual analysis complete:\n"
+                "I inspected the attached image locally and extracted its key visual elements and text."
+            )
         if role == SpecialistRole.ROUTER:
             steps: list[str] = []
             if any(k in lower for k in ("analyze", "analizza", "confronta", "compare", "pianifica", "plan", "architett", "perché", "reason")):
@@ -275,6 +282,10 @@ class LlamaServerBackend(InferenceBackend):
             cmd.extend(["-fa", "on"])
         if tuned.draft_model_path is not None:
             cmd.extend(["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)])
+        if model.mmproj_filename:
+            mmproj_path = self.models_dir / model.mmproj_filename
+            if mmproj_path.exists():
+                cmd.extend(["--mmproj", str(mmproj_path)])
 
         binary_path = Path(self.server_binary)
         server_cwd = str(binary_path.parent) if binary_path.exists() else None
@@ -401,6 +412,7 @@ class LlamaServerBackend(InferenceBackend):
         temperature: float = 0.2,
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[threading.Event] = None,
+        images: Optional[list[str]] = None,
     ) -> GenerationResult:
         srv = self._servers.get(model.id)
         if not srv:
@@ -413,12 +425,19 @@ class LlamaServerBackend(InferenceBackend):
             srv.ctx_size,
         )
 
+        user_content: object = fitted_prompt
+        if images:
+            user_content = [
+                {"type": "text", "text": fitted_prompt},
+                *[{"type": "image_url", "image_url": {"url": img}} for img in images],
+            ]
+
         url = f"http://127.0.0.1:{srv.port}/v1/chat/completions"
         payload = {
             "model": model.id,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": fitted_prompt},
+                {"role": "user", "content": user_content},
             ],
             "max_tokens": effective_max_tokens,
             "temperature": temperature,

@@ -146,5 +146,6 @@ class HandoffPacket(BaseModel):
             ),
             SpecialistRole.SUMMARIZER: "Compress the previous findings while preserving only key facts, metrics, and decisions.",
             SpecialistRole.ROUTER: "Decide which specialist roles to activate.",
+            SpecialistRole.VISION: "Inspect the attached image(s) carefully, extract key details/text/numbers, and answer directly in the user's language.",
         }
         return instructions[role]
