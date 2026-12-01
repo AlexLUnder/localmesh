@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 import threading
 from typing import TYPE_CHECKING, Callable, Optional
 
@@ -15,7 +17,11 @@ from localmesh.runtime.code_exec import execute_python_in_tempdir
 from localmesh.runtime.pool import ModelPoolManager, PoolStats
 
 if TYPE_CHECKING:
+    from localmesh.mcp.client import MCPClientManager
     from localmesh.mesh.coordinator import MeshCoordinator
+
+
+_MCP_CALL_RE = re.compile(r"<mcp_call>\s*(\{.*?\})\s*</mcp_call>", re.DOTALL | re.IGNORECASE)
 
 
 class PipelineRunResult(BaseModel):
@@ -46,12 +52,52 @@ class CollaborationPipeline:
         pool: ModelPoolManager,
         router: Optional[TaskRouter] = None,
         mesh: Optional[MeshCoordinator] = None,
+        mcp_client: Optional[MCPClientManager] = None,
     ) -> None:
         self.registry = registry
         self.profile = profile
         self.pool = pool
         self.router = router or TaskRouter(registry=registry, profile=profile, pool=pool)
         self.mesh = mesh
+        self.mcp_client = mcp_client
+
+    def _mcp_tools_hint(self) -> str:
+        if self.mcp_client is None or not self.mcp_client.servers:
+            return ""
+        tools = self.mcp_client.list_tools()
+        if not tools:
+            return ""
+        lines = [
+            "AVAILABLE EXTERNAL MCP TOOLS (optional — only call when needed by outputting "
+            '<mcp_call>{"server": "<server>", "tool": "<tool>", "arguments": {...}}</mcp_call>):'
+        ]
+        for t in tools[:12]:
+            desc = (t.description or "").strip()[:120]
+            lines.append(f"  - {t.server}/{t.name}: {desc}")
+        return "\n".join(lines)
+
+    def _execute_mcp_calls(self, text: str, handoff: HandoffPacket) -> None:
+        if self.mcp_client is None:
+            return
+        for raw_json in _MCP_CALL_RE.findall(text)[:3]:
+            try:
+                call = json.loads(raw_json)
+                srv = str(call.get("server") or "").strip()
+                tool = str(call.get("tool") or "").strip()
+                args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+                if not srv or not tool:
+                    continue
+                res = self.mcp_client.call_tool(srv, tool, args)
+                content_blocks = res.get("content") or []
+                rendered = "\n".join(
+                    str(b.get("text", "")) for b in content_blocks if isinstance(b, dict) and b.get("text")
+                ).strip() or json.dumps(res, ensure_ascii=False)
+                handoff.artifacts[f"mcp::{srv}/{tool}"] = rendered
+                handoff.compressed_context = (
+                    f"{handoff.compressed_context}\n- [mcp:{srv}/{tool}]: {rendered[:500]}"
+                ).strip()
+            except Exception as exc:
+                handoff.artifacts["mcp_error"] = str(exc)
 
     def run(
         self,
@@ -65,6 +111,7 @@ class CollaborationPipeline:
         explicit_roles: Optional[list[SpecialistRole]] = None,
         token_budget: int = 600,
         max_tokens: int = 1024,
+        think_mode: str = "fast",
         cancel_event: Optional[threading.Event] = None,
         on_step_start: Optional[StepStartCallback] = None,
         on_step_done: Optional[StepDoneCallback] = None,
@@ -88,6 +135,7 @@ class CollaborationPipeline:
 
         handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
         total_steps = len(plan.steps)
+        mcp_hint = self._mcp_tools_hint()
         wants_chart = any(
             k in (routing_prompt or user_request).lower()
             for k in (
@@ -175,6 +223,15 @@ class CollaborationPipeline:
                     "starting with `<!DOCTYPE html>`, with inline `<style>` and `<script>`, zero external CDN dependencies, "
                     "responsive layout, keyboard/mouse controls, visible score/status, and a restart/reset button so it renders live in the right-side Canvas."
                 )
+            if mcp_hint and role in {SpecialistRole.REASONER, SpecialistRole.CODER}:
+                prompt += f"\n\n{mcp_hint}"
+            step_max_tokens = (
+                min(max_tokens, 512)
+                if (role == SpecialistRole.REASONER and think_mode == "fast")
+                else max_tokens
+            )
+            if role == SpecialistRole.REASONER and think_mode == "fast":
+                prompt += "\n\nKeep your reasoning concise and directly actionable."
             step_result: Optional[StepResult] = None
 
             # Try delegating heavy roles to a stronger online Tailscale/LAN mesh peer
@@ -210,7 +267,7 @@ class CollaborationPipeline:
                     model,
                     model.system_prompt,
                     prompt,
-                    max_tokens=max_tokens,
+                    max_tokens=step_max_tokens,
                     on_token=step_token_cb,
                     cancel_event=cancel_event,
                     images=attached_images if role == SpecialistRole.VISION else None,
@@ -231,6 +288,8 @@ class CollaborationPipeline:
 
             next_role = plan.steps[idx + 1] if (idx + 1) < total_steps else None
             handoff = handoff.record_step(step_result, next_role=next_role)
+            if self.mcp_client is not None and "<mcp_call>" in step_result.output.lower():
+                self._execute_mcp_calls(step_result.output, handoff)
 
             # If coder produced Python code, run it safely in temp dir with 1 automatic self-healing retry!
             if (

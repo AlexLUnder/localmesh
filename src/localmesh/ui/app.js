@@ -22,6 +22,8 @@ const sendBtn = document.getElementById("sendBtn");
 const profileSelect = document.getElementById("profileSelect");
 const presetSelect = document.getElementById("presetSelect");
 const useRouterModel = document.getElementById("useRouterModel");
+const webSearchToggle = document.getElementById("webSearchToggle");
+const deepThinkToggle = document.getElementById("deepThinkToggle");
 const fileInput = document.getElementById("fileInput");
 const attachBtn = document.getElementById("attachBtn");
 const attachmentsEl = document.getElementById("attachments");
@@ -759,6 +761,8 @@ async function sendPrompt(text) {
     profile: profileSelect.value,
     roles: preset === "auto" ? null : preset.split(","),
     use_router_model: useRouterModel.checked,
+    web_search: Boolean(webSearchToggle && webSearchToggle.checked),
+    think_mode: deepThinkToggle && deepThinkToggle.checked ? "deep" : "fast",
   };
 
   const chips = {};

@@ -27,6 +27,7 @@ from localmesh.orchestrator.handoff import StepResult
 from localmesh.orchestrator.memory import ConversationMemory
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
+from localmesh.orchestrator.web_search import format_search_context, search_web_local
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server
@@ -53,6 +54,8 @@ class StreamRunRequest(BaseModel):
     profile: str = "general"
     roles: Optional[list[str]] = None
     use_router_model: bool = False
+    web_search: bool = False
+    think_mode: Literal["fast", "deep"] = "fast"
     max_tokens: Optional[int] = None
 
 
@@ -170,6 +173,11 @@ def iter_pipeline_sse(
         explicit_roles = list(work_profile.preferred_roles)
 
     base_prompt = f"{work_profile.guidance}\n\n{req.prompt}" if work_profile.guidance else req.prompt
+    if req.web_search:
+        web_results = search_web_local(req.prompt, max_results=5)
+        web_ctx = format_search_context(web_results)
+        if web_ctx:
+            base_prompt = f"{base_prompt}\n\n{web_ctx}"
     enriched_prompt = (
         memory.build_enriched_prompt(req.session_id, base_prompt)
         if memory is not None and req.session_id
@@ -239,6 +247,7 @@ def iter_pipeline_sse(
                 explicit_roles=explicit_roles,
                 token_budget=token_budget,
                 max_tokens=req.max_tokens or default_max_tokens,
+                think_mode=req.think_mode,
                 cancel_event=cancel_event,
                 on_step_start=_on_start,
                 on_step_done=_on_done,
@@ -395,7 +404,7 @@ def create_app(
         "mesh": mesh_coord,
         "active_jobs": 0,
     }
-    state["pipeline"] = CollaborationPipeline(registry, profile, state["pool"], mesh=mesh_coord)
+    state["pipeline"] = CollaborationPipeline(registry, profile, state["pool"], mesh=mesh_coord, mcp_client=mcp_mgr)
     lan_responder: Optional[LANDiscoveryResponder] = None
     if enable_lan_discovery:
         lan_responder = LANDiscoveryResponder(
@@ -557,7 +566,7 @@ def create_app(
         state["pool"].unload_all()
         state["profile"] = new_profile
         state["pool"] = ModelPoolManager(backend, new_profile)
-        state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=state["mesh"])
+        state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=state["mesh"], mcp_client=mcp_mgr)
         new_budget = RuntimeTuner.context_budget(
             new_profile.tier,
             state["context_preset"],

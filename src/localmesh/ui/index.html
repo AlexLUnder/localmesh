@@ -104,6 +104,14 @@
           <div class="composer-controls">
             <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
             <button id="attachBtn" class="btn-ghost" type="button">📎 Attach file / image</button>
+            <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Opt-in live web search (off by default for 100% offline privacy)">
+              <input type="checkbox" id="webSearchToggle" />
+              🌐 Web
+            </label>
+            <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Deep Think allows longer reasoning chains (off = Fast mode)">
+              <input type="checkbox" id="deepThinkToggle" />
+              🧠 Deep
+            </label>
             <button id="compactBtn" class="btn-ghost" type="button" title="Compact earlier turns">🗜️ Compact (<span id="ctxPct">0%</span>)</button>
             <button id="advToggleBtn" class="btn-ghost" type="button">⚙️ Advanced</button>
           </div>

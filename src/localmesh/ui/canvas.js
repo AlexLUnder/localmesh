@@ -51,9 +51,16 @@ function splitTableRow(line) {
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/;
 
 export function renderMarkdown(text, onToast) {
+  const thinkBlocks = [];
+  const rawWithoutThink = String(text || "").replace(/<think>([\s\S]*?)<\/think>/gi, (_, inner) => {
+    const idx = thinkBlocks.length;
+    thinkBlocks.push(inner.trim());
+    return `\n@@THINKBLOCK_${idx}@@\n`;
+  });
+
   const blocks = [];
   const blockLangs = [];
-  let safe = escapeHtml(text).replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  let safe = escapeHtml(rawWithoutThink).replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
     blocks.push(code.trim());
     blockLangs.push((lang || "").trim());
@@ -133,6 +140,12 @@ export function renderMarkdown(text, onToast) {
     const highlighted = highlightCodeHtml(code, blockLangs[idx]);
     const snippet = `<div class="code-wrap"><button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
     html = html.replace(`@@CODEBLOCK_${idx}@@`, snippet);
+  });
+
+  thinkBlocks.forEach((thought, idx) => {
+    const words = thought ? thought.split(/\s+/).length : 0;
+    const thinkHtml = `<details class="think-block"><summary>🧠 Thought process (${words} words)</summary><div class="think-body">${escapeHtml(thought).replace(/\n/g, "<br/>")}</div></details>`;
+    html = html.replace(`<p>@@THINKBLOCK_${idx}@@</p>`, thinkHtml).replace(`@@THINKBLOCK_${idx}@@`, thinkHtml);
   });
 
   const wrapper = document.createElement("div");

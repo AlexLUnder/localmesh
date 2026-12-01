@@ -11,6 +11,7 @@ from localmesh.registry.catalog import SpecialistRole
 
 
 _CODE_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 def extract_best_python_block(text: str) -> Optional[str]:
@@ -123,8 +124,13 @@ class HandoffPacket(BaseModel):
 
     @staticmethod
     def compress_text(text: str, max_chars: int = 320) -> str:
-        """Fast extractive compression for handoff summaries when no LLM summarizer is needed."""
-        cleaned = " ".join(line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith("```"))
+        """Fast extractive compression for handoff summaries (strips <think> reasoning blocks)."""
+        without_think = _THINK_BLOCK_RE.sub("", text)
+        cleaned = " ".join(
+            line.strip()
+            for line in without_think.splitlines()
+            if line.strip() and not line.strip().startswith("```")
+        )
         if len(cleaned) <= max_chars:
             return cleaned
         return cleaned[: max_chars - 3].rstrip() + "..."
