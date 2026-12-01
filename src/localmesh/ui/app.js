@@ -1,13 +1,14 @@
 import { ARTIFACT_ICONS, CanvasController, escapeHtml, renderMarkdown } from "/assets/canvas.js";
+import { hydrateIcons, icon } from "/assets/icons.js";
 import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/visuals.js";
 
 const ROLE_FRIENDLY = {
-  router: "🧭 Selecting specialists...",
-  reasoner: "🧠 Analyzing request...",
-  coder: "⚡ Writing and executing code...",
-  writer: "✍️ Drafting response...",
-  summarizer: "🗜️ Compacting context...",
-  vision: "👁️ Inspecting image...",
+  router: "Selecting specialists...",
+  reasoner: "Analyzing request...",
+  coder: "Writing and executing code...",
+  writer: "Drafting response...",
+  summarizer: "Compacting context...",
+  vision: "Inspecting image...",
 };
 
 const appShell = document.getElementById("appShell");
@@ -123,7 +124,7 @@ function setUxMode(mode, notify = false) {
 function initPreferences() {
   const theme = localStorage.getItem("lm_theme") || "dark";
   document.documentElement.setAttribute("data-theme", theme);
-  themeToggleBtn.textContent = theme === "light" ? "🌙" : "☀️";
+  themeToggleBtn.innerHTML = icon(theme === "light" ? "moon" : "sun", 16);
 
   const savedUx = localStorage.getItem("lm_ux");
   if (savedUx === "pro" || savedUx === "casual") {
@@ -140,7 +141,7 @@ themeToggleBtn.addEventListener("click", () => {
   const next = cur === "dark" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", next);
   localStorage.setItem("lm_theme", next);
-  themeToggleBtn.textContent = next === "light" ? "🌙" : "☀️";
+  themeToggleBtn.innerHTML = icon(next === "light" ? "moon" : "sun", 16);
 });
 nerdToggle.addEventListener("change", () => {
   localStorage.setItem("lm_nerd", nerdToggle.checked ? "1" : "0");
@@ -490,7 +491,7 @@ if (scanLanBtn) {
       showToast("LAN scan error: " + err);
     } finally {
       scanLanBtn.disabled = false;
-      scanLanBtn.textContent = "🔍 Scan LAN";
+      scanLanBtn.innerHTML = `${icon("search", 14)} Scan LAN`;
     }
   });
 }
@@ -576,7 +577,7 @@ function renderSessions(filter = "") {
     row.innerHTML = `
       <span class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
       <span class="session-count">${s.message_count}</span>
-      <button class="session-del" type="button" title="Delete chat">🗑️</button>
+      <button class="session-del" type="button" title="Delete chat">${icon("trash", 13)}</button>
     `;
     row.addEventListener("click", () => restoreSession(s.session_id));
     row.querySelector(".session-del").addEventListener("click", async (e) => {
@@ -657,7 +658,7 @@ function renderAttachments() {
   attachedFiles.forEach((f) => {
     const chip = document.createElement("span");
     chip.className = "att-chip";
-    chip.textContent = `📄 ${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
+    chip.innerHTML = `${icon("file", 13)} <span>${escapeHtml(f.name)} (${(f.size / 1024).toFixed(1)} KB)</span>`;
     attachmentsEl.appendChild(chip);
   });
 }
@@ -780,7 +781,7 @@ function appendArtifactCards(container, artifacts) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "artifact-card-btn";
-    btn.innerHTML = `${ARTIFACT_ICONS[art.kind] || "📄"} <span>${escapeHtml(art.title)}</span> <span class="sub">${escapeHtml(art.filename)} →</span>`;
+    btn.innerHTML = `${ARTIFACT_ICONS[art.kind] || icon("file", 14)} <span>${escapeHtml(art.title)}</span> <span class="sub">${escapeHtml(art.filename)} →</span>`;
     btn.addEventListener("click", () => {
       canvas.viewMode = "preview";
       canvas.open(art.id);
@@ -792,11 +793,11 @@ function appendArtifactCards(container, artifacts) {
 
 function setRunningButton(running) {
   if (running) {
-    sendBtn.textContent = "⏹ Stop";
+    sendBtn.innerHTML = `${icon("stop", 14)} Stop`;
     sendBtn.classList.add("stop-mode");
     sendBtn.type = "button";
   } else {
-    sendBtn.textContent = "Send ↗";
+    sendBtn.innerHTML = `Send ${icon("send", 14)}`;
     sendBtn.classList.remove("stop-mode");
     sendBtn.type = "submit";
   }
@@ -820,7 +821,7 @@ async function sendPrompt(text) {
 
   const userEl = document.createElement("div");
   userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">✎ Edit</button></span></div><div>${escapeHtml(text)}</div>`;
+  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">${icon("edit", 12)} Edit</button></span></div><div>${escapeHtml(text)}</div>`;
   userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
     promptInput.value = text;
     promptInput.focus();
@@ -834,9 +835,9 @@ async function sendPrompt(text) {
     <div class="msg-label">
       <span>LocalMesh</span>
       <span class="msg-actions">
-        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response">↻ Regenerate</button>
-        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud">🔊 Speak</button>
-        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response">📋 Copy</button>
+        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response">${icon("refresh", 12)} Regenerate</button>
+        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud">${icon("volume", 12)} Speak</button>
+        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response">${icon("copy", 12)} Copy</button>
       </span>
     </div>
     <div class="status-ribbon">
@@ -866,15 +867,15 @@ async function sendPrompt(text) {
       }
       if (window.speechSynthesis.speaking) {
         window.speechSynthesis.cancel();
-        speakBtn.textContent = "🔊 Speak";
+        speakBtn.innerHTML = `${icon("volume", 12)} Speak`;
         return;
       }
       if (!finalAnswerText) return;
       const clean = finalAnswerText.replace(/```[\s\S]*?```/g, " code block ").replace(/[#*_`>|]/g, " ");
       const utt = new SpeechSynthesisUtterance(clean.slice(0, 2000));
-      utt.onend = () => (speakBtn.textContent = "🔊 Speak");
-      utt.onerror = () => (speakBtn.textContent = "🔊 Speak");
-      speakBtn.textContent = "⏹ Mute";
+      utt.onend = () => (speakBtn.innerHTML = `${icon("volume", 12)} Speak`);
+      utt.onerror = () => (speakBtn.innerHTML = `${icon("volume", 12)} Speak`);
+      speakBtn.innerHTML = `${icon("mute", 12)} Mute`;
       window.speechSynthesis.speak(utt);
     });
   }
@@ -998,7 +999,7 @@ async function sendPrompt(text) {
             if (payload.compaction.compacted_turns > 0) {
               const cp = document.createElement("span");
               cp.className = "compact-pill";
-              cp.textContent = `🗜️ compacted context: ${payload.compaction.compacted_turns} turns`;
+              cp.innerHTML = `${icon("minimize", 12)} compacted context: ${payload.compaction.compacted_turns} turns`;
               cp.addEventListener("click", () => alert(payload.compaction.compacted_summary || ""));
               telemetryEl.appendChild(cp);
             }
@@ -1018,7 +1019,7 @@ async function sendPrompt(text) {
           loadDiagnostics();
         } else if (eventType === "cancelled") {
           shimmerBar.style.display = "none";
-          ribbonRow.innerHTML = `<span>⏹</span><span>Cancelled by user</span>`;
+          ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
         } else if (eventType === "error") {
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
@@ -1029,7 +1030,7 @@ async function sendPrompt(text) {
   } catch (err) {
     shimmerBar.style.display = "none";
     if (err.name === "AbortError") {
-      ribbonRow.innerHTML = `<span>⏹</span><span>Stopped</span>`;
+      ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
     } else {
       answerEl.innerHTML = `<div class="err-box">Connection error: ${escapeHtml(String(err))}</div>`;
     }
@@ -1110,7 +1111,7 @@ if (micBtn) {
     recognition.lang = navigator.language || "en-US";
     recognition.onstart = () => {
       listening = true;
-      micBtn.textContent = "⏹ Listening...";
+      micBtn.innerHTML = `${icon("stop", 14)} Listening...`;
     };
     recognition.onresult = (ev) => {
       const transcript = ev.results?.[0]?.[0]?.transcript || "";
@@ -1122,7 +1123,7 @@ if (micBtn) {
     recognition.onerror = () => showToast("Voice dictation interrupted");
     recognition.onend = () => {
       listening = false;
-      micBtn.textContent = "🎙️ Mic";
+      micBtn.innerHTML = `${icon("mic", 14)} Mic`;
     };
     recognition.start();
   });
@@ -1171,6 +1172,7 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
+hydrateIcons();
 initPreferences();
 loadSystemInfo().then(() => loadMeshInfo());
 loadSessions();

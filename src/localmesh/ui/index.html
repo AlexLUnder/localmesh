@@ -26,12 +26,12 @@
       <div class="sidebar-top">
         <div class="brand-row">
           <div class="brand">
-            <div class="brand-icon">⚡</div>
+            <div class="brand-icon"><span data-ico="logo" data-ico-size="18"></span></div>
             <span>LocalMesh</span>
           </div>
-          <button id="themeToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle Light/Dark theme">☀️</button>
+          <button id="themeToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle Light/Dark theme"><span data-ico="sun" data-ico-size="16"></span></button>
         </div>
-        <button id="newChatBtn" class="btn-new-chat" type="button">+ New chat</button>
+        <button id="newChatBtn" class="btn-new-chat" type="button"><span data-ico="plus" data-ico-size="15"></span> New chat</button>
         <input id="sessionSearch" class="search-input" type="search" placeholder="Search conversations..." />
       </div>
 
@@ -47,7 +47,7 @@
               <div id="statusPillSub" class="status-pill-sub">System &amp; Models</div>
             </div>
           </div>
-          <span style="color:var(--muted);font-size:0.85rem;">⚙</span>
+          <span style="color:var(--muted);" data-ico="settings" data-ico-size="15"></span>
         </button>
       </div>
     </aside>
@@ -56,12 +56,12 @@
     <div class="center-stage">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="sidebarToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle sidebar">☰</button>
+          <button id="sidebarToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle sidebar"><span data-ico="menu" data-ico-size="16"></span></button>
           <select id="profileSelect" title="Work mode">
-            <option value="general">✨ Auto</option>
-            <option value="analyst">📊 Data Analyst (Charts)</option>
-            <option value="developer">⚡ Developer</option>
-            <option value="writer">✍️ Writer</option>
+            <option value="general">Auto</option>
+            <option value="analyst">Data Analyst (Charts)</option>
+            <option value="developer">Developer</option>
+            <option value="writer">Writer</option>
           </select>
         </div>
         <div class="topbar-right">
@@ -69,8 +69,8 @@
             <button id="uxCasualBtn" class="ux-pill active" type="button" title="Clean everyday experience">Casual</button>
             <button id="uxProBtn" class="ux-pill" type="button" title="Power-user telemetry, Mesh topology, Deep Think, KB &amp; overrides">Pro</button>
           </div>
-          <button id="exportChatBtn" class="btn-ghost pro-only" type="button" title="Export conversation as Markdown">⬇ Export</button>
-          <button id="toggleCanvasBtn" class="btn-ghost" type="button">◫ Canvas (0)</button>
+          <button id="exportChatBtn" class="btn-ghost pro-only" type="button" title="Export conversation as Markdown"><span data-ico="download" data-ico-size="14"></span> Export</button>
+          <button id="toggleCanvasBtn" class="btn-ghost" type="button"><span data-ico="panel" data-ico-size="14"></span> Canvas (0)</button>
         </div>
       </header>
 
@@ -93,15 +93,15 @@
             </p>
             <div class="examples">
               <button class="example-btn" data-prompt="Create an interactive Pomodoro timer with a sleek dark UI in a single complete HTML/CSS/JS file">
-                <div class="example-title">🎨 HTML Mini-App</div>
+                <div class="example-title"><span data-ico="layout" data-ico-size="15"></span> HTML Mini-App</div>
                 <div class="example-sub">Live interactive preview in the right Canvas</div>
               </button>
               <button class="example-btn" data-prompt="Write a Python function that reads a CSV file and computes per-column averages, then explain it clearly">
-                <div class="example-title">⚡ Code + Explanation</div>
+                <div class="example-title"><span data-ico="code" data-ico-size="15"></span> Code + Explanation</div>
                 <div class="example-sub">Clean, verified Python script</div>
               </button>
               <button class="example-btn" data-prompt="Explain clearly how LLM quantization works and why it lets open-weight models run on consumer PCs">
-                <div class="example-title">🧠 AI Concepts</div>
+                <div class="example-title"><span data-ico="brain" data-ico-size="15"></span> AI Concepts</div>
                 <div class="example-sub">Accessible, well-structured overview</div>
               </button>
             </div>
@@ -113,33 +113,33 @@
         <form id="composer" class="composer">
           <div class="composer-controls">
             <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
-            <button id="attachBtn" class="btn-ghost" type="button">📎 Attach file / image</button>
-            <button id="micBtn" class="btn-ghost" type="button" title="Voice dictation (browser speech recognition)">🎙️ Mic</button>
+            <button id="attachBtn" class="btn-ghost" type="button"><span data-ico="paperclip" data-ico-size="14"></span> Attach file / image</button>
+            <button id="micBtn" class="btn-ghost" type="button" title="Voice dictation (browser speech recognition)"><span data-ico="mic" data-ico-size="14"></span> Mic</button>
             <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Opt-in live web search (off by default for 100% offline privacy)">
               <input type="checkbox" id="webSearchToggle" />
-              🌐 Web
+              <span data-ico="globe" data-ico-size="14"></span> Web
             </label>
             <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Deep Think allows longer reasoning chains (off = Fast mode)">
               <input type="checkbox" id="deepThinkToggle" />
-              🧠 Deep
+              <span data-ico="brain" data-ico-size="14"></span> Deep
             </label>
             <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
               <input type="checkbox" id="useKbToggle" />
-              📚 KB
+              <span data-ico="book" data-ico-size="14"></span> KB
             </label>
-            <button id="compactBtn" class="btn-ghost pro-only" type="button" title="Compact earlier turns">🗜️ Compact (<span id="ctxPct">0%</span>)</button>
-            <button id="advToggleBtn" class="btn-ghost pro-only" type="button">⚙️ Advanced</button>
+            <button id="compactBtn" class="btn-ghost pro-only" type="button" title="Compact earlier turns"><span data-ico="minimize" data-ico-size="14"></span> Compact (<span id="ctxPct">0%</span>)</button>
+            <button id="advToggleBtn" class="btn-ghost pro-only" type="button"><span data-ico="sliders" data-ico-size="14"></span> Advanced</button>
           </div>
           <div id="advBox" class="adv-box">
             <label>
               Pipeline Override:
               <select id="presetSelect">
                 <option value="auto">Follow Mode</option>
-                <option value="coder,writer">⚡ Coder → Writer</option>
-                <option value="reasoner,writer">🧠 Reasoner → Writer</option>
-                <option value="reasoner,coder,writer">🚀 Reasoner → Coder → Writer</option>
-                <option value="writer">✍️ Writer Only</option>
-                <option value="coder">💻 Coder Only</option>
+                <option value="coder,writer">Coder → Writer</option>
+                <option value="reasoner,writer">Reasoner → Writer</option>
+                <option value="reasoner,coder,writer">Reasoner → Coder → Writer</option>
+                <option value="writer">Writer Only</option>
+                <option value="coder">Coder Only</option>
               </select>
             </label>
             <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
@@ -150,7 +150,7 @@
           <div id="attachments" class="attachments"></div>
           <div class="composer-row">
             <textarea id="promptInput" rows="2" placeholder="Ask anything or drop a CSV, Excel, PDF... (Enter to send)"></textarea>
-            <button id="sendBtn" class="btn-send" type="submit">Send ↗</button>
+            <button id="sendBtn" class="btn-send" type="submit">Send <span data-ico="send" data-ico-size="14"></span></button>
           </div>
         </form>
       </div>
@@ -160,15 +160,15 @@
     <section id="canvasPane" class="canvas-pane" aria-label="Artifacts Canvas">
       <div class="canvas-header">
         <div class="canvas-title-wrap">
-          <span id="canvasIcon">📄</span>
+          <span id="canvasIcon" data-ico="file" data-ico-size="15"></span>
           <span id="canvasTitle" class="canvas-title">Artifacts Canvas</span>
           <span id="canvasFile" class="canvas-file"></span>
         </div>
         <div class="canvas-actions">
-          <button id="canvasCopyBtn" class="btn-ghost btn-icon" type="button" title="Copy">📋</button>
-          <button id="canvasDownloadBtn" class="btn-ghost btn-icon" type="button" title="Download">⬇</button>
-          <button id="canvasPopoutBtn" class="btn-ghost btn-icon" type="button" title="Open in new tab" style="display:none;">↗</button>
-          <button id="canvasCloseBtn" class="btn-ghost btn-icon" type="button" title="Close">✕</button>
+          <button id="canvasCopyBtn" class="btn-ghost btn-icon" type="button" title="Copy"><span data-ico="copy" data-ico-size="14"></span></button>
+          <button id="canvasDownloadBtn" class="btn-ghost btn-icon" type="button" title="Download"><span data-ico="download" data-ico-size="14"></span></button>
+          <button id="canvasPopoutBtn" class="btn-ghost btn-icon" type="button" title="Open in new tab" style="display:none;"><span data-ico="external" data-ico-size="14"></span></button>
+          <button id="canvasCloseBtn" class="btn-ghost btn-icon" type="button" title="Close"><span data-ico="x" data-ico-size="15"></span></button>
         </div>
       </div>
       <div id="canvasTabs" class="canvas-tabs"></div>
@@ -193,7 +193,7 @@
             <input type="checkbox" id="nerdToggle" />
             Telemetry Details
           </label>
-          <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button">✕</button>
+          <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button"><span data-ico="x" data-ico-size="15"></span></button>
         </div>
       </div>
       <div class="modal-tabs">
@@ -212,7 +212,7 @@
                 <option value="2">Tier 2 · Prosumer (18 GB+)</option>
                 <option value="auto">Auto-Detect</option>
               </select>
-              <button id="downloadAllBtn" class="btn-pull" type="button" title="Download all missing specialists for this tier">↓ Setup All</button>
+              <button id="downloadAllBtn" class="btn-pull" type="button" title="Download all missing specialists for this tier"><span data-ico="download" data-ico-size="14"></span> Setup All</button>
             </div>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
@@ -230,7 +230,7 @@
         <div class="modal-tab-panel" data-panel="diag" style="display:none;">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
             <span style="font-size:0.82rem;color:var(--muted);">Detected Specs &amp; Live Telemetry</span>
-            <button id="unloadVramBtn" class="btn-ghost" type="button">🧹 Free VRAM</button>
+            <button id="unloadVramBtn" class="btn-ghost" type="button"><span data-ico="broom" data-ico-size="14"></span> Free VRAM</button>
           </div>
           <div id="diagGauges" class="gauges-grid"></div>
           <div id="diagSpark"></div>
@@ -242,8 +242,8 @@
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
             <span style="font-size:0.82rem;color:var(--muted);">Connected Peers (Warm-Model &amp; Load-Aware)</span>
             <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <button id="scanLanBtn" class="btn-ghost" type="button">🔍 Scan LAN</button>
-              <button id="pairPinBtn" class="btn-ghost" type="button">🔑 Pair PIN</button>
+              <button id="scanLanBtn" class="btn-ghost" type="button"><span data-ico="search" data-ico-size="14"></span> Scan LAN</button>
+              <button id="pairPinBtn" class="btn-ghost" type="button"><span data-ico="key" data-ico-size="14"></span> Pair PIN</button>
             </div>
           </div>
           <div id="meshTopology"></div>
@@ -256,7 +256,7 @@
               <option value="localmesh">LocalMesh</option>
               <option value="openai">OpenAI / Ollama / PAIR</option>
             </select>
-            <button class="btn-pull" type="submit">+ Add Peer</button>
+            <button class="btn-pull" type="submit"><span data-ico="plus" data-ico-size="14"></span> Add Peer</button>
           </form>
         </div>
       </div>
@@ -265,10 +265,10 @@
 
   <!-- Mobile Bottom Navigation Bar (PWA) -->
   <nav class="mobile-nav" aria-label="Mobile Navigation">
-    <button id="mNavChat" class="mobile-nav-btn active" type="button"><span class="ico">💬</span><span>Chat</span></button>
-    <button id="mNavCanvas" class="mobile-nav-btn" type="button"><span class="ico">◫</span><span>Canvas</span></button>
-    <button id="mNavMesh" class="mobile-nav-btn" type="button"><span class="ico">🌐</span><span>Mesh</span></button>
-    <button id="mNavSystem" class="mobile-nav-btn" type="button"><span class="ico">⚙️</span><span>System</span></button>
+    <button id="mNavChat" class="mobile-nav-btn active" type="button"><span class="ico" data-ico="chat" data-ico-size="18"></span><span>Chat</span></button>
+    <button id="mNavCanvas" class="mobile-nav-btn" type="button"><span class="ico" data-ico="panel" data-ico-size="18"></span><span>Canvas</span></button>
+    <button id="mNavMesh" class="mobile-nav-btn" type="button"><span class="ico" data-ico="network" data-ico-size="18"></span><span>Mesh</span></button>
+    <button id="mNavSystem" class="mobile-nav-btn" type="button"><span class="ico" data-ico="cpu" data-ico-size="18"></span><span>System</span></button>
   </nav>
 
   <div id="toastWrap" class="toast-wrap"></div>

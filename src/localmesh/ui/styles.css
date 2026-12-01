@@ -1201,3 +1201,35 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
   .mobile-nav-btn .ico { font-size: 1.05rem; line-height: 1; }
   .mobile-nav-btn.active { color: var(--accent); background: rgba(16, 185, 129, 0.12); }
 }
+
+/* Crisp Vector SVG Icon Alignment */
+.ui-ico {
+  display: inline-block;
+  vertical-align: -2px;
+  flex-shrink: 0;
+}
+.ui-ico-spin {
+  animation: spin 0.9s linear infinite;
+}
+[data-ico] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+.btn-ghost, .btn-new-chat, .btn-send, .btn-pull, .msg-act-btn, .canvas-tab, .artifact-card-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.example-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.think-block summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}

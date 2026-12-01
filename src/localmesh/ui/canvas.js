@@ -1,13 +1,14 @@
 // Canvas & Artifact Renderer Module for LocalMesh
+import { icon } from "/assets/icons.js";
 
 export const ARTIFACT_ICONS = {
-  html: "🎨",
-  svg: "🖼️",
-  image: "📊",
-  code: "⚡",
-  document: "📄",
-  csv: "📊",
-  output: "🖥️",
+  html: icon("layout", 14),
+  svg: icon("image", 14),
+  image: icon("chart", 14),
+  code: icon("code", 14),
+  document: icon("file", 14),
+  csv: icon("chart", 14),
+  output: icon("terminal", 14),
 };
 
 export function escapeHtml(text) {
@@ -144,7 +145,7 @@ export function renderMarkdown(text, onToast) {
 
   thinkBlocks.forEach((thought, idx) => {
     const words = thought ? thought.split(/\s+/).length : 0;
-    const thinkHtml = `<details class="think-block"><summary>🧠 Thought process (${words} words)</summary><div class="think-body">${escapeHtml(thought).replace(/\n/g, "<br/>")}</div></details>`;
+    const thinkHtml = `<details class="think-block"><summary>${icon("brain", 14)} Thought process (${words} words)</summary><div class="think-body">${escapeHtml(thought).replace(/\n/g, "<br/>")}</div></details>`;
     html = html.replace(`<p>@@THINKBLOCK_${idx}@@</p>`, thinkHtml).replace(`@@THINKBLOCK_${idx}@@`, thinkHtml);
   });
 
@@ -243,7 +244,7 @@ export class CanvasController {
   }
 
   updateToggleLabel() {
-    this.els.toggleBtn.textContent = `◫ Canvas (${this.artifacts.length})`;
+    this.els.toggleBtn.innerHTML = `${icon("panel", 14)} Canvas (${this.artifacts.length})`;
   }
 
   clear() {
@@ -257,7 +258,7 @@ export class CanvasController {
   showLoading(label = "Generating artifact...") {
     this.loading = true;
     this.els.shell.classList.add("canvas-open");
-    this.els.icon.textContent = "⏳";
+    this.els.icon.innerHTML = icon("loader", 15, "ui-ico-spin");
     this.els.title.textContent = label;
     this.els.file.textContent = "";
     this.els.body.innerHTML = `
@@ -304,7 +305,7 @@ export class CanvasController {
       const tab = document.createElement("button");
       tab.type = "button";
       tab.className = "canvas-tab" + (art && a.id === art.id ? " active" : "");
-      tab.textContent = `${ARTIFACT_ICONS[a.kind] || "📄"} ${a.title}`;
+      tab.innerHTML = `${ARTIFACT_ICONS[a.kind] || icon("file", 14)} <span>${escapeHtml(a.title)}</span>`;
       tab.addEventListener("click", () => {
         this.activeId = a.id;
         this.viewMode = "preview";
@@ -314,6 +315,7 @@ export class CanvasController {
     });
 
     if (!art) {
+      this.els.icon.innerHTML = icon("file", 15);
       this.els.title.textContent = "Artifacts Canvas";
       this.els.file.textContent = "";
       this.els.meta.textContent = "";
@@ -321,7 +323,7 @@ export class CanvasController {
       return;
     }
 
-    this.els.icon.textContent = ARTIFACT_ICONS[art.kind] || "📄";
+    this.els.icon.innerHTML = ARTIFACT_ICONS[art.kind] || icon("file", 15);
     this.els.title.textContent = art.title;
     this.els.file.textContent = art.filename;
     this.els.popoutBtn.style.display = art.kind === "html" ? "inline-flex" : "none";
