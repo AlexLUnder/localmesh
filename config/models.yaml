@@ -247,7 +247,7 @@ models:
     est_ram_gb: 3.0
     est_vram_gb: 2.6
     min_tier: 0
-    ctx_size: 4096
+    ctx_size: 8192
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >

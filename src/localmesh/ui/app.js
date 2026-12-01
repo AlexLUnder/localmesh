@@ -542,20 +542,59 @@ function renderAttachments() {
   });
 }
 
+async function resizeImageToBase64(file, maxDim = 1024) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      let { width, height } = img;
+      if (width > maxDim || height > maxDim) {
+        const scale = maxDim / Math.max(width, height);
+        width = Math.max(1, Math.round(width * scale));
+        height = Math.max(1, Math.round(height * scale));
+      }
+      const c = document.createElement("canvas");
+      c.width = width;
+      c.height = height;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, 0, 0, width, height);
+      const dataUrl = c.toDataURL("image/jpeg", 0.86);
+      const b64 = dataUrl.split(",")[1] || "";
+      const safeName = file.name.replace(/\.(png|webp|gif|jpeg|jpg)$/i, ".jpg");
+      resolve({ b64, filename: safeName.endsWith(".jpg") ? safeName : `${safeName}.jpg` });
+    };
+    img.onerror = (err) => {
+      URL.revokeObjectURL(url);
+      reject(err);
+    };
+    img.src = url;
+  });
+}
+
 async function uploadFileObj(file) {
   if (!file) return;
   const lower = file.name.toLowerCase();
-  const isBinary =
-    lower.endsWith(".pdf") ||
-    lower.endsWith(".xlsx") ||
+  const isImage =
     lower.endsWith(".png") ||
     lower.endsWith(".jpg") ||
     lower.endsWith(".jpeg") ||
     lower.endsWith(".webp") ||
     lower.endsWith(".gif");
+  const isBinary = lower.endsWith(".pdf") || lower.endsWith(".xlsx") || isImage;
   try {
     let res;
-    if (isBinary) {
+    let uploadName = file.name;
+    if (isImage) {
+      // Resize Retina / high-res images to max 1024px so Vision models stay fast and within ctx_size
+      const resized = await resizeImageToBase64(file, 1024);
+      uploadName = resized.filename;
+      res = await fetch("/api/upload/binary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, filename: uploadName, content_base64: resized.b64 }),
+      });
+    } else if (isBinary) {
       const buf = await file.arrayBuffer();
       const bytes = new Uint8Array(buf);
       let binStr = "";
@@ -563,13 +602,13 @@ async function uploadFileObj(file) {
       res = await fetch("/api/upload/binary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, filename: file.name, content_base64: btoa(binStr) }),
+        body: JSON.stringify({ session_id: sessionId, filename: uploadName, content_base64: btoa(binStr) }),
       });
     } else {
       res = await fetch("/api/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, filename: file.name, content: await file.text() }),
+        body: JSON.stringify({ session_id: sessionId, filename: uploadName, content: await file.text() }),
       });
     }
     if (!res.ok) {
@@ -578,11 +617,11 @@ async function uploadFileObj(file) {
       return;
     }
     const upData = await res.json();
-    attachedFiles = attachedFiles.filter((f) => f.name !== file.name);
-    attachedFiles.push({ name: file.name, size: file.size });
+    attachedFiles = attachedFiles.filter((f) => f.name !== uploadName);
+    attachedFiles.push({ name: uploadName, size: file.size });
     renderAttachments();
     if (upData.ui_artifact) canvas.register([upData.ui_artifact], true);
-    showToast(`Attached locally: ${file.name}`);
+    showToast(`Attached locally: ${uploadName}`);
   } catch (err) {
     showToast("Error reading file: " + err);
   }
