@@ -1,0 +1,70 @@
+name: Build & Release Desktop Bundles
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: LocalMesh-windows-x64.zip
+          - os: macos-latest
+            artifact_name: LocalMesh-macos-arm64.tar.gz
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LocalMesh & PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[data]" pyinstaller
+
+      - name: Build Windows bundle
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --clean --name LocalMesh --add-data "config;config" --add-data "src/localmesh/ui;localmesh/ui" src/localmesh/desktop.py
+          Compress-Archive -Path dist/LocalMesh/* -DestinationPath LocalMesh-windows-x64.zip
+
+      - name: Build macOS bundle
+        if: runner.os == 'macOS'
+        run: |
+          pyinstaller --noconfirm --clean --name LocalMesh --add-data "config:config" --add-data "src/localmesh/ui:localmesh/ui" src/localmesh/desktop.py
+          tar -czf LocalMesh-macos-arm64.tar.gz -C dist LocalMesh
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_name }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

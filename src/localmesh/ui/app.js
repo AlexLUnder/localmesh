@@ -27,6 +27,7 @@ const deepThinkToggle = document.getElementById("deepThinkToggle");
 const useKbToggle = document.getElementById("useKbToggle");
 const fileInput = document.getElementById("fileInput");
 const attachBtn = document.getElementById("attachBtn");
+const micBtn = document.getElementById("micBtn");
 const attachmentsEl = document.getElementById("attachments");
 const compactBtn = document.getElementById("compactBtn");
 const ctxPctEl = document.getElementById("ctxPct");
@@ -718,6 +719,7 @@ async function sendPrompt(text) {
       <span>LocalMesh</span>
       <span class="msg-actions">
         <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response">↻ Regenerate</button>
+        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud">🔊 Speak</button>
         <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response">📋 Copy</button>
       </span>
     </div>
@@ -739,6 +741,27 @@ async function sendPrompt(text) {
       showToast("Response copied");
     }
   });
+  const speakBtn = botEl.querySelector(".speak-msg-btn");
+  if (speakBtn) {
+    speakBtn.addEventListener("click", () => {
+      if (!("speechSynthesis" in window)) {
+        showToast("Speech synthesis not supported in this browser");
+        return;
+      }
+      if (window.speechSynthesis.speaking) {
+        window.speechSynthesis.cancel();
+        speakBtn.textContent = "🔊 Speak";
+        return;
+      }
+      if (!finalAnswerText) return;
+      const clean = finalAnswerText.replace(/```[\s\S]*?```/g, " code block ").replace(/[#*_`>|]/g, " ");
+      const utt = new SpeechSynthesisUtterance(clean.slice(0, 2000));
+      utt.onend = () => (speakBtn.textContent = "🔊 Speak");
+      utt.onerror = () => (speakBtn.textContent = "🔊 Speak");
+      speakBtn.textContent = "⏹ Mute";
+      window.speechSynthesis.speak(utt);
+    });
+  }
   feedInner.appendChild(botEl);
   feedEl.scrollTop = feedEl.scrollHeight;
 
@@ -945,6 +968,43 @@ if (exportChatBtn) {
 document.querySelectorAll(".example-btn").forEach((btn) => {
   btn.addEventListener("click", () => sendPrompt(btn.dataset.prompt));
 });
+
+if (micBtn) {
+  let recognition = null;
+  let listening = false;
+  micBtn.addEventListener("click", () => {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      showToast("Voice dictation is not supported in this browser");
+      return;
+    }
+    if (listening && recognition) {
+      recognition.stop();
+      return;
+    }
+    recognition = new SR();
+    recognition.interimResults = false;
+    recognition.continuous = false;
+    recognition.lang = navigator.language || "en-US";
+    recognition.onstart = () => {
+      listening = true;
+      micBtn.textContent = "⏹ Listening...";
+    };
+    recognition.onresult = (ev) => {
+      const transcript = ev.results?.[0]?.[0]?.transcript || "";
+      if (transcript) {
+        promptInput.value = (promptInput.value ? promptInput.value + " " : "") + transcript;
+        promptInput.focus();
+      }
+    };
+    recognition.onerror = () => showToast("Voice dictation interrupted");
+    recognition.onend = () => {
+      listening = false;
+      micBtn.textContent = "🎙️ Mic";
+    };
+    recognition.start();
+  });
+}
 
 initPreferences();
 loadSystemInfo();
