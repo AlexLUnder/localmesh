@@ -183,9 +183,10 @@ function parseCsvRows(text) {
 }
 
 export class CanvasController {
-  constructor(els, onToast) {
+  constructor(els, onToast, onStateChange = null) {
     this.els = els;
     this.onToast = onToast;
+    this.onStateChange = onStateChange;
     this.artifacts = [];
     this.activeId = null;
     this.viewMode = "preview";
@@ -258,6 +259,7 @@ export class CanvasController {
   showLoading(label = "Generating artifact...") {
     this.loading = true;
     this.els.shell.classList.add("canvas-open");
+    if (this.onStateChange) this.onStateChange(true);
     this.els.icon.innerHTML = icon("loader", 15, "ui-ico-spin");
     this.els.title.textContent = label;
     this.els.file.textContent = "";
@@ -275,11 +277,13 @@ export class CanvasController {
     if (artifactId) this.activeId = artifactId;
     if (!this.activeId && this.artifacts.length) this.activeId = this.artifacts[this.artifacts.length - 1].id;
     this.els.shell.classList.add("canvas-open");
+    if (this.onStateChange) this.onStateChange(true);
     this.render();
   }
 
   close() {
     this.els.shell.classList.remove("canvas-open");
+    if (this.onStateChange) this.onStateChange(false);
   }
 
   register(newItems, autoOpen = true) {

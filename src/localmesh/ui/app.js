@@ -105,7 +105,12 @@ const canvas = new CanvasController(
     popoutBtn: document.getElementById("canvasPopoutBtn"),
     body: document.getElementById("canvasBody"),
   },
-  showToast
+  showToast,
+  (isOpen) => {
+    if (typeof setMobileNavActive === "function") {
+      setMobileNavActive(isOpen ? mNavCanvas : mNavChat);
+    }
+  }
 );
 
 // Theme, Experience Mode (Casual | Pro) & Telemetry Persistence
@@ -146,8 +151,10 @@ themeToggleBtn.addEventListener("click", () => {
   themeToggleBtn.innerHTML = icon(next === "light" ? "moon" : "sun", 16);
 });
 nerdToggle.addEventListener("change", () => {
-  localStorage.setItem("lm_nerd", nerdToggle.checked ? "1" : "0");
-  document.body.classList.toggle("nerd-mode", nerdToggle.checked);
+  const on = nerdToggle.checked;
+  localStorage.setItem("lm_nerd", on ? "1" : "0");
+  document.body.classList.toggle("nerd-mode", on);
+  showToast(on ? "Telemetry details ON (tok/s, swap, VRAM, handoff)" : "Telemetry details OFF");
 });
 
 // Sidebar & Mobile Drawer
@@ -1227,6 +1234,7 @@ async function sendPrompt(text) {
         }
         if (!dataStr) continue;
         const payload = JSON.parse(dataStr);
+        const wasNearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 90;
 
         if (eventType === "step_start") {
           ribbonText.textContent = ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
@@ -1339,7 +1347,9 @@ async function sendPrompt(text) {
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
         }
-        feedEl.scrollTop = feedEl.scrollHeight;
+        if (wasNearBottom) {
+          feedEl.scrollTop = feedEl.scrollHeight;
+        }
       }
     }
   } catch (err) {
@@ -1369,7 +1379,12 @@ composer.addEventListener("submit", (e) => {
   if (sendBtn.classList.contains("stop-mode")) return;
   const val = promptInput.value;
   promptInput.value = "";
+  promptInput.style.height = "auto";
   sendPrompt(val);
+});
+promptInput.addEventListener("input", () => {
+  promptInput.style.height = "auto";
+  promptInput.style.height = Math.min(promptInput.scrollHeight, 140) + "px";
 });
 promptInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {

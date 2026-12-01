@@ -768,10 +768,11 @@ textarea {
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 12px;
-  padding: 10px 13px;
+  padding: 9px 13px;
   font-family: inherit;
   font-size: 0.94rem;
-  min-height: 46px;
+  line-height: 1.4;
+  min-height: 40px;
   max-height: 150px;
 }
 textarea:focus { outline: none; border-color: var(--accent); }
