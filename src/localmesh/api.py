@@ -358,7 +358,12 @@ def iter_pipeline_sse(
     thread.start()
 
     while True:
-        item = event_queue.get()
+        try:
+            item = event_queue.get(timeout=5.0)
+        except queue.Empty:
+            # Keep Tailscale Serve HTTPS proxy & mobile browsers alive during model load / long steps
+            yield ": keepalive\n\n"
+            continue
         if item is None:
             break
         yield item
@@ -1048,6 +1053,11 @@ def create_app(
                 on_finished=_cleanup,
             ),
             media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/v1/models")
