@@ -350,3 +350,13 @@ def test_anthropic_messages_endpoint_and_x_api_key_auth() -> None:
     assert resp["content"][0]["type"] == "text"
     assert resp["content"][0]["text"].strip()
     assert resp["usage"]["output_tokens"] > 0
+
+
+def test_mlx_backend_repo_resolution_and_availability() -> None:
+    from localmesh.runtime.mlx_backend import MLXBackend
+
+    registry = ModelRegistry.load_default()
+    coder = registry.get("qwen2.5-coder-7b")
+    assert MLXBackend.resolve_mlx_repo(coder) == "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
+    summarizer = registry.get("llama-3.2-1b-summarizer")
+    assert MLXBackend.resolve_mlx_repo(summarizer) == summarizer.hf_repo

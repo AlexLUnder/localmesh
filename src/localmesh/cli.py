@@ -454,6 +454,11 @@ def serve(
         envvar="LOCALMESH_TOKEN",
         help="Optional Bearer token to protect API and UI routes over LAN or Tailscale.",
     ),
+    engine: str = typer.Option(
+        "auto",
+        "--engine",
+        help="Inference backend engine: auto (uses MLX on Apple Silicon if mlx-lm is installed, else llama-server), llama, or mlx.",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     mesh: Optional[MeshCoordinator] = None
@@ -483,6 +488,7 @@ def serve(
         auth_token=token,
         enable_lan_discovery=(host == "0.0.0.0"),
         advertise_port=port,
+        backend_engine=engine if engine in {"auto", "llama", "mlx"} else "auto",
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "localmesh"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hardware-aware orchestrator for specialized open-weight local AI models with hot-swapping, structured context handoff, and reproducible benchmarking."
 readme = "README.md"
 requires-python = ">=3.11"

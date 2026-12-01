@@ -31,6 +31,7 @@ from localmesh.orchestrator.web_search import format_search_context, search_web_
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server
+from localmesh.runtime.mlx_backend import MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
 from localmesh.storage.db import SessionStore
@@ -381,21 +382,38 @@ def create_app(
     enable_lan_discovery: bool = False,
     advertise_port: int = 8000,
     mcp_client: Optional[MCPClientManager] = None,
+    backend_engine: Literal["auto", "llama", "mlx"] = "auto",
 ) -> FastAPI:
-    """Create a configured LocalMesh FastAPI app with OpenAI API + Consumer Web UI."""
+    """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     profile = HardwareProfiler.detect(override_tier=override_tier)
     registry = ModelRegistry.load_default()
     resolved_models_dir = models_dir or default_models_dir()
     resolved_bin_dir = bin_dir or default_bin_dir()
 
+    use_mlx = (
+        not mock
+        and (
+            backend_engine == "mlx"
+            or (
+                backend_engine == "auto"
+                and profile.os_name.lower() == "darwin"
+                and profile.cpu_arch.lower() in {"arm64", "aarch64"}
+                and is_mlx_available()
+            )
+        )
+    )
     backend: InferenceBackend = (
         MockBackend()
         if mock
-        else LlamaServerBackend(
-            models_dir=resolved_models_dir,
-            bin_dir=resolved_bin_dir,
-            registry=registry,
-            enable_speculative=speculative,
+        else (
+            MLXBackend()
+            if use_mlx
+            else LlamaServerBackend(
+                models_dir=resolved_models_dir,
+                bin_dir=resolved_bin_dir,
+                registry=registry,
+                enable_speculative=speculative,
+            )
         )
     )
     initial_budget = RuntimeTuner.context_budget(

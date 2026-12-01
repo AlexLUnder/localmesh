@@ -48,6 +48,7 @@ models:
     role: "coder"
     family: "qwen2.5"
     hf_repo: "Qwen/Qwen2.5-Coder-1.5B-Instruct-GGUF"
+    mlx_repo: "mlx-community/Qwen2.5-Coder-1.5B-Instruct-4bit"
     filename: "qwen2.5-coder-1.5b-instruct-q4_k_m.gguf"
     quantization: "Q4_K_M"
     params_b: 1.5
@@ -66,6 +67,7 @@ models:
     role: "coder"
     family: "qwen2.5"
     hf_repo: "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF"
+    mlx_repo: "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
     filename: "qwen2.5-coder-7b-instruct-q4_k_m.gguf"
     quantization: "Q4_K_M"
     params_b: 7.6
@@ -169,6 +171,7 @@ models:
     role: "writer"
     family: "gemma3"
     hf_repo: "bartowski/google_gemma-3-1b-it-GGUF"
+    mlx_repo: "mlx-community/gemma-3-1b-it-4bit"
     filename: "google_gemma-3-1b-it-Q4_K_M.gguf"
     quantization: "Q4_K_M"
     params_b: 1.0
