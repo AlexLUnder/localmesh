@@ -17,6 +17,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
+from localmesh.mcp.client import MCPClientManager
+from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
 from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
@@ -94,6 +96,12 @@ class AddMeshPeerRequest(BaseModel):
 
 class PairConfirmRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=12)
+
+
+class MCPToolCallRequest(BaseModel):
+    server: str = Field(min_length=1)
+    tool: str = Field(min_length=1)
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 
 class AnthropicMessage(BaseModel):
@@ -330,7 +338,7 @@ def is_request_authorized(request: Request, expected_token: Optional[str]) -> bo
     if not expected_token:
         return True
     path = request.url.path
-    if not (path.startswith("/api/") or path.startswith("/v1/")):
+    if not (path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp"):
         return True
     auth_header = request.headers.get("authorization", "")
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
@@ -352,6 +360,7 @@ def create_app(
     auth_token: Optional[str] = None,
     enable_lan_discovery: bool = False,
     advertise_port: int = 8000,
+    mcp_client: Optional[MCPClientManager] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI API + Consumer Web UI."""
     profile = HardwareProfiler.detect(override_tier=override_tier)
@@ -375,6 +384,7 @@ def create_app(
         safe_memory_budget_gb=profile.safe_memory_budget_gb,
     )
     mesh_coord = mesh if mesh is not None else MeshCoordinator(peers=[])
+    mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
     pairing_mgr = PairingManager(auth_token=auth_token)
     active_jobs_lock = threading.Lock()
     state: dict = {
@@ -1011,5 +1021,38 @@ def create_app(
                 "output_tokens": output_tokens,
             },
         }
+
+    @app.post("/mcp")
+    def mcp_http_endpoint(payload: dict[str, Any]) -> Response:
+        """Streamable HTTP JSON-RPC 2.0 MCP Server endpoint exposing LocalMesh tools."""
+        mcp_server = LocalMeshMCPServer(
+            pipeline=state["pipeline"],
+            profile=state["profile"],
+            pool=state["pool"],
+            mesh=state["mesh"],
+        )
+        resp = mcp_server.handle_message(payload)
+        if resp is None:
+            return Response(status_code=202)
+        return JSONResponse(content=resp)
+
+    @app.get("/api/mcp/tools")
+    def mcp_list_external_tools() -> dict:
+        """List external MCP servers configured in config/mcp.yaml and their discovered tools."""
+        return {
+            "servers": [s.name for s in mcp_mgr.servers],
+            "tools": [t.model_dump() for t in mcp_mgr.list_tools()],
+        }
+
+    @app.post("/api/mcp/call")
+    def mcp_call_external_tool(req: MCPToolCallRequest) -> dict:
+        """Invoke a tool on a configured external MCP server."""
+        try:
+            res = mcp_mgr.call_tool(req.server, req.tool, req.arguments)
+            return {"status": "ok", "result": res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
 
     return app

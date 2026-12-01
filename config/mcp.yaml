@@ -1,0 +1,19 @@
+# LocalMesh MCP Client Configuration
+# Connect external local or remote Model Context Protocol (MCP) servers
+# so LocalMesh specialists and API routes can discover and invoke external tools.
+
+version: "1.0"
+
+servers: []
+  # Example 1: Local stdio MCP server (filesystem / git / sqlite)
+  # - name: "filesystem"
+  #   transport: "stdio"
+  #   command: "npx"
+  #   args: ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed/dir"]
+  #   enabled: true
+
+  # Example 2: Remote LocalMesh or Streamable HTTP MCP server over Tailscale/LAN
+  # - name: "remote-gpu-mcp"
+  #   transport: "http"
+  #   url: "http://100.x.y.z:8000/mcp"
+  #   enabled: true

@@ -17,6 +17,7 @@ from localmesh.benchmark.comparator import compare_reports, load_report
 from localmesh.benchmark.runner import BenchmarkRunner
 from localmesh.desktop import launch_desktop_app
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
+from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.coordinator import MeshCoordinator
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
@@ -506,6 +507,25 @@ def desktop_app_cmd(
         auth_token=token,
         open_browser=True,
     )
+
+
+@app.command(name="mcp")
+def mcp_stdio_cmd(
+    mock: bool = typer.Option(False, "--mock/--real", help="Use real GGUF inference (--real) or MockBackend (--mock)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+    speculative: bool = typer.Option(False, "--speculative/--no-speculative", help="Enable speculative decoding."),
+    peer: Optional[list[str]] = typer.Option(None, "--peer", help="Remote LocalMesh peer URL over Tailscale/LAN."),
+) -> None:
+    """Start LocalMesh as a stdio MCP (Model Context Protocol) server for Claude Desktop, Cursor, or VS Code."""
+    profile = HardwareProfiler.detect(override_tier=_parse_tier(tier))
+    registry = ModelRegistry.load_default()
+    backend = _build_backend(mock=mock, models_dir=models_dir, registry=registry, speculative=speculative)
+    mesh = MeshCoordinator.from_peer_urls(peer) if peer else None
+    with ModelPoolManager(backend, profile) as pool:
+        pipeline = CollaborationPipeline(registry, profile, pool, mesh=mesh)
+        server = LocalMeshMCPServer(pipeline=pipeline, profile=profile, pool=pool, mesh=mesh)
+        server.serve_stdio()
 
 
 if __name__ == "__main__":
