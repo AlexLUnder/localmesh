@@ -177,9 +177,14 @@ def iter_pipeline_sse(
                 )
 
             raw_files = memory.get_raw_documents(req.session_id) if memory is not None else {}
+            routing_text = (
+                memory.build_routing_context(req.session_id, req.prompt)
+                if memory is not None and req.session_id
+                else req.prompt
+            )
             res = pipeline.run(
                 enriched_prompt,
-                routing_prompt=req.prompt,
+                routing_prompt=routing_text,
                 attached_files=raw_files,
                 use_router_model=req.use_router_model,
                 explicit_roles=explicit_roles,

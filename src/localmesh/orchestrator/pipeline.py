@@ -130,7 +130,21 @@ class CollaborationPipeline:
             if cancel_event is not None and cancel_event.is_set():
                 break
 
-            prompt = handoff.render_for_specialist(role)
+            if (
+                total_steps == 1
+                and role == SpecialistRole.WRITER
+                and not handoff.compressed_context
+                and not handoff.artifacts
+            ):
+                # Avoid wrapping standalone writer prompts in a meta-template that small 1B-4B models may misread as setup instructions
+                max_chars = token_budget * 4
+                prompt = (
+                    user_request
+                    if len(user_request) <= max_chars
+                    else user_request[: max_chars - 24] + "\n...[compressed context]"
+                )
+            else:
+                prompt = handoff.render_for_specialist(role)
             if role == SpecialistRole.CODER and (attached_files or wants_chart):
                 file_hint = (
                     f"FILES AVAILABLE IN CURRENT DIRECTORY: {', '.join(attached_files.keys())}\n"

@@ -223,6 +223,17 @@ class ConversationMemory:
     def clear(self, session_id: str) -> None:
         self._sessions.pop(session_id, None)
 
+    def build_routing_context(self, session_id: Optional[str], current_prompt: str) -> str:
+        """For short follow-ups (<= 6 words), include the previous user turn so routing inherits topic intent."""
+        if not session_id or session_id not in self._sessions:
+            return current_prompt
+        state = self._sessions[session_id]
+        if not state.turns:
+            return current_prompt
+        if len(current_prompt.strip().split()) <= 6:
+            return f"{state.turns[-1].user_prompt} | {current_prompt}"
+        return current_prompt
+
     def build_enriched_prompt(self, session_id: Optional[str], current_prompt: str) -> str:
         """Combine compressed prior turns and relevant local document excerpts with current prompt."""
         if not session_id or session_id not in self._sessions:

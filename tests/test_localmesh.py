@@ -8,10 +8,11 @@ from localmesh.api import ChatCompletionRequest, ChatMessage, create_app
 from localmesh.benchmark.runner import BenchmarkRunner
 from localmesh.hardware.profiler import GPUInfo, HardwareProfiler, HardwareTier
 from localmesh.orchestrator.handoff import HandoffPacket
+from localmesh.orchestrator.memory import ConversationMemory
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.router import TaskRouter
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
-from localmesh.runtime.backend import MockBackend
+from localmesh.runtime.backend import GenerationResult, InferenceBackend, MockBackend
 from localmesh.runtime.pool import ModelPoolManager
 
 
@@ -221,3 +222,68 @@ def test_openai_compatible_api() -> None:
     )
     assert chat["choices"][0]["message"]["content"]
     assert chat["localmesh_telemetry"]["steps"]
+
+
+def test_single_step_writer_uses_direct_prompt_without_handoff_wrapper() -> None:
+    captured_prompts: list[str] = []
+
+    class _CapturingBackend(InferenceBackend):
+        def __init__(self) -> None:
+            self.loaded: set[str] = set()
+
+        def load(self, model, profile) -> float:
+            self.loaded.add(model.id)
+            return 1.0
+
+        def unload(self, model_id: str) -> None:
+            self.loaded.discard(model_id)
+
+        def is_loaded(self, model_id: str) -> bool:
+            return model_id in self.loaded
+
+        def generate(self, model, system_prompt: str, user_prompt: str, **kwargs) -> GenerationResult:
+            captured_prompts.append(user_prompt)
+            return GenerationResult(
+                content="Direct response.",
+                model_id=model.id,
+                prompt_tokens=10,
+                completion_tokens=5,
+                ttft_ms=5.0,
+                total_time_ms=10.0,
+                tokens_per_second=100.0,
+            )
+
+        def close(self) -> None:
+            self.loaded.clear()
+
+    tier0 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    registry = ModelRegistry.load_default()
+    with ModelPoolManager(_CapturingBackend(), tier0) as pool:
+        pipeline = CollaborationPipeline(registry, tier0, pool)
+        pipeline.run("Explain quantum entanglement simply", explicit_roles=[SpecialistRole.WRITER])
+
+    assert len(captured_prompts) == 1
+    assert captured_prompts[0] == "Explain quantum entanglement simply"
+    assert "USER GOAL:" not in captured_prompts[0]
+    assert "YOUR TASK" not in captured_prompts[0]
+
+
+def test_short_followup_inherits_routing_context() -> None:
+    mem = ConversationMemory()
+    mem.record_turn("s-follow", "Build a 2D platformer game", "Here are some design ideas...")
+
+    short_ctx = mem.build_routing_context("s-follow", "Ok, do it!")
+    assert "2D platformer game" in short_ctx
+    plan = TaskRouter.heuristic_plan(short_ctx)
+    assert plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
+
+    # Longer unrelated prompts should NOT inherit the previous turn
+    long_prompt = "Write a short email thanking the team for the Q2 launch"
+    assert mem.build_routing_context("s-follow", long_prompt) == long_prompt
