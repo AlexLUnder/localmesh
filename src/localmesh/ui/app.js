@@ -1,5 +1,6 @@
 import { ARTIFACT_ICONS, CanvasController, escapeHtml, renderMarkdown } from "/assets/canvas.js";
 import { hydrateIcons, icon } from "/assets/icons.js";
+import { ONDEVICE_MODELS, OnDeviceEngine } from "/assets/ondevice.js";
 import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/visuals.js";
 
 const ROLE_FRIENDLY = {
@@ -25,6 +26,15 @@ const profileSelect = document.getElementById("profileSelect");
 const presetSelect = document.getElementById("presetSelect");
 const useRouterModel = document.getElementById("useRouterModel");
 const webSearchToggle = document.getElementById("webSearchToggle");
+const onDeviceToggle = document.getElementById("onDeviceToggle");
+const onDeviceLabel = document.getElementById("onDeviceLabel");
+const onDeviceModelSelect = document.getElementById("onDeviceModelSelect");
+const onDeviceLoadBtn = document.getElementById("onDeviceLoadBtn");
+const onDeviceStatus = document.getElementById("onDeviceStatus");
+const onDeviceProgText = document.getElementById("onDeviceProgText");
+const onDeviceMeterWrap = document.getElementById("onDeviceMeterWrap");
+const onDeviceMeterFill = document.getElementById("onDeviceMeterFill");
+const onDevice = new OnDeviceEngine();
 const deepThinkToggle = document.getElementById("deepThinkToggle");
 const useKbToggle = document.getElementById("useKbToggle");
 const fileInput = document.getElementById("fileInput");
@@ -1187,6 +1197,73 @@ async function sendPrompt(text) {
   acquireWakeLock();
   const prevAssistantCount = chatTranscript.filter((m) => m.role === "assistant").length;
 
+  const useOnDeviceNow = Boolean((onDeviceToggle && onDeviceToggle.checked) || (!navigator.onLine && onDevice.isReady()));
+  if (useOnDeviceNow) {
+    try {
+      if (!onDevice.isReady()) {
+        ribbonText.textContent = "Loading WebGPU model on this device...";
+        const ok = await loadOnDeviceModel();
+        if (!ok) {
+          shimmerBar.style.display = "none";
+          answerEl.innerHTML = `<div class="err-box">Could not load WebGPU model on this device.</div>`;
+          return;
+        }
+      }
+      ribbonText.textContent = "Running 100% On-Device (WebGPU)...";
+      const chip = document.createElement("span");
+      chip.className = "step-chip running";
+      chip.textContent = `on-device (${onDevice.loadedModelId})`;
+      timeline.appendChild(chip);
+
+      const historyMsgs = [
+        { role: "system", content: "You are LocalMesh running 100% on-device via WebGPU. Be concise, accurate, and reply in the user's language." },
+        ...chatTranscript.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+      ];
+      let localText = "";
+      const res = await onDevice.generateStream(historyMsgs, {
+        onToken: (tok) => {
+          const wasNearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 90;
+          localText += tok;
+          answerEl.style.color = "var(--text)";
+          answerEl.innerHTML = escapeHtml(localText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
+          if (wasNearBottom) feedEl.scrollTop = feedEl.scrollHeight;
+        },
+      });
+      shimmerBar.style.display = "none";
+      ribbonRow.classList.add("done");
+      ribbonRow.innerHTML = `<span>✓</span><span>On-Device WebGPU · ${(res.total_time_ms / 1000).toFixed(1)}s (${res.tokens_per_second} tok/s)</span>`;
+      chip.className = "step-chip done";
+      chip.textContent = `✓ on-device · ${res.tokens_per_second} tok/s`;
+      tpsHistory.push(res.tokens_per_second);
+      if (tpsHistory.length > 24) tpsHistory.shift();
+      renderThroughputSpark();
+
+      finalAnswerText = res.content;
+      chatTranscript.push({ role: "assistant", content: finalAnswerText });
+      answerEl.innerHTML = "";
+      answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
+
+      // Extract HTML mini-app for live Canvas even when running 100% on-device!
+      const htmlMatch = finalAnswerText.match(/```html\s*([\s\S]*?)```/i);
+      if (htmlMatch && htmlMatch[1]) {
+        const art = { id: "ondevice-html-" + Date.now(), kind: "html", title: "On-Device HTML App", filename: "app.html", language: "html", content: htmlMatch[1].trim() };
+        canvas.register([art], true);
+        appendArtifactCards(answerEl, [art]);
+      } else if (canvas.loading) {
+        canvas.loading = false;
+        canvas.render();
+      }
+    } catch (err) {
+      shimmerBar.style.display = "none";
+      answerEl.innerHTML = `<div class="err-box">On-Device error: ${escapeHtml(String(err))}</div>`;
+    } finally {
+      releaseWakeLock();
+      currentRunAbort = null;
+      setRunningButton(false);
+    }
+    return;
+  }
+
   const preset = presetSelect.value;
   const body = {
     prompt: text,
@@ -1508,6 +1585,61 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
 }
 
+// On-Device WebGPU Engine Setup (Offline Mobile / Browser Mode)
+function initOnDeviceUI() {
+  if (onDeviceModelSelect) {
+    onDeviceModelSelect.innerHTML = ONDEVICE_MODELS.map(
+      (m) => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.label)}</option>`
+    ).join("");
+  }
+  if (!OnDeviceEngine.isSupported()) {
+    if (onDeviceLabel) onDeviceLabel.style.display = "none";
+    if (onDeviceStatus) onDeviceStatus.textContent = "WebGPU not supported in this browser";
+    if (onDeviceLoadBtn) onDeviceLoadBtn.disabled = true;
+    return;
+  }
+  if (onDeviceLoadBtn) {
+    onDeviceLoadBtn.addEventListener("click", () => loadOnDeviceModel());
+  }
+}
+
+async function loadOnDeviceModel() {
+  const modelId = (onDeviceModelSelect && onDeviceModelSelect.value) || ONDEVICE_MODELS[0].id;
+  if (onDeviceLoadBtn) {
+    onDeviceLoadBtn.disabled = true;
+    onDeviceLoadBtn.textContent = "Loading...";
+  }
+  if (onDeviceMeterWrap) onDeviceMeterWrap.style.display = "block";
+  if (onDeviceStatus) onDeviceStatus.textContent = "Downloading to device cache...";
+  try {
+    await onDevice.load(modelId, ({ pct, text }) => {
+      if (onDeviceMeterFill) onDeviceMeterFill.style.width = `${pct}%`;
+      if (onDeviceProgText) onDeviceProgText.textContent = text;
+    });
+    if (onDeviceStatus) {
+      onDeviceStatus.textContent = "● Ready On-Device (Cached)";
+      onDeviceStatus.style.color = "var(--ok)";
+    }
+    if (onDeviceProgText) onDeviceProgText.textContent = `Loaded ${modelId} in browser WebGPU cache (works offline).`;
+    showToast(`On-Device WebGPU ready: ${modelId}`);
+    return true;
+  } catch (err) {
+    if (onDeviceStatus) {
+      onDeviceStatus.textContent = "Load failed";
+      onDeviceStatus.style.color = "var(--err)";
+    }
+    if (onDeviceProgText) onDeviceProgText.textContent = String(err.message || err);
+    showToast("On-Device load error: " + (err.message || err));
+    return false;
+  } finally {
+    if (onDeviceLoadBtn) {
+      onDeviceLoadBtn.disabled = false;
+      onDeviceLoadBtn.innerHTML = `${icon("download", 13)} Load to Device`;
+    }
+  }
+}
+
+initOnDeviceUI();
 hydrateIcons();
 initPreferences();
 loadSystemInfo().then(() => loadMeshInfo());

@@ -120,6 +120,10 @@
               <input type="checkbox" id="webSearchToggle" />
               <span data-ico="globe" data-ico-size="14"></span> Web
             </label>
+            <label id="onDeviceLabel" class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Run a compact AI model directly on this phone/browser via WebGPU (works 100% offline)">
+              <input type="checkbox" id="onDeviceToggle" />
+              <span data-ico="cpu" data-ico-size="14"></span> On-Device
+            </label>
             <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Deep Think allows longer reasoning chains (off = Fast mode)">
               <input type="checkbox" id="deepThinkToggle" />
               <span data-ico="brain" data-ico-size="14"></span> Deep
@@ -228,6 +232,20 @@
           </div>
           <div id="contextBudgetInfo" style="font-size:0.74rem;color:var(--muted);margin-bottom:12px;"></div>
           <div id="specialistList" class="spec-grid"></div>
+          <div id="onDeviceCard" style="margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <div>
+                <strong style="font-size:0.84rem;">On-Device WebGPU (Phone Offline Mode)</strong>
+                <span id="onDeviceStatus" style="font-size:0.72rem;color:var(--muted);margin-left:8px;">Not loaded</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                <select id="onDeviceModelSelect"></select>
+                <button id="onDeviceLoadBtn" class="btn-pull" type="button"><span data-ico="download" data-ico-size="13"></span> Load to Device</button>
+              </div>
+            </div>
+            <div id="onDeviceProgText" style="font-size:0.72rem;color:var(--muted);">Run directly on your phone GPU (Adreno / Apple / Desktop WebGPU) even without Tailscale or internet.</div>
+            <div class="meter" id="onDeviceMeterWrap" style="margin-top:6px;display:none;"><div class="meter-fill" id="onDeviceMeterFill" style="width:0%;"></div></div>
+          </div>
           <div id="diskStorageSection" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
               <div>
