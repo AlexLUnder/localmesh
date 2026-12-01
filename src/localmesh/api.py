@@ -320,7 +320,11 @@ def create_app(
             enable_speculative=speculative,
         )
     )
-    initial_budget = RuntimeTuner.context_budget(profile.tier, "auto")
+    initial_budget = RuntimeTuner.context_budget(
+        profile.tier,
+        "auto",
+        safe_memory_budget_gb=profile.safe_memory_budget_gb,
+    )
     state: dict = {
         "profile": profile,
         "pool": ModelPoolManager(backend, profile),
@@ -451,7 +455,11 @@ def create_app(
         state["profile"] = new_profile
         state["pool"] = ModelPoolManager(backend, new_profile)
         state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=mesh)
-        new_budget = RuntimeTuner.context_budget(new_profile.tier, state["context_preset"])
+        new_budget = RuntimeTuner.context_budget(
+            new_profile.tier,
+            state["context_preset"],
+            safe_memory_budget_gb=new_profile.safe_memory_budget_gb,
+        )
         state["context_budget"] = new_budget
         memory.apply_budget(
             max_turns=new_budget.max_turns,
@@ -463,7 +471,11 @@ def create_app(
     @app.post("/api/context")
     def switch_context_preset(req: ContextConfigRequest) -> dict:
         state["context_preset"] = req.preset
-        new_budget = RuntimeTuner.context_budget(state["profile"].tier, req.preset)
+        new_budget = RuntimeTuner.context_budget(
+            state["profile"].tier,
+            req.preset,
+            safe_memory_budget_gb=state["profile"].safe_memory_budget_gb,
+        )
         state["context_budget"] = new_budget
         memory.apply_budget(
             max_turns=new_budget.max_turns,

@@ -9,7 +9,7 @@ from localmesh.benchmark.evaluator import evaluate_output
 from localmesh.benchmark.runner import BenchmarkRunner
 from localmesh.hardware.profiler import GPUInfo, HardwareProfiler, HardwareTier
 from localmesh.registry.catalog import ModelRegistry
-from localmesh.runtime.backend import MockBackend
+from localmesh.runtime.backend import LlamaServerBackend, MockBackend
 from localmesh.runtime.tuner import RuntimeTuner
 
 
@@ -152,3 +152,35 @@ def test_context_budget_scales_by_tier_and_preset() -> None:
     e1 = RuntimeTuner.context_budget(HardwareTier.TIER_1_CONSUMER, "extended")
     assert c1.handoff_token_budget < b1.handoff_token_budget < e1.handoff_token_budget
     assert c1.max_history_chars < b1.max_history_chars < e1.max_history_chars
+
+
+def test_context_budget_caps_on_tight_memory_and_backend_fits_context() -> None:
+    # A Tier 1 machine with only 2.07 GB safe memory budget must be capped to Tier 0 context budgets
+    tight = RuntimeTuner.context_budget(
+        HardwareTier.TIER_1_CONSUMER,
+        "auto",
+        safe_memory_budget_gb=2.07,
+    )
+    b0 = RuntimeTuner.context_budget(HardwareTier.TIER_0_ULTRALIGHT, "auto")
+    assert tight.handoff_token_budget == b0.handoff_token_budget
+    assert tight.max_output_tokens == b0.max_output_tokens
+
+    # Oversized prompt + max_tokens must be trimmed to fit inside ctx_size=2048
+    oversized_user = ("HEAD_INFO " * 200) + ("MIDDLE_DATA " * 1200) + ("TAIL_TASK " * 150)
+    fitted, eff_max = LlamaServerBackend._fit_prompt_to_context(
+        "You are a concise specialist.",
+        oversized_user,
+        max_tokens=2048,
+        ctx_size=2048,
+    )
+    est_total = (
+        LlamaServerBackend._estimate_tokens("You are a concise specialist.")
+        + LlamaServerBackend._estimate_tokens(fitted)
+        + 64
+        + eff_max
+    )
+    assert "trimmed to fit context window" in fitted
+    assert "HEAD_INFO" in fitted
+    assert "TAIL_TASK" in fitted
+    assert eff_max >= 128
+    assert est_total <= 2048

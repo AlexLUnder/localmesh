@@ -180,10 +180,11 @@ class MockBackend(InferenceBackend):
 
 
 class _RunningServer:
-    def __init__(self, process: subprocess.Popen[bytes], port: int, model: ModelSpec) -> None:
+    def __init__(self, process: subprocess.Popen[bytes], port: int, model: ModelSpec, ctx_size: int) -> None:
         self.process = process
         self.port = port
         self.model = model
+        self.ctx_size = ctx_size
 
 
 class LlamaServerBackend(InferenceBackend):
@@ -321,7 +322,7 @@ class LlamaServerBackend(InferenceBackend):
             raise TimeoutError(f"Timed out waiting for llama-server to load '{model.id}'.")
 
         load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self._servers[model.id] = _RunningServer(process=proc, port=port, model=model)
+        self._servers[model.id] = _RunningServer(process=proc, port=port, model=model, ctx_size=tuned.ctx_size)
         return load_ms
 
     def unload(self, model_id: str) -> None:
@@ -338,6 +339,58 @@ class LlamaServerBackend(InferenceBackend):
         srv = self._servers.get(model_id)
         return srv is not None and srv.process.poll() is None
 
+    @staticmethod
+    def _estimate_tokens(text: str) -> int:
+        # Conservative (~3 chars/token) estimate to stay safely under ctx_size on CSV/code/multilingual text
+        return max(1, (len(text) + 2) // 3) if text else 0
+
+    @classmethod
+    def _fit_prompt_to_context(
+        cls,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int,
+        ctx_size: int,
+    ) -> tuple[str, int]:
+        """Ensure system + user prompt + requested completion tokens fit inside loaded ctx_size."""
+        chat_overhead = 64
+        min_gen_reserve = min(256, max(64, ctx_size // 4))
+        max_prompt_tokens = max(128, ctx_size - chat_overhead - min_gen_reserve)
+
+        est_sys = cls._estimate_tokens(system_prompt)
+        max_user_tokens = max(96, max_prompt_tokens - est_sys)
+        est_user = cls._estimate_tokens(user_prompt)
+
+        fitted_user = user_prompt
+        if est_user > max_user_tokens:
+            max_user_chars = max(240, max_user_tokens * 3 - 48)
+            marker = "\n...[trimmed to fit context window]...\n"
+            keep_budget = max(120, max_user_chars - len(marker))
+            head_chars = int(keep_budget * 0.6)
+            tail_chars = max(0, keep_budget - head_chars)
+            fitted_user = (user_prompt[:head_chars].rstrip() + marker + user_prompt[-tail_chars:].lstrip()) if tail_chars else user_prompt[:head_chars]
+
+        est_total_prompt = est_sys + cls._estimate_tokens(fitted_user) + chat_overhead
+        available_for_output = max(128, ctx_size - est_total_prompt)
+        effective_max_tokens = max(128, min(max_tokens, available_for_output))
+        return fitted_user, effective_max_tokens
+
+    @staticmethod
+    def _extract_http_error(resp: httpx.Response, raw_body: bytes) -> str:
+        text = raw_body.decode("utf-8", errors="replace").strip()
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                err = parsed.get("error")
+                if isinstance(err, dict):
+                    msg = err.get("message") or json.dumps(err)
+                    return str(msg)
+                if "message" in parsed:
+                    return str(parsed["message"])
+        except Exception:
+            pass
+        return text[-400:] if text else f"HTTP {resp.status_code}"
+
     def generate(
         self,
         model: ModelSpec,
@@ -353,14 +406,21 @@ class LlamaServerBackend(InferenceBackend):
         if not srv:
             raise RuntimeError(f"Model '{model.id}' is not loaded in llama-server.")
 
+        fitted_prompt, effective_max_tokens = self._fit_prompt_to_context(
+            system_prompt,
+            user_prompt,
+            max_tokens,
+            srv.ctx_size,
+        )
+
         url = f"http://127.0.0.1:{srv.port}/v1/chat/completions"
         payload = {
             "model": model.id,
             "messages": [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
+                {"role": "user", "content": fitted_prompt},
             ],
-            "max_tokens": max_tokens,
+            "max_tokens": effective_max_tokens,
             "temperature": temperature,
             "repeat_penalty": 1.15,
             "stream": on_token is not None,
@@ -370,13 +430,15 @@ class LlamaServerBackend(InferenceBackend):
         if on_token is not None:
             chunks: list[str] = []
             first_token_t: Optional[float] = None
-            prompt_tokens = max(1, len((system_prompt + " " + user_prompt).split()) * 4 // 3)
+            prompt_tokens = max(1, len((system_prompt + " " + fitted_prompt).split()) * 4 // 3)
             completion_tokens = 0
             timings: dict = {}
 
             with httpx.Client(timeout=180.0) as client:
                 with client.stream("POST", url, json=payload) as resp:
-                    resp.raise_for_status()
+                    if resp.status_code >= 400:
+                        detail = self._extract_http_error(resp, resp.read())
+                        raise RuntimeError(f"llama-server HTTP {resp.status_code} ({model.id}): {detail}")
                     for line in resp.iter_lines():
                         if cancel_event is not None and cancel_event.is_set():
                             break
@@ -431,7 +493,9 @@ class LlamaServerBackend(InferenceBackend):
 
         with httpx.Client(timeout=180.0) as client:
             resp = client.post(url, json=payload)
-            resp.raise_for_status()
+            if resp.status_code >= 400:
+                detail = self._extract_http_error(resp, resp.content)
+                raise RuntimeError(f"llama-server HTTP {resp.status_code} ({model.id}): {detail}")
             data = resp.json()
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 

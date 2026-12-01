@@ -66,9 +66,22 @@ class RuntimeTuner:
     }
 
     @classmethod
-    def context_budget(cls, tier: HardwareTier, preset: str = "auto") -> ContextBudget:
-        """Compute tier-scaled context budgets adjusted by user preset (compact/auto/extended)."""
-        base = cls._BASE_CONTEXT_BY_TIER[tier]
+    def context_budget(
+        cls,
+        tier: HardwareTier,
+        preset: str = "auto",
+        *,
+        safe_memory_budget_gb: Optional[float] = None,
+    ) -> ContextBudget:
+        """Compute tier-scaled context budgets adjusted by safe memory headroom and preset."""
+        effective_tier = tier
+        if safe_memory_budget_gb is not None:
+            if safe_memory_budget_gb < 4.5:
+                effective_tier = HardwareTier.TIER_0_ULTRALIGHT
+            elif safe_memory_budget_gb < 10.0 and effective_tier > HardwareTier.TIER_1_CONSUMER:
+                effective_tier = HardwareTier.TIER_1_CONSUMER
+
+        base = cls._BASE_CONTEXT_BY_TIER[effective_tier]
         norm_preset = preset if preset in {"compact", "auto", "extended"} else "auto"
         scale = {"compact": 0.6, "auto": 1.0, "extended": 1.5}[norm_preset]
 
