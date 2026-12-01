@@ -34,6 +34,7 @@ from localmesh.runtime.downloader import default_bin_dir, default_models_dir, do
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
 from localmesh.storage.db import SessionStore
+from localmesh.storage.knowledge import KnowledgeBase
 
 
 class ChatMessage(BaseModel):
@@ -55,6 +56,7 @@ class StreamRunRequest(BaseModel):
     roles: Optional[list[str]] = None
     use_router_model: bool = False
     web_search: bool = False
+    use_kb: bool = False
     think_mode: Literal["fast", "deep"] = "fast"
     max_tokens: Optional[int] = None
 
@@ -107,6 +109,10 @@ class MCPToolCallRequest(BaseModel):
     arguments: dict[str, Any] = Field(default_factory=dict)
 
 
+class KBIndexRequest(BaseModel):
+    path: str = Field(min_length=1)
+
+
 class AnthropicMessage(BaseModel):
     role: Literal["user", "assistant"]
     content: Union[str, list[dict[str, Any]]]
@@ -156,6 +162,7 @@ def iter_pipeline_sse(
     *,
     memory: Optional[ConversationMemory] = None,
     store: Optional[SessionStore] = None,
+    kb: Optional[KnowledgeBase] = None,
     token_budget: int = 800,
     default_max_tokens: int = 1024,
     cancel_event: Optional[threading.Event] = None,
@@ -178,6 +185,10 @@ def iter_pipeline_sse(
         web_ctx = format_search_context(web_results)
         if web_ctx:
             base_prompt = f"{base_prompt}\n\n{web_ctx}"
+    if req.use_kb and kb is not None:
+        kb_ctx = kb.format_context(req.prompt, top_k=4)
+        if kb_ctx:
+            base_prompt = f"{base_prompt}\n\n{kb_ctx}"
     enriched_prompt = (
         memory.build_enriched_prompt(req.session_id, base_prompt)
         if memory is not None and req.session_id
@@ -424,6 +435,13 @@ def create_app(
     except Exception:
         # In restricted sandboxes where ~/.localmesh is read-only, run with in-memory sessions only
         store = None
+
+    kb: Optional[KnowledgeBase] = None
+    try:
+        kb_path = (db_path.parent / "knowledge.db") if db_path is not None else None
+        kb = KnowledgeBase(db_path=kb_path)
+    except Exception:
+        kb = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -885,6 +903,7 @@ def create_app(
                 req,
                 memory=memory,
                 store=store,
+                kb=kb,
                 token_budget=budget.handoff_token_budget,
                 default_max_tokens=budget.max_output_tokens,
                 cancel_event=cancel_ev,
@@ -1063,5 +1082,27 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except Exception as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/kb/status")
+    def kb_status() -> dict:
+        if kb is None:
+            return {"files": 0, "chunks": 0, "sources": []}
+        return kb.status()
+
+    @app.post("/api/kb/index")
+    def kb_index_folder(req: KBIndexRequest) -> dict:
+        if kb is None:
+            raise HTTPException(status_code=503, detail="Knowledge Base storage unavailable.")
+        try:
+            stats = kb.index_folder(Path(req.path))
+            return {"status": "ok", **stats}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/kb/clear")
+    def kb_clear() -> dict:
+        if kb is not None:
+            kb.clear()
+        return {"status": "ok"}
 
     return app

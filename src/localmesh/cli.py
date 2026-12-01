@@ -30,6 +30,7 @@ from localmesh.runtime.downloader import (
     install_llama_server,
 )
 from localmesh.runtime.pool import ModelPoolManager
+from localmesh.storage.knowledge import KnowledgeBase
 
 app = typer.Typer(
     name="localmesh",
@@ -526,6 +527,33 @@ def mcp_stdio_cmd(
         pipeline = CollaborationPipeline(registry, profile, pool, mesh=mesh)
         server = LocalMeshMCPServer(pipeline=pipeline, profile=profile, pool=pool, mesh=mesh)
         server.serve_stdio()
+
+
+@app.command(name="kb-add")
+def kb_add_cmd(
+    folder: Path = typer.Argument(..., help="Local folder to index into the persistent Knowledge Base."),
+) -> None:
+    """Recursively index a local folder (Markdown, PDF, Excel, code, CSV) into LocalMesh's FTS5 Knowledge Base."""
+    kb = KnowledgeBase()
+    stats = kb.index_folder(folder)
+    console.print(
+        f"[green]Indexed {stats['files_indexed']} files ({stats['chunks_indexed']} chunks)[/green] from {folder}"
+    )
+
+
+@app.command(name="kb-search")
+def kb_search_cmd(
+    query: str = typer.Argument(..., help="Search query across your indexed local folders."),
+    top_k: int = typer.Option(5, "--top-k", help="Number of top BM25 excerpts to return."),
+) -> None:
+    """Search your persistent local Knowledge Base."""
+    kb = KnowledgeBase()
+    hits = kb.search(query, top_k=top_k)
+    if not hits:
+        console.print("[yellow]No matching excerpts found.[/yellow]")
+        return
+    for h in hits:
+        console.print(Panel(h.content[:500], title=f"{h.source} (#{h.chunk_index}, score {h.score})", border_style="cyan"))
 
 
 if __name__ == "__main__":

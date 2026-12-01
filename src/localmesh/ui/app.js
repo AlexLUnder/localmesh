@@ -24,6 +24,7 @@ const presetSelect = document.getElementById("presetSelect");
 const useRouterModel = document.getElementById("useRouterModel");
 const webSearchToggle = document.getElementById("webSearchToggle");
 const deepThinkToggle = document.getElementById("deepThinkToggle");
+const useKbToggle = document.getElementById("useKbToggle");
 const fileInput = document.getElementById("fileInput");
 const attachBtn = document.getElementById("attachBtn");
 const attachmentsEl = document.getElementById("attachments");
@@ -762,6 +763,7 @@ async function sendPrompt(text) {
     roles: preset === "auto" ? null : preset.split(","),
     use_router_model: useRouterModel.checked,
     web_search: Boolean(webSearchToggle && webSearchToggle.checked),
+    use_kb: Boolean(useKbToggle && useKbToggle.checked),
     think_mode: deepThinkToggle && deepThinkToggle.checked ? "deep" : "fast",
   };
 
