@@ -225,7 +225,9 @@ class LlamaServerBackend(InferenceBackend):
             p = Path(model.local_path)
             if p.exists():
                 return p
-        candidate = self.models_dir / model.filename
+        from localmesh.runtime.local_import import resolve_model_file
+
+        candidate = resolve_model_file(self.models_dir, model.filename)
         if candidate.exists():
             return candidate
         raise FileNotFoundError(

@@ -495,9 +495,11 @@ def create_app(
         except OSError:
             engine = None
 
+        from localmesh.runtime.local_import import resolve_model_file
+
         specialists = []
         for role, model in lineup.items():
-            local_file = resolved_models_dir / model.filename
+            local_file = resolve_model_file(resolved_models_dir, model.filename)
             try:
                 downloaded = local_file.exists() and local_file.stat().st_size > 0
                 local_mmproj = model.local_mmproj_filename()
@@ -615,6 +617,16 @@ def create_app(
     @app.get("/api/system")
     def system_info() -> dict:
         return _build_system_payload()
+
+    @app.post("/api/models/import-local")
+    def import_local_models() -> dict:
+        from localmesh.runtime.local_import import discover_and_link_local_models
+
+        report = discover_and_link_local_models(registry, models_dir=resolved_models_dir)
+        return {
+            "report": report,
+            "system": _build_system_payload(),
+        }
 
     @app.get("/api/models/disk")
     def list_disk_models() -> dict:

@@ -59,6 +59,7 @@ const exportChatBtn = document.getElementById("exportChatBtn");
 const toastWrap = document.getElementById("toastWrap");
 const uxCasualBtn = document.getElementById("uxCasualBtn");
 const uxProBtn = document.getElementById("uxProBtn");
+const importLocalBtn = document.getElementById("importLocalBtn");
 const downloadAllBtn = document.getElementById("downloadAllBtn");
 const mNavChat = document.getElementById("mNavChat");
 const mNavCanvas = document.getElementById("mNavCanvas");
@@ -260,6 +261,30 @@ function applySystemData(data) {
     downloadAllBtn.style.display = count > 0 ? "inline-flex" : "none";
     downloadAllBtn.innerHTML = count > 0 ? `${icon("download", 14)} Setup All (${count})` : `${icon("check", 14)} All Ready`;
   }
+}
+
+if (importLocalBtn) {
+  importLocalBtn.addEventListener("click", async () => {
+    importLocalBtn.disabled = true;
+    importLocalBtn.textContent = "Scanning...";
+    try {
+      const res = await fetch("/api/models/import-local", { method: "POST" });
+      const data = await res.json();
+      const rep = data.report || {};
+      if (data.system) applySystemData(data.system);
+      await loadDiskModels();
+      if (rep.linked_count > 0) {
+        showToast(`Linked ${rep.linked_count} local model(s) (${rep.saved_gb} GB saved, 0 copy!)`);
+      } else {
+        showToast("No new matching models found in Ollama / LM Studio / HF cache.");
+      }
+    } catch (err) {
+      showToast("Import error: " + err);
+    } finally {
+      importLocalBtn.disabled = false;
+      importLocalBtn.innerHTML = `${icon("search", 14)} Import Local`;
+    }
+  });
 }
 
 if (downloadAllBtn) {

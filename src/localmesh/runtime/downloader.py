@@ -221,9 +221,11 @@ def download_model(
     """Download a GGUF model (and optional mmproj projector) from HuggingFace atomically."""
     target_dir = models_dir or default_models_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
-    dest = target_dir / model.filename
+    from localmesh.runtime.local_import import resolve_model_file
 
-    main_exists = dest.exists() and dest.stat().st_size > 0 and not force
+    dest = target_dir / model.filename
+    resolved_main = resolve_model_file(target_dir, model.filename)
+    main_exists = resolved_main.exists() and resolved_main.stat().st_size > 0 and not force
     local_mmproj = model.local_mmproj_filename()
     mmproj_dest = (target_dir / local_mmproj) if local_mmproj else None
     mmproj_needed = bool(
@@ -233,8 +235,8 @@ def download_model(
     if main_exists and not mmproj_needed:
         return ModelDownloadResult(
             model_id=model.id,
-            file_path=dest,
-            size_bytes=dest.stat().st_size,
+            file_path=resolved_main,
+            size_bytes=resolved_main.stat().st_size,
             already_downloaded=True,
         )
 
