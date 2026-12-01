@@ -157,6 +157,12 @@ def test_heuristic_router_zero_overhead() -> None:
     assert SpecialistRole.WRITER in plan.steps
     assert plan.used_router_model is False
 
+    game_plan = TaskRouter.heuristic_plan("Develop a 2D game playable here with keyboard")
+    assert game_plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
+
+    it_dev_plan = TaskRouter.heuristic_plan("Perfetto, sviluppalo")
+    assert it_dev_plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
+
 
 def test_handoff_packet_respects_token_budget() -> None:
     packet = HandoffPacket(

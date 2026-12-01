@@ -580,7 +580,7 @@ async function sendPrompt(text) {
   const answerEl = botEl.querySelector(".answer");
   const telemetryEl = botEl.querySelector(".telemetry");
 
-  const wantsVisual = /grafico|grafici|plot|chart|graph|draw|disegna|istogramma|histogram|mini-app|html/i.test(text);
+  const wantsVisual = /grafico|grafici|plot|chart|graph|draw|disegna|istogramma|histogram|mini-app|html|game|gioco|playable|giocabile|dashboard|widget|interactive|interattiv/i.test(text);
   if (wantsVisual) canvas.showLoading("Preparing Canvas...");
 
   currentRunAbort = new AbortController();

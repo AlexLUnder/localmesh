@@ -99,6 +99,32 @@ class CollaborationPipeline:
                 "visualize",
             )
         )
+        wants_web_app = any(
+            k in (routing_prompt or user_request).lower()
+            for k in (
+                "html",
+                "mini-app",
+                "webapp",
+                "web app",
+                "game",
+                "gioco",
+                "playable",
+                "giocabile",
+                "interactive",
+                "interattiv",
+                "timer",
+                "calculator",
+                "calcolatrice",
+                "dashboard",
+                "widget",
+                "snake",
+                "tetris",
+                "pong",
+                "flappy",
+                "breakout",
+                "arcade",
+            )
+        )
 
         for idx, role in enumerate(plan.steps):
             if cancel_event is not None and cancel_event.is_set():
@@ -121,6 +147,12 @@ class CollaborationPipeline:
                     "Use ONLY the Python standard library (`csv`, `json`, `statistics`, `math`) and `matplotlib.pyplot` (DO NOT import pandas or seaborn). "
                     "Handle empty cells or non-numeric strings cleanly using try/except float. "
                     "Write ONE complete, immediately runnable ```python ... ``` block that prints exact computed results using print()."
+                )
+            elif role == SpecialistRole.CODER and wants_web_app:
+                prompt += (
+                    "\n\nREQUIRED: build a complete, immediately playable/usable single-file HTML5 app inside ONE ```html ... ``` code block "
+                    "starting with `<!DOCTYPE html>`, with inline `<style>` and `<script>`, zero external CDN dependencies, "
+                    "responsive layout, keyboard/mouse controls, visible score/status, and a restart/reset button so it renders live in the right-side Canvas."
                 )
             step_result: Optional[StepResult] = None
 
