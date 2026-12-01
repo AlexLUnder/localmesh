@@ -34,7 +34,7 @@ def test_ui_home_serves_html(tmp_path: Path) -> None:
     assert 'data-ux="casual"' in body
 
     assets_route = routes["/assets/{filename}"]
-    for asset_name in ("styles.css", "app.js", "canvas.js", "visuals.js", "icons.js", "icon.svg"):
+    for asset_name in ("styles.css", "app.js", "canvas.js", "visuals.js", "icons.js", "icon.svg", "icon-192.png", "icon-512.png"):
         asset_resp = assets_route(asset_name)
         assert asset_resp.status_code == 200
         assert len(asset_resp.body) > 100

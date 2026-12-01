@@ -41,7 +41,7 @@ localmesh = "localmesh.cli:app"
 where = ["src"]
 
 [tool.setuptools.package-data]
-localmesh = ["ui/*.html", "ui/*.css", "ui/*.js", "ui/*.svg", "ui/*.json"]
+localmesh = ["ui/*.html", "ui/*.css", "ui/*.js", "ui/*.svg", "ui/*.json", "ui/*.png"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -749,9 +749,9 @@ function renderConnectSnippets() {
       code: `{\n  "mcpServers": {\n    "localmesh": {\n      "command": "localmesh",\n      "args": ["mcp"]\n    }\n  }\n}`,
     },
     {
-      title: "Mobile App (Installable PWA via Tailscale / LAN)",
-      sub: "Open this URL on iOS Safari or Android Chrome → Add to Home Screen",
-      code: `${base}`,
+      title: "Mobile App (True HTTPS PWA via Tailscale Serve)",
+      sub: "Android Chrome & iOS Safari require HTTPS for Install App (PWA). Run once on your PC, then open the https://...ts.net URL on your phone:",
+      code: `tailscale serve --bg 8000`,
     },
   ];
   box.innerHTML = items

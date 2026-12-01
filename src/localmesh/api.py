@@ -153,6 +153,8 @@ _ALLOWED_UI_ASSETS = {
     "visuals.js": "application/javascript; charset=utf-8",
     "icons.js": "application/javascript; charset=utf-8",
     "icon.svg": "image/svg+xml",
+    "icon-192.png": "image/png",
+    "icon-512.png": "image/png",
     "manifest.json": "application/manifest+json; charset=utf-8",
     "sw.js": "application/javascript; charset=utf-8",
 }
@@ -578,7 +580,10 @@ def create_app(
         asset_path = _ui_dir() / filename
         if not asset_path.exists():
             raise HTTPException(status_code=404, detail="Asset not found.")
-        return Response(content=asset_path.read_text(encoding="utf-8"), media_type=_ALLOWED_UI_ASSETS[filename])
+        media_type = _ALLOWED_UI_ASSETS[filename]
+        if media_type.startswith("image/png"):
+            return Response(content=asset_path.read_bytes(), media_type=media_type)
+        return Response(content=asset_path.read_text(encoding="utf-8"), media_type=media_type)
 
     @app.get("/health")
     def health() -> dict:
