@@ -296,21 +296,115 @@ async function loadMeshInfo() {
     const res = await fetch("/api/mesh");
     const data = await res.json();
     if (!data.enabled || !data.peers.length) {
-      box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>To connect a mini-PC or another machine over Tailscale, start with <code>--peer http://IP:8000</code>.</div>`;
+      box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
       return;
     }
     box.innerHTML = data.peers
-      .map(
-        (p) => `
+      .map((p) => {
+        const warm = p.loaded_roles && p.loaded_roles.length ? ` · warm: ${escapeHtml(p.loaded_roles.join(", "))}` : "";
+        const jobs = p.online ? ` · jobs: ${p.active_jobs ?? 0}` : "";
+        return `
       <div class="mesh-row">
-        <div><strong>${escapeHtml(p.name)}</strong><div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(p.url)}</div></div>
+        <div>
+          <strong>${escapeHtml(p.name)}</strong> <span style="font-size:0.7rem;color:var(--accent);">[${escapeHtml(p.engine || "localmesh")}]</span>
+          <div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(p.url)}${warm}${jobs}</div>
+        </div>
         <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
           ${p.online ? `● ${p.latency_ms} ms` : "○ Offline"}
         </span>
-      </div>`
-      )
+      </div>`;
+      })
       .join("");
   } catch (_) {}
+}
+
+const scanLanBtn = document.getElementById("scanLanBtn");
+const pairPinBtn = document.getElementById("pairPinBtn");
+const pairPinBox = document.getElementById("pairPinBox");
+const lanDiscoveredList = document.getElementById("lanDiscoveredList");
+const addPeerForm = document.getElementById("addPeerForm");
+const peerUrlInput = document.getElementById("peerUrlInput");
+const peerEngineSelect = document.getElementById("peerEngineSelect");
+
+if (scanLanBtn) {
+  scanLanBtn.addEventListener("click", async () => {
+    scanLanBtn.disabled = true;
+    scanLanBtn.textContent = "Scanning...";
+    try {
+      const res = await fetch("/api/mesh/discover");
+      const data = await res.json();
+      const items = data.discovered || [];
+      if (!items.length) {
+        lanDiscoveredList.innerHTML = `<div style="font-size:0.76rem;color:var(--muted);">No LAN peers found. Make sure the remote node runs with <code>--host 0.0.0.0</code>.</div>`;
+      } else {
+        lanDiscoveredList.innerHTML = items
+          .map(
+            (d) => `
+          <div class="mesh-row">
+            <div><strong>${escapeHtml(d.name)}</strong><div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(d.url)} · ${escapeHtml(d.tier_label || "Tier " + d.tier)}</div></div>
+            <button class="btn-pull lan-connect-btn" type="button" data-name="${escapeHtml(d.name)}" data-url="${escapeHtml(d.url)}" data-tier="${d.tier}">Connect</button>
+          </div>`
+          )
+          .join("");
+        lanDiscoveredList.querySelectorAll(".lan-connect-btn").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            await fetch("/api/mesh/peers", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                name: btn.dataset.name,
+                url: btn.dataset.url,
+                tier: Number(btn.dataset.tier || 2),
+                engine: "localmesh",
+              }),
+            });
+            showToast(`Connected peer: ${btn.dataset.name}`);
+            loadMeshInfo();
+          });
+        });
+      }
+    } catch (err) {
+      showToast("LAN scan error: " + err);
+    } finally {
+      scanLanBtn.disabled = false;
+      scanLanBtn.textContent = "🔍 Scan LAN";
+    }
+  });
+}
+
+if (pairPinBtn) {
+  pairPinBtn.addEventListener("click", async () => {
+    try {
+      const res = await fetch("/api/mesh/pair/start", { method: "POST" });
+      const d = await res.json();
+      pairPinBox.style.display = "block";
+      pairPinBox.innerHTML = `Pairing PIN for <strong>${escapeHtml(d.node_name)}</strong>: <code style="font-size:1.05rem;font-weight:800;color:var(--accent);">${escapeHtml(d.pin)}</code> (valid 2 min)`;
+    } catch (err) {
+      showToast("Pairing error: " + err);
+    }
+  });
+}
+
+if (addPeerForm) {
+  addPeerForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const url = peerUrlInput.value.trim();
+    if (!url) return;
+    const engine = peerEngineSelect.value;
+    const name = url.replace(/^https?:\/\//, "").split(":")[0] || "mesh-peer";
+    const res = await fetch("/api/mesh/peers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, url, engine, tier: 2 }),
+    });
+    if (res.ok) {
+      peerUrlInput.value = "";
+      showToast(`Added peer: ${name}`);
+      loadMeshInfo();
+    } else {
+      showToast("Could not add peer.");
+    }
+  });
 }
 
 tierSelect.addEventListener("change", async () => {

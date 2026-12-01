@@ -1,19 +1,25 @@
-# LocalMesh Multi-Node Configuration (Tailscale / LAN)
-# Define remote LocalMesh peers so lightweight devices (e.g., mini-PC / laptop) can offload
-# heavy specialist roles (reasoner, coder) to a GPU node with automatic local fallback.
+# LocalMesh Multi-Node Configuration (Tailscale / LAN / External Engines)
+# Define remote LocalMesh peers OR external OpenAI-compatible servers (Ollama, LM Studio, vLLM, NVIDIA PAIR)
+# so lightweight devices can offload heavy specialist roles with warm-model, load-aware routing and local fallback.
 
 version: "1.0"
 
 peers:
+  # Example 1: Remote LocalMesh GPU node over Tailscale or LAN
   - name: "gpu-node"
     url: "http://100.x.y.z:8000"
+    engine: "localmesh"
     tier: 2
     roles: ["reasoner", "coder", "writer"]
     enabled: false
 
-  # Example: uncomment and set your edge node Tailscale IP when running LocalMesh there
-  # - name: "edge-node"
-  #   url: "http://100.x.y.z:8000"
-  #   tier: 0
-  #   roles: ["router", "writer", "summarizer"]
+  # Example 2: External OpenAI-compatible peer (Ollama / LM Studio / NVIDIA PAIR)
+  # - name: "ollama-or-pair"
+  #   url: "http://127.0.0.1:11434"
+  #   engine: "openai"
+  #   tier: 2
+  #   roles: ["coder", "writer"]
+  #   model_map:
+  #     coder: "qwen2.5-coder:14b"
+  #     writer: "gemma3:12b"
   #   enabled: true

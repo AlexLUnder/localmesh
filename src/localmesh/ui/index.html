@@ -210,7 +210,24 @@
         </div>
 
         <div class="modal-tab-panel" data-panel="mesh" style="display:none;">
-          <div id="meshList" style="display:flex;flex-direction:column;gap:8px;"></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+            <span style="font-size:0.82rem;color:var(--muted);">Connected Peers (Warm-Model &amp; Load-Aware)</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button id="scanLanBtn" class="btn-ghost" type="button">🔍 Scan LAN</button>
+              <button id="pairPinBtn" class="btn-ghost" type="button">🔑 Pair PIN</button>
+            </div>
+          </div>
+          <div id="pairPinBox" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-bright);font-size:0.8rem;"></div>
+          <div id="meshList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"></div>
+          <div id="lanDiscoveredList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;"></div>
+          <form id="addPeerForm" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <input id="peerUrlInput" class="search-input" style="flex:1;min-width:190px;" type="url" placeholder="Add peer URL (e.g. http://100.x.y.z:8000)" required />
+            <select id="peerEngineSelect">
+              <option value="localmesh">LocalMesh</option>
+              <option value="openai">OpenAI / Ollama / PAIR</option>
+            </select>
+            <button class="btn-pull" type="submit">+ Add Peer</button>
+          </form>
         </div>
       </div>
     </div>

@@ -477,6 +477,8 @@ def serve(
         speculative=speculative,
         mesh=mesh,
         auth_token=token,
+        enable_lan_discovery=(host == "0.0.0.0"),
+        advertise_port=port,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

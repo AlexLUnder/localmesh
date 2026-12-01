@@ -1,10 +1,11 @@
-"""Tailscale/LAN Multi-Node Mesh coordinator for offloading heavy specialists to stronger peers."""
+"""Tailscale/LAN Multi-Node Mesh coordinator with warm-model affinity, load-aware scheduling, and heterogeneous peers."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import threading
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 import httpx
 import yaml
@@ -15,7 +16,7 @@ from localmesh.registry.catalog import SpecialistRole
 
 
 class MeshPeer(BaseModel):
-    """Remote LocalMesh node reachable over Tailscale or LAN."""
+    """Remote inference node reachable over Tailscale or LAN (LocalMesh or OpenAI-compatible engine)."""
 
     name: str
     url: str
@@ -23,11 +24,19 @@ class MeshPeer(BaseModel):
     roles: list[SpecialistRole] = Field(
         default_factory=lambda: [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
     )
+    engine: Literal["localmesh", "openai"] = "localmesh"
+    model_map: dict[str, str] = Field(default_factory=dict)
+    api_key: Optional[str] = None
     enabled: bool = True
 
     @property
     def base_url(self) -> str:
         return self.url.rstrip("/")
+
+    def auth_headers(self) -> dict[str, str]:
+        if not self.api_key:
+            return {}
+        return {"Authorization": f"Bearer {self.api_key}"}
 
 
 class MeshConfigFile(BaseModel):
@@ -36,20 +45,36 @@ class MeshConfigFile(BaseModel):
 
 
 class PeerHealth(BaseModel):
-    """Health check result for a remote LocalMesh peer."""
+    """Health and real-time workload snapshot for a remote peer."""
 
     name: str
     url: str
     online: bool
+    engine: str = "localmesh"
     latency_ms: float = 0.0
     tier_label: str = ""
     tier_level: Optional[int] = None
     backend: str = ""
+    loaded_models: list[str] = Field(default_factory=list)
+    loaded_roles: list[str] = Field(default_factory=list)
+    active_jobs: int = 0
+    gpu_util_pct: Optional[float] = None
+    vram_free_gb: Optional[float] = None
+    checked_at: float = 0.0
     error: Optional[str] = None
 
 
 class MeshCoordinator:
-    """Routes specialist steps to stronger online Tailscale/LAN peers with local fallback."""
+    """Routes specialist steps across LocalMesh and external OpenAI-compatible peers with local fallback.
+
+    Scheduling policy (combining warm-model affinity with NVIDIA PAIR-inspired load balancing):
+    1. Warm-model hit: prefer peers that already have the requested role loaded in VRAM (0s swap).
+    2. Workload & burst mitigation: penalize peers with queued active jobs, high GPU utilization,
+       or recently dispatched bursts within the last 10 seconds.
+    3. Capability & latency: prefer higher-tier peers with lower network latency.
+    """
+
+    BURST_WINDOW_S = 10.0
 
     def __init__(
         self,
@@ -61,6 +86,8 @@ class MeshCoordinator:
         self.peers = [p for p in (peers or []) if p.enabled]
         self.health_timeout_s = health_timeout_s
         self.inference_timeout_s = inference_timeout_s
+        self._lock = threading.Lock()
+        self._recent_dispatches: dict[str, list[float]] = {}
 
     @classmethod
     def from_file(cls, path: Path) -> MeshCoordinator:
@@ -81,12 +108,67 @@ class MeshCoordinator:
         ]
         return cls(peers=peers)
 
+    def add_peer(self, peer: MeshPeer) -> None:
+        """Dynamically register or replace a peer at runtime (e.g., from LAN discovery or UI)."""
+        with self._lock:
+            self.peers = [p for p in self.peers if p.base_url != peer.base_url and p.name != peer.name]
+            if peer.enabled:
+                self.peers.append(peer)
+
+    def remove_peer(self, name_or_url: str) -> bool:
+        target = name_or_url.rstrip("/")
+        with self._lock:
+            before = len(self.peers)
+            self.peers = [p for p in self.peers if p.name != target and p.base_url != target]
+            return len(self.peers) < before
+
+    def _record_dispatch(self, peer_name: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            hist = [t for t in self._recent_dispatches.get(peer_name, []) if (now - t) <= self.BURST_WINDOW_S]
+            hist.append(now)
+            self._recent_dispatches[peer_name] = hist
+
+    def recent_dispatch_count(self, peer_name: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            hist = [t for t in self._recent_dispatches.get(peer_name, []) if (now - t) <= self.BURST_WINDOW_S]
+            self._recent_dispatches[peer_name] = hist
+            return len(hist)
+
     def probe_peer(self, peer: MeshPeer, *, client: Optional[httpx.Client] = None) -> PeerHealth:
         owns = client is None
         http = client or httpx.Client(timeout=self.health_timeout_s)
         t0 = time.perf_counter()
+        headers = peer.auth_headers()
         try:
-            resp = http.get(f"{peer.base_url}/health")
+            if peer.engine == "openai":
+                resp = http.get(f"{peer.base_url}/v1/models", headers=headers)
+                resp.raise_for_status()
+                data = resp.json()
+                latency = round((time.perf_counter() - t0) * 1000.0, 1)
+                model_ids = [str(m.get("id", "")) for m in (data.get("data") or []) if isinstance(m, dict)]
+                warm_roles = [
+                    r.value
+                    for r in peer.roles
+                    if peer.model_map.get(r.value) in model_ids
+                ]
+                return PeerHealth(
+                    name=peer.name,
+                    url=peer.base_url,
+                    online=True,
+                    engine="openai",
+                    latency_ms=latency,
+                    tier_label=f"Tier {peer.tier} (OpenAI Peer)",
+                    tier_level=peer.tier,
+                    backend="OpenAICompatible",
+                    loaded_models=model_ids[:12],
+                    loaded_roles=warm_roles,
+                    active_jobs=0,
+                    checked_at=time.time(),
+                )
+
+            resp = http.get(f"{peer.base_url}/health", headers=headers)
             resp.raise_for_status()
             data = resp.json()
             latency = round((time.perf_counter() - t0) * 1000.0, 1)
@@ -94,24 +176,48 @@ class MeshCoordinator:
                 name=peer.name,
                 url=peer.base_url,
                 online=True,
+                engine="localmesh",
                 latency_ms=latency,
                 tier_label=str(data.get("tier", "")),
                 tier_level=data.get("tier_level"),
                 backend=str(data.get("backend", "")),
+                loaded_models=list(data.get("loaded_models") or []),
+                loaded_roles=list(data.get("loaded_roles") or []),
+                active_jobs=int(data.get("active_jobs", 0) or 0),
+                gpu_util_pct=data.get("gpu_util_pct"),
+                vram_free_gb=data.get("vram_free_gb"),
+                checked_at=time.time(),
             )
         except Exception as exc:
             return PeerHealth(
                 name=peer.name,
                 url=peer.base_url,
                 online=False,
+                engine=peer.engine,
                 error=str(exc),
+                checked_at=time.time(),
             )
         finally:
             if owns:
                 http.close()
 
     def probe_all(self, *, client: Optional[httpx.Client] = None) -> list[PeerHealth]:
-        return [self.probe_peer(p, client=client) for p in self.peers]
+        with self._lock:
+            snapshot = list(self.peers)
+        return [self.probe_peer(p, client=client) for p in snapshot]
+
+    def _score_candidate(self, peer: MeshPeer, health: PeerHealth, role: SpecialistRole) -> float:
+        """Compute scheduling score (higher is better): warm-model affinity > low load > tier > latency."""
+        effective_tier = health.tier_level if health.tier_level is not None else peer.tier
+        warm_bonus = 100.0 if role.value in health.loaded_roles else 0.0
+        burst_count = self.recent_dispatch_count(peer.name)
+        queue_penalty = (health.active_jobs * 40.0) + (burst_count * 15.0)
+        # Conservative medium load (50%) when utilization telemetry is missing
+        util = float(health.gpu_util_pct) if health.gpu_util_pct is not None else 50.0
+        util_penalty = util * 0.25
+        tier_bonus = effective_tier * 12.0
+        latency_penalty = min(20.0, health.latency_ms / 50.0)
+        return warm_bonus + tier_bonus - queue_penalty - util_penalty - latency_penalty
 
     def select_remote_peer(
         self,
@@ -120,17 +226,32 @@ class MeshCoordinator:
         *,
         client: Optional[httpx.Client] = None,
     ) -> Optional[MeshPeer]:
-        """Return the highest-tier online peer that supports `role` and outranks `local_tier`."""
-        candidates = sorted(
-            [p for p in self.peers if role in p.roles and p.tier > local_tier],
-            key=lambda p: p.tier,
-            reverse=True,
-        )
-        for peer in candidates:
+        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking."""
+        with self._lock:
+            eligible = [
+                p
+                for p in self.peers
+                if role in p.roles
+                and (p.tier > local_tier or (p.engine == "openai" and role.value in p.model_map))
+            ]
+
+        scored: list[tuple[float, MeshPeer]] = []
+        for peer in eligible:
             health = self.probe_peer(peer, client=client)
-            if health.online:
-                return peer
-        return None
+            if not health.online:
+                continue
+            # Also verify runtime tier_level if LocalMesh peer reported it
+            if peer.engine == "localmesh" and health.tier_level is not None and health.tier_level <= local_tier:
+                # Allow if peer explicitly configured with higher tier or warm model? Keep strict outrank check
+                if peer.tier <= local_tier:
+                    continue
+            score = self._score_candidate(peer, health, role)
+            scored.append((score, peer))
+
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored[0][1]
 
     def invoke_remote(
         self,
@@ -141,15 +262,22 @@ class MeshCoordinator:
         max_tokens: int = 1024,
         client: Optional[httpx.Client] = None,
     ) -> StepResult:
-        """Delegate a single specialist role to a remote LocalMesh peer via OpenAI API."""
+        """Delegate a single specialist role to a remote LocalMesh or OpenAI-compatible peer."""
+        self._record_dispatch(peer.name)
         owns = client is None
         http = client or httpx.Client(timeout=self.inference_timeout_s)
         t0 = time.perf_counter()
+        target_model = (
+            peer.model_map.get(role.value, "localmesh-auto")
+            if peer.engine == "openai"
+            else f"role:{role.value}"
+        )
         try:
             resp = http.post(
                 f"{peer.base_url}/v1/chat/completions",
+                headers=peer.auth_headers(),
                 json={
-                    "model": f"role:{role.value}",
+                    "model": target_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
                 },
@@ -168,6 +296,10 @@ class MeshCoordinator:
         remote_tps = float(remote_steps[0].get("tokens_per_second", 0.0)) if remote_steps else 0.0
         remote_swap = float(telemetry.get("total_swap_time_ms", 0.0))
 
+        completion_tokens = int(usage.get("completion_tokens", 0))
+        if remote_tps == 0.0 and completion_tokens > 0 and total_ms > 0:
+            remote_tps = round(completion_tokens / (total_ms / 1000.0), 2)
+
         return StepResult(
             role=role,
             model_id=f"{peer.name}/{role.value}",
@@ -178,5 +310,5 @@ class MeshCoordinator:
             swap_time_ms=remote_swap,
             tokens_per_second=remote_tps,
             prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
+            completion_tokens=completion_tokens,
         )

@@ -17,7 +17,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingRes
 from pydantic import BaseModel, Field
 
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
-from localmesh.mesh.coordinator import MeshCoordinator
+from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
+from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
 from localmesh.orchestrator.handoff import StepResult
@@ -79,6 +80,20 @@ class ContextConfigRequest(BaseModel):
 
 class PullModelRequest(BaseModel):
     model_id: str = Field(min_length=1)
+
+
+class AddMeshPeerRequest(BaseModel):
+    name: str = Field(min_length=1)
+    url: str = Field(min_length=1)
+    engine: Literal["localmesh", "openai"] = "localmesh"
+    tier: int = Field(default=2, ge=0, le=2)
+    roles: Optional[list[str]] = None
+    model_map: dict[str, str] = Field(default_factory=dict)
+    api_key: Optional[str] = None
+
+
+class PairConfirmRequest(BaseModel):
+    pin: str = Field(min_length=4, max_length=12)
 
 
 def _ui_dir() -> Path:
@@ -308,6 +323,8 @@ def create_app(
     speculative: bool = False,
     mesh: Optional[MeshCoordinator] = None,
     auth_token: Optional[str] = None,
+    enable_lan_discovery: bool = False,
+    advertise_port: int = 8000,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI API + Consumer Web UI."""
     profile = HardwareProfiler.detect(override_tier=override_tier)
@@ -330,13 +347,26 @@ def create_app(
         "auto",
         safe_memory_budget_gb=profile.safe_memory_budget_gb,
     )
+    mesh_coord = mesh if mesh is not None else MeshCoordinator(peers=[])
+    pairing_mgr = PairingManager(auth_token=auth_token)
+    active_jobs_lock = threading.Lock()
     state: dict = {
         "profile": profile,
         "pool": ModelPoolManager(backend, profile),
         "context_preset": "auto",
         "context_budget": initial_budget,
+        "mesh": mesh_coord,
+        "active_jobs": 0,
     }
-    state["pipeline"] = CollaborationPipeline(registry, profile, state["pool"], mesh=mesh)
+    state["pipeline"] = CollaborationPipeline(registry, profile, state["pool"], mesh=mesh_coord)
+    lan_responder: Optional[LANDiscoveryResponder] = None
+    if enable_lan_discovery:
+        lan_responder = LANDiscoveryResponder(
+            http_port=advertise_port,
+            tier=int(profile.tier),
+            tier_label=profile.tier.label,
+            requires_token=bool(auth_token),
+        )
     memory = ConversationMemory(
         max_turns=initial_budget.max_turns,
         max_history_chars=initial_budget.max_history_chars,
@@ -351,9 +381,13 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if lan_responder is not None:
+            lan_responder.start()
         try:
             yield
         finally:
+            if lan_responder is not None:
+                lan_responder.stop()
             state["pool"].close()
 
     app = FastAPI(title="LocalMesh API & UI", version="0.1.0", lifespan=lifespan)
@@ -438,6 +472,25 @@ def create_app(
     @app.get("/health")
     def health() -> dict:
         cur_profile = state["profile"]
+        pool_stats = state["pool"].stats()
+        loaded_ids = list(pool_stats.loaded_model_ids)
+        loaded_roles: list[str] = []
+        for mid in loaded_ids:
+            try:
+                role_val = registry.get(mid).role.value
+                if role_val not in loaded_roles:
+                    loaded_roles.append(role_val)
+            except KeyError:
+                continue
+        live = HardwareProfiler.live_telemetry()
+        gpu_util = live.gpus[0].util_pct if live.gpus else live.cpu_pct
+        vram_free = (
+            round(max(0.0, live.gpus[0].vram_total_gb - live.gpus[0].vram_used_gb), 2)
+            if live.gpus
+            else round(max(0.0, pool_stats.memory_budget_gb - pool_stats.used_memory_gb), 2)
+        )
+        with active_jobs_lock:
+            cur_jobs = int(state["active_jobs"])
         return {
             "status": "ok",
             "tier": cur_profile.tier.label,
@@ -446,6 +499,11 @@ def create_app(
             "use_gpu": cur_profile.use_gpu,
             "backend": backend.__class__.__name__,
             "mock": mock,
+            "loaded_models": loaded_ids,
+            "loaded_roles": loaded_roles,
+            "active_jobs": cur_jobs,
+            "gpu_util_pct": gpu_util,
+            "vram_free_gb": vram_free,
         }
 
     @app.get("/api/system")
@@ -459,7 +517,7 @@ def create_app(
         state["pool"].unload_all()
         state["profile"] = new_profile
         state["pool"] = ModelPoolManager(backend, new_profile)
-        state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=mesh)
+        state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=state["mesh"])
         new_budget = RuntimeTuner.context_budget(
             new_profile.tier,
             state["context_preset"],
@@ -547,9 +605,56 @@ def create_app(
 
     @app.get("/api/mesh")
     def mesh_status() -> dict:
-        if mesh is None:
+        coord: MeshCoordinator = state["mesh"]
+        if not coord.peers:
             return {"enabled": False, "peers": []}
-        return {"enabled": True, "peers": [p.model_dump() for p in mesh.probe_all()]}
+        return {"enabled": True, "peers": [p.model_dump() for p in coord.probe_all()]}
+
+    @app.get("/api/mesh/discover")
+    def mesh_discover() -> dict:
+        found = discover_lan_peers(timeout_s=0.8)
+        return {"discovered": [p.model_dump() for p in found]}
+
+    @app.post("/api/mesh/peers")
+    def mesh_add_peer(req: AddMeshPeerRequest) -> dict:
+        roles = [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
+        if req.roles:
+            try:
+                roles = [SpecialistRole(r.strip().lower()) for r in req.roles if r.strip()]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid specialist role: {exc}") from exc
+        peer_obj = MeshPeer(
+            name=req.name.strip(),
+            url=req.url.strip(),
+            engine=req.engine,
+            tier=req.tier,
+            roles=roles,
+            model_map=req.model_map,
+            api_key=req.api_key,
+            enabled=True,
+        )
+        coord: MeshCoordinator = state["mesh"]
+        coord.add_peer(peer_obj)
+        health_res = coord.probe_peer(peer_obj)
+        return {"status": "ok", "peer": health_res.model_dump()}
+
+    @app.delete("/api/mesh/peers/{peer_name}")
+    def mesh_remove_peer(peer_name: str) -> dict:
+        coord: MeshCoordinator = state["mesh"]
+        removed = coord.remove_peer(peer_name)
+        return {"status": "ok", "removed": removed}
+
+    @app.post("/api/mesh/pair/start")
+    def mesh_pair_start() -> dict:
+        session = pairing_mgr.start_pairing()
+        return session.model_dump()
+
+    @app.post("/api/mesh/pair/confirm")
+    def mesh_pair_confirm(req: PairConfirmRequest) -> dict:
+        res = pairing_mgr.confirm_pin(req.pin)
+        if res is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN.")
+        return res
 
     @app.get("/api/diagnostics")
     def diagnostics() -> dict:
@@ -688,8 +793,12 @@ def create_app(
         cancel_ev = threading.Event()
         if req.session_id:
             active_cancels[req.session_id] = cancel_ev
+        with active_jobs_lock:
+            state["active_jobs"] += 1
 
         def _cleanup() -> None:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
             if req.session_id and active_cancels.get(req.session_id) is cancel_ev:
                 active_cancels.pop(req.session_id, None)
 
@@ -739,11 +848,17 @@ def create_app(
             if local_only
             else state["pipeline"]
         )
-        run_res = active_pipeline.run(
-            user_messages[-1],
-            explicit_roles=explicit_roles,
-            max_tokens=req.max_tokens,
-        )
+        with active_jobs_lock:
+            state["active_jobs"] += 1
+        try:
+            run_res = active_pipeline.run(
+                user_messages[-1],
+                explicit_roles=explicit_roles,
+                max_tokens=req.max_tokens,
+            )
+        finally:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
         prompt_tokens = sum(s.prompt_tokens for s in run_res.steps)
         completion_tokens = sum(s.completion_tokens for s in run_res.steps)
 
