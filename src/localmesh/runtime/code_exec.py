@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import base64
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,46 @@ from pathlib import Path
 from typing import Literal, Optional
 
 from pydantic import BaseModel, Field
+
+
+_SCRIPT_TAG_RE = re.compile(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
+
+
+def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]:
+    """Validate HTML5 structure and inline JS syntax via `node --check` when available."""
+    stripped = html_code.strip()
+    lower = stripped.lower()
+    if "<html" not in lower and "<!doctype html" not in lower:
+        return "HTML output is missing <!DOCTYPE html> / <html> root."
+    if "</html>" not in lower:
+        return "HTML output appears truncated (missing closing </html> tag)."
+
+    scripts = [s.strip() for s in _SCRIPT_TAG_RE.findall(stripped) if s.strip()]
+    if not scripts:
+        return None
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return None
+
+    combined_js = "\n;\n".join(scripts)
+    with tempfile.TemporaryDirectory(prefix="localmesh_js_") as tmpdir:
+        js_path = Path(tmpdir) / "app.js"
+        js_path.write_text(combined_js, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [node_bin, "--check", str(js_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "JavaScript syntax error").strip()
+                return err[-400:]
+        except (subprocess.SubprocessError, OSError):
+            return None
+    return None
 
 
 _BLOCKED_MODULES = {"subprocess", "socket", "http", "urllib", "requests", "httpx", "shutil", "ctypes", "winreg"}

@@ -40,6 +40,24 @@ def extract_best_python_block(text: str) -> Optional[str]:
     return candidates[0]
 
 
+def extract_best_html_block(text: str) -> Optional[str]:
+    """Select the largest HTML5 document block from markdown output."""
+    matches = _CODE_BLOCK_RE.findall(text)
+    html_blocks: list[str] = []
+    for raw_lang, raw_body in matches:
+        lang = (raw_lang or "").strip().lower()
+        body = raw_body.strip()
+        if not body:
+            continue
+        lower = body.lower()
+        if lang == "html" or "<!doctype html" in lower or "<html" in lower:
+            html_blocks.append(body)
+    if not html_blocks:
+        return None
+    html_blocks.sort(key=len, reverse=True)
+    return html_blocks[0]
+
+
 class StepResult(BaseModel):
     """Execution output and telemetry for a single specialist step."""
 

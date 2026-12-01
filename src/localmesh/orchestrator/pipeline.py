@@ -10,10 +10,10 @@ from typing import TYPE_CHECKING, Callable, Optional
 from pydantic import BaseModel
 
 from localmesh.hardware.profiler import HardwareProfile
-from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_python_block
+from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_html_block, extract_best_python_block
 from localmesh.orchestrator.router import RoutePlan, TaskRouter
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
-from localmesh.runtime.code_exec import execute_python_in_tempdir
+from localmesh.runtime.code_exec import execute_python_in_tempdir, validate_html_js
 from localmesh.runtime.pool import ModelPoolManager, PoolStats
 
 if TYPE_CHECKING:
@@ -219,9 +219,10 @@ class CollaborationPipeline:
                 )
             elif role == SpecialistRole.CODER and wants_web_app:
                 prompt += (
-                    "\n\nREQUIRED: build a complete, immediately playable/usable single-file HTML5 app inside ONE ```html ... ``` code block "
-                    "starting with `<!DOCTYPE html>`, with inline `<style>` and `<script>`, zero external CDN dependencies, "
-                    "responsive layout, keyboard/mouse controls, visible score/status, and a restart/reset button so it renders live in the right-side Canvas."
+                    "\n\nREQUIRED: build a complete, polished, immediately playable single-file HTML5 app inside ONE ```html ... ``` code block "
+                    "starting with `<!DOCTYPE html>` and ending with `</html>`, with inline `<style>` and `<script>`, zero external CDN dependencies. "
+                    "For games/interactive Canvas apps: use `requestAnimationFrame` with clamped delta-time (`dt`), call `e.preventDefault()` on Arrow keys and Space, "
+                    "include Start / Playing / Game Over states, crisp neon dark visuals, particle/trail feedback, visible Score + Best Score, and a clickable Restart button."
                 )
             if mcp_hint and role in {SpecialistRole.REASONER, SpecialistRole.CODER}:
                 prompt += f"\n\n{mcp_hint}"
@@ -290,6 +291,35 @@ class CollaborationPipeline:
             handoff = handoff.record_step(step_result, next_role=next_role)
             if self.mcp_client is not None and "<mcp_call>" in step_result.output.lower():
                 self._execute_mcp_calls(step_result.output, handoff)
+
+            # HTML5/JS self-healing validation: check inline JS syntax via `node --check` and retry once if broken
+            if (
+                role == SpecialistRole.CODER
+                and wants_web_app
+                and not (cancel_event is not None and cancel_event.is_set())
+            ):
+                html_block = extract_best_html_block(step_result.output)
+                if html_block:
+                    html_err = validate_html_js(html_block)
+                    if html_err:
+                        fix_html_prompt = (
+                            f"{prompt}\n\n"
+                            f"YOUR PREVIOUS HTML5/JS FAILED VALIDATION WITH THIS ERROR:\n{html_err}\n\n"
+                            f"PREVIOUS HTML:\n```html\n{html_block[:3500]}\n```\n\n"
+                            "Fix the JavaScript/HTML bug and return ONE complete, valid ```html ... ``` document ending with </html>."
+                        )
+                        coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile)
+                        retry_gen, _ = self.pool.generate(
+                            coder_model,
+                            coder_model.system_prompt,
+                            fix_html_prompt,
+                            max_tokens=max_tokens,
+                            cancel_event=cancel_event,
+                        )
+                        fixed_html = extract_best_html_block(retry_gen.content)
+                        if fixed_html and validate_html_js(fixed_html) is None:
+                            step_result = step_result.model_copy(update={"output": retry_gen.content})
+                            handoff.completed_steps[-1] = step_result
 
             # If coder produced Python code, run it safely in temp dir with 1 automatic self-healing retry!
             if (
