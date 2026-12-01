@@ -1,0 +1,485 @@
+"""User-friendly Typer CLI for LocalMesh."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+import typer
+import uvicorn
+from rich.console import Console
+from rich.panel import Panel
+from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
+from rich.table import Table
+
+from localmesh.api import create_app
+from localmesh.benchmark.comparator import compare_reports, load_report
+from localmesh.benchmark.runner import BenchmarkRunner
+from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
+from localmesh.mesh.coordinator import MeshCoordinator
+from localmesh.orchestrator.pipeline import CollaborationPipeline
+from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
+from localmesh.runtime.downloader import (
+    default_bin_dir,
+    default_models_dir,
+    download_model,
+    find_llama_server,
+    install_llama_server,
+)
+from localmesh.runtime.pool import ModelPoolManager
+
+app = typer.Typer(
+    name="localmesh",
+    help="Lightweight orchestrator for specialized open-weight AI models on consumer hardware.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _parse_tier(tier: Optional[int]) -> Optional[HardwareTier]:
+    if tier is None:
+        return None
+    if tier not in (0, 1, 2):
+        raise typer.BadParameter("Tier must be 0 (Ultra-Light), 1 (Consumer), or 2 (Prosumer).")
+    return HardwareTier(tier)
+
+
+def _build_backend(
+    mock: bool,
+    models_dir: Optional[Path],
+    *,
+    registry: Optional[ModelRegistry] = None,
+    speculative: bool = False,
+) -> InferenceBackend:
+    if mock:
+        return MockBackend()
+    return LlamaServerBackend(
+        models_dir=models_dir,
+        registry=registry,
+        enable_speculative=speculative,
+    )
+
+
+@app.command()
+def doctor(
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+) -> None:
+    """Inspect local hardware and recommend optimal open-weight specialists."""
+    profile = HardwareProfiler.detect(override_tier=_parse_tier(tier))
+    registry = ModelRegistry.load_default()
+    lineup = registry.recommend_for_profile(profile)
+
+    gpu_text = (
+        ", ".join(f"{g.name} ({g.vram_total_gb} GB VRAM)" for g in profile.gpus)
+        if profile.gpus
+        else "No NVIDIA GPU detected (CPU / Unified Memory mode)"
+    )
+
+    console.print(
+        Panel.fit(
+            f"[bold cyan]Detected Tier:[/bold cyan] {profile.tier.label}\n"
+            f"[bold]OS / CPU:[/bold] {profile.os_name} ({profile.cpu_arch}) — {profile.cpu_cores_physical} physical / {profile.cpu_cores_logical} logical cores\n"
+            f"[bold]RAM:[/bold] {profile.ram_total_gb} GB total ({profile.ram_available_gb} GB available)\n"
+            f"[bold]GPU:[/bold] {gpu_text}\n"
+            f"[bold]Safe Memory Budget:[/bold] {profile.safe_memory_budget_gb} GB "
+            f"(max concurrent models: {profile.recommended_max_concurrent_models})",
+            title="LocalMesh Hardware Doctor",
+        )
+    )
+
+    table = Table(title="Recommended Specialist Lineup")
+    table.add_column("Role", style="cyan", no_wrap=True)
+    table.add_column("Model", style="bold")
+    table.add_column("Quant", justify="center")
+    table.add_column("Params", justify="right")
+    table.add_column("Est. Memory", justify="right")
+    table.add_column("Context", justify="right")
+    table.add_column("HuggingFace Repo", style="dim")
+
+    for role, model in lineup.items():
+        mem = model.estimated_memory_gb(profile.use_gpu)
+        table.add_row(
+            role.value,
+            model.name,
+            model.quantization,
+            f"{model.params_b:.1f}B",
+            f"{mem:.1f} GB",
+            str(model.ctx_size),
+            model.hf_repo,
+        )
+
+    console.print(table)
+
+
+@app.command()
+def run(
+    prompt: str = typer.Argument(..., help="Prompt to run through the specialized AI pipeline."),
+    mock: bool = typer.Option(True, "--mock/--real", help="Use MockBackend (--mock) or real llama-server (--real)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    roles: Optional[str] = typer.Option(
+        None,
+        "--roles",
+        help="Force a comma-separated specialist sequence (e.g. reasoner,coder,writer).",
+    ),
+    use_router_model: bool = typer.Option(
+        True,
+        "--router-model/--heuristic-router",
+        help="Use the LLM router model or zero-memory heuristic router.",
+    ),
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+    speculative: bool = typer.Option(
+        False,
+        "--speculative/--no-speculative",
+        help="Enable speculative decoding with a same-family draft model when available.",
+    ),
+) -> None:
+    """Execute a request by orchestrating local specialist models."""
+    profile = HardwareProfiler.detect(override_tier=_parse_tier(tier))
+    registry = ModelRegistry.load_default()
+    backend = _build_backend(mock=mock, models_dir=models_dir, registry=registry, speculative=speculative)
+
+    explicit_roles: Optional[list[SpecialistRole]] = None
+    if roles:
+        explicit_roles = [SpecialistRole(r.strip().lower()) for r in roles.split(",") if r.strip()]
+
+    def _on_step(idx: int, total: int, role: SpecialistRole, model_id: str) -> None:
+        console.print(f"[cyan]Step {idx}/{total}[/cyan] -> [bold]{role.value}[/bold] ([dim]{model_id}[/dim])")
+
+    with ModelPoolManager(backend, profile) as pool:
+        pipeline = CollaborationPipeline(registry, profile, pool)
+        res = pipeline.run(
+            prompt,
+            use_router_model=use_router_model,
+            explicit_roles=explicit_roles,
+            on_step_start=_on_step,
+        )
+
+    console.print(Panel(res.final_answer, title="Final Answer", border_style="green"))
+
+    summary_table = Table(title="Pipeline Telemetry")
+    summary_table.add_column("Step", style="cyan")
+    summary_table.add_column("Model")
+    summary_table.add_column("Swap (ms)", justify="right")
+    summary_table.add_column("Gen (ms)", justify="right")
+    summary_table.add_column("tok/s", justify="right")
+
+    for s in res.steps:
+        summary_table.add_row(
+            s.role.value,
+            s.model_id,
+            f"{s.swap_time_ms:.1f}",
+            f"{s.generation_time_ms:.1f}",
+            f"{s.tokens_per_second:.1f}",
+        )
+
+    console.print(summary_table)
+    console.print(
+        f"[dim]Estimated peak memory: {res.pool_stats.peak_memory_gb:.2f} GB / "
+        f"{profile.safe_memory_budget_gb:.2f} GB | "
+        f"Total swaps: {res.pool_stats.swap_count} ({res.total_swap_time_ms:.1f} ms)[/dim]"
+    )
+
+
+@app.command()
+def bench(
+    mock: bool = typer.Option(True, "--mock/--real", help="Use MockBackend (--mock) or real llama-server (--real)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    out: Path = typer.Option(Path("benchmarks"), "--out", help="Output directory for JSON/Markdown reports."),
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+    speculative: bool = typer.Option(False, "--speculative/--no-speculative", help="Enable speculative decoding."),
+) -> None:
+    """Run the reproducible benchmark suite and save JSON and Markdown reports."""
+    profile = HardwareProfiler.detect(override_tier=_parse_tier(tier))
+    registry = ModelRegistry.load_default()
+    backend = _build_backend(mock=mock, models_dir=models_dir, registry=registry, speculative=speculative)
+
+    runner = BenchmarkRunner(registry, profile, backend)
+    report = runner.run()
+    json_path, md_path = report.save(out)
+
+    table = Table(title=f"LocalMesh Benchmark — {profile.tier.label}")
+    table.add_column("Task", style="bold")
+    table.add_column("Roles", style="cyan")
+    table.add_column("tok/s", justify="right")
+    table.add_column("Swap (ms)", justify="right")
+    table.add_column("Peak Mem (GB)", justify="right")
+    table.add_column("Score", justify="right")
+    table.add_column("Status", justify="center")
+
+    for c in report.cases:
+        badge = "[green]PASS[/green]" if c.passed else "[red]FAIL[/red]"
+        table.add_row(
+            c.case_name,
+            " -> ".join(c.roles_used),
+            f"{c.avg_tokens_per_second:.1f}",
+            f"{c.total_swap_time_ms:.1f}",
+            f"{c.peak_memory_gb:.2f}",
+            f"{c.quality_score:.2f}",
+            badge,
+        )
+
+    console.print(table)
+    console.print(f"[green]Reports saved to:[/green] {json_path} and {md_path}")
+
+
+@app.command()
+def compare(
+    baseline: Path = typer.Argument(..., help="Path to baseline JSON report."),
+    candidate: Path = typer.Argument(..., help="Path to candidate JSON report."),
+) -> None:
+    """Compare two benchmark reports (e.g., baseline vs. new open-weight model)."""
+    rep_a = load_report(baseline)
+    rep_b = load_report(candidate)
+    diff = compare_reports(rep_a, rep_b)
+
+    table = Table(title="LocalMesh Benchmark Comparison")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Baseline", justify="right")
+    table.add_column("Candidate", justify="right")
+    table.add_column("Delta", justify="right", style="bold")
+
+    table.add_row(
+        "Average throughput (tok/s)",
+        f"{diff.tps_baseline:.1f}",
+        f"{diff.tps_candidate:.1f}",
+        f"{diff.tps_delta_pct:+.1f}%",
+    )
+    table.add_row(
+        "Average swap overhead (ms)",
+        f"{diff.swap_ms_baseline:.1f}",
+        f"{diff.swap_ms_candidate:.1f}",
+        f"{diff.swap_delta_ms:+.1f} ms",
+    )
+    table.add_row(
+        "Peak memory (GB)",
+        f"{diff.peak_mem_baseline_gb:.2f}",
+        f"{diff.peak_mem_candidate_gb:.2f}",
+        f"{diff.peak_mem_delta_gb:+.2f} GB",
+    )
+    table.add_row(
+        "Average quality (0–1)",
+        f"{diff.avg_quality_baseline:.2f}",
+        f"{diff.avg_quality_candidate:.2f}",
+        f"{diff.quality_delta:+.2f}",
+    )
+    table.add_row(
+        "Pass rate",
+        f"{diff.pass_rate_baseline * 100:.0f}%",
+        f"{diff.pass_rate_candidate * 100:.0f}%",
+        f"{(diff.pass_rate_candidate - diff.pass_rate_baseline) * 100:+.0f}%",
+    )
+
+    console.print(table)
+
+
+@app.command()
+def pull(
+    tier: Optional[int] = typer.Option(None, "--tier", help="Target hardware tier (0, 1, 2)."),
+    roles: Optional[str] = typer.Option(
+        None,
+        "--roles",
+        help="Comma-separated roles to download (e.g. coder,writer). Default: all recommended roles.",
+    ),
+    install_engine: bool = typer.Option(
+        True,
+        "--install-engine/--no-install-engine",
+        help="Automatically download llama-server if missing.",
+    ),
+    force: bool = typer.Option(False, "--force", help="Re-download even if already present locally."),
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Destination directory for .gguf files."),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Destination directory for llama-server."),
+) -> None:
+    """Automatically download llama-server and recommended GGUF models for your hardware."""
+    profile = HardwareProfiler.detect(override_tier=_parse_tier(tier))
+    registry = ModelRegistry.load_default()
+    lineup = registry.recommend_for_profile(profile)
+
+    selected_roles = (
+        [SpecialistRole(r.strip().lower()) for r in roles.split(",") if r.strip()]
+        if roles
+        else list(lineup.keys())
+    )
+
+    target_models_dir = models_dir or default_models_dir()
+    target_bin_dir = bin_dir or default_bin_dir()
+
+    if install_engine:
+        console.print("[cyan]Checking llama-server inference engine...[/cyan]")
+        with Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task("Downloading llama-server", total=None)
+
+            def _engine_cb(done: int, total: int) -> None:
+                if total > 0:
+                    progress.update(task_id, total=total, completed=done)
+
+            res = install_llama_server(
+                bin_dir=target_bin_dir,
+                prefer_cuda=any(g.vendor == "nvidia" for g in profile.gpus),
+                force=force,
+                progress_callback=_engine_cb,
+            )
+
+        if res.already_installed:
+            console.print(f"[green]llama-server ready:[/green] {res.binary_path}")
+        else:
+            console.print(f"[green]llama-server installed ({res.release_tag}):[/green] {res.binary_path}")
+
+    for role in selected_roles:
+        model = lineup.get(role) or registry.select_best_model(role, profile)
+        console.print(f"[cyan]Model [{role.value}]:[/cyan] {model.name} ({model.filename})")
+        with Progress(
+            TextColumn("[progress.description]{task.description}"),
+            BarColumn(),
+            DownloadColumn(),
+            TransferSpeedColumn(),
+            console=console,
+        ) as progress:
+            task_id = progress.add_task(f"Downloading {model.id}", total=None)
+
+            def _model_cb(done: int, total: int) -> None:
+                if total > 0:
+                    progress.update(task_id, total=total, completed=done)
+
+            dl = download_model(
+                model,
+                models_dir=target_models_dir,
+                force=force,
+                progress_callback=_model_cb,
+            )
+
+        size_mb = dl.size_bytes / (1024**2)
+        if dl.already_downloaded:
+            console.print(f"  [dim]Already present ({size_mb:.1f} MB): {dl.file_path}[/dim]")
+        else:
+            console.print(f"  [green]Downloaded ({size_mb:.1f} MB):[/green] {dl.file_path}")
+
+
+@app.command()
+def status(
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing llama-server."),
+) -> None:
+    """Show the installation status of llama-server and downloaded local GGUF models."""
+    target_models_dir = models_dir or default_models_dir()
+    target_bin_dir = bin_dir or default_bin_dir()
+    engine_path = find_llama_server(target_bin_dir)
+
+    engine_str = f"[green]Installed[/green] ({engine_path})" if engine_path else "[yellow]Not installed[/yellow] (run `localmesh pull`)"
+    console.print(Panel.fit(f"[bold]llama-server engine:[/bold] {engine_str}\n[bold]Models directory:[/bold] {target_models_dir}", title="LocalMesh Status"))
+
+    registry = ModelRegistry.load_default()
+    table = Table(title="Catalog Models")
+    table.add_column("ID", style="cyan")
+    table.add_column("Role")
+    table.add_column("Tier", justify="center")
+    table.add_column("Local Status", justify="center")
+    table.add_column("Size", justify="right")
+
+    for m in registry.models:
+        p = target_models_dir / m.filename
+        if p.exists() and p.stat().st_size > 0:
+            state = "[green]Ready[/green]"
+            size_str = f"{p.stat().st_size / (1024**2):.0f} MB"
+        else:
+            state = "[dim]Not downloaded[/dim]"
+            size_str = "-"
+        table.add_row(m.id, m.role.value, str(m.min_tier), state, size_str)
+
+    console.print(table)
+
+
+@app.command(name="mesh-status")
+def mesh_status_cmd(
+    config: Optional[Path] = typer.Option(None, "--config", help="Path to mesh.yaml config file."),
+    peer: Optional[list[str]] = typer.Option(None, "--peer", help="URL of one or more LocalMesh peers (e.g. http://100.x.y.z:8000)."),
+) -> None:
+    """Check connectivity and latency of LocalMesh peers on your Tailscale / LAN network."""
+    if peer:
+        coordinator = MeshCoordinator.from_peer_urls(peer)
+    else:
+        cfg_path = config or (Path.cwd() / "config" / "mesh.yaml")
+        if not cfg_path.exists():
+            cfg_path = Path(__file__).resolve().parents[2] / "config" / "mesh.yaml"
+        coordinator = MeshCoordinator.from_file(cfg_path)
+
+    results = coordinator.probe_all()
+    table = Table(title="LocalMesh — Tailscale / LAN Peers")
+    table.add_column("Node", style="cyan")
+    table.add_column("URL")
+    table.add_column("Status", justify="center")
+    table.add_column("Latency", justify="right")
+    table.add_column("Tier / Backend")
+
+    for r in results:
+        state_lbl = "[green]ONLINE[/green]" if r.online else "[red]OFFLINE[/red]"
+        lat = f"{r.latency_ms:.1f} ms" if r.online else "-"
+        info = f"{r.tier_label} ({r.backend})" if r.online else (r.error or "Unreachable")
+        table.add_row(r.name, r.url, state_lbl, lat, info)
+
+    console.print(table)
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
+    port: int = typer.Option(8000, "--port", help="HTTP port for the Web UI and OpenAI-compatible API."),
+    mock: bool = typer.Option(True, "--mock/--real", help="Use MockBackend (--mock) or real llama-server (--real)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+    speculative: bool = typer.Option(
+        False,
+        "--speculative/--no-speculative",
+        help="Enable speculative decoding with a same-family draft model when available.",
+    ),
+    peer: Optional[list[str]] = typer.Option(
+        None,
+        "--peer",
+        help="Remote LocalMesh peer URL over Tailscale/LAN to offload heavy specialists.",
+    ),
+    mesh_config: Optional[Path] = typer.Option(None, "--mesh-config", help="Path to mesh.yaml peer configuration."),
+    token: Optional[str] = typer.Option(
+        None,
+        "--token",
+        envvar="LOCALMESH_TOKEN",
+        help="Optional Bearer token to protect API and UI routes over LAN or Tailscale.",
+    ),
+) -> None:
+    """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
+    mesh: Optional[MeshCoordinator] = None
+    if peer:
+        mesh = MeshCoordinator.from_peer_urls(peer)
+    elif mesh_config and mesh_config.exists():
+        mesh = MeshCoordinator.from_file(mesh_config)
+
+    mesh_line = f"\n[bold]Mesh Peers:[/bold] {len(mesh.peers)} configured" if mesh else ""
+    auth_line = "\n[bold]Security:[/bold] Bearer Token enabled" if token else ""
+    console.print(
+        Panel.fit(
+            f"[bold green]LocalMesh is live![/bold green]\n"
+            f"[bold]Consumer Web UI:[/bold] http://{host}:{port}\n"
+            f"[bold]OpenAI API:[/bold] http://{host}:{port}/v1/chat/completions\n"
+            f"[bold]Mode:[/bold] {'Simulated (--mock)' if mock else 'Real GGUF (--real)'}\n"
+            f"[bold]Speculative Decoding:[/bold] {'Enabled' if speculative else 'Disabled'}{mesh_line}{auth_line}",
+            title="LocalMesh Server",
+        )
+    )
+    fastapi_app = create_app(
+        mock=mock,
+        override_tier=_parse_tier(tier),
+        models_dir=models_dir,
+        speculative=speculative,
+        mesh=mesh,
+        auth_token=token,
+    )
+    uvicorn.run(fastapi_app, host=host, port=port)
+
+
+if __name__ == "__main__":
+    app()

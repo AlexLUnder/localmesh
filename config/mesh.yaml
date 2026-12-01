@@ -1,0 +1,19 @@
+# LocalMesh Multi-Node Configuration (Tailscale / LAN)
+# Define remote LocalMesh peers so lightweight devices (e.g., mini-PC / laptop) can offload
+# heavy specialist roles (reasoner, coder) to a GPU node with automatic local fallback.
+
+version: "1.0"
+
+peers:
+  - name: "gpu-node"
+    url: "http://100.x.y.z:8000"
+    tier: 2
+    roles: ["reasoner", "coder", "writer"]
+    enabled: false
+
+  # Example: uncomment and set your edge node Tailscale IP when running LocalMesh there
+  # - name: "edge-node"
+  #   url: "http://100.x.y.z:8000"
+  #   tier: 0
+  #   roles: ["router", "writer", "summarizer"]
+  #   enabled: true

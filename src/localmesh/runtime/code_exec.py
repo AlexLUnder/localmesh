@@ -1,0 +1,164 @@
+"""Safe, short-timeout local Python execution for the coder specialist on attached session files."""
+
+from __future__ import annotations
+
+import ast
+import base64
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+
+_BLOCKED_MODULES = {"subprocess", "socket", "http", "urllib", "requests", "httpx", "shutil", "ctypes", "winreg"}
+_BLOCKED_CALLS = {"system", "popen", "remove", "unlink", "rmdir", "rmtree", "exec", "eval"}
+
+
+class GeneratedChart(BaseModel):
+    """PNG or SVG chart emitted by a coder Python script."""
+
+    filename: str
+    kind: Literal["image", "svg"]
+    content: str
+
+
+class CodeExecutionResult(BaseModel):
+    """Outcome of running a coder-generated Python snippet in an isolated temp folder."""
+
+    executed: bool
+    returncode: int = 0
+    stdout: str = ""
+    stderr: str = ""
+    blocked_reason: Optional[str] = None
+    charts: list[GeneratedChart] = Field(default_factory=list)
+
+
+def check_code_safety(code: str) -> Optional[str]:
+    """Static AST check rejecting network/process/destructive filesystem operations."""
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return f"SyntaxError: {exc}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root = alias.name.split(".")[0]
+                if root in _BLOCKED_MODULES:
+                    return f"Import bloccato in sandbox: '{root}'"
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            root = node.module.split(".")[0]
+            if root in _BLOCKED_MODULES:
+                return f"Import bloccato in sandbox: '{root}'"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _BLOCKED_CALLS:
+                return f"Chiamata bloccata in sandbox: '{node.func.id}'"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _BLOCKED_CALLS:
+                return f"Chiamata bloccata in sandbox: '{node.func.attr}'"
+    return None
+
+
+_MATPLOTLIB_WRAPPER = """
+import matplotlib as _lm_mpl
+_lm_mpl.use("Agg")
+import matplotlib.pyplot as _lm_plt
+_lm_chart_counter = [0]
+def _lm_save_all(*_args, **_kwargs):
+    for _fnum in list(_lm_plt.get_fignums()):
+        _lm_chart_counter[0] += 1
+        _lm_plt.figure(_fnum).savefig(f"chart_{_lm_chart_counter[0]}.png", dpi=140, bbox_inches="tight")
+    _lm_plt.close("all")
+_lm_plt.show = _lm_save_all
+""".lstrip()
+
+_MATPLOTLIB_POSTHOOK = """
+try:
+    import os as _lm_os
+    import matplotlib.pyplot as _lm_plt_end
+    if _lm_plt_end.get_fignums() and _lm_chart_counter[0] == 0 and not any(
+        _f.lower().endswith((".png", ".svg")) for _f in _lm_os.listdir(".")
+    ):
+        _lm_save_all()
+except Exception:
+    pass
+"""
+
+
+def execute_python_in_tempdir(
+    code: str,
+    *,
+    files: Optional[dict[str, str]] = None,
+    timeout_s: float = 12.0,
+    max_output_chars: int = 1600,
+) -> CodeExecutionResult:
+    """Materialize attached session files into a temp dir and run the Python snippet safely."""
+    blocked = check_code_safety(code)
+    if blocked:
+        return CodeExecutionResult(executed=False, blocked_reason=blocked)
+
+    with tempfile.TemporaryDirectory(prefix="localmesh_exec_") as tmp:
+        tmp_path = Path(tmp)
+        for fname, content in (files or {}).items():
+            safe_name = Path(fname).name
+            (tmp_path / safe_name).write_text(content, encoding="utf-8")
+
+        uses_mpl = "matplotlib" in code or "pyplot" in code or "plt." in code
+        wrapped_code = f"{_MATPLOTLIB_WRAPPER}\n{code}\n{_MATPLOTLIB_POSTHOOK}" if uses_mpl else code
+
+        script_path = tmp_path / "_localmesh_task.py"
+        script_path.write_text(wrapped_code, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["MPLBACKEND"] = "Agg"
+
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script_path)],
+                cwd=str(tmp_path),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+
+            charts: list[GeneratedChart] = []
+            for p in sorted(tmp_path.iterdir()):
+                if not p.is_file():
+                    continue
+                ext = p.suffix.lower()
+                if ext == ".png" and p.stat().st_size <= 4 * 1024 * 1024:
+                    b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+                    charts.append(
+                        GeneratedChart(
+                            filename=p.name,
+                            kind="image",
+                            content=f"data:image/png;base64,{b64}",
+                        )
+                    )
+                elif ext == ".svg" and p.stat().st_size <= 2 * 1024 * 1024:
+                    charts.append(
+                        GeneratedChart(
+                            filename=p.name,
+                            kind="svg",
+                            content=p.read_text(encoding="utf-8", errors="replace"),
+                        )
+                    )
+
+            return CodeExecutionResult(
+                executed=True,
+                returncode=proc.returncode,
+                stdout=proc.stdout.strip()[:max_output_chars],
+                stderr=proc.stderr.strip()[:600],
+                charts=charts,
+            )
+        except subprocess.TimeoutExpired:
+            return CodeExecutionResult(
+                executed=False,
+                returncode=-1,
+                blocked_reason=f"Timeout dopo {timeout_s:.0f}s.",
+            )

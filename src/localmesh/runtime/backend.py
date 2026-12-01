@@ -1,0 +1,461 @@
+"""Inference backend abstractions: llama-server (GGUF) and deterministic MockBackend."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Callable, Optional
+
+import httpx
+from pydantic import BaseModel, Field
+
+from localmesh.hardware.profiler import HardwareProfile
+from localmesh.registry.catalog import ModelRegistry, ModelSpec, SpecialistRole
+from localmesh.runtime.downloader import default_bin_dir, default_models_dir, find_llama_server
+from localmesh.runtime.tuner import RuntimeTuner, TunedLaunchConfig
+
+
+class GenerationResult(BaseModel):
+    """Output and performance telemetry of a single model invocation."""
+
+    content: str
+    model_id: str
+    prompt_tokens: int = Field(ge=0)
+    completion_tokens: int = Field(ge=0)
+    ttft_ms: float = Field(ge=0.0)
+    total_time_ms: float = Field(ge=0.0)
+    tokens_per_second: float = Field(ge=0.0)
+
+
+TokenCallback = Callable[[str], None]
+
+
+class InferenceBackend(ABC):
+    """Abstract interface decoupling orchestration from the underlying model engine."""
+
+    @abstractmethod
+    def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
+        """Load a model into memory and return load time in milliseconds."""
+
+    @abstractmethod
+    def unload(self, model_id: str) -> None:
+        """Unload a model and release its RAM/VRAM."""
+
+    @abstractmethod
+    def is_loaded(self, model_id: str) -> bool:
+        """Return True if the model is currently resident in memory."""
+
+    @abstractmethod
+    def generate(
+        self,
+        model: ModelSpec,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+        on_token: Optional[TokenCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> GenerationResult:
+        """Run inference on an already-loaded model."""
+
+    @abstractmethod
+    def close(self) -> None:
+        """Release all loaded models and background processes."""
+
+
+class MockBackend(InferenceBackend):
+    """Deterministic lightweight backend for testing, demos, and offline benchmarking."""
+
+    def __init__(self, simulated_load_ms_per_gb: float = 12.0, simulated_tps: float = 45.0) -> None:
+        self._loaded: dict[str, ModelSpec] = {}
+        self._load_ms_per_gb = simulated_load_ms_per_gb
+        self._simulated_tps = simulated_tps
+
+    def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
+        mem_gb = model.estimated_memory_gb(profile.use_gpu)
+        load_ms = round(max(2.0, mem_gb * self._load_ms_per_gb), 2)
+        self._loaded[model.id] = model
+        return load_ms
+
+    def unload(self, model_id: str) -> None:
+        self._loaded.pop(model_id, None)
+
+    def is_loaded(self, model_id: str) -> bool:
+        return model_id in self._loaded
+
+    def generate(
+        self,
+        model: ModelSpec,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+        on_token: Optional[TokenCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> GenerationResult:
+        if model.id not in self._loaded:
+            raise RuntimeError(f"Model '{model.id}' is not loaded.")
+
+        content = self._synthesize_response(model.role, user_prompt)
+        if on_token is not None:
+            words = content.split(" ")
+            for i, w in enumerate(words):
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                on_token(w + (" " if i < len(words) - 1 else ""))
+        prompt_tokens = max(12, len((system_prompt + " " + user_prompt).split()) * 4 // 3)
+        completion_tokens = max(10, min(max_tokens, len(content.split()) * 4 // 3))
+        tps = max(10.0, self._simulated_tps / max(0.5, model.params_b / 2.5))
+        total_time_ms = round((completion_tokens / tps) * 1000.0, 2)
+        ttft_ms = round(min(total_time_ms * 0.25, 85.0), 2)
+
+        return GenerationResult(
+            content=content,
+            model_id=model.id,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            ttft_ms=ttft_ms,
+            total_time_ms=total_time_ms,
+            tokens_per_second=round(tps, 2),
+        )
+
+    def close(self) -> None:
+        self._loaded.clear()
+
+    @staticmethod
+    def _synthesize_response(role: SpecialistRole, prompt: str) -> str:
+        lower = prompt.lower()
+        if role == SpecialistRole.ROUTER:
+            steps: list[str] = []
+            if any(k in lower for k in ("analyze", "analizza", "confronta", "compare", "pianifica", "plan", "architett", "perché", "reason")):
+                steps.append("reasoner")
+            if any(k in lower for k in ("codice", "script", "python", "funzione", "function", "bug", "csv", "code", "api")):
+                steps.append("coder")
+            if any(k in lower for k in ("spiega", "scrivi", "write", "email", "articolo", "article", "italiano", "riassumi", "summarize", "explain")):
+                steps.append("writer")
+            if not steps:
+                steps = ["reasoner", "writer"]
+            return json.dumps({"steps": steps, "rationale": "Multi-specialist plan generated by router."})
+
+        if role == SpecialistRole.REASONER:
+            return (
+                "Structured analysis:\n"
+                "1. Goal: solve the request in a modular, verifiable way.\n"
+                "2. Constraints: keep memory footprint low and produce clear output.\n"
+                "3. Execution plan: implement the core solution and synthesize it for the user."
+            )
+
+        if role == SpecialistRole.CODER:
+            return (
+                "```python\n"
+                "import csv\n"
+                "from pathlib import Path\n\n"
+                "def summarize_csv(path: str) -> dict[str, int]:\n"
+                "    with Path(path).open(encoding='utf-8', newline='') as f:\n"
+                "        rows = list(csv.DictReader(f))\n"
+                "    return {'rows': len(rows), 'columns': len(rows[0]) if rows else 0}\n"
+                "```\n"
+                "Ready-to-use function for fast CSV inspection with the Python standard library."
+            )
+
+        if role == SpecialistRole.SUMMARIZER:
+            return (
+                "- Compressed context: goal identified and technical solution completed.\n"
+                "- Artifacts ready for the next specialist without unnecessary transcript history."
+            )
+
+        return (
+            "Here is the clear, ready-to-use final response:\n"
+            "The specialists' work has been combined into a lightweight, modular solution "
+            "that runs cleanly on consumer hardware without requiring dedicated cloud GPUs."
+        )
+
+
+class _RunningServer:
+    def __init__(self, process: subprocess.Popen[bytes], port: int, model: ModelSpec) -> None:
+        self.process = process
+        self.port = port
+        self.model = model
+
+
+class LlamaServerBackend(InferenceBackend):
+    """Manages local `llama-server` (llama.cpp) processes for real GGUF inference."""
+
+    def __init__(
+        self,
+        *,
+        models_dir: Optional[Path] = None,
+        bin_dir: Optional[Path] = None,
+        server_binary: Optional[str] = None,
+        registry: Optional[ModelRegistry] = None,
+        enable_speculative: bool = False,
+        base_port: int = 8081,
+        startup_timeout_s: float = 60.0,
+    ) -> None:
+        self.models_dir = models_dir or default_models_dir()
+        self.bin_dir = bin_dir or default_bin_dir()
+        self.registry = registry
+        self.enable_speculative = enable_speculative
+        discovered = find_llama_server(self.bin_dir)
+        self.server_binary = server_binary or (str(discovered) if discovered else "llama-server")
+        self.base_port = base_port
+        self.startup_timeout_s = startup_timeout_s
+        self._servers: dict[str, _RunningServer] = {}
+        self._next_port = base_port
+        self.last_tuned_config: Optional[TunedLaunchConfig] = None
+
+    def _resolve_model_path(self, model: ModelSpec) -> Path:
+        if model.local_path:
+            p = Path(model.local_path)
+            if p.exists():
+                return p
+        candidate = self.models_dir / model.filename
+        if candidate.exists():
+            return candidate
+        raise FileNotFoundError(
+            f"GGUF file not found for '{model.id}' at '{candidate}'. "
+            f"Download '{model.filename}' from '{model.hf_repo}' into '{self.models_dir}' "
+            f"or run with --mock to test without local weights."
+        )
+
+    def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
+        if model.id in self._servers:
+            return 0.0
+
+        model_path = self._resolve_model_path(model)
+        if not shutil.which(self.server_binary) and not Path(self.server_binary).exists():
+            raise FileNotFoundError(
+                f"llama-server binary not found ('{self.server_binary}'). "
+                "Install llama.cpp prebuilt binaries or pass --mock for simulated execution."
+            )
+
+        port = self._next_port
+        self._next_port += 1
+
+        tuned = RuntimeTuner.tune(
+            model,
+            profile,
+            registry=self.registry,
+            models_dir=self.models_dir,
+            enable_speculative=self.enable_speculative,
+        )
+        self.last_tuned_config = tuned
+
+        cmd = [
+            self.server_binary,
+            "-m",
+            str(model_path),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(port),
+            "-c",
+            str(tuned.ctx_size),
+            "-ngl",
+            str(tuned.gpu_layers),
+            "--cache-type-k",
+            tuned.kv_quant,
+            "--cache-type-v",
+            tuned.kv_quant,
+            "-b",
+            str(tuned.batch_size),
+            "-t",
+            str(tuned.threads),
+        ]
+        if tuned.flash_attn:
+            cmd.extend(["-fa", "on"])
+        if tuned.draft_model_path is not None:
+            cmd.extend(["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)])
+
+        binary_path = Path(self.server_binary)
+        server_cwd = str(binary_path.parent) if binary_path.exists() else None
+
+        t0 = time.perf_counter()
+        stderr_file = tempfile.TemporaryFile(mode="w+b")
+        proc = subprocess.Popen(
+            cmd,
+            cwd=server_cwd,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_file,
+        )
+
+        health_url = f"http://127.0.0.1:{port}/health"
+        deadline = t0 + self.startup_timeout_s
+        ready = False
+        with httpx.Client(timeout=2.0) as client:
+            while time.perf_counter() < deadline:
+                if proc.poll() is not None:
+                    err_tail = ""
+                    try:
+                        stderr_file.seek(0)
+                        err_tail = stderr_file.read().decode("utf-8", errors="replace").strip()[-400:]
+                    except Exception:
+                        pass
+                    finally:
+                        stderr_file.close()
+                    detail = f" — {err_tail}" if err_tail else ""
+                    raise RuntimeError(
+                        f"llama-server exited prematurely (code {proc.returncode}) for '{model.id}'{detail}"
+                    )
+                try:
+                    resp = client.get(health_url)
+                    if resp.status_code == 200:
+                        ready = True
+                        break
+                except httpx.HTTPError:
+                    pass
+                time.sleep(0.25)
+
+        stderr_file.close()
+
+        if not ready:
+            proc.terminate()
+            raise TimeoutError(f"Timed out waiting for llama-server to load '{model.id}'.")
+
+        load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._servers[model.id] = _RunningServer(process=proc, port=port, model=model)
+        return load_ms
+
+    def unload(self, model_id: str) -> None:
+        srv = self._servers.pop(model_id, None)
+        if not srv:
+            return
+        srv.process.terminate()
+        try:
+            srv.process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            srv.process.kill()
+
+    def is_loaded(self, model_id: str) -> bool:
+        srv = self._servers.get(model_id)
+        return srv is not None and srv.process.poll() is None
+
+    def generate(
+        self,
+        model: ModelSpec,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+        on_token: Optional[TokenCallback] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> GenerationResult:
+        srv = self._servers.get(model.id)
+        if not srv:
+            raise RuntimeError(f"Model '{model.id}' is not loaded in llama-server.")
+
+        url = f"http://127.0.0.1:{srv.port}/v1/chat/completions"
+        payload = {
+            "model": model.id,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "repeat_penalty": 1.15,
+            "stream": on_token is not None,
+        }
+
+        t0 = time.perf_counter()
+        if on_token is not None:
+            chunks: list[str] = []
+            first_token_t: Optional[float] = None
+            prompt_tokens = max(1, len((system_prompt + " " + user_prompt).split()) * 4 // 3)
+            completion_tokens = 0
+            timings: dict = {}
+
+            with httpx.Client(timeout=180.0) as client:
+                with client.stream("POST", url, json=payload) as resp:
+                    resp.raise_for_status()
+                    for line in resp.iter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            break
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if "timings" in chunk and isinstance(chunk["timings"], dict):
+                            timings = chunk["timings"]
+                        if "usage" in chunk and isinstance(chunk["usage"], dict):
+                            prompt_tokens = int(chunk["usage"].get("prompt_tokens", prompt_tokens))
+                            completion_tokens = int(chunk["usage"].get("completion_tokens", completion_tokens))
+                        choices = chunk.get("choices") or []
+                        if choices:
+                            delta = choices[0].get("delta", {}).get("content")
+                            if delta:
+                                if first_token_t is None:
+                                    first_token_t = time.perf_counter()
+                                chunks.append(delta)
+                                completion_tokens += 1
+                                on_token(delta)
+
+            total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            content = "".join(chunks)
+            ttft_ms = round(
+                float(timings.get("prompt_ms", ((first_token_t - t0) * 1000.0) if first_token_t else total_ms)),
+                2,
+            )
+            tps = round(
+                float(
+                    timings.get(
+                        "predicted_per_second",
+                        (completion_tokens / (total_ms / 1000.0)) if total_ms > 0 else 0.0,
+                    )
+                ),
+                2,
+            )
+            return GenerationResult(
+                content=content,
+                model_id=model.id,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                ttft_ms=ttft_ms,
+                total_time_ms=total_ms,
+                tokens_per_second=tps,
+            )
+
+        with httpx.Client(timeout=180.0) as client:
+            resp = client.post(url, json=payload)
+            resp.raise_for_status()
+            data = resp.json()
+        total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+
+        content = data["choices"][0]["message"]["content"]
+        usage = data.get("usage", {})
+        prompt_tokens = int(usage.get("prompt_tokens", 0))
+        completion_tokens = int(usage.get("completion_tokens", 0))
+        timings = data.get("timings", {})
+        ttft_ms = round(float(timings.get("prompt_ms", total_ms * 0.2)), 2)
+        tps = round(
+            float(timings.get("predicted_per_second", (completion_tokens / (total_ms / 1000.0)) if total_ms > 0 else 0.0)),
+            2,
+        )
+
+        return GenerationResult(
+            content=content,
+            model_id=model.id,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            ttft_ms=ttft_ms,
+            total_time_ms=total_ms,
+            tokens_per_second=tps,
+        )
+
+    def close(self) -> None:
+        for model_id in list(self._servers.keys()):
+            self.unload(model_id)

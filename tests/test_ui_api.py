@@ -1,0 +1,171 @@
+"""Tests for the Consumer Web UI, /api/system, and /api/run/stream SSE endpoint."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from starlette.requests import Request
+
+from localmesh.api import ContextConfigRequest, SessionResetRequest, StreamRunRequest, TierSwitchRequest, create_app, is_request_authorized, iter_pipeline_sse
+from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
+from localmesh.orchestrator.pipeline import CollaborationPipeline
+from localmesh.registry.catalog import ModelRegistry
+from localmesh.runtime.backend import MockBackend
+from localmesh.runtime.pool import ModelPoolManager
+
+
+def test_ui_home_serves_html(tmp_path: Path) -> None:
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    resp = routes["/"]()
+    assert resp.status_code == 200
+    body = resp.body.decode("utf-8")
+    assert "LocalMesh" in body
+    assert "/assets/styles.css" in body
+    assert "/assets/app.js" in body
+
+    assets_route = routes["/assets/{filename}"]
+    for asset_name in ("styles.css", "app.js", "canvas.js"):
+        asset_resp = assets_route(asset_name)
+        assert asset_resp.status_code == 200
+        assert len(asset_resp.body) > 100
+
+
+def test_system_info_endpoint(tmp_path: Path) -> None:
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    info = routes["/api/system"]()
+    assert info["mode"] == "mock"
+    assert info["hardware"]["tier"] == 0
+    assert len(info["specialists"]) >= 4
+
+
+def test_sse_stream_run_emits_ordered_events() -> None:
+    profile = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    registry = ModelRegistry.load_default()
+    with ModelPoolManager(MockBackend(), profile) as pool:
+        pipeline = CollaborationPipeline(registry, profile, pool)
+        chunks = list(
+            iter_pipeline_sse(
+                pipeline,
+                StreamRunRequest(
+                    prompt="Write a Python script for CSV and explain it",
+                    roles=["coder", "writer"],
+                    use_router_model=False,
+                ),
+            )
+        )
+
+    raw = "".join(chunks)
+    events = []
+    for block in raw.strip().split("\n\n"):
+        lines = block.splitlines()
+        ev = lines[0].replace("event:", "").strip()
+        payload = json.loads(lines[1].replace("data:", "", 1).strip())
+        events.append((ev, payload))
+
+    event_types = [e[0] for e in events]
+    assert event_types[0] == "step_start"
+    assert "token" in event_types
+    assert event_types[-1] == "done"
+    non_token_events = [t for t in event_types if t != "token"]
+    assert non_token_events == ["step_start", "step_done", "step_start", "step_done", "done"]
+    done_payload = events[-1][1]
+    assert done_payload["final_answer"].strip()
+    assert "coder_code" in done_payload["artifacts"]
+    assert done_payload["swap_count"] == 2
+
+
+def test_live_tier_switch_and_mesh_endpoint(tmp_path: Path) -> None:
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    switched = routes["/api/tier"](TierSwitchRequest(tier=1))
+    assert switched["hardware"]["tier"] == 1
+    assert any(s["model_id"] == "gemma-3-4b-writer" for s in switched["specialists"])
+    assert switched["context_budget"]["handoff_token_budget"] >= 2000
+
+    ctx_ext = routes["/api/context"](ContextConfigRequest(preset="extended"))
+    assert ctx_ext["context_preset"] == "extended"
+    assert ctx_ext["context_budget"]["handoff_token_budget"] > switched["context_budget"]["handoff_token_budget"]
+
+    mesh = routes["/api/mesh"]()
+    assert mesh["enabled"] is False
+    assert mesh["peers"] == []
+
+    cancel_resp = routes["/api/run/cancel"](SessionResetRequest(session_id="non-existent"))
+    assert cancel_resp["status"] == "ok"
+
+
+def test_optional_bearer_token_auth_protects_api(tmp_path: Path) -> None:
+    def _make_req(path: str, headers: list[tuple[bytes, bytes]] | None = None, query: bytes = b"") -> Request:
+        scope = {
+            "type": "http",
+            "method": "GET",
+            "path": path,
+            "query_string": query,
+            "headers": headers or [],
+        }
+        return Request(scope)
+
+    # / and /health stay accessible without token
+    assert is_request_authorized(_make_req("/"), "secret-token-123") is True
+    assert is_request_authorized(_make_req("/health"), "secret-token-123") is True
+
+    # /api/* and /v1/* require token
+    assert is_request_authorized(_make_req("/api/system"), "secret-token-123") is False
+    assert is_request_authorized(_make_req("/v1/models"), "secret-token-123") is False
+    assert (
+        is_request_authorized(
+            _make_req("/api/system", headers=[(b"authorization", b"Bearer secret-token-123")]),
+            "secret-token-123",
+        )
+        is True
+    )
+    assert (
+        is_request_authorized(
+            _make_req("/api/system", headers=[(b"x-localmesh-token", b"secret-token-123")]),
+            "secret-token-123",
+        )
+        is True
+    )
+    assert (
+        is_request_authorized(
+            _make_req("/api/system", query=b"token=secret-token-123"),
+            "secret-token-123",
+        )
+        is True
+    )
+
+    # Ensure app builds cleanly with auth_token middleware attached
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+        auth_token="secret-token-123",
+    )
+    assert len(app.user_middleware) >= 1

@@ -1,0 +1,256 @@
+"""Sequential multi-specialist collaboration pipeline with Context Handoff."""
+
+from __future__ import annotations
+
+import threading
+from typing import TYPE_CHECKING, Callable, Optional
+
+from pydantic import BaseModel
+
+from localmesh.hardware.profiler import HardwareProfile
+from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_python_block
+from localmesh.orchestrator.router import RoutePlan, TaskRouter
+from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.runtime.code_exec import execute_python_in_tempdir
+from localmesh.runtime.pool import ModelPoolManager, PoolStats
+
+if TYPE_CHECKING:
+    from localmesh.mesh.coordinator import MeshCoordinator
+
+
+class PipelineRunResult(BaseModel):
+    """Complete output and telemetry of a multi-specialist LocalMesh run."""
+
+    goal: str
+    plan: RoutePlan
+    steps: list[StepResult]
+    final_answer: str
+    handoff: HandoffPacket
+    pool_stats: PoolStats
+    total_generation_time_ms: float
+    total_swap_time_ms: float
+
+
+StepStartCallback = Callable[[int, int, SpecialistRole, str], None]
+StepDoneCallback = Callable[[int, int, StepResult], None]
+StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
+
+
+class CollaborationPipeline:
+    """Executes an ordered chain of specialized local models passing compact HandoffPackets."""
+
+    def __init__(
+        self,
+        registry: ModelRegistry,
+        profile: HardwareProfile,
+        pool: ModelPoolManager,
+        router: Optional[TaskRouter] = None,
+        mesh: Optional[MeshCoordinator] = None,
+    ) -> None:
+        self.registry = registry
+        self.profile = profile
+        self.pool = pool
+        self.router = router or TaskRouter(registry=registry, profile=profile, pool=pool)
+        self.mesh = mesh
+
+    def run(
+        self,
+        user_request: str,
+        *,
+        routing_prompt: Optional[str] = None,
+        attached_files: Optional[dict[str, str]] = None,
+        execute_coder_python: bool = True,
+        use_router_model: bool = True,
+        explicit_roles: Optional[list[SpecialistRole]] = None,
+        token_budget: int = 600,
+        max_tokens: int = 1024,
+        cancel_event: Optional[threading.Event] = None,
+        on_step_start: Optional[StepStartCallback] = None,
+        on_step_done: Optional[StepDoneCallback] = None,
+        on_token: Optional[StepTokenCallback] = None,
+    ) -> PipelineRunResult:
+        """Route, execute specialists sequentially with hot-swapping, and return the result."""
+        if explicit_roles:
+            plan = RoutePlan(
+                steps=explicit_roles,
+                rationale="Explicitly specified specialist sequence.",
+                used_router_model=False,
+            )
+        else:
+            plan = self.router.plan(routing_prompt or user_request, use_model=use_router_model)
+
+        handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
+        total_steps = len(plan.steps)
+        wants_chart = any(
+            k in (routing_prompt or user_request).lower()
+            for k in (
+                "grafico",
+                "grafici",
+                "plot",
+                "chart",
+                "graph",
+                "draw",
+                "disegna",
+                "istogramma",
+                "histogram",
+                "bar chart",
+                "barre",
+                "scatter",
+                "visualize",
+            )
+        )
+
+        for idx, role in enumerate(plan.steps):
+            if cancel_event is not None and cancel_event.is_set():
+                break
+
+            prompt = handoff.render_for_specialist(role)
+            if role == SpecialistRole.CODER and (attached_files or wants_chart):
+                file_hint = (
+                    f"FILES AVAILABLE IN CURRENT DIRECTORY: {', '.join(attached_files.keys())}\n"
+                    if attached_files
+                    else ""
+                )
+                chart_hint = (
+                    "REQUIRED: create the chart using `matplotlib.pyplot`, add clear labels/titles, and save it via `plt.savefig('chart.png', dpi=140, bbox_inches='tight')`.\n"
+                    if wants_chart
+                    else ""
+                )
+                prompt += (
+                    f"\n\n{file_hint}{chart_hint}"
+                    "Use ONLY the Python standard library (`csv`, `json`, `statistics`, `math`) and `matplotlib.pyplot` (DO NOT import pandas or seaborn). "
+                    "Handle empty cells or non-numeric strings cleanly using try/except float. "
+                    "Write ONE complete, immediately runnable ```python ... ``` block that prints exact computed results using print()."
+                )
+            step_result: Optional[StepResult] = None
+
+            # Try delegating heavy roles to a stronger online Tailscale/LAN mesh peer
+            if self.mesh is not None:
+                remote_peer = self.mesh.select_remote_peer(role, int(self.profile.tier))
+                if remote_peer is not None:
+                    if on_step_start:
+                        on_step_start(idx + 1, total_steps, role, f"{remote_peer.name}/{role.value}")
+                    try:
+                        step_result = self.mesh.invoke_remote(
+                            remote_peer,
+                            role,
+                            prompt,
+                            max_tokens=max_tokens,
+                        )
+                        if on_token is not None and idx == total_steps - 1 and step_result.output:
+                            on_token(idx + 1, total_steps, role, step_result.output)
+                    except Exception:
+                        step_result = None  # Automatic fallback to local model
+
+            if step_result is None:
+                model = self.registry.select_best_model(role, self.profile)
+                if on_step_start:
+                    on_step_start(idx + 1, total_steps, role, model.id)
+
+                step_token_cb = None
+                if on_token is not None and idx == total_steps - 1:
+                    step_num = idx + 1
+                    step_role = role
+                    step_token_cb = lambda tok, _i=step_num, _t=total_steps, _r=step_role: on_token(_i, _t, _r, tok)
+
+                gen, swap_ms = self.pool.generate(
+                    model,
+                    model.system_prompt,
+                    prompt,
+                    max_tokens=max_tokens,
+                    on_token=step_token_cb,
+                    cancel_event=cancel_event,
+                )
+
+                step_result = StepResult(
+                    role=role,
+                    model_id=model.id,
+                    output=gen.content,
+                    compressed_summary=HandoffPacket.compress_text(gen.content),
+                    ttft_ms=gen.ttft_ms,
+                    generation_time_ms=gen.total_time_ms,
+                    swap_time_ms=swap_ms,
+                    tokens_per_second=gen.tokens_per_second,
+                    prompt_tokens=gen.prompt_tokens,
+                    completion_tokens=gen.completion_tokens,
+                )
+
+            next_role = plan.steps[idx + 1] if (idx + 1) < total_steps else None
+            handoff = handoff.record_step(step_result, next_role=next_role)
+
+            # If coder produced Python code, run it safely in temp dir with 1 automatic self-healing retry!
+            if (
+                execute_coder_python
+                and role == SpecialistRole.CODER
+                and "coder_code" in handoff.artifacts
+                and (attached_files or wants_chart or "matplotlib" in handoff.artifacts["coder_code"] or "savefig" in handoff.artifacts["coder_code"])
+            ):
+                code_to_run = handoff.artifacts["coder_code"]
+                exec_res = execute_python_in_tempdir(code_to_run, files=attached_files)
+
+                needs_retry = (
+                    (not exec_res.executed or exec_res.returncode != 0)
+                    or (wants_chart and not exec_res.charts)
+                )
+                if needs_retry and not (cancel_event is not None and cancel_event.is_set()):
+                    err_feedback = exec_res.blocked_reason or exec_res.stderr or "No PNG chart was generated."
+                    fix_prompt = (
+                        f"{prompt}\n\n"
+                        f"YOUR PREVIOUS SCRIPT FAILED WITH THIS ERROR:\n{err_feedback}\n\n"
+                        f"PREVIOUS CODE:\n```python\n{code_to_run}\n```\n\n"
+                        "Fix the bug (use ONLY csv + matplotlib.pyplot, handle empty/non-numeric cells with try/except float, "
+                        "and save with plt.savefig('chart.png', dpi=140, bbox_inches='tight')). "
+                        "Return ONLY the corrected ```python``` block."
+                    )
+                    coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile)
+                    retry_gen, _ = self.pool.generate(
+                        coder_model,
+                        coder_model.system_prompt,
+                        fix_prompt,
+                        max_tokens=max_tokens,
+                        cancel_event=cancel_event,
+                    )
+                    fixed_code = extract_best_python_block(retry_gen.content)
+                    if fixed_code:
+                        handoff.artifacts["coder_code"] = fixed_code
+                        exec_res = execute_python_in_tempdir(fixed_code, files=attached_files)
+
+                if exec_res.executed and exec_res.returncode == 0:
+                    if exec_res.stdout:
+                        handoff.artifacts["coder_execution_output"] = exec_res.stdout
+                        handoff.compressed_context = (
+                            f"{handoff.compressed_context}\n"
+                            f"- [python-exec]: Script computed output:\n{exec_res.stdout[:700]}"
+                        ).strip()
+                    if exec_res.charts:
+                        for chart in exec_res.charts:
+                            prefix = "chart_png" if chart.kind == "image" else "chart_svg"
+                            handoff.artifacts[f"{prefix}::{chart.filename}"] = chart.content
+                        handoff.compressed_context = (
+                            f"{handoff.compressed_context}\n"
+                            "- [chart-ready]: PNG chart generated successfully and already visible in the right-side Canvas!"
+                        ).strip()
+                elif exec_res.stderr or exec_res.blocked_reason:
+                    err_msg = exec_res.blocked_reason or exec_res.stderr
+                    handoff.artifacts["coder_execution_output"] = f"[Python Execution Error]\n{err_msg}"
+
+            if on_step_done:
+                on_step_done(idx + 1, total_steps, step_result)
+
+        final_answer = handoff.completed_steps[-1].output if handoff.completed_steps else ""
+        total_gen_ms = round(sum(s.generation_time_ms for s in handoff.completed_steps), 2)
+        total_swap_ms = round(
+            plan.router_swap_time_ms + sum(s.swap_time_ms for s in handoff.completed_steps),
+            2,
+        )
+
+        return PipelineRunResult(
+            goal=user_request,
+            plan=plan,
+            steps=handoff.completed_steps,
+            final_answer=final_answer,
+            handoff=handoff,
+            pool_stats=self.pool.stats(),
+            total_generation_time_ms=total_gen_ms,
+            total_swap_time_ms=total_swap_ms,
+        )

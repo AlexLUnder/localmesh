@@ -1,0 +1,766 @@
+"""OpenAI-compatible FastAPI server + Consumer Web UI and SSE streaming for LocalMesh."""
+
+from __future__ import annotations
+
+import base64
+from contextlib import asynccontextmanager
+import json
+from pathlib import Path
+import queue
+import threading
+import time
+import uuid
+from typing import AsyncIterator, Callable, Iterator, Literal, Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from pydantic import BaseModel, Field
+
+from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
+from localmesh.mesh.coordinator import MeshCoordinator
+from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
+from localmesh.orchestrator.doc_parser import parse_binary_document
+from localmesh.orchestrator.handoff import StepResult
+from localmesh.orchestrator.memory import ConversationMemory
+from localmesh.orchestrator.pipeline import CollaborationPipeline
+from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
+from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
+from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server
+from localmesh.runtime.pool import ModelPoolManager
+from localmesh.runtime.tuner import RuntimeTuner
+from localmesh.storage.db import SessionStore
+
+
+class ChatMessage(BaseModel):
+    role: Literal["system", "user", "assistant"]
+    content: str
+
+
+class ChatCompletionRequest(BaseModel):
+    model: str = "localmesh-auto"
+    messages: list[ChatMessage] = Field(min_length=1)
+    max_tokens: int = 1024
+    temperature: float = 0.2
+
+
+class StreamRunRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    session_id: Optional[str] = None
+    profile: str = "general"
+    roles: Optional[list[str]] = None
+    use_router_model: bool = False
+    max_tokens: Optional[int] = None
+
+
+class UploadDocumentRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    content: str = Field(min_length=1)
+
+
+class UploadBinaryRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1)
+    content_base64: str = Field(min_length=1)
+
+
+class SessionResetRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+
+
+class TierSwitchRequest(BaseModel):
+    tier: Optional[int] = Field(default=None, ge=0, le=2)
+
+
+class ContextConfigRequest(BaseModel):
+    preset: Literal["compact", "auto", "extended"] = "auto"
+
+
+class PullModelRequest(BaseModel):
+    model_id: str = Field(min_length=1)
+
+
+def _ui_dir() -> Path:
+    return Path(__file__).resolve().parent / "ui"
+
+
+def _ui_index_path() -> Path:
+    return _ui_dir() / "index.html"
+
+
+_ALLOWED_UI_ASSETS = {
+    "styles.css": "text/css; charset=utf-8",
+    "app.js": "application/javascript; charset=utf-8",
+    "canvas.js": "application/javascript; charset=utf-8",
+}
+
+
+def _format_sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def iter_pipeline_sse(
+    pipeline: CollaborationPipeline,
+    req: StreamRunRequest,
+    *,
+    memory: Optional[ConversationMemory] = None,
+    store: Optional[SessionStore] = None,
+    token_budget: int = 800,
+    default_max_tokens: int = 1024,
+    cancel_event: Optional[threading.Event] = None,
+    on_finished: Optional[Callable[[], None]] = None,
+) -> Iterator[str]:
+    """Run CollaborationPipeline in a worker thread and yield SSE-formatted events."""
+    work_profile = get_work_profile(req.profile)
+    explicit_roles: Optional[list[SpecialistRole]] = None
+    if req.roles:
+        try:
+            explicit_roles = [SpecialistRole(r.strip().lower()) for r in req.roles if r.strip()]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid specialist role: {exc}") from exc
+    elif work_profile.preferred_roles:
+        explicit_roles = list(work_profile.preferred_roles)
+
+    base_prompt = f"{work_profile.guidance}\n\n{req.prompt}" if work_profile.guidance else req.prompt
+    enriched_prompt = (
+        memory.build_enriched_prompt(req.session_id, base_prompt)
+        if memory is not None and req.session_id
+        else base_prompt
+    )
+    event_queue: queue.Queue[Optional[str]] = queue.Queue()
+
+    def worker() -> None:
+        try:
+            def _on_start(idx: int, total: int, role: SpecialistRole, model_id: str) -> None:
+                event_queue.put(
+                    _format_sse(
+                        "step_start",
+                        {
+                            "index": idx,
+                            "total": total,
+                            "role": role.value,
+                            "model_id": model_id,
+                        },
+                    )
+                )
+
+            def _on_token(idx: int, total: int, role: SpecialistRole, token: str) -> None:
+                event_queue.put(
+                    _format_sse(
+                        "token",
+                        {
+                            "index": idx,
+                            "total": total,
+                            "role": role.value,
+                            "text": token,
+                        },
+                    )
+                )
+
+            def _on_done(idx: int, total: int, step: StepResult) -> None:
+                event_queue.put(
+                    _format_sse(
+                        "step_done",
+                        {
+                            "index": idx,
+                            "total": total,
+                            "role": step.role.value,
+                            "model_id": step.model_id,
+                            "compressed_summary": step.compressed_summary,
+                            "swap_time_ms": step.swap_time_ms,
+                            "generation_time_ms": step.generation_time_ms,
+                            "tokens_per_second": step.tokens_per_second,
+                            "ttft_ms": step.ttft_ms,
+                        },
+                    )
+                )
+
+            raw_files = memory.get_raw_documents(req.session_id) if memory is not None else {}
+            res = pipeline.run(
+                enriched_prompt,
+                routing_prompt=req.prompt,
+                attached_files=raw_files,
+                use_router_model=req.use_router_model,
+                explicit_roles=explicit_roles,
+                token_budget=token_budget,
+                max_tokens=req.max_tokens or default_max_tokens,
+                cancel_event=cancel_event,
+                on_step_start=_on_start,
+                on_step_done=_on_done,
+                on_token=_on_token,
+            )
+
+            if cancel_event is not None and cancel_event.is_set():
+                event_queue.put(_format_sse("cancelled", {"message": "Generation cancelled by user."}))
+                return
+
+            if memory is not None and req.session_id:
+                memory.record_turn(req.session_id, req.prompt, res.final_answer)
+
+            compaction = memory.compaction_info(req.session_id) if memory is not None else {
+                "compacted_turns": 0,
+                "compacted_summary": "",
+                "context_pct": 0,
+            }
+
+            ui_artifacts = extract_artifacts_from_run(
+                final_answer=res.final_answer,
+                step_outputs=[s.output for s in res.steps],
+                handoff_artifacts=res.handoff.artifacts,
+            )
+            ui_artifacts_dicts = [a.model_dump() for a in ui_artifacts]
+
+            telemetry_payload = {
+                "plan_steps": [r.value for r in res.plan.steps],
+                "total_generation_time_ms": res.total_generation_time_ms,
+                "total_swap_time_ms": res.total_swap_time_ms,
+                "peak_memory_gb": res.pool_stats.peak_memory_gb,
+                "memory_budget_gb": res.pool_stats.memory_budget_gb,
+                "swap_count": res.pool_stats.swap_count,
+            }
+
+            if store is not None and req.session_id:
+                try:
+                    store.upsert_session(
+                        req.session_id,
+                        title=req.prompt,
+                        profile=work_profile.id,
+                        compacted_turns=compaction["compacted_turns"],
+                        compacted_summary=compaction["compacted_summary"],
+                    )
+                    store.append_message(req.session_id, "user", req.prompt)
+                    store.append_message(
+                        req.session_id,
+                        "assistant",
+                        res.final_answer,
+                        telemetry=telemetry_payload,
+                        artifacts=ui_artifacts_dicts,
+                    )
+                except Exception:
+                    pass
+
+            event_queue.put(
+                _format_sse(
+                    "done",
+                    {
+                        "final_answer": res.final_answer,
+                        "plan_steps": [r.value for r in res.plan.steps],
+                        "rationale": res.plan.rationale,
+                        "compressed_context": res.handoff.compressed_context,
+                        "artifacts": res.handoff.artifacts,
+                        "ui_artifacts": ui_artifacts_dicts,
+                        "compaction": compaction,
+                        "total_generation_time_ms": res.total_generation_time_ms,
+                        "total_swap_time_ms": res.total_swap_time_ms,
+                        "peak_memory_gb": res.pool_stats.peak_memory_gb,
+                        "memory_budget_gb": res.pool_stats.memory_budget_gb,
+                        "swap_count": res.pool_stats.swap_count,
+                    },
+                )
+            )
+        except Exception as exc:
+            event_queue.put(_format_sse("error", {"message": str(exc)}))
+        finally:
+            if on_finished is not None:
+                try:
+                    on_finished()
+                except Exception:
+                    pass
+            event_queue.put(None)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+    while True:
+        item = event_queue.get()
+        if item is None:
+            break
+        yield item
+
+
+def is_request_authorized(request: Request, expected_token: Optional[str]) -> bool:
+    """Validate optional Bearer / X-LocalMesh-Token / ?token= auth for /api/* and /v1/* routes."""
+    if not expected_token:
+        return True
+    path = request.url.path
+    if not (path.startswith("/api/") or path.startswith("/v1/")):
+        return True
+    auth_header = request.headers.get("authorization", "")
+    bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+    x_tok = request.headers.get("x-localmesh-token", "").strip()
+    q_tok = request.query_params.get("token", "").strip()
+    return expected_token in {bearer, x_tok, q_tok}
+
+
+def create_app(
+    *,
+    mock: bool = True,
+    override_tier: Optional[HardwareTier] = None,
+    models_dir: Optional[Path] = None,
+    bin_dir: Optional[Path] = None,
+    db_path: Optional[Path] = None,
+    speculative: bool = False,
+    mesh: Optional[MeshCoordinator] = None,
+    auth_token: Optional[str] = None,
+) -> FastAPI:
+    """Create a configured LocalMesh FastAPI app with OpenAI API + Consumer Web UI."""
+    profile = HardwareProfiler.detect(override_tier=override_tier)
+    registry = ModelRegistry.load_default()
+    resolved_models_dir = models_dir or default_models_dir()
+    resolved_bin_dir = bin_dir or default_bin_dir()
+
+    backend: InferenceBackend = (
+        MockBackend()
+        if mock
+        else LlamaServerBackend(
+            models_dir=resolved_models_dir,
+            bin_dir=resolved_bin_dir,
+            registry=registry,
+            enable_speculative=speculative,
+        )
+    )
+    initial_budget = RuntimeTuner.context_budget(profile.tier, "auto")
+    state: dict = {
+        "profile": profile,
+        "pool": ModelPoolManager(backend, profile),
+        "context_preset": "auto",
+        "context_budget": initial_budget,
+    }
+    state["pipeline"] = CollaborationPipeline(registry, profile, state["pool"], mesh=mesh)
+    memory = ConversationMemory(
+        max_turns=initial_budget.max_turns,
+        max_history_chars=initial_budget.max_history_chars,
+        max_doc_chars=initial_budget.max_doc_chars,
+    )
+    store: Optional[SessionStore] = None
+    try:
+        store = SessionStore(db_path=db_path)
+    except Exception:
+        # In restricted sandboxes where ~/.localmesh is read-only, run with in-memory sessions only
+        store = None
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            state["pool"].close()
+
+    app = FastAPI(title="LocalMesh API & UI", version="0.1.0", lifespan=lifespan)
+    active_cancels: dict[str, threading.Event] = {}
+
+    if auth_token:
+        @app.middleware("http")
+        async def _token_auth_middleware(request: Request, call_next):
+            if not is_request_authorized(request, auth_token):
+                return JSONResponse(status_code=401, content={"detail": "Invalid or missing token."})
+            return await call_next(request)
+
+    def _build_system_payload() -> dict:
+        cur_profile = state["profile"]
+        lineup = registry.recommend_for_profile(cur_profile)
+        try:
+            engine = find_llama_server(resolved_bin_dir)
+        except OSError:
+            engine = None
+
+        specialists = []
+        for role, model in lineup.items():
+            local_file = resolved_models_dir / model.filename
+            try:
+                downloaded = local_file.exists() and local_file.stat().st_size > 0
+            except OSError:
+                downloaded = False
+            specialists.append(
+                {
+                    "role": role.value,
+                    "model_id": model.id,
+                    "name": model.name,
+                    "params_b": model.params_b,
+                    "quantization": model.quantization,
+                    "est_memory_gb": model.estimated_memory_gb(cur_profile.use_gpu),
+                    "ctx_size": model.ctx_size,
+                    "downloaded": downloaded,
+                    "filename": model.filename,
+                }
+            )
+
+        return {
+            "mode": "mock" if mock else "real",
+            "backend": backend.__class__.__name__,
+            "engine_installed": engine is not None,
+            "engine_path": str(engine) if engine else None,
+            "hardware": {
+                "os_name": cur_profile.os_name,
+                "cpu_arch": cur_profile.cpu_arch,
+                "cpu_cores_physical": cur_profile.cpu_cores_physical,
+                "cpu_cores_logical": cur_profile.cpu_cores_logical,
+                "ram_total_gb": cur_profile.ram_total_gb,
+                "ram_available_gb": cur_profile.ram_available_gb,
+                "gpus": [g.model_dump() for g in cur_profile.gpus],
+                "tier": int(cur_profile.tier),
+                "tier_label": cur_profile.tier.label,
+                "use_gpu": cur_profile.use_gpu,
+                "safe_memory_budget_gb": cur_profile.safe_memory_budget_gb,
+                "max_concurrent_models": cur_profile.recommended_max_concurrent_models,
+            },
+            "context_preset": state["context_preset"],
+            "context_budget": state["context_budget"].model_dump(),
+            "specialists": specialists,
+        }
+
+    @app.get("/", response_class=HTMLResponse)
+    def ui_home() -> HTMLResponse:
+        index_file = _ui_index_path()
+        if not index_file.exists():
+            raise HTTPException(status_code=404, detail="UI index.html not found.")
+        return HTMLResponse(content=index_file.read_text(encoding="utf-8"))
+
+    @app.get("/assets/{filename}")
+    def ui_asset(filename: str) -> Response:
+        if filename not in _ALLOWED_UI_ASSETS:
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        asset_path = _ui_dir() / filename
+        if not asset_path.exists():
+            raise HTTPException(status_code=404, detail="Asset not found.")
+        return Response(content=asset_path.read_text(encoding="utf-8"), media_type=_ALLOWED_UI_ASSETS[filename])
+
+    @app.get("/health")
+    def health() -> dict:
+        cur_profile = state["profile"]
+        return {
+            "status": "ok",
+            "tier": cur_profile.tier.label,
+            "tier_level": int(cur_profile.tier),
+            "safe_memory_budget_gb": cur_profile.safe_memory_budget_gb,
+            "use_gpu": cur_profile.use_gpu,
+            "backend": backend.__class__.__name__,
+            "mock": mock,
+        }
+
+    @app.get("/api/system")
+    def system_info() -> dict:
+        return _build_system_payload()
+
+    @app.post("/api/tier")
+    def switch_tier(req: TierSwitchRequest) -> dict:
+        new_tier = HardwareTier(req.tier) if req.tier is not None else None
+        new_profile = HardwareProfiler.detect(override_tier=new_tier)
+        state["pool"].unload_all()
+        state["profile"] = new_profile
+        state["pool"] = ModelPoolManager(backend, new_profile)
+        state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=mesh)
+        new_budget = RuntimeTuner.context_budget(new_profile.tier, state["context_preset"])
+        state["context_budget"] = new_budget
+        memory.apply_budget(
+            max_turns=new_budget.max_turns,
+            max_history_chars=new_budget.max_history_chars,
+            max_doc_chars=new_budget.max_doc_chars,
+        )
+        return _build_system_payload()
+
+    @app.post("/api/context")
+    def switch_context_preset(req: ContextConfigRequest) -> dict:
+        state["context_preset"] = req.preset
+        new_budget = RuntimeTuner.context_budget(state["profile"].tier, req.preset)
+        state["context_budget"] = new_budget
+        memory.apply_budget(
+            max_turns=new_budget.max_turns,
+            max_history_chars=new_budget.max_history_chars,
+            max_doc_chars=new_budget.max_doc_chars,
+        )
+        return _build_system_payload()
+
+    @app.post("/api/models/pull")
+    def pull_model_stream(req: PullModelRequest) -> StreamingResponse:
+        try:
+            model = registry.get(req.model_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown model: {req.model_id}") from exc
+
+        ev_q: queue.Queue[Optional[str]] = queue.Queue()
+
+        def _worker() -> None:
+            last_pct = -1
+            try:
+                def _cb(done: int, total: int) -> None:
+                    nonlocal last_pct
+                    pct = int((done / total) * 100) if total > 0 else 0
+                    if pct != last_pct:
+                        last_pct = pct
+                        ev_q.put(
+                            _format_sse(
+                                "progress",
+                                {
+                                    "model_id": model.id,
+                                    "percent": pct,
+                                    "mb_done": round(done / (1024**2), 1),
+                                    "mb_total": round(total / (1024**2), 1),
+                                },
+                            )
+                        )
+
+                dl = download_model(model, models_dir=resolved_models_dir, progress_callback=_cb)
+                ev_q.put(
+                    _format_sse(
+                        "done",
+                        {
+                            "model_id": model.id,
+                            "already_downloaded": dl.already_downloaded,
+                            "size_mb": round(dl.size_bytes / (1024**2), 1),
+                        },
+                    )
+                )
+            except Exception as exc:
+                ev_q.put(_format_sse("error", {"model_id": model.id, "message": str(exc)}))
+            finally:
+                ev_q.put(None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+        def _gen() -> Iterator[str]:
+            while True:
+                item = ev_q.get()
+                if item is None:
+                    break
+                yield item
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @app.get("/api/mesh")
+    def mesh_status() -> dict:
+        if mesh is None:
+            return {"enabled": False, "peers": []}
+        return {"enabled": True, "peers": [p.model_dump() for p in mesh.probe_all()]}
+
+    @app.get("/api/diagnostics")
+    def diagnostics() -> dict:
+        live = HardwareProfiler.live_telemetry()
+        pool_stats = state["pool"].stats()
+        return {
+            "node": live.model_dump(),
+            "loaded_models": pool_stats.loaded_model_ids,
+            "pool_used_gb": pool_stats.used_memory_gb,
+            "pool_budget_gb": pool_stats.memory_budget_gb,
+        }
+
+    @app.post("/api/pool/unload")
+    def unload_pool() -> dict:
+        state["pool"].unload_all()
+        return {"status": "ok", "loaded_models": [], "used_memory_gb": 0.0}
+
+    @app.get("/api/profiles")
+    def list_profiles() -> dict:
+        return {"profiles": [p.model_dump() for p in WORK_PROFILES.values()]}
+
+    @app.get("/api/sessions")
+    def list_sessions() -> dict:
+        if store is None:
+            return {"sessions": []}
+        return {"sessions": store.list_sessions(limit=25)}
+
+    @app.get("/api/sessions/{session_id}")
+    def get_session(session_id: str) -> dict:
+        if store is None:
+            raise HTTPException(status_code=404, detail="Session storage unavailable.")
+        data = store.get_session(session_id)
+        if not data:
+            raise HTTPException(status_code=404, detail="Session not found.")
+        # Rehydrate ConversationMemory turns + persisted uploaded files
+        memory.clear(session_id)
+        msgs = data["messages"]
+        for i in range(0, len(msgs) - 1, 2):
+            if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
+                memory.record_turn(session_id, msgs[i]["content"], msgs[i + 1]["content"])
+
+        attached_files = []
+        for fname, raw_content in store.load_session_files(session_id).items():
+            doc = memory.add_document(session_id, fname, raw_content)
+            attached_files.append({"name": doc.name, "size": doc.size_bytes})
+        data["attached_files"] = attached_files
+        return data
+
+    @app.delete("/api/sessions/{session_id}")
+    def delete_session(session_id: str) -> dict:
+        memory.clear(session_id)
+        if store is not None:
+            store.delete_session(session_id)
+        return {"status": "ok", "session_id": session_id}
+
+    @app.post("/api/session/compact")
+    def compact_session(req: SessionResetRequest) -> dict:
+        res = memory.compact_session(req.session_id, keep_recent=2)
+        return {"status": "ok", **res}
+
+    @app.post("/api/upload/binary")
+    def upload_binary_document(req: UploadBinaryRequest) -> dict:
+        try:
+            raw_bytes = base64.b64decode(req.content_base64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Invalid Base64 payload.") from exc
+        if len(raw_bytes) > 8 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="File too large (max 8 MB).")
+        try:
+            extracted_text, kind = parse_binary_document(req.filename, raw_bytes)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        doc_name = req.filename if kind == "document" else (Path(req.filename).stem + ".csv")
+        doc = memory.add_document(req.session_id, doc_name, extracted_text)
+        if store is not None:
+            try:
+                store.save_session_file(req.session_id, doc_name, extracted_text)
+            except Exception:
+                pass
+        artifact = UIArtifact(
+            id=f"file-{uuid.uuid4().hex[:8]}",
+            title=req.filename,
+            kind=kind,
+            language="csv" if kind == "csv" else "markdown",
+            content=doc.raw_content or doc.content,
+            filename=doc_name,
+        )
+        return {
+            "status": "ok",
+            "filename": req.filename,
+            "size_bytes": len(raw_bytes),
+            "ui_artifact": artifact.model_dump(),
+        }
+
+    @app.post("/api/upload")
+    def upload_document(req: UploadDocumentRequest) -> dict:
+        if len(req.content) > 250_000:
+            raise HTTPException(status_code=413, detail="File too large (max 250 KB of text).")
+        doc = memory.add_document(req.session_id, req.filename, req.content)
+        if store is not None:
+            try:
+                store.save_session_file(req.session_id, req.filename, req.content)
+            except Exception:
+                pass
+        is_csv = req.filename.lower().endswith(".csv")
+        artifact = UIArtifact(
+            id=f"file-{uuid.uuid4().hex[:8]}",
+            title=req.filename,
+            kind="csv" if is_csv else "document",
+            language="csv" if is_csv else "text",
+            content=doc.raw_content or doc.content,
+            filename=req.filename,
+        )
+        return {
+            "status": "ok",
+            "filename": doc.name,
+            "size_bytes": doc.size_bytes,
+            "ui_artifact": artifact.model_dump(),
+        }
+
+    @app.post("/api/session/reset")
+    def reset_session(req: SessionResetRequest) -> dict:
+        memory.clear(req.session_id)
+        return {"status": "ok", "session_id": req.session_id}
+
+    @app.post("/api/run/cancel")
+    def cancel_run(req: SessionResetRequest) -> dict:
+        ev = active_cancels.get(req.session_id)
+        if ev is not None:
+            ev.set()
+        return {"status": "ok", "session_id": req.session_id}
+
+    @app.post("/api/run/stream")
+    def stream_run(req: StreamRunRequest) -> StreamingResponse:
+        cancel_ev = threading.Event()
+        if req.session_id:
+            active_cancels[req.session_id] = cancel_ev
+
+        def _cleanup() -> None:
+            if req.session_id and active_cancels.get(req.session_id) is cancel_ev:
+                active_cancels.pop(req.session_id, None)
+
+        budget = state["context_budget"]
+        return StreamingResponse(
+            iter_pipeline_sse(
+                state["pipeline"],
+                req,
+                memory=memory,
+                store=store,
+                token_budget=budget.handoff_token_budget,
+                default_max_tokens=budget.max_output_tokens,
+                cancel_event=cancel_ev,
+                on_finished=_cleanup,
+            ),
+            media_type="text/event-stream",
+        )
+
+    @app.get("/v1/models")
+    def list_models() -> dict:
+        now = int(time.time())
+        data = [{"id": "localmesh-auto", "object": "model", "created": now, "owned_by": "localmesh"}]
+        for m in registry.models:
+            data.append({"id": m.id, "object": "model", "created": now, "owned_by": m.hf_repo})
+        return {"object": "list", "data": data}
+
+    @app.post("/v1/chat/completions")
+    def chat_completions(req: ChatCompletionRequest) -> dict:
+        user_messages = [m.content for m in req.messages if m.role == "user"]
+        if not user_messages:
+            raise HTTPException(status_code=400, detail="At least one user message is required.")
+
+        explicit_roles: Optional[list[SpecialistRole]] = None
+        if req.model.startswith("role:"):
+            role_name = req.model.split(":", 1)[1].strip().lower()
+            try:
+                explicit_roles = [SpecialistRole(role_name)]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
+
+        # Single-role remote delegation runs locally on this node (no recursive re-delegation)
+        local_only = explicit_roles is not None and req.model.startswith("role:")
+        cur_profile = state["profile"]
+        cur_pool = state["pool"]
+        active_pipeline = (
+            CollaborationPipeline(registry, cur_profile, cur_pool, mesh=None)
+            if local_only
+            else state["pipeline"]
+        )
+        run_res = active_pipeline.run(
+            user_messages[-1],
+            explicit_roles=explicit_roles,
+            max_tokens=req.max_tokens,
+        )
+        prompt_tokens = sum(s.prompt_tokens for s in run_res.steps)
+        completion_tokens = sum(s.completion_tokens for s in run_res.steps)
+
+        return {
+            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": req.model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": run_res.final_answer},
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
+            },
+            "localmesh_telemetry": {
+                "tier": cur_profile.tier.label,
+                "steps": [
+                    {
+                        "role": s.role.value,
+                        "model_id": s.model_id,
+                        "swap_time_ms": s.swap_time_ms,
+                        "tokens_per_second": s.tokens_per_second,
+                    }
+                    for s in run_res.steps
+                ],
+                "total_swap_time_ms": run_res.total_swap_time_ms,
+                "peak_memory_gb": run_res.pool_stats.peak_memory_gb,
+            },
+        }
+
+    return app

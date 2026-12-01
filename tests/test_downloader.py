@@ -1,0 +1,86 @@
+"""Unit tests for llama-server and HuggingFace GGUF downloader."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+
+from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.runtime.backend import LlamaServerBackend
+from localmesh.runtime.downloader import (
+    binary_filename,
+    download_model,
+    find_llama_server,
+    select_release_assets,
+)
+
+
+def test_select_release_assets_windows_cuda_and_cpu() -> None:
+    sample_assets = [
+        {"name": "llama-b5000-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example/cuda.zip"},
+        {"name": "cudart-llama-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example/cudart.zip"},
+        {"name": "llama-b5000-bin-win-vulkan-x64.zip", "browser_download_url": "https://example/vulkan.zip"},
+        {"name": "llama-b5000-bin-win-cpu-x64.zip", "browser_download_url": "https://example/cpu.zip"},
+        {"name": "llama-b5000-bin-macos-arm64.zip", "browser_download_url": "https://example/mac.zip"},
+    ]
+
+    cuda_selected = select_release_assets(sample_assets, os_name="Windows", arch="AMD64", prefer_cuda=True)
+    assert [a["name"] for a in cuda_selected] == [
+        "llama-b5000-bin-win-cuda-12.4-x64.zip",
+        "cudart-llama-bin-win-cuda-12.4-x64.zip",
+    ]
+
+    non_cuda = select_release_assets(sample_assets, os_name="Windows", arch="AMD64", prefer_cuda=False)
+    assert [a["name"] for a in non_cuda] == ["llama-b5000-bin-win-vulkan-x64.zip"]
+
+    mac = select_release_assets(sample_assets, os_name="Darwin", arch="arm64", prefer_cuda=False)
+    assert [a["name"] for a in mac] == ["llama-b5000-bin-macos-arm64.zip"]
+
+
+def test_download_model_atomic_and_skips_existing(tmp_path: Path) -> None:
+    registry = ModelRegistry.load_default()
+    model = registry.by_role(SpecialistRole.ROUTER)[0]
+    payload = b"GGUF_MOCK_WEIGHTS_1234567890"
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            200,
+            content=payload,
+            headers={"content-length": str(len(payload))},
+        )
+
+    transport = httpx.MockTransport(handler)
+    progress_updates: list[tuple[int, int]] = []
+
+    with httpx.Client(transport=transport) as client:
+        res1 = download_model(
+            model,
+            models_dir=tmp_path,
+            progress_callback=lambda done, total: progress_updates.append((done, total)),
+            client=client,
+        )
+        assert res1.already_downloaded is False
+        assert res1.size_bytes == len(payload)
+        assert res1.file_path.read_bytes() == payload
+        assert calls == 1
+        assert progress_updates[-1] == (len(payload), len(payload))
+
+        # Second call should skip download completely
+        res2 = download_model(model, models_dir=tmp_path, client=client)
+        assert res2.already_downloaded is True
+        assert calls == 1
+
+
+def test_find_llama_server_discovers_local_bin_dir(tmp_path: Path) -> None:
+    fake_bin = tmp_path / binary_filename()
+    fake_bin.write_bytes(b"binary")
+
+    found = find_llama_server(tmp_path)
+    assert found == fake_bin
+
+    backend = LlamaServerBackend(bin_dir=tmp_path, models_dir=tmp_path)
+    assert backend.server_binary == str(fake_bin)

@@ -1,0 +1,297 @@
+"""Automatic downloader for llama-server binaries and HuggingFace GGUF models."""
+
+from __future__ import annotations
+
+import io
+import os
+import platform
+import shutil
+import zipfile
+from pathlib import Path
+from typing import Callable, Optional
+
+import httpx
+from pydantic import BaseModel
+
+from localmesh.registry.catalog import ModelSpec
+
+
+LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+
+ProgressCallback = Callable[[int, int], None]
+
+
+class EngineInstallResult(BaseModel):
+    """Result of locating or installing llama-server."""
+
+    binary_path: Path
+    source: str
+    already_installed: bool
+    release_tag: Optional[str] = None
+
+
+class ModelDownloadResult(BaseModel):
+    """Result of locating or downloading a GGUF model."""
+
+    model_id: str
+    file_path: Path
+    size_bytes: int
+    already_downloaded: bool
+
+
+def default_localmesh_dir() -> Path:
+    return Path.home() / ".localmesh"
+
+
+def default_models_dir() -> Path:
+    return default_localmesh_dir() / "models"
+
+
+def default_bin_dir() -> Path:
+    return default_localmesh_dir() / "bin"
+
+
+def binary_filename() -> str:
+    return "llama-server.exe" if platform.system().lower() == "windows" else "llama-server"
+
+
+def find_llama_server(bin_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate an existing llama-server binary in bin_dir or system PATH."""
+    target_dir = bin_dir or default_bin_dir()
+    local_candidate = target_dir / binary_filename()
+    if local_candidate.exists():
+        return local_candidate
+
+    from_path = shutil.which("llama-server")
+    if from_path:
+        return Path(from_path)
+    return None
+
+
+def select_release_assets(
+    assets: list[dict],
+    *,
+    os_name: Optional[str] = None,
+    arch: Optional[str] = None,
+    prefer_cuda: bool = True,
+) -> list[dict]:
+    """Pick the best prebuilt llama.cpp release archive(s) for this OS/arch/GPU.
+
+    On Windows with CUDA, llama.cpp distributes both the main CUDA binary zip and
+    a separate `cudart-llama-bin-win-cuda-*` runtime DLL zip; both are returned when present.
+    """
+    system = (os_name or platform.system()).lower()
+    machine = (arch or platform.machine()).lower()
+    is_arm = machine in {"arm64", "aarch64"}
+
+    zip_assets = [a for a in assets if str(a.get("name", "")).endswith(".zip")]
+
+    def _find_matching(substrings: list[str], *, exclude: tuple[str, ...] = ("cudart",)) -> Optional[dict]:
+        for asset in zip_assets:
+            name = str(asset.get("name", "")).lower()
+            if any(ex in name for ex in exclude):
+                continue
+            if all(sub in name for sub in substrings):
+                return asset
+        return None
+
+    if system == "windows":
+        arch_tag = "arm64" if is_arm else "x64"
+        if prefer_cuda and not is_arm:
+            # Prefer CUDA 12.x first, then any CUDA build
+            main_cuda = _find_matching(["bin-win-cuda-12", arch_tag]) or _find_matching(["bin-win-cuda", arch_tag])
+            if main_cuda:
+                selected = [main_cuda]
+                # Find matching cudart DLL bundle if distributed separately
+                cuda_ver = "12" if "cuda-12" in main_cuda["name"].lower() else "cuda"
+                cudart = _find_matching(["cudart", "win", cuda_ver, arch_tag], exclude=())
+                if cudart:
+                    selected.append(cudart)
+                return selected
+
+        vulkan = _find_matching(["bin-win-vulkan", arch_tag])
+        if vulkan:
+            return [vulkan]
+
+        cpu = _find_matching(["bin-win-cpu", arch_tag]) or _find_matching(["bin-win-avx2", arch_tag])
+        if cpu:
+            return [cpu]
+
+    elif system == "darwin":
+        arch_tag = "arm64" if is_arm else "x64"
+        mac = _find_matching(["bin-macos", arch_tag])
+        if mac:
+            return [mac]
+
+    elif system == "linux":
+        arch_tag = "arm64" if is_arm else "x64"
+        linux = _find_matching(["bin-ubuntu", arch_tag]) or _find_matching(["bin-linux", arch_tag])
+        if linux:
+            return [linux]
+
+    return []
+
+
+def install_llama_server(
+    *,
+    bin_dir: Optional[Path] = None,
+    prefer_cuda: bool = True,
+    force: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
+) -> EngineInstallResult:
+    """Download and extract the latest prebuilt llama-server into bin_dir."""
+    target_dir = bin_dir or default_bin_dir()
+    if not force:
+        existing = find_llama_server(target_dir)
+        if existing:
+            return EngineInstallResult(
+                binary_path=existing,
+                source="existing",
+                already_installed=True,
+            )
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "localmesh/0.1"}
+
+    with httpx.Client(timeout=60.0, follow_redirects=True, headers=headers) as client:
+        resp = client.get(LLAMA_CPP_RELEASES_API)
+        resp.raise_for_status()
+        releases = resp.json()
+
+    if isinstance(releases, dict):
+        releases = [releases]
+
+    tag = "latest"
+    assets: list[dict] = []
+    for release in releases:
+        candidate_assets = select_release_assets(release.get("assets", []), prefer_cuda=prefer_cuda)
+        if candidate_assets:
+            tag = str(release.get("tag_name", "latest"))
+            assets = candidate_assets
+            break
+
+    if not assets:
+        raise RuntimeError(
+            f"No compatible prebuilt llama.cpp archive found in recent releases "
+            f"for {platform.system()}/{platform.machine()}."
+        )
+
+    for asset in assets:
+        download_url = asset["browser_download_url"]
+        raw_bytes = _download_to_memory(download_url, progress_callback=progress_callback)
+        _extract_archive_flat(raw_bytes, target_dir)
+
+    binary = target_dir / binary_filename()
+    if not binary.exists():
+        raise RuntimeError(f"Extracted archive did not contain '{binary_filename()}' in {target_dir}.")
+
+    if platform.system().lower() != "windows":
+        os.chmod(binary, 0o755)
+
+    return EngineInstallResult(
+        binary_path=binary,
+        source=assets[0]["name"],
+        already_installed=False,
+        release_tag=tag,
+    )
+
+
+def hf_download_url(model: ModelSpec) -> str:
+    return f"https://huggingface.co/{model.hf_repo}/resolve/main/{model.filename}"
+
+
+def download_model(
+    model: ModelSpec,
+    *,
+    models_dir: Optional[Path] = None,
+    force: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
+    client: Optional[httpx.Client] = None,
+) -> ModelDownloadResult:
+    """Download a GGUF model from HuggingFace atomically (via .part file)."""
+    target_dir = models_dir or default_models_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / model.filename
+
+    if dest.exists() and dest.stat().st_size > 0 and not force:
+        return ModelDownloadResult(
+            model_id=model.id,
+            file_path=dest,
+            size_bytes=dest.stat().st_size,
+            already_downloaded=True,
+        )
+
+    url = hf_download_url(model)
+    part_path = target_dir / f"{model.filename}.part"
+    owns_client = client is None
+    http = client or httpx.Client(
+        timeout=httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0),
+        follow_redirects=True,
+        headers={"User-Agent": "localmesh/0.1"},
+    )
+
+    try:
+        with http.stream("GET", url) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("content-length", "0") or 0)
+            downloaded = 0
+            with part_path.open("wb") as f:
+                for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_callback:
+                        progress_callback(downloaded, total)
+        part_path.replace(dest)
+    except Exception:
+        if part_path.exists():
+            part_path.unlink(missing_ok=True)
+        raise
+    finally:
+        if owns_client:
+            http.close()
+
+    return ModelDownloadResult(
+        model_id=model.id,
+        file_path=dest,
+        size_bytes=dest.stat().st_size,
+        already_downloaded=False,
+    )
+
+
+def _download_to_memory(url: str, *, progress_callback: Optional[ProgressCallback] = None) -> bytes:
+    buf = io.BytesIO()
+    with httpx.Client(
+        timeout=httpx.Timeout(connect=30.0, read=120.0, write=30.0, pool=30.0),
+        follow_redirects=True,
+        headers={"User-Agent": "localmesh/0.1"},
+    ) as client:
+        with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            total = int(resp.headers.get("content-length", "0") or 0)
+            downloaded = 0
+            for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                if not chunk:
+                    continue
+                buf.write(chunk)
+                downloaded += len(chunk)
+                if progress_callback:
+                    progress_callback(downloaded, total)
+    return buf.getvalue()
+
+
+def _extract_archive_flat(archive_bytes: bytes, target_dir: Path) -> None:
+    """Extract executables and shared libraries flat into target_dir."""
+    keep_exts = {".exe", ".dll", ".so", ".dylib", ".metal"}
+    keep_names = {"llama-server", "llama-cli"}
+    with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member_name = Path(info.filename).name
+            suffix = Path(member_name).suffix.lower()
+            if suffix in keep_exts or member_name in keep_names or ".so." in member_name:
+                dest = target_dir / member_name
+                with zf.open(info) as src, dest.open("wb") as out:
+                    shutil.copyfileobj(src, out)

@@ -1,0 +1,748 @@
+import { ARTIFACT_ICONS, CanvasController, escapeHtml, renderMarkdown } from "/assets/canvas.js";
+
+const ROLE_FRIENDLY = {
+  router: "🧭 Selecting specialists...",
+  reasoner: "🧠 Analyzing request...",
+  coder: "⚡ Writing and executing code...",
+  writer: "✍️ Drafting response...",
+  summarizer: "🗜️ Compacting context...",
+};
+
+const appShell = document.getElementById("appShell");
+const feedInner = document.getElementById("feedInner");
+const feedEl = document.getElementById("feed");
+const emptyState = document.getElementById("emptyState");
+const onboardingBanner = document.getElementById("onboardingBanner");
+const onboardingText = document.getElementById("onboardingText");
+const onboardingBtn = document.getElementById("onboardingBtn");
+
+const promptInput = document.getElementById("promptInput");
+const sendBtn = document.getElementById("sendBtn");
+const profileSelect = document.getElementById("profileSelect");
+const presetSelect = document.getElementById("presetSelect");
+const useRouterModel = document.getElementById("useRouterModel");
+const fileInput = document.getElementById("fileInput");
+const attachBtn = document.getElementById("attachBtn");
+const attachmentsEl = document.getElementById("attachments");
+const compactBtn = document.getElementById("compactBtn");
+const ctxPctEl = document.getElementById("ctxPct");
+const advToggleBtn = document.getElementById("advToggleBtn");
+const advBox = document.getElementById("advBox");
+const composer = document.getElementById("composer");
+
+const sessionListEl = document.getElementById("sessionList");
+const sessionSearchEl = document.getElementById("sessionSearch");
+const newChatBtn = document.getElementById("newChatBtn");
+const sidebarToggleBtn = document.getElementById("sidebarToggleBtn");
+const mobileBackdrop = document.getElementById("mobileBackdrop");
+
+const statusPillBtn = document.getElementById("statusPillBtn");
+const statusPillTitle = document.getElementById("statusPillTitle");
+const statusPillSub = document.getElementById("statusPillSub");
+
+const systemModal = document.getElementById("systemModal");
+const modalCloseBtn = document.getElementById("modalCloseBtn");
+const tierSelect = document.getElementById("tierSelect");
+const contextPresetSelect = document.getElementById("contextPresetSelect");
+const contextBudgetInfo = document.getElementById("contextBudgetInfo");
+const nerdToggle = document.getElementById("nerdToggle");
+const themeToggleBtn = document.getElementById("themeToggleBtn");
+const unloadVramBtn = document.getElementById("unloadVramBtn");
+const toastWrap = document.getElementById("toastWrap");
+
+let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+let attachedFiles = [];
+let allSessions = [];
+let budgetGb = 4.0;
+let currentRunAbort = null;
+let lastSystemData = null;
+
+function showToast(msg) {
+  const t = document.createElement("div");
+  t.className = "toast";
+  t.textContent = msg;
+  toastWrap.appendChild(t);
+  setTimeout(() => {
+    t.style.opacity = "0";
+    t.style.transition = "opacity 0.3s";
+  }, 2800);
+  setTimeout(() => t.remove(), 3200);
+}
+
+const canvas = new CanvasController(
+  {
+    shell: appShell,
+    toggleBtn: document.getElementById("toggleCanvasBtn"),
+    closeBtn: document.getElementById("canvasCloseBtn"),
+    icon: document.getElementById("canvasIcon"),
+    title: document.getElementById("canvasTitle"),
+    file: document.getElementById("canvasFile"),
+    tabs: document.getElementById("canvasTabs"),
+    modePreviewBtn: document.getElementById("modePreviewBtn"),
+    modeSourceBtn: document.getElementById("modeSourceBtn"),
+    meta: document.getElementById("canvasMeta"),
+    copyBtn: document.getElementById("canvasCopyBtn"),
+    downloadBtn: document.getElementById("canvasDownloadBtn"),
+    popoutBtn: document.getElementById("canvasPopoutBtn"),
+    body: document.getElementById("canvasBody"),
+  },
+  showToast
+);
+
+// Theme & Nerd Mode Persistence
+function initPreferences() {
+  const theme = localStorage.getItem("lm_theme") || "dark";
+  document.documentElement.setAttribute("data-theme", theme);
+  themeToggleBtn.textContent = theme === "light" ? "🌙" : "☀️";
+
+  const nerd = localStorage.getItem("lm_nerd") === "1";
+  nerdToggle.checked = nerd;
+  document.body.classList.toggle("nerd-mode", nerd);
+}
+themeToggleBtn.addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "dark";
+  const next = cur === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  localStorage.setItem("lm_theme", next);
+  themeToggleBtn.textContent = next === "light" ? "🌙" : "☀️";
+});
+nerdToggle.addEventListener("change", () => {
+  localStorage.setItem("lm_nerd", nerdToggle.checked ? "1" : "0");
+  document.body.classList.toggle("nerd-mode", nerdToggle.checked);
+});
+
+// Sidebar & Mobile Drawer
+sidebarToggleBtn.addEventListener("click", () => {
+  if (window.innerWidth <= 900) appShell.classList.toggle("mobile-drawer-open");
+  else appShell.classList.toggle("sidebar-collapsed");
+});
+mobileBackdrop.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
+advToggleBtn.addEventListener("click", () => advBox.classList.toggle("open"));
+
+// System & Models Modal
+function openModal(tabName = "models") {
+  systemModal.classList.add("open");
+  switchModalTab(tabName);
+}
+function closeModal() {
+  systemModal.classList.remove("open");
+}
+function switchModalTab(tabName) {
+  document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".modal-tab-panel").forEach((p) => {
+    p.style.display = p.dataset.panel === tabName ? "block" : "none";
+  });
+}
+statusPillBtn.addEventListener("click", () => openModal("models"));
+modalCloseBtn.addEventListener("click", closeModal);
+systemModal.addEventListener("click", (e) => {
+  if (e.target === systemModal) closeModal();
+});
+document.querySelectorAll(".modal-tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => switchModalTab(btn.dataset.tab));
+});
+
+function applySystemData(data) {
+  lastSystemData = data;
+  const hw = data.hardware;
+  budgetGb = hw.safe_memory_budget_gb;
+  tierSelect.value = String(hw.tier);
+  if (data.context_preset) contextPresetSelect.value = data.context_preset;
+  if (data.context_budget) {
+    const cb = data.context_budget;
+    contextBudgetInfo.textContent = `Handoff: ${cb.handoff_token_budget} tok · History: ${cb.max_history_chars} chars (${cb.max_turns} turns) · Files: ${cb.max_doc_chars} chars · Output: ${cb.max_output_tokens} tok`;
+  }
+
+  const gpuShort = hw.gpus.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : `CPU (${hw.ram_total_gb} GB)`;
+  const readyCount = data.specialists.filter((s) => s.downloaded).length;
+  statusPillTitle.textContent = `${gpuShort} · Tier ${hw.tier}`;
+  statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${budgetGb} GB`;
+
+  // Onboarding check for new users in real mode
+  if (data.mode === "real" && (!data.engine_installed || readyCount === 0)) {
+    onboardingText.textContent = !data.engine_installed
+      ? "First run: open 'System & Models' or run `localmesh pull` to download the engine and models."
+      : "No models downloaded for this Tier yet: click here for 1-click specialist setup.";
+    onboardingBanner.classList.add("show");
+  } else {
+    onboardingBanner.classList.remove("show");
+  }
+
+  document.getElementById("hwGrid").innerHTML = `
+    <div class="hw-stat"><div class="hw-stat-k">CPU</div><div class="hw-stat-v">${hw.cpu_cores_physical}C / ${hw.cpu_cores_logical}T</div></div>
+    <div class="hw-stat"><div class="hw-stat-k">RAM</div><div class="hw-stat-v">${hw.ram_total_gb} GB</div></div>
+    <div class="hw-stat"><div class="hw-stat-k">Mode</div><div class="hw-stat-v">${data.mode === "real" ? "Real (GGUF)" : "Simulated"}</div></div>
+    <div class="hw-stat"><div class="hw-stat-k">Budget</div><div class="hw-stat-v">${budgetGb} GB</div></div>
+  `;
+
+  const list = document.getElementById("specialistList");
+  list.innerHTML = "";
+  data.specialists.forEach((s) => {
+    const item = document.createElement("div");
+    item.className = "spec-item";
+    item.dataset.role = s.role;
+    const action = s.downloaded
+      ? `<span class="badge-ok">● Ready</span>`
+      : `<button class="btn-pull" type="button" data-model-id="${s.model_id}">↓ Download</button>`;
+    item.innerHTML = `
+      <div class="spec-top"><span class="spec-role-wrap">${s.role}</span>${action}</div>
+      <div class="spec-name">${escapeHtml(s.name)}</div>
+      <div class="spec-meta"><span>${s.params_b}B · ${s.quantization}</span><span>~${s.est_memory_gb} GB</span></div>
+      <div class="dl-bar-wrap">
+        <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
+        <div class="meter"><div class="meter-fill dl-fill"></div></div>
+      </div>
+    `;
+    list.appendChild(item);
+    const btn = item.querySelector(".btn-pull");
+    if (btn) btn.addEventListener("click", () => pullModelInUI(s.model_id, btn, item));
+  });
+}
+
+onboardingBtn.addEventListener("click", () => openModal("models"));
+
+async function pullModelInUI(modelId, btn, cardEl) {
+  btn.disabled = true;
+  btn.textContent = "Downloading...";
+  const barWrap = cardEl.querySelector(".dl-bar-wrap");
+  const pctEl = cardEl.querySelector(".dl-pct");
+  const mbEl = cardEl.querySelector(".dl-mb");
+  const fillEl = cardEl.querySelector(".dl-fill");
+  barWrap.classList.add("show");
+  showToast(`Download started: ${modelId}`);
+
+  try {
+    const resp = await fetch("/api/models/pull", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_id: modelId }),
+    });
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop() || "";
+      for (const raw of events) {
+        const lines = raw.split("\n");
+        let ev = "message", dataStr = "";
+        for (const l of lines) {
+          if (l.startsWith("event:")) ev = l.slice(6).trim();
+          if (l.startsWith("data:")) dataStr += l.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        const p = JSON.parse(dataStr);
+        if (ev === "progress") {
+          pctEl.textContent = `${p.percent}%`;
+          mbEl.textContent = `${p.mb_done} / ${p.mb_total} MB`;
+          fillEl.style.width = `${p.percent}%`;
+        } else if (ev === "done") {
+          showToast(`Model ready: ${modelId} (${p.size_mb} MB)`);
+          await loadSystemInfo();
+        } else if (ev === "error") {
+          showToast(`Download error: ${p.message}`);
+          btn.disabled = false;
+          btn.textContent = "↓ Retry";
+        }
+      }
+    }
+  } catch (err) {
+    showToast(`Network error: ${err}`);
+    btn.disabled = false;
+    btn.textContent = "↓ Retry";
+  }
+}
+
+async function loadSystemInfo() {
+  try {
+    const res = await fetch("/api/system");
+    applySystemData(await res.json());
+  } catch (_) {}
+}
+
+async function loadDiagnostics() {
+  const box = document.getElementById("diagLive");
+  try {
+    const res = await fetch("/api/diagnostics");
+    const d = await res.json();
+    const n = d.node;
+    let html = `<div class="hw-grid">
+      <div class="hw-stat"><div class="hw-stat-k">CPU</div><div class="hw-stat-v">${n.cpu_pct}%</div></div>
+      <div class="hw-stat"><div class="hw-stat-k">RAM</div><div class="hw-stat-v">${n.ram_used_gb}/${n.ram_total_gb} GB</div></div>
+      <div class="hw-stat"><div class="hw-stat-k">Free Disk</div><div class="hw-stat-v">${n.disk_free_gb} GB</div></div>
+    `;
+    if (n.gpus && n.gpus.length) {
+      const g = n.gpus[0];
+      html += `
+        <div class="hw-stat"><div class="hw-stat-k">GPU Temp / Util</div><div class="hw-stat-v">${g.temp_c ?? "-"}°C · ${g.util_pct ?? "-"}%</div></div>
+        <div class="hw-stat"><div class="hw-stat-k">Live VRAM</div><div class="hw-stat-v">${g.vram_used_gb}/${g.vram_total_gb} GB</div></div>
+      `;
+    }
+    html += `</div>`;
+    if (d.loaded_models && d.loaded_models.length) {
+      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:8px;">Loaded in VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
+    }
+    box.innerHTML = html;
+  } catch (_) {}
+}
+
+async function loadMeshInfo() {
+  const box = document.getElementById("meshList");
+  try {
+    const res = await fetch("/api/mesh");
+    const data = await res.json();
+    if (!data.enabled || !data.peers.length) {
+      box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>To connect a mini-PC or another machine over Tailscale, start with <code>--peer http://IP:8000</code>.</div>`;
+      return;
+    }
+    box.innerHTML = data.peers
+      .map(
+        (p) => `
+      <div class="mesh-row">
+        <div><strong>${escapeHtml(p.name)}</strong><div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(p.url)}</div></div>
+        <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
+          ${p.online ? `● ${p.latency_ms} ms` : "○ Offline"}
+        </span>
+      </div>`
+      )
+      .join("");
+  } catch (_) {}
+}
+
+tierSelect.addEventListener("change", async () => {
+  const val = tierSelect.value;
+  const tier = val === "auto" ? null : Number(val);
+  const res = await fetch("/api/tier", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tier }),
+  });
+  const data = await res.json();
+  applySystemData(data);
+  showToast(`Active profile: ${data.hardware.tier_label}`);
+});
+
+contextPresetSelect.addEventListener("change", async () => {
+  const preset = contextPresetSelect.value;
+  const res = await fetch("/api/context", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ preset }),
+  });
+  const data = await res.json();
+  applySystemData(data);
+  showToast(`Context window updated: ${preset}`);
+});
+
+unloadVramBtn.addEventListener("click", async () => {
+  await fetch("/api/pool/unload", { method: "POST" });
+  await loadDiagnostics();
+  showToast("VRAM / RAM cleared");
+});
+
+// Sessions
+function renderSessions(filter = "") {
+  const q = filter.trim().toLowerCase();
+  const list = q ? allSessions.filter((s) => s.title.toLowerCase().includes(q)) : allSessions;
+  if (!list.length) {
+    sessionListEl.innerHTML = `<div style="padding:10px;font-size:0.76rem;color:var(--muted);">No conversations yet.</div>`;
+    return;
+  }
+  sessionListEl.innerHTML = "";
+  list.forEach((s) => {
+    const row = document.createElement("div");
+    row.className = "session-item" + (s.session_id === sessionId ? " active" : "");
+    row.innerHTML = `
+      <span class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
+      <span class="session-count">${s.message_count}</span>
+      <button class="session-del" type="button" title="Delete chat">🗑️</button>
+    `;
+    row.addEventListener("click", () => restoreSession(s.session_id));
+    row.querySelector(".session-del").addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await fetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
+      if (s.session_id === sessionId) startNewChat(false);
+      await loadSessions();
+      showToast("Chat deleted");
+    });
+    sessionListEl.appendChild(row);
+  });
+}
+
+sessionSearchEl.addEventListener("input", () => renderSessions(sessionSearchEl.value));
+
+async function loadSessions() {
+  try {
+    const res = await fetch("/api/sessions");
+    const data = await res.json();
+    allSessions = data.sessions || [];
+    renderSessions(sessionSearchEl.value);
+  } catch (_) {}
+}
+
+async function restoreSession(sid) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  sessionId = data.session_id;
+  profileSelect.value = data.profile || "general";
+  attachedFiles = data.attached_files || [];
+  renderAttachments();
+  canvas.clear();
+
+  feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
+  if (emptyState) emptyState.style.display = data.messages.length ? "none" : "block";
+
+  data.messages.forEach((m) => {
+    const el = document.createElement("div");
+    el.className = m.role === "user" ? "msg user" : "msg";
+    if (m.role === "user") {
+      el.innerHTML = `<div class="msg-label">You</div><div>${escapeHtml(m.content)}</div>`;
+    } else {
+      el.innerHTML = `<div class="msg-label">LocalMesh</div><div class="answer"></div>`;
+      const ans = el.querySelector(".answer");
+      ans.appendChild(renderMarkdown(m.content, showToast));
+      if (m.artifacts && m.artifacts.length) {
+        canvas.register(m.artifacts, false);
+        appendArtifactCards(ans, m.artifacts);
+      }
+    }
+    feedInner.appendChild(el);
+  });
+  appShell.classList.remove("mobile-drawer-open");
+  renderSessions(sessionSearchEl.value);
+  showToast("Chat restored (files included)");
+}
+
+async function startNewChat(notify = true) {
+  sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+  attachedFiles = [];
+  renderAttachments();
+  canvas.clear();
+  ctxPctEl.textContent = "0%";
+  feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
+  if (emptyState) emptyState.style.display = "block";
+  appShell.classList.remove("mobile-drawer-open");
+  renderSessions(sessionSearchEl.value);
+  if (notify) showToast("Started new chat");
+}
+newChatBtn.addEventListener("click", () => startNewChat(true));
+
+// Attachments
+function renderAttachments() {
+  attachmentsEl.innerHTML = "";
+  attachedFiles.forEach((f) => {
+    const chip = document.createElement("span");
+    chip.className = "att-chip";
+    chip.textContent = `📄 ${f.name} (${(f.size / 1024).toFixed(1)} KB)`;
+    attachmentsEl.appendChild(chip);
+  });
+}
+
+async function uploadFileObj(file) {
+  if (!file) return;
+  const lower = file.name.toLowerCase();
+  const isBinary = lower.endsWith(".pdf") || lower.endsWith(".xlsx");
+  try {
+    let res;
+    if (isBinary) {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binStr = "";
+      for (let i = 0; i < bytes.length; i++) binStr += String.fromCharCode(bytes[i]);
+      res = await fetch("/api/upload/binary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, filename: file.name, content_base64: btoa(binStr) }),
+      });
+    } else {
+      res = await fetch("/api/upload", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, filename: file.name, content: await file.text() }),
+      });
+    }
+    if (!res.ok) {
+      const err = await res.json();
+      showToast(err.detail || "File upload error.");
+      return;
+    }
+    const upData = await res.json();
+    attachedFiles = attachedFiles.filter((f) => f.name !== file.name);
+    attachedFiles.push({ name: file.name, size: file.size });
+    renderAttachments();
+    if (upData.ui_artifact) canvas.register([upData.ui_artifact], true);
+    showToast(`Attached locally: ${file.name}`);
+  } catch (err) {
+    showToast("Error reading file: " + err);
+  }
+}
+
+attachBtn.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", async () => {
+  await uploadFileObj(fileInput.files[0]);
+  fileInput.value = "";
+});
+composer.addEventListener("dragover", (e) => {
+  e.preventDefault();
+  composer.classList.add("dragover");
+});
+composer.addEventListener("dragleave", () => composer.classList.remove("dragover"));
+composer.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  composer.classList.remove("dragover");
+  if (e.dataTransfer.files.length) await uploadFileObj(e.dataTransfer.files[0]);
+});
+
+compactBtn.addEventListener("click", async () => {
+  const res = await fetch("/api/session/compact", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+  const d = await res.json();
+  showToast(`Context compacted (${d.compacted_turns} turns summarized)`);
+});
+
+function appendArtifactCards(container, artifacts) {
+  const wrap = document.createElement("div");
+  wrap.className = "artifact-cards";
+  artifacts.forEach((art) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "artifact-card-btn";
+    btn.innerHTML = `${ARTIFACT_ICONS[art.kind] || "📄"} <span>${escapeHtml(art.title)}</span> <span class="sub">${escapeHtml(art.filename)} →</span>`;
+    btn.addEventListener("click", () => {
+      canvas.viewMode = "preview";
+      canvas.open(art.id);
+    });
+    wrap.appendChild(btn);
+  });
+  container.appendChild(wrap);
+}
+
+function setRunningButton(running) {
+  if (running) {
+    sendBtn.textContent = "⏹ Stop";
+    sendBtn.classList.add("stop-mode");
+    sendBtn.type = "button";
+  } else {
+    sendBtn.textContent = "Send ↗";
+    sendBtn.classList.remove("stop-mode");
+    sendBtn.type = "submit";
+  }
+}
+
+async function stopCurrentRun() {
+  if (currentRunAbort) currentRunAbort.abort();
+  try {
+    await fetch("/api/run/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+  } catch (_) {}
+  showToast("Generation stopped");
+}
+
+async function sendPrompt(text) {
+  if (!text.trim()) return;
+  if (emptyState) emptyState.style.display = "none";
+
+  const userEl = document.createElement("div");
+  userEl.className = "msg user";
+  userEl.innerHTML = `<div class="msg-label">You</div><div>${escapeHtml(text)}</div>`;
+  feedInner.appendChild(userEl);
+
+  const botEl = document.createElement("div");
+  botEl.className = "msg";
+  botEl.innerHTML = `
+    <div class="msg-label">LocalMesh</div>
+    <div class="status-ribbon">
+      <div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">Starting local AI team...</span></div>
+      <div class="shimmer-bar"></div>
+    </div>
+    <div class="timeline nerd-flex"></div>
+    <div class="answer" style="color:var(--muted);"></div>
+    <div class="telemetry"></div>
+  `;
+  feedInner.appendChild(botEl);
+  feedEl.scrollTop = feedEl.scrollHeight;
+
+  const ribbonRow = botEl.querySelector(".ribbon-row");
+  const ribbonText = botEl.querySelector(".ribbon-text");
+  const shimmerBar = botEl.querySelector(".shimmer-bar");
+  const timeline = botEl.querySelector(".timeline");
+  const answerEl = botEl.querySelector(".answer");
+  const telemetryEl = botEl.querySelector(".telemetry");
+
+  const wantsVisual = /grafico|grafici|plot|chart|graph|draw|disegna|istogramma|histogram|mini-app|html/i.test(text);
+  if (wantsVisual) canvas.showLoading("Preparing Canvas...");
+
+  currentRunAbort = new AbortController();
+  setRunningButton(true);
+
+  const preset = presetSelect.value;
+  const body = {
+    prompt: text,
+    session_id: sessionId,
+    profile: profileSelect.value,
+    roles: preset === "auto" ? null : preset.split(","),
+    use_router_model: useRouterModel.checked,
+  };
+
+  const chips = {};
+  let streamedText = "";
+
+  try {
+    const response = await fetch("/api/run/stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: currentRunAbort.signal,
+    });
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const events = buffer.split("\n\n");
+      buffer = events.pop() || "";
+
+      for (const rawEvent of events) {
+        const lines = rawEvent.split("\n");
+        let eventType = "message", dataStr = "";
+        for (const line of lines) {
+          if (line.startsWith("event:")) eventType = line.slice(6).trim();
+          if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+        }
+        if (!dataStr) continue;
+        const payload = JSON.parse(dataStr);
+
+        if (eventType === "step_start") {
+          ribbonText.textContent = ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
+          if (payload.index > 1) {
+            const arrow = document.createElement("span");
+            arrow.className = "relay-arrow";
+            arrow.textContent = "━━▶";
+            timeline.appendChild(arrow);
+          }
+          const chip = document.createElement("span");
+          chip.className = "step-chip running";
+          chip.textContent = `${payload.role} (${payload.model_id})`;
+          timeline.appendChild(chip);
+          chips[payload.index] = chip;
+        } else if (eventType === "token") {
+          streamedText += payload.text;
+          answerEl.style.color = "var(--text)";
+          answerEl.innerHTML = escapeHtml(streamedText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
+        } else if (eventType === "step_done") {
+          const chip = chips[payload.index];
+          if (chip) {
+            chip.className = "step-chip done";
+            chip.textContent = `✓ ${payload.role} · ${payload.tokens_per_second} tok/s · swap ${(payload.swap_time_ms / 1000).toFixed(2)}s`;
+          }
+        } else if (eventType === "done") {
+          shimmerBar.style.display = "none";
+          const totalSec = ((payload.total_generation_time_ms + payload.total_swap_time_ms) / 1000).toFixed(1);
+          ribbonRow.classList.add("done");
+          ribbonRow.innerHTML = `<span>✓</span><span>Completed in ${totalSec}s</span>`;
+
+          answerEl.style.color = "var(--text)";
+          answerEl.innerHTML = "";
+          answerEl.appendChild(renderMarkdown(payload.final_answer, showToast));
+
+          if (payload.ui_artifacts && payload.ui_artifacts.length) {
+            canvas.register(payload.ui_artifacts, true);
+            appendArtifactCards(answerEl, payload.ui_artifacts);
+          } else if (canvas.loading) {
+            canvas.loading = false;
+            canvas.render();
+          }
+
+          telemetryEl.innerHTML = `
+            <span class="nerd-only">Swap: <strong>${payload.swap_count}</strong> (${(payload.total_swap_time_ms / 1000).toFixed(2)}s)</span>
+            <span class="nerd-only">Gen: <strong>${(payload.total_generation_time_ms / 1000).toFixed(2)}s</strong></span>
+            <span class="nerd-only">VRAM: <strong>${payload.peak_memory_gb.toFixed(2)} / ${payload.memory_budget_gb.toFixed(2)} GB</strong></span>
+          `;
+
+          if (payload.compaction) {
+            ctxPctEl.textContent = `${payload.compaction.context_pct || 0}%`;
+            if (payload.compaction.compacted_turns > 0) {
+              const cp = document.createElement("span");
+              cp.className = "compact-pill";
+              cp.textContent = `🗜️ compacted context: ${payload.compaction.compacted_turns} turns`;
+              cp.addEventListener("click", () => alert(payload.compaction.compacted_summary || ""));
+              telemetryEl.appendChild(cp);
+            }
+          }
+
+          if (payload.compressed_context) {
+            const details = document.createElement("details");
+            details.className = "handoff nerd-only";
+            details.innerHTML = `
+              <summary>Context Handoff between specialists</summary>
+              <pre>${escapeHtml(payload.compressed_context)}</pre>
+            `;
+            botEl.appendChild(details);
+          }
+
+          loadSessions();
+          loadDiagnostics();
+        } else if (eventType === "cancelled") {
+          shimmerBar.style.display = "none";
+          ribbonRow.innerHTML = `<span>⏹</span><span>Cancelled by user</span>`;
+        } else if (eventType === "error") {
+          shimmerBar.style.display = "none";
+          answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
+        }
+        feedEl.scrollTop = feedEl.scrollHeight;
+      }
+    }
+  } catch (err) {
+    shimmerBar.style.display = "none";
+    if (err.name === "AbortError") {
+      ribbonRow.innerHTML = `<span>⏹</span><span>Stopped</span>`;
+    } else {
+      answerEl.innerHTML = `<div class="err-box">Connection error: ${escapeHtml(String(err))}</div>`;
+    }
+  } finally {
+    currentRunAbort = null;
+    setRunningButton(false);
+  }
+}
+
+sendBtn.addEventListener("click", () => {
+  if (sendBtn.classList.contains("stop-mode")) stopCurrentRun();
+});
+composer.addEventListener("submit", (e) => {
+  e.preventDefault();
+  if (sendBtn.classList.contains("stop-mode")) return;
+  const val = promptInput.value;
+  promptInput.value = "";
+  sendPrompt(val);
+});
+promptInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    if (!sendBtn.classList.contains("stop-mode")) composer.requestSubmit();
+  }
+});
+document.querySelectorAll(".example-btn").forEach((btn) => {
+  btn.addEventListener("click", () => sendPrompt(btn.dataset.prompt));
+});
+
+initPreferences();
+loadSystemInfo();
+loadSessions();
+loadDiagnostics();
+loadMeshInfo();
+setInterval(loadDiagnostics, 10000);

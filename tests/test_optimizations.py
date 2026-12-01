@@ -1,0 +1,154 @@
+"""Tests for Step 3 optimizations: RuntimeTuner, QualityEvaluator, and BenchmarkComparator."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from localmesh.benchmark.comparator import compare_reports
+from localmesh.benchmark.evaluator import evaluate_output
+from localmesh.benchmark.runner import BenchmarkRunner
+from localmesh.hardware.profiler import GPUInfo, HardwareProfiler, HardwareTier
+from localmesh.registry.catalog import ModelRegistry
+from localmesh.runtime.backend import MockBackend
+from localmesh.runtime.tuner import RuntimeTuner
+
+
+def test_runtime_tuner_kv_quant_and_hybrid_gpu_offload() -> None:
+    registry = ModelRegistry.load_default()
+    coder_1_5b = registry.get("qwen2.5-coder-1.5b")
+    coder_14b = registry.get("qwen2.5-coder-14b")
+
+    tier0 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    tuned_t0 = RuntimeTuner.tune(coder_1_5b, tier0)
+    assert tuned_t0.kv_quant == "q4_0"
+    assert tuned_t0.gpu_layers == 0
+    assert tuned_t0.flash_attn is False
+    assert tuned_t0.batch_size == 512
+
+    # 8 GB GPU trying to run a 14B model (~9.8 GB VRAM) -> partial GPU offload
+    gpu_8gb = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        ram_total_gb=32.0,
+        ram_available_gb=24.0,
+        gpus=[GPUInfo(name="RTX 4060", vendor="nvidia", vram_total_gb=8.0, vram_free_gb=7.5)],
+    )
+    tuned_hybrid = RuntimeTuner.tune(coder_14b, gpu_8gb)
+    assert 1 <= tuned_hybrid.gpu_layers < 32
+    assert tuned_hybrid.kv_quant == "q4_0"
+    assert tuned_hybrid.flash_attn is True
+
+
+def test_runtime_tuner_speculative_decoding_same_family(tmp_path: Path) -> None:
+    registry = ModelRegistry.load_default()
+    draft = registry.get("qwen2.5-0.5b-router")
+    target_qwen = registry.get("qwen2.5-coder-7b")
+    target_gemma = registry.get("gemma-3-12b-writer")
+
+    # Place fake downloaded draft GGUF on disk
+    draft_file = tmp_path / draft.filename
+    draft_file.write_bytes(b"GGUF_DRAFT")
+
+    prosumer = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=24,
+        ram_total_gb=32.0,
+        ram_available_gb=20.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.0)],
+    )
+
+    tuned_qwen = RuntimeTuner.tune(
+        target_qwen,
+        prosumer,
+        registry=registry,
+        models_dir=tmp_path,
+        enable_speculative=True,
+    )
+    assert tuned_qwen.draft_model_id == draft.id
+    assert tuned_qwen.draft_model_path == draft_file
+
+    # Different model family (gemma3) must NOT pair with qwen2.5 draft
+    tuned_gemma = RuntimeTuner.tune(
+        target_gemma,
+        prosumer,
+        registry=registry,
+        models_dir=tmp_path,
+        enable_speculative=True,
+    )
+    assert tuned_gemma.draft_model_id is None
+
+
+def test_quality_evaluator_python_ast_and_repetition() -> None:
+    good = evaluate_output(
+        final_answer="Here is the Python function to read a CSV file and count its rows.",
+        all_step_outputs=["```python\ndef add(a, b):\n    return a + b\n```"],
+        expected_keywords=["python", "csv"],
+        expect_python_code=True,
+    )
+    assert good.code_valid is True
+    assert good.no_repetition_loop is True
+    assert good.score == 1.0
+
+    bad_syntax = evaluate_output(
+        final_answer="Here is the Python script for CSV.",
+        all_step_outputs=["```python\ndef broken(:\n    pass\n```"],
+        expected_keywords=["python", "csv"],
+        expect_python_code=True,
+    )
+    assert bad_syntax.code_valid is False
+    assert bad_syntax.score < good.score
+
+    looping = evaluate_output(
+        final_answer=" ".join(["repetition"] * 40),
+        all_step_outputs=[],
+        expected_keywords=[],
+        expect_python_code=False,
+    )
+    assert looping.no_repetition_loop is False
+
+
+def test_benchmark_comparator() -> None:
+    registry = ModelRegistry.load_default()
+    tier0 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    rep_slow = BenchmarkRunner(registry, tier0, MockBackend(simulated_tps=30.0)).run()
+    rep_fast = BenchmarkRunner(registry, tier0, MockBackend(simulated_tps=60.0)).run()
+
+    diff = compare_reports(rep_slow, rep_fast)
+    assert diff.tps_candidate > diff.tps_baseline
+    assert diff.tps_delta_pct > 50.0
+    assert diff.pass_rate_baseline == 1.0
+    assert diff.pass_rate_candidate == 1.0
+
+
+def test_context_budget_scales_by_tier_and_preset() -> None:
+    b0 = RuntimeTuner.context_budget(HardwareTier.TIER_0_ULTRALIGHT, "auto")
+    b1 = RuntimeTuner.context_budget(HardwareTier.TIER_1_CONSUMER, "auto")
+    b2 = RuntimeTuner.context_budget(HardwareTier.TIER_2_PROSUMER, "auto")
+
+    assert b0.handoff_token_budget < b1.handoff_token_budget < b2.handoff_token_budget
+    assert b0.max_history_chars < b1.max_history_chars < b2.max_history_chars
+    assert b0.max_doc_chars < b1.max_doc_chars < b2.max_doc_chars
+    assert b0.max_output_tokens < b1.max_output_tokens < b2.max_output_tokens
+
+    c1 = RuntimeTuner.context_budget(HardwareTier.TIER_1_CONSUMER, "compact")
+    e1 = RuntimeTuner.context_budget(HardwareTier.TIER_1_CONSUMER, "extended")
+    assert c1.handoff_token_budget < b1.handoff_token_budget < e1.handoff_token_budget
+    assert c1.max_history_chars < b1.max_history_chars < e1.max_history_chars

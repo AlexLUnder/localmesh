@@ -1,0 +1,206 @@
+"""SQLite persistence for LocalMesh chat sessions, messages, artifacts, and compactions."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+from localmesh.runtime.downloader import default_localmesh_dir
+
+
+_SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def default_db_path() -> Path:
+    base = default_localmesh_dir()
+    base.mkdir(parents=True, exist_ok=True)
+    return base / "sessions.db"
+
+
+class SessionStore:
+    """Lightweight stdlib SQLite store so chats and artifacts survive page reloads and restarts."""
+
+    def __init__(self, db_path: Optional[Path] = None) -> None:
+        self.db_path = db_path or default_db_path()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    profile TEXT NOT NULL DEFAULT 'general',
+                    compacted_turns INTEGER NOT NULL DEFAULT 0,
+                    compacted_summary TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    telemetry_json TEXT NOT NULL DEFAULT '{}',
+                    artifacts_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (session_id) REFERENCES sessions(session_id) ON DELETE CASCADE
+                );
+                """
+            )
+
+    @staticmethod
+    def _now() -> str:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def upsert_session(
+        self,
+        session_id: str,
+        *,
+        title: str,
+        profile: str = "general",
+        compacted_turns: int = 0,
+        compacted_summary: str = "",
+    ) -> None:
+        now = self._now()
+        short_title = title.strip()[:64] or "New chat"
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT session_id FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET profile = ?, compacted_turns = ?, compacted_summary = ?, updated_at = ?
+                    WHERE session_id = ?
+                    """,
+                    (profile, compacted_turns, compacted_summary, now, session_id),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (session_id, title, profile, compacted_turns, compacted_summary, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (session_id, short_title, profile, compacted_turns, compacted_summary, now, now),
+                )
+
+    def append_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        telemetry: Optional[dict] = None,
+        artifacts: Optional[list[dict]] = None,
+    ) -> None:
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    session_id,
+                    role,
+                    content,
+                    json.dumps(telemetry or {}, ensure_ascii=False),
+                    json.dumps(artifacts or [], ensure_ascii=False),
+                    now,
+                ),
+            )
+            conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+
+    def list_sessions(self, limit: int = 20) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.session_id, s.title, s.profile, s.compacted_turns, s.updated_at,
+                       COUNT(m.id) AS message_count
+                FROM sessions s
+                LEFT JOIN messages m ON m.session_id = s.session_id
+                GROUP BY s.session_id
+                ORDER BY s.updated_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_session(self, session_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            s_row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if not s_row:
+                return None
+            m_rows = conn.execute(
+                "SELECT role, content, telemetry_json, artifacts_json, created_at FROM messages WHERE session_id = ? ORDER BY id ASC",
+                (session_id,),
+            ).fetchall()
+
+        messages = []
+        for m in m_rows:
+            messages.append(
+                {
+                    "role": m["role"],
+                    "content": m["content"],
+                    "telemetry": json.loads(m["telemetry_json"] or "{}"),
+                    "artifacts": json.loads(m["artifacts_json"] or "[]"),
+                    "created_at": m["created_at"],
+                }
+            )
+        result = dict(s_row)
+        result["messages"] = messages
+        return result
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.db_path.parent / "uploads"
+
+    @staticmethod
+    def _safe_session_key(session_id: str) -> str:
+        return _SAFE_ID_RE.sub("_", session_id.strip()) or "default"
+
+    def save_session_file(self, session_id: str, filename: str, raw_content: str) -> Path:
+        safe_sid = self._safe_session_key(session_id)
+        safe_name = Path(filename).name
+        target_dir = self.uploads_dir / safe_sid
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / safe_name
+        dest.write_text(raw_content, encoding="utf-8")
+        return dest
+
+    def load_session_files(self, session_id: str) -> dict[str, str]:
+        safe_sid = self._safe_session_key(session_id)
+        target_dir = self.uploads_dir / safe_sid
+        if not target_dir.exists() or not target_dir.is_dir():
+            return {}
+        loaded: dict[str, str] = {}
+        for p in sorted(target_dir.iterdir()):
+            if p.is_file():
+                loaded[p.name] = p.read_text(encoding="utf-8", errors="replace")
+        return loaded
+
+    def delete_session(self, session_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        safe_sid = self._safe_session_key(session_id)
+        target_dir = self.uploads_dir / safe_sid
+        if target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=True)

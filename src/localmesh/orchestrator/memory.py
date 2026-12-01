@@ -1,0 +1,304 @@
+"""Compressed multi-turn conversation memory and lightweight local document RAG store."""
+
+from __future__ import annotations
+
+import csv
+import io
+import re
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+from localmesh.orchestrator.handoff import HandoffPacket
+
+
+_WORD_RE = re.compile(r"[a-zA-Z0-9àèéìòù_]{3,}")
+
+
+class TurnRecord(BaseModel):
+    """Single compressed conversation turn."""
+
+    user_prompt: str
+    assistant_summary: str
+
+
+class AttachedDocument(BaseModel):
+    """Text document attached locally to a conversation session."""
+
+    name: str
+    content: str
+    raw_content: str = ""
+    size_bytes: int = Field(ge=0)
+
+
+class SessionState(BaseModel):
+    """In-memory state for one chat session."""
+
+    session_id: str
+    turns: list[TurnRecord] = Field(default_factory=list)
+    documents: list[AttachedDocument] = Field(default_factory=list)
+    compacted_turns: int = 0
+    compacted_summary: str = ""
+
+
+class ConversationMemory:
+    """Keeps multi-turn context and attached local files compact for small consumer models."""
+
+    def __init__(self, *, max_turns: int = 6, max_history_chars: int = 1600, max_doc_chars: int = 2400) -> None:
+        self.max_turns = max_turns
+        self.max_history_chars = max_history_chars
+        self.max_doc_chars = max_doc_chars
+        self._sessions: dict[str, SessionState] = {}
+
+    def apply_budget(self, *, max_turns: int, max_history_chars: int, max_doc_chars: int) -> None:
+        """Dynamically adjust memory limits when hardware tier or context preset changes."""
+        self.max_turns = max(2, max_turns)
+        self.max_history_chars = max(800, max_history_chars)
+        self.max_doc_chars = max(1000, max_doc_chars)
+
+    def get_or_create(self, session_id: str) -> SessionState:
+        if session_id not in self._sessions:
+            self._sessions[session_id] = SessionState(session_id=session_id)
+        return self._sessions[session_id]
+
+    def add_document(self, session_id: str, name: str, content: str) -> AttachedDocument:
+        state = self.get_or_create(session_id)
+        # Replace if same filename uploaded again
+        state.documents = [d for d in state.documents if d.name != name]
+        clean_raw = content.lstrip("\ufeff")
+        processed = self._preprocess_document(name, clean_raw)
+        doc = AttachedDocument(
+            name=name,
+            content=processed,
+            raw_content=clean_raw,
+            size_bytes=len(clean_raw.encode("utf-8")),
+        )
+        state.documents.append(doc)
+        return doc
+
+    def get_raw_documents(self, session_id: Optional[str]) -> dict[str, str]:
+        if not session_id or session_id not in self._sessions:
+            return {}
+        return {d.name: (d.raw_content or d.content) for d in self._sessions[session_id].documents}
+
+    @staticmethod
+    def _preprocess_document(name: str, content: str) -> str:
+        """Turn raw tabular CSVs into compact schema + stats + Top-3 rankings + sample rows."""
+        if not name.lower().endswith(".csv"):
+            return content
+
+        cleaned = content.strip()
+        try:
+            reader = csv.DictReader(io.StringIO(cleaned))
+            fieldnames = list(reader.fieldnames or [])
+            rows = list(reader)
+        except Exception:
+            return cleaned
+
+        if not fieldnames or not rows:
+            return cleaned
+
+        label_cols = fieldnames[:2] if len(fieldnames) >= 2 else fieldnames[:1]
+
+        def _row_label(r: dict[str, str]) -> str:
+            parts = [(r.get(c) or "").strip() for c in label_cols]
+            return " / ".join(p for p in parts if p) or "row"
+
+        lines = [
+            f"File Type: Tabular CSV ({len(rows)} rows, {len(fieldnames)} columns)",
+            f"Columns: {', '.join(fieldnames)}",
+        ]
+
+        # Compute compact numeric summaries + Top 3 rows per numeric column
+        numeric_stats: list[str] = []
+        top_rankings: list[str] = []
+        for col in fieldnames:
+            scored: list[tuple[float, dict[str, str]]] = []
+            for r in rows:
+                raw_v = (r.get(col) or "").strip()
+                if not raw_v:
+                    continue
+                try:
+                    scored.append((float(raw_v), r))
+                except ValueError:
+                    continue
+            if len(scored) >= max(2, len(rows) // 2):
+                vals = [v for v, _ in scored]
+                total = sum(vals)
+                avg = total / len(vals)
+                numeric_stats.append(
+                    f"  - {col}: sum={total:.2f}, avg={avg:.2f}, min={min(vals):.2f}, max={max(vals):.2f}"
+                )
+                top3 = sorted(scored, key=lambda x: x[0], reverse=True)[:3]
+                top3_str = ", ".join(f"{_row_label(r)} ({v:.2f})" for v, r in top3)
+                top_rankings.append(f"  - Top 3 by {col}: {top3_str}")
+
+        if numeric_stats:
+            lines.append("Numeric Column Statistics:")
+            lines.extend(numeric_stats[:10])
+        if top_rankings:
+            lines.append("Top 3 Rankings Across Full Dataset:")
+            lines.extend(top_rankings[:8])
+
+        # Include first 3 sample rows rounded to 2 decimals
+        lines.append("First 3 Sample Rows:")
+        for row in rows[:3]:
+            formatted = []
+            for col in fieldnames:
+                val = (row.get(col) or "").strip()
+                try:
+                    num = float(val)
+                    val = f"{num:.2f}" if ("." in val) else str(int(num))
+                except ValueError:
+                    pass
+                formatted.append(f"{col}={val}")
+            lines.append("  | " + ", ".join(formatted))
+
+        return "\n".join(lines)
+
+    def remove_document(self, session_id: str, name: str) -> bool:
+        state = self.get_or_create(session_id)
+        before = len(state.documents)
+        state.documents = [d for d in state.documents if d.name != name]
+        return len(state.documents) < before
+
+    def record_turn(self, session_id: str, user_prompt: str, assistant_answer: str) -> None:
+        state = self.get_or_create(session_id)
+        state.turns.append(
+            TurnRecord(
+                user_prompt=HandoffPacket.compress_text(user_prompt, max_chars=180),
+                assistant_summary=HandoffPacket.compress_text(assistant_answer, max_chars=260),
+            )
+        )
+        if len(state.turns) > self.max_turns:
+            self.compact_session(session_id, keep_recent=max(2, self.max_turns // 2))
+
+    def compact_session(self, session_id: str, *, keep_recent: int = 2) -> dict:
+        """Compact older turns into a concise running summary while preserving recent turns."""
+        state = self.get_or_create(session_id)
+        if len(state.turns) <= keep_recent:
+            return {
+                "compacted_turns": state.compacted_turns,
+                "compacted_summary": state.compacted_summary,
+                "active_turns": len(state.turns),
+            }
+
+        older = state.turns[:-keep_recent] if keep_recent > 0 else list(state.turns)
+        state.turns = state.turns[-keep_recent:] if keep_recent > 0 else []
+
+        new_bullets = [
+            f"• {HandoffPacket.compress_text(t.user_prompt, max_chars=90)} → {HandoffPacket.compress_text(t.assistant_summary, max_chars=130)}"
+            for t in older
+        ]
+        merged = (
+            f"{state.compacted_summary}\n" + "\n".join(new_bullets)
+            if state.compacted_summary
+            else "\n".join(new_bullets)
+        ).strip()
+        if len(merged) > 900:
+            merged = merged[-900:]
+
+        state.compacted_turns += len(older)
+        state.compacted_summary = merged
+        return {
+            "compacted_turns": state.compacted_turns,
+            "compacted_summary": state.compacted_summary,
+            "active_turns": len(state.turns),
+        }
+
+    def compaction_info(self, session_id: Optional[str]) -> dict:
+        if not session_id or session_id not in self._sessions:
+            return {"compacted_turns": 0, "compacted_summary": "", "context_pct": 0}
+        state = self._sessions[session_id]
+        used_chars = len(state.compacted_summary) + sum(
+            len(t.user_prompt) + len(t.assistant_summary) for t in state.turns
+        )
+        pct = min(100, int((used_chars / max(1, self.max_history_chars)) * 100))
+        return {
+            "compacted_turns": state.compacted_turns,
+            "compacted_summary": state.compacted_summary,
+            "context_pct": pct,
+        }
+
+    def clear(self, session_id: str) -> None:
+        self._sessions.pop(session_id, None)
+
+    def build_enriched_prompt(self, session_id: Optional[str], current_prompt: str) -> str:
+        """Combine compressed prior turns and relevant local document excerpts with current prompt."""
+        if not session_id or session_id not in self._sessions:
+            return current_prompt
+
+        state = self._sessions[session_id]
+        sections: list[str] = [
+            f"CURRENT REQUEST (answer this directly without repeating prior overviews):\n{current_prompt}"
+        ]
+
+        if state.documents:
+            excerpts = self._extract_relevant_excerpts(state.documents, current_prompt)
+            if excerpts:
+                sections.append(f"ATTACHED LOCAL DOCUMENTS:\n{excerpts}")
+
+        if state.compacted_summary or state.turns:
+            parts: list[str] = []
+            if state.compacted_summary:
+                parts.append(f"[Compacted Summary of {state.compacted_turns} earlier turns]\n{state.compacted_summary}")
+            if state.turns:
+                turn_lines = [
+                    f"- User: {t.user_prompt}\n  Assistant: {t.assistant_summary}"
+                    for t in state.turns
+                ]
+                parts.append("\n".join(turn_lines))
+            history = "\n".join(parts)
+            if len(history) > self.max_history_chars:
+                history = history[-self.max_history_chars :]
+            sections.append(f"CONVERSATION HISTORY (reference only):\n{history}")
+
+        if len(sections) == 1:
+            return current_prompt
+
+        return "\n\n".join(sections)
+
+    def _extract_relevant_excerpts(self, docs: list[AttachedDocument], query: str) -> str:
+        """Select the most query-relevant chunks across attached local files within max_doc_chars."""
+        query_terms = set(_WORD_RE.findall(query.lower()))
+        scored_chunks: list[tuple[int, str, str]] = []
+
+        for doc in docs:
+            chunks = self._chunk_text(doc.content, chunk_size=600)
+            for idx, chunk in enumerate(chunks):
+                chunk_terms = set(_WORD_RE.findall(chunk.lower()))
+                overlap = len(query_terms & chunk_terms) if query_terms else 0
+                # Slight boost to opening chunk so file headers/summaries are always considered
+                score = overlap * 10 + (2 if idx == 0 else 0)
+                scored_chunks.append((score, doc.name, chunk))
+
+        scored_chunks.sort(key=lambda item: item[0], reverse=True)
+
+        selected: list[str] = []
+        used = 0
+        for _, name, chunk in scored_chunks:
+            block = f"[{name}]\n{chunk.strip()}"
+            if used + len(block) > self.max_doc_chars:
+                remaining = self.max_doc_chars - used
+                if remaining > 120:
+                    selected.append(block[: remaining - 15] + "\n...[truncated]")
+                break
+            selected.append(block)
+            used += len(block) + 2
+
+        return "\n\n".join(selected)
+
+    @staticmethod
+    def _chunk_text(text: str, *, chunk_size: int = 600) -> list[str]:
+        cleaned = text.strip()
+        if not cleaned:
+            return []
+        if len(cleaned) <= chunk_size:
+            return [cleaned]
+        chunks: list[str] = []
+        start = 0
+        while start < len(cleaned):
+            end = min(len(cleaned), start + chunk_size)
+            chunks.append(cleaned[start:end])
+            start = end
+        return chunks

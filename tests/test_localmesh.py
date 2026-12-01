@@ -1,0 +1,217 @@
+"""Automated unit and integration tests for LocalMesh."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from localmesh.api import ChatCompletionRequest, ChatMessage, create_app
+from localmesh.benchmark.runner import BenchmarkRunner
+from localmesh.hardware.profiler import GPUInfo, HardwareProfiler, HardwareTier
+from localmesh.orchestrator.handoff import HandoffPacket
+from localmesh.orchestrator.pipeline import CollaborationPipeline
+from localmesh.orchestrator.router import TaskRouter
+from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.runtime.backend import MockBackend
+from localmesh.runtime.pool import ModelPoolManager
+
+
+def test_hardware_tier_classification() -> None:
+    ultralight = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.5,
+        gpus=[],
+    )
+    assert ultralight.tier == HardwareTier.TIER_0_ULTRALIGHT
+    assert ultralight.use_gpu is False
+    assert ultralight.recommended_max_concurrent_models == 1
+
+    consumer = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        ram_total_gb=16.0,
+        ram_available_gb=11.0,
+        gpus=[GPUInfo(name="RTX 4060", vendor="nvidia", vram_total_gb=8.0, vram_free_gb=7.5)],
+    )
+    assert consumer.tier == HardwareTier.TIER_1_CONSUMER
+    assert consumer.use_gpu is True
+    assert consumer.safe_memory_budget_gb <= 7.5
+
+    prosumer = HardwareProfiler.classify(
+        os_name="Linux",
+        cpu_arch="x86_64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=32,
+        ram_total_gb=64.0,
+        ram_available_gb=50.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.0)],
+    )
+    assert prosumer.tier == HardwareTier.TIER_2_PROSUMER
+    assert prosumer.recommended_max_concurrent_models == 2
+
+
+def test_registry_selects_models_within_budget() -> None:
+    registry = ModelRegistry.load_default()
+    tier0 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    coder_t0 = registry.select_best_model(SpecialistRole.CODER, tier0)
+    assert coder_t0.min_tier == 0
+    assert coder_t0.estimated_memory_gb(tier0.use_gpu) <= tier0.safe_memory_budget_gb
+
+    tier2 = HardwareProfiler.classify(
+        os_name="Linux",
+        cpu_arch="x86_64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=32,
+        ram_total_gb=64.0,
+        ram_available_gb=48.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.0)],
+    )
+    coder_t2 = registry.select_best_model(SpecialistRole.CODER, tier2)
+    assert coder_t2.params_b > coder_t0.params_b
+
+
+def test_model_pool_hot_swapping_evicts_lru() -> None:
+    registry = ModelRegistry.load_default()
+    tier0 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    backend = MockBackend()
+    with ModelPoolManager(backend, tier0) as pool:
+        coder = registry.select_best_model(SpecialistRole.CODER, tier0)
+        writer = registry.select_best_model(SpecialistRole.WRITER, tier0)
+
+        loaded1, ms1 = pool.acquire(coder)
+        assert loaded1 is True
+        assert ms1 > 0
+        assert backend.is_loaded(coder.id)
+
+        # Acquiring the same model again should be a cache hit (0 swap time)
+        loaded_again, ms_again = pool.acquire(coder)
+        assert loaded_again is False
+        assert ms_again == 0.0
+
+        # Tier 0 allows only 1 concurrent model -> writer evicts coder
+        loaded2, ms2 = pool.acquire(writer)
+        assert loaded2 is True
+        assert ms2 > 0
+        assert backend.is_loaded(writer.id)
+        assert not backend.is_loaded(coder.id)
+
+        stats = pool.stats()
+        assert stats.swap_count == 2
+        assert stats.peak_memory_gb <= tier0.safe_memory_budget_gb
+        assert stats.events[-1].evicted_model_ids == [coder.id]
+
+
+def test_pipeline_handoff_extracts_artifacts_and_passes_context() -> None:
+    registry = ModelRegistry.load_default()
+    tier1 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        ram_total_gb=16.0,
+        ram_available_gb=12.0,
+    )
+    backend = MockBackend()
+    with ModelPoolManager(backend, tier1) as pool:
+        pipeline = CollaborationPipeline(registry, tier1, pool)
+        result = pipeline.run(
+            "Analyze how to read a CSV, write the Python script, and explain it clearly.",
+            explicit_roles=[SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER],
+        )
+
+    assert len(result.steps) == 3
+    assert [s.role for s in result.steps] == [
+        SpecialistRole.REASONER,
+        SpecialistRole.CODER,
+        SpecialistRole.WRITER,
+    ]
+    assert "coder_code" in result.handoff.artifacts
+    assert "summarize_csv" in result.handoff.artifacts["coder_code"]
+    assert result.handoff.compressed_context
+    assert result.final_answer.strip()
+    assert result.pool_stats.swap_count == 3
+
+
+def test_heuristic_router_zero_overhead() -> None:
+    plan = TaskRouter.heuristic_plan("Write a Python script to read a CSV and explain it")
+    assert SpecialistRole.CODER in plan.steps
+    assert SpecialistRole.WRITER in plan.steps
+    assert plan.used_router_model is False
+
+
+def test_handoff_packet_respects_token_budget() -> None:
+    packet = HandoffPacket(
+        original_goal="Goal " * 200,
+        compressed_context="Context " * 200,
+        token_budget=128,
+    )
+    rendered = packet.render_for_specialist(SpecialistRole.WRITER)
+    assert len(rendered) <= 128 * 4 + 30
+
+
+def test_benchmark_runner_and_report_export(tmp_path: Path) -> None:
+    registry = ModelRegistry.load_default()
+    tier0 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=4,
+        cpu_cores_logical=8,
+        ram_total_gb=8.0,
+        ram_available_gb=5.0,
+    )
+    runner = BenchmarkRunner(registry, tier0, MockBackend())
+    report = runner.run()
+
+    assert report.summary.total_cases == 3
+    assert report.summary.passed_cases == 3
+    assert report.summary.pass_rate == 1.0
+
+    json_path, md_path = report.save(tmp_path)
+    assert json_path.exists()
+    assert md_path.exists()
+    assert "LocalMesh Benchmark Report" in md_path.read_text(encoding="utf-8")
+
+
+def test_openai_compatible_api() -> None:
+    app = create_app(mock=True, override_tier=HardwareTier.TIER_0_ULTRALIGHT)
+    schema = app.openapi()
+    assert "/health" in schema["paths"]
+    assert "/v1/models" in schema["paths"]
+    assert "/v1/chat/completions" in schema["paths"]
+
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+
+    health = routes["/health"]()
+    assert health["status"] == "ok"
+
+    models = routes["/v1/models"]()
+    ids = [m["id"] for m in models["data"]]
+    assert "localmesh-auto" in ids
+
+    chat = routes["/v1/chat/completions"](
+        ChatCompletionRequest(
+            model="localmesh-auto",
+            messages=[ChatMessage(role="user", content="Write a Python script for CSV and explain it")],
+        )
+    )
+    assert chat["choices"][0]["message"]["content"]
+    assert chat["localmesh_telemetry"]["steps"]

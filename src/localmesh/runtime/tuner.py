@@ -1,0 +1,192 @@
+"""Hardware-aware runtime tuner: dynamic KV-cache quantization, hybrid GPU offload, and speculative decoding."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Optional
+
+from pydantic import BaseModel, Field
+
+from localmesh.hardware.profiler import HardwareProfile, HardwareTier
+from localmesh.registry.catalog import ModelRegistry, ModelSpec
+
+
+class ContextBudget(BaseModel):
+    """Tier-scaled memory/prompt context budgets across handoff, history, and docs."""
+
+    preset: str = "auto"
+    handoff_token_budget: int = Field(ge=256)
+    max_history_chars: int = Field(ge=800)
+    max_doc_chars: int = Field(ge=1000)
+    max_output_tokens: int = Field(ge=256)
+    max_turns: int = Field(ge=2)
+
+
+class TunedLaunchConfig(BaseModel):
+    """Computed llama-server launch parameters optimized for a specific model + hardware profile."""
+
+    model_id: str
+    ctx_size: int = Field(ge=512)
+    gpu_layers: int
+    kv_quant: str
+    flash_attn: bool
+    batch_size: int
+    threads: int
+    draft_model_id: Optional[str] = None
+    draft_model_path: Optional[Path] = None
+    draft_max_tokens: int = 8
+    notes: list[str] = Field(default_factory=list)
+
+
+class RuntimeTuner:
+    """Computes safe, high-throughput llama.cpp launch configs for consumer hardware."""
+
+    _BASE_CONTEXT_BY_TIER = {
+        HardwareTier.TIER_0_ULTRALIGHT: dict(
+            handoff_token_budget=800,
+            max_history_chars=2400,
+            max_doc_chars=3000,
+            max_output_tokens=1024,
+            max_turns=6,
+        ),
+        HardwareTier.TIER_1_CONSUMER: dict(
+            handoff_token_budget=2200,
+            max_history_chars=6400,
+            max_doc_chars=6000,
+            max_output_tokens=2048,
+            max_turns=10,
+        ),
+        HardwareTier.TIER_2_PROSUMER: dict(
+            handoff_token_budget=4500,
+            max_history_chars=14000,
+            max_doc_chars=12000,
+            max_output_tokens=4096,
+            max_turns=16,
+        ),
+    }
+
+    @classmethod
+    def context_budget(cls, tier: HardwareTier, preset: str = "auto") -> ContextBudget:
+        """Compute tier-scaled context budgets adjusted by user preset (compact/auto/extended)."""
+        base = cls._BASE_CONTEXT_BY_TIER[tier]
+        norm_preset = preset if preset in {"compact", "auto", "extended"} else "auto"
+        scale = {"compact": 0.6, "auto": 1.0, "extended": 1.5}[norm_preset]
+
+        return ContextBudget(
+            preset=norm_preset,
+            handoff_token_budget=max(400, min(8192, int(round(base["handoff_token_budget"] * scale)))),
+            max_history_chars=max(1200, min(28000, int(round(base["max_history_chars"] * scale)))),
+            max_doc_chars=max(1500, min(24000, int(round(base["max_doc_chars"] * scale)))),
+            max_output_tokens=max(512, min(6144, int(round(base["max_output_tokens"] * scale)))),
+            max_turns=max(3, min(30, int(round(base["max_turns"] * scale)))),
+        )
+
+    @classmethod
+    def tune(
+        cls,
+        model: ModelSpec,
+        profile: HardwareProfile,
+        *,
+        registry: Optional[ModelRegistry] = None,
+        models_dir: Optional[Path] = None,
+        enable_speculative: bool = False,
+    ) -> TunedLaunchConfig:
+        notes: list[str] = []
+        est_mem = model.estimated_memory_gb(profile.use_gpu)
+        headroom_gb = round(profile.safe_memory_budget_gb - est_mem, 2)
+
+        # 1. Dynamic KV-cache quantization based on tier and memory headroom
+        if profile.tier == HardwareTier.TIER_0_ULTRALIGHT or headroom_gb < 1.5:
+            kv_quant = "q4_0"
+            notes.append("KV cache set to q4_0 to save memory on a tight budget.")
+        else:
+            kv_quant = model.kv_quant or "q8_0"
+
+        # 2. Adaptive context window so KV cache never triggers OOM
+        ctx_size = model.ctx_size
+        if headroom_gb < 0.8:
+            ctx_size = min(ctx_size, 2048)
+            notes.append(f"Context window reduced to {ctx_size} to maintain RAM/VRAM safety headroom.")
+        elif profile.tier == HardwareTier.TIER_0_ULTRALIGHT:
+            ctx_size = min(ctx_size, 4096)
+
+        # 3. Hybrid GPU layer offloading when a model exceeds VRAM budget
+        if not profile.use_gpu:
+            gpu_layers = 0
+            flash_attn = False
+        elif est_mem <= profile.safe_memory_budget_gb:
+            gpu_layers = model.gpu_layers  # -1 = full offload
+            flash_attn = True
+        else:
+            # Estimate partial offload ratio (assuming ~32 layers as a safe baseline)
+            ratio = max(0.15, min(0.85, (profile.safe_memory_budget_gb * 0.85) / max(0.5, est_mem)))
+            gpu_layers = max(1, int(round(32 * ratio)))
+            flash_attn = True
+            notes.append(f"Hybrid GPU+CPU offload: {gpu_layers} layers in VRAM (model > VRAM budget).")
+
+        # 4. Batch size scaled by tier
+        batch_size = {
+            HardwareTier.TIER_0_ULTRALIGHT: 512,
+            HardwareTier.TIER_1_CONSUMER: 1024,
+            HardwareTier.TIER_2_PROSUMER: 2048,
+        }[profile.tier]
+
+        # 5. Optional speculative decoding: find a smaller same-family draft model on disk
+        draft_model_id: Optional[str] = None
+        draft_model_path: Optional[Path] = None
+        if enable_speculative and registry is not None and model.family:
+            draft = cls._find_compatible_draft(model, profile, registry, models_dir, headroom_gb)
+            if draft is not None:
+                draft_spec, draft_path = draft
+                draft_model_id = draft_spec.id
+                draft_model_path = draft_path
+                notes.append(
+                    f"Speculative decoding active: draft '{draft_spec.id}' ({draft_spec.params_b}B) "
+                    f"paired with '{model.id}' ({model.params_b}B)."
+                )
+
+        return TunedLaunchConfig(
+            model_id=model.id,
+            ctx_size=ctx_size,
+            gpu_layers=gpu_layers,
+            kv_quant=kv_quant,
+            flash_attn=flash_attn,
+            batch_size=batch_size,
+            threads=profile.cpu_cores_physical,
+            draft_model_id=draft_model_id,
+            draft_model_path=draft_model_path,
+            notes=notes,
+        )
+
+    @staticmethod
+    def _find_compatible_draft(
+        target: ModelSpec,
+        profile: HardwareProfile,
+        registry: ModelRegistry,
+        models_dir: Optional[Path],
+        headroom_gb: float,
+    ) -> Optional[tuple[ModelSpec, Path]]:
+        """Pick the smallest downloaded same-family model that is at least 2.5x smaller than target."""
+        if models_dir is None:
+            return None
+
+        candidates = [
+            m
+            for m in registry.models
+            if m.id != target.id
+            and m.family == target.family
+            and m.params_b <= (target.params_b / 2.5)
+            and m.estimated_memory_gb(profile.use_gpu) <= max(0.0, headroom_gb - 0.3)
+        ]
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda m: m.params_b)
+        for cand in candidates:
+            path = Path(cand.local_path) if cand.local_path else (models_dir / cand.filename)
+            try:
+                if path.exists() and path.stat().st_size > 0:
+                    return cand, path
+            except OSError:
+                continue
+        return None

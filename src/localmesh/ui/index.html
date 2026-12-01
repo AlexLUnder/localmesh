@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LocalMesh — Multi-Specialist Local AI</title>
+  <link rel="stylesheet" href="/assets/styles.css" />
+</head>
+<body>
+  <div class="ambient" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+  </div>
+
+  <div id="appShell" class="app-shell">
+    <div id="mobileBackdrop" class="mobile-backdrop"></div>
+
+    <!-- Zen Left Sidebar -->
+    <aside class="sidebar" aria-label="Conversations">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand">
+            <div class="brand-icon">⚡</div>
+            <span>LocalMesh</span>
+          </div>
+          <button id="themeToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle Light/Dark theme">☀️</button>
+        </div>
+        <button id="newChatBtn" class="btn-new-chat" type="button">+ New chat</button>
+        <input id="sessionSearch" class="search-input" type="search" placeholder="Search conversations..." />
+      </div>
+
+      <div class="sidebar-label">Conversation History</div>
+      <div id="sessionList" class="session-list"></div>
+
+      <div class="sidebar-footer">
+        <button id="statusPillBtn" class="status-pill-btn" type="button" title="Open System, Models, Diagnostics & Mesh">
+          <div class="status-pill-left">
+            <span class="live-dot"></span>
+            <div style="min-width:0;">
+              <div id="statusPillTitle" class="status-pill-title">Detecting...</div>
+              <div id="statusPillSub" class="status-pill-sub">System &amp; Models</div>
+            </div>
+          </div>
+          <span style="color:var(--muted);font-size:0.85rem;">⚙</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- Center Conversation Stage -->
+    <div class="center-stage">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button id="sidebarToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle sidebar">☰</button>
+          <select id="profileSelect" title="Work mode">
+            <option value="general">✨ Auto</option>
+            <option value="analyst">📊 Data Analyst (Charts)</option>
+            <option value="developer">⚡ Developer</option>
+            <option value="writer">✍️ Writer</option>
+          </select>
+        </div>
+        <div class="topbar-right">
+          <button id="toggleCanvasBtn" class="btn-ghost" type="button">◫ Canvas (0)</button>
+        </div>
+      </header>
+
+      <div id="onboardingBanner" class="onboarding-banner">
+        <div>
+          <strong>Welcome to LocalMesh!</strong>
+          <div id="onboardingText" style="font-size:0.8rem;color:var(--muted);margin-top:2px;"></div>
+        </div>
+        <button id="onboardingBtn" class="btn-pull" type="button">1-Click Setup</button>
+      </div>
+
+      <div id="feed" class="feed">
+        <div id="feedInner" class="feed-inner">
+          <div id="emptyState" class="empty">
+            <div class="hero-badge">● 100% Local · Total Privacy · Smart Hot-Swap</div>
+            <h1>Your local AI, simple and practical</h1>
+            <p>
+              Ask anything or drop a <strong>CSV, Excel, PDF, or code</strong> file.
+              LocalMesh routes to the right specialist for your hardware, runs calculations and charts locally, and opens results in the Canvas on the right.
+            </p>
+            <div class="examples">
+              <button class="example-btn" data-prompt="Create an interactive Pomodoro timer with a sleek dark UI in a single complete HTML/CSS/JS file">
+                <div class="example-title">🎨 HTML Mini-App</div>
+                <div class="example-sub">Live interactive preview in the right Canvas</div>
+              </button>
+              <button class="example-btn" data-prompt="Write a Python function that reads a CSV file and computes per-column averages, then explain it clearly">
+                <div class="example-title">⚡ Code + Explanation</div>
+                <div class="example-sub">Clean, verified Python script</div>
+              </button>
+              <button class="example-btn" data-prompt="Explain clearly how LLM quantization works and why it lets open-weight models run on consumer PCs">
+                <div class="example-title">🧠 AI Concepts</div>
+                <div class="example-sub">Accessible, well-structured overview</div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <form id="composer" class="composer">
+          <div class="composer-controls">
+            <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
+            <button id="attachBtn" class="btn-ghost" type="button">📎 Attach file</button>
+            <button id="compactBtn" class="btn-ghost" type="button" title="Compact earlier turns">🗜️ Compact (<span id="ctxPct">0%</span>)</button>
+            <button id="advToggleBtn" class="btn-ghost" type="button">⚙️ Advanced</button>
+          </div>
+          <div id="advBox" class="adv-box">
+            <label>
+              Pipeline Override:
+              <select id="presetSelect">
+                <option value="auto">Follow Mode</option>
+                <option value="coder,writer">⚡ Coder → Writer</option>
+                <option value="reasoner,writer">🧠 Reasoner → Writer</option>
+                <option value="reasoner,coder,writer">🚀 Reasoner → Coder → Writer</option>
+                <option value="writer">✍️ Writer Only</option>
+                <option value="coder">💻 Coder Only</option>
+              </select>
+            </label>
+            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input type="checkbox" id="useRouterModel" />
+              AI Router (1.5B)
+            </label>
+          </div>
+          <div id="attachments" class="attachments"></div>
+          <div class="composer-row">
+            <textarea id="promptInput" rows="2" placeholder="Ask anything or drop a CSV, Excel, PDF... (Enter to send)"></textarea>
+            <button id="sendBtn" class="btn-send" type="submit">Send ↗</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Right-Side Artifacts & Live Canvas -->
+    <section id="canvasPane" class="canvas-pane" aria-label="Artifacts Canvas">
+      <div class="canvas-header">
+        <div class="canvas-title-wrap">
+          <span id="canvasIcon">📄</span>
+          <span id="canvasTitle" class="canvas-title">Artifacts Canvas</span>
+          <span id="canvasFile" class="canvas-file"></span>
+        </div>
+        <div class="canvas-actions">
+          <button id="canvasCopyBtn" class="btn-ghost btn-icon" type="button" title="Copy">📋</button>
+          <button id="canvasDownloadBtn" class="btn-ghost btn-icon" type="button" title="Download">⬇</button>
+          <button id="canvasPopoutBtn" class="btn-ghost btn-icon" type="button" title="Open in new tab" style="display:none;">↗</button>
+          <button id="canvasCloseBtn" class="btn-ghost btn-icon" type="button" title="Close">✕</button>
+        </div>
+      </div>
+      <div id="canvasTabs" class="canvas-tabs"></div>
+      <div class="canvas-modebar">
+        <div class="seg-group">
+          <button id="modePreviewBtn" class="seg-btn active" type="button">Preview</button>
+          <button id="modeSourceBtn" class="seg-btn" type="button">Source</button>
+        </div>
+        <span id="canvasMeta" style="font-size:0.72rem;color:var(--muted);"></span>
+      </div>
+      <div id="canvasBody" class="canvas-body"></div>
+    </section>
+  </div>
+
+  <!-- System & Models Modal -->
+  <div id="systemModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="System and Models">
+    <div class="modal">
+      <div class="modal-head">
+        <strong>LocalMesh Control Center</strong>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <label style="font-size:0.76rem;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+            <input type="checkbox" id="nerdToggle" />
+            Telemetry Details
+          </label>
+          <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button">✕</button>
+        </div>
+      </div>
+      <div class="modal-tabs">
+        <button class="seg-btn modal-tab-btn active" data-tab="models" type="button">Specialists &amp; Downloads</button>
+        <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
+        <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
+      </div>
+      <div class="modal-body">
+        <div class="modal-tab-panel" data-panel="models">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+            <span style="font-size:0.82rem;color:var(--muted);">Hardware Tier:</span>
+            <select id="tierSelect">
+              <option value="0">Tier 0 · Ultra-Light (4 GB)</option>
+              <option value="1">Tier 1 · Consumer (8 GB)</option>
+              <option value="2">Tier 2 · Prosumer (18 GB+)</option>
+              <option value="auto">Auto-Detect</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
+            <span style="font-size:0.82rem;color:var(--muted);">Context Window:</span>
+            <select id="contextPresetSelect">
+              <option value="compact">Compact (faster, less VRAM)</option>
+              <option value="auto">Auto by Tier</option>
+              <option value="extended">Extended (more history &amp; files)</option>
+            </select>
+          </div>
+          <div id="contextBudgetInfo" style="font-size:0.74rem;color:var(--muted);margin-bottom:12px;"></div>
+          <div id="specialistList" class="spec-grid"></div>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="diag" style="display:none;">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <span style="font-size:0.82rem;color:var(--muted);">Detected Specs &amp; Live Telemetry</span>
+            <button id="unloadVramBtn" class="btn-ghost" type="button">🧹 Free VRAM</button>
+          </div>
+          <div id="hwGrid" class="hw-grid" style="margin-bottom:10px;"></div>
+          <div id="diagLive"></div>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="mesh" style="display:none;">
+          <div id="meshList" style="display:flex;flex-direction:column;gap:8px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastWrap" class="toast-wrap"></div>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>
