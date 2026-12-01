@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import threading
 import time
@@ -312,3 +313,43 @@ class MeshCoordinator:
             prompt_tokens=int(usage.get("prompt_tokens", 0)),
             completion_tokens=completion_tokens,
         )
+
+    def invoke_parallel(
+        self,
+        tasks: list[tuple[SpecialistRole, str]],
+        local_tier: int,
+        *,
+        max_tokens: int = 1024,
+        client: Optional[httpx.Client] = None,
+    ) -> list[Optional[StepResult]]:
+        """Fan out independent specialist tasks concurrently across distinct idle Mesh peers."""
+        if not tasks:
+            return []
+
+        assignments: list[Optional[tuple[MeshPeer, SpecialistRole, str]]] = []
+        for role, prompt in tasks:
+            peer = self.select_remote_peer(role, local_tier, client=client)
+            if peer is not None:
+                # Pre-record dispatch so the next task in this burst spreads onto another idle peer
+                self._record_dispatch(peer.name)
+                assignments.append((peer, role, prompt))
+            else:
+                assignments.append(None)
+
+        results: list[Optional[StepResult]] = [None] * len(tasks)
+
+        def _run_one(idx: int, item: Optional[tuple[MeshPeer, SpecialistRole, str]]) -> None:
+            if item is None:
+                return
+            peer, role, prompt = item
+            try:
+                results[idx] = self.invoke_remote(peer, role, prompt, max_tokens=max_tokens, client=client)
+            except Exception:
+                results[idx] = None
+
+        with ThreadPoolExecutor(max_workers=min(8, len(tasks))) as ex:
+            futures = [ex.submit(_run_one, i, item) for i, item in enumerate(assignments)]
+            for fut in futures:
+                fut.result()
+
+        return results

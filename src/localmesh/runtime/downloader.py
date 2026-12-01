@@ -74,6 +74,7 @@ def select_release_assets(
     os_name: Optional[str] = None,
     arch: Optional[str] = None,
     prefer_cuda: bool = True,
+    prefer_vulkan: bool = False,
 ) -> list[dict]:
     """Pick the best prebuilt llama.cpp release archive(s) for this OS/arch/GPU.
 
@@ -125,6 +126,10 @@ def select_release_assets(
 
     elif system == "linux":
         arch_tag = "arm64" if is_arm else "x64"
+        if prefer_vulkan:
+            vulkan = _find_matching(["bin-ubuntu-vulkan", arch_tag]) or _find_matching(["bin-linux-vulkan", arch_tag])
+            if vulkan:
+                return [vulkan]
         linux = _find_matching(["bin-ubuntu", arch_tag]) or _find_matching(["bin-linux", arch_tag])
         if linux:
             return [linux]
@@ -136,6 +141,7 @@ def install_llama_server(
     *,
     bin_dir: Optional[Path] = None,
     prefer_cuda: bool = True,
+    prefer_vulkan: bool = False,
     force: bool = False,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> EngineInstallResult:
@@ -164,7 +170,11 @@ def install_llama_server(
     tag = "latest"
     assets: list[dict] = []
     for release in releases:
-        candidate_assets = select_release_assets(release.get("assets", []), prefer_cuda=prefer_cuda)
+        candidate_assets = select_release_assets(
+            release.get("assets", []),
+            prefer_cuda=prefer_cuda,
+            prefer_vulkan=prefer_vulkan,
+        )
         if candidate_assets:
             tag = str(release.get("tag_name", "latest"))
             assets = candidate_assets

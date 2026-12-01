@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from localmesh.api import ChatCompletionRequest, ChatMessage, create_app
+from localmesh.api import AnthropicMessage, AnthropicMessagesRequest, ChatCompletionRequest, ChatMessage, create_app, is_request_authorized
 from localmesh.benchmark.runner import BenchmarkRunner
 from localmesh.hardware.profiler import GPUInfo, HardwareProfiler, HardwareTier
 from localmesh.orchestrator.handoff import HandoffPacket
@@ -287,3 +287,66 @@ def test_short_followup_inherits_routing_context() -> None:
     # Longer unrelated prompts should NOT inherit the previous turn
     long_prompt = "Write a short email thanking the team for the Q2 launch"
     assert mem.build_routing_context("s-follow", long_prompt) == long_prompt
+
+
+def test_amd_and_intel_gpu_classification_enables_gpu_offload() -> None:
+    amd = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        ram_total_gb=16.0,
+        ram_available_gb=12.0,
+        gpus=[GPUInfo(name="AMD Radeon RX 7800 XT", vendor="amd", vram_total_gb=16.0, vram_free_gb=14.0)],
+    )
+    assert amd.use_gpu is True
+    assert amd.tier == HardwareTier.TIER_2_PROSUMER
+
+    intel = HardwareProfiler.classify(
+        os_name="Linux",
+        cpu_arch="x86_64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=16,
+        ram_total_gb=16.0,
+        ram_available_gb=11.0,
+        gpus=[GPUInfo(name="Intel Arc A750", vendor="intel", vram_total_gb=8.0, vram_free_gb=7.0)],
+    )
+    assert intel.use_gpu is True
+    assert intel.tier == HardwareTier.TIER_1_CONSUMER
+
+
+def test_anthropic_messages_endpoint_and_x_api_key_auth() -> None:
+    from starlette.requests import Request
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/messages",
+            "query_string": b"",
+            "headers": [(b"x-api-key", b"anth-secret")],
+        }
+    )
+    assert is_request_authorized(req, "anth-secret") is True
+    assert is_request_authorized(req, "wrong") is False
+
+    app = create_app(mock=True, override_tier=HardwareTier.TIER_0_ULTRALIGHT)
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    resp = routes["/v1/messages"](
+        AnthropicMessagesRequest(
+            model="localmesh-auto",
+            system="Be concise.",
+            messages=[
+                AnthropicMessage(
+                    role="user",
+                    content=[{"type": "text", "text": "Write a Python script for CSV"}],
+                )
+            ],
+            max_tokens=256,
+        )
+    )
+    assert resp["type"] == "message"
+    assert resp["role"] == "assistant"
+    assert resp["content"][0]["type"] == "text"
+    assert resp["content"][0]["text"].strip()
+    assert resp["usage"]["output_tokens"] > 0

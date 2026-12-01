@@ -234,3 +234,51 @@ def test_pin_pairing_and_dynamic_mesh_api(tmp_path) -> None:
     assert added["status"] == "ok"
     removed = routes["/api/mesh/peers/{peer_name}"]("test-peer")
     assert removed["removed"] is True
+
+
+def test_parallel_mesh_fanout_spreads_tasks_across_idle_peers() -> None:
+    dispatched_hosts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "tier": "Tier 2",
+                    "tier_level": 2,
+                    "backend": "LlamaServerBackend",
+                    "loaded_roles": ["coder"],
+                    "active_jobs": 0,
+                    "gpu_util_pct": 10.0,
+                },
+            )
+        if request.url.path == "/v1/chat/completions":
+            dispatched_hosts.append(str(request.url.host))
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": f"done by {request.url.host}"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+                },
+            )
+        return httpx.Response(404)
+
+    p1 = MeshPeer(name="node-a", url="http://100.64.0.31:8000", tier=2, roles=[SpecialistRole.CODER])
+    p2 = MeshPeer(name="node-b", url="http://100.64.0.32:8000", tier=2, roles=[SpecialistRole.CODER])
+    coord = MeshCoordinator(peers=[p1, p2])
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        out = coord.invoke_parallel(
+            [
+                (SpecialistRole.CODER, "Task 1"),
+                (SpecialistRole.CODER, "Task 2"),
+            ],
+            local_tier=0,
+            client=client,
+        )
+
+    assert len(out) == 2
+    assert all(r is not None for r in out)
+    # Burst counter should spread the 2 concurrent tasks across both distinct idle peers
+    assert set(dispatched_hosts) == {"100.64.0.31", "100.64.0.32"}

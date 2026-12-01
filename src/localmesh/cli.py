@@ -322,6 +322,7 @@ def pull(
             res = install_llama_server(
                 bin_dir=target_bin_dir,
                 prefer_cuda=any(g.vendor == "nvidia" for g in profile.gpus),
+                prefer_vulkan=any(g.vendor in {"amd", "intel"} for g in profile.gpus),
                 force=force,
                 progress_callback=_engine_cb,
             )

@@ -10,7 +10,7 @@ import queue
 import threading
 import time
 import uuid
-from typing import AsyncIterator, Callable, Iterator, Literal, Optional
+from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -94,6 +94,30 @@ class AddMeshPeerRequest(BaseModel):
 
 class PairConfirmRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=12)
+
+
+class AnthropicMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: Union[str, list[dict[str, Any]]]
+
+
+class AnthropicMessagesRequest(BaseModel):
+    model: str = "localmesh-auto"
+    messages: list[AnthropicMessage] = Field(min_length=1)
+    system: Optional[Union[str, list[dict[str, Any]]]] = None
+    max_tokens: int = 1024
+    temperature: Optional[float] = 0.2
+    stream: bool = False
+
+
+def _flatten_anthropic_content(content: Union[str, list[dict[str, Any]]]) -> str:
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for block in content:
+        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+            parts.append(str(block["text"]))
+    return "\n".join(parts).strip()
 
 
 def _ui_dir() -> Path:
@@ -300,7 +324,7 @@ def iter_pipeline_sse(
 
 
 def is_request_authorized(request: Request, expected_token: Optional[str]) -> bool:
-    """Validate optional Bearer / X-LocalMesh-Token / ?token= auth for /api/* and /v1/* routes."""
+    """Validate optional Bearer / X-LocalMesh-Token / x-api-key / ?token= auth for /api/* and /v1/* routes."""
     if not expected_token:
         return True
     path = request.url.path
@@ -309,8 +333,9 @@ def is_request_authorized(request: Request, expected_token: Optional[str]) -> bo
     auth_header = request.headers.get("authorization", "")
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
     x_tok = request.headers.get("x-localmesh-token", "").strip()
+    x_api_key = request.headers.get("x-api-key", "").strip()
     q_tok = request.query_params.get("token", "").strip()
-    return expected_token in {bearer, x_tok, q_tok}
+    return expected_token in {bearer, x_tok, x_api_key, q_tok}
 
 
 def create_app(
@@ -892,6 +917,66 @@ def create_app(
                 ],
                 "total_swap_time_ms": run_res.total_swap_time_ms,
                 "peak_memory_gb": run_res.pool_stats.peak_memory_gb,
+            },
+        }
+
+    @app.post("/v1/messages")
+    def anthropic_messages(req: AnthropicMessagesRequest) -> dict:
+        """Anthropic Messages API-compatible endpoint for drop-in agent/IDE compatibility."""
+        user_texts = [
+            _flatten_anthropic_content(m.content)
+            for m in req.messages
+            if m.role == "user"
+        ]
+        user_texts = [t for t in user_texts if t]
+        if not user_texts:
+            raise HTTPException(status_code=400, detail="At least one non-empty user message is required.")
+
+        sys_text = _flatten_anthropic_content(req.system) if req.system else ""
+        prompt_text = f"{sys_text}\n\n{user_texts[-1]}" if sys_text else user_texts[-1]
+
+        explicit_roles: Optional[list[SpecialistRole]] = None
+        if req.model.startswith("role:"):
+            role_name = req.model.split(":", 1)[1].strip().lower()
+            try:
+                explicit_roles = [SpecialistRole(role_name)]
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
+
+        local_only = explicit_roles is not None and req.model.startswith("role:")
+        cur_profile = state["profile"]
+        cur_pool = state["pool"]
+        active_pipeline = (
+            CollaborationPipeline(registry, cur_profile, cur_pool, mesh=None)
+            if local_only
+            else state["pipeline"]
+        )
+        with active_jobs_lock:
+            state["active_jobs"] += 1
+        try:
+            run_res = active_pipeline.run(
+                prompt_text,
+                routing_prompt=user_texts[-1],
+                explicit_roles=explicit_roles,
+                max_tokens=req.max_tokens,
+            )
+        finally:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+
+        input_tokens = sum(s.prompt_tokens for s in run_res.steps)
+        output_tokens = sum(s.completion_tokens for s in run_res.steps)
+        return {
+            "id": f"msg_{uuid.uuid4().hex[:16]}",
+            "type": "message",
+            "role": "assistant",
+            "model": req.model,
+            "content": [{"type": "text", "text": run_res.final_answer}],
+            "stop_reason": "end_turn",
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
             },
         }
 

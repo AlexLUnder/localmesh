@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 import platform
 import subprocess
 from enum import IntEnum
@@ -97,10 +99,15 @@ class HardwareProfiler:
 
         physical_cores = psutil.cpu_count(logical=False) or 1
         logical_cores = psutil.cpu_count(logical=True) or physical_cores
+        os_name = platform.system()
         gpus = cls._detect_nvidia_gpus()
+        existing_names = {g.name.lower() for g in gpus}
+        for other in cls._detect_non_nvidia_gpus(os_name):
+            if other.name.lower() not in existing_names:
+                gpus.append(other)
 
         return cls.classify(
-            os_name=platform.system(),
+            os_name=os_name,
             cpu_arch=platform.machine() or "unknown",
             cpu_cores_physical=physical_cores,
             cpu_cores_logical=logical_cores,
@@ -215,6 +222,97 @@ class HardwareProfiler:
             return gpus
         except (FileNotFoundError, subprocess.SubprocessError, ValueError):
             return []
+
+    @staticmethod
+    def _detect_non_nvidia_gpus(os_name: str) -> list[GPUInfo]:
+        """Detect AMD (Vulkan/ROCm) and Intel (Arc/Iris) GPUs on Windows and Linux."""
+        system = os_name.lower()
+        gpus: list[GPUInfo] = []
+        if system == "windows":
+            try:
+                proc = subprocess.run(
+                    [
+                        "powershell",
+                        "-NoProfile",
+                        "-Command",
+                        "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM | ConvertTo-Json -Compress",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+                if proc.returncode == 0 and proc.stdout.strip():
+                    raw = json.loads(proc.stdout.strip())
+                    items = raw if isinstance(raw, list) else [raw]
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        name = str(item.get("Name") or "").strip()
+                        lower = name.lower()
+                        if not name or "nvidia" in lower or "microsoft basic" in lower:
+                            continue
+                        vendor = "amd" if ("amd" in lower or "radeon" in lower) else ("intel" if "intel" in lower else "unknown")
+                        if vendor == "unknown":
+                            continue
+                        raw_ram = item.get("AdapterRAM") or 0
+                        vram_gb = round(float(raw_ram) / (1024**3), 2) if raw_ram else 0.0
+                        # Win32_VideoController.AdapterRAM is uint32-capped (~4 GB) on discrete 8+ GB GPUs
+                        if vram_gb >= 3.9 and any(k in lower for k in ("rx ", "arc ", "pro ", "radeon")):
+                            vram_gb = max(vram_gb, 8.0)
+                        gpus.append(
+                            GPUInfo(
+                                name=name,
+                                vendor=vendor,
+                                vram_total_gb=vram_gb,
+                                vram_free_gb=round(vram_gb * 0.85, 2),
+                            )
+                        )
+            except (FileNotFoundError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+                return []
+            return gpus
+
+        if system == "linux":
+            # Read AMD/Intel VRAM from sysfs when available
+            drm_root = Path("/sys/class/drm")
+            if drm_root.exists():
+                for vram_file in sorted(drm_root.glob("card*/device/mem_info_vram_total")):
+                    try:
+                        total_bytes = int(vram_file.read_text(encoding="utf-8").strip())
+                        vram_gb = round(total_bytes / (1024**3), 2)
+                        vendor_file = vram_file.parent / "vendor"
+                        vendor_hex = vendor_file.read_text(encoding="utf-8").strip().lower() if vendor_file.exists() else ""
+                        vendor = "amd" if vendor_hex == "0x1002" else ("intel" if vendor_hex == "0x8086" else "unknown")
+                        if vendor != "unknown" and vram_gb > 0:
+                            label = "AMD Radeon GPU (Vulkan)" if vendor == "amd" else "Intel GPU (Vulkan)"
+                            gpus.append(
+                                GPUInfo(
+                                    name=label,
+                                    vendor=vendor,
+                                    vram_total_gb=vram_gb,
+                                    vram_free_gb=round(vram_gb * 0.85, 2),
+                                )
+                            )
+                    except (OSError, ValueError):
+                        continue
+            if gpus:
+                return gpus
+            try:
+                proc = subprocess.run(["lspci"], capture_output=True, text=True, timeout=2, check=False)
+                if proc.returncode == 0:
+                    for line in proc.stdout.splitlines():
+                        lower = line.lower()
+                        if not any(tag in lower for tag in ("vga compatible", "3d controller", "display controller")):
+                            continue
+                        if "nvidia" in lower:
+                            continue
+                        if "amd" in lower or "radeon" in lower:
+                            gpus.append(GPUInfo(name=line.split(":", 2)[-1].strip(), vendor="amd", vram_total_gb=4.0, vram_free_gb=3.4))
+                        elif "intel" in lower and ("arc" in lower or "iris" in lower):
+                            gpus.append(GPUInfo(name=line.split(":", 2)[-1].strip(), vendor="intel", vram_total_gb=4.0, vram_free_gb=3.4))
+            except (FileNotFoundError, subprocess.SubprocessError):
+                return []
+        return gpus
 
     @classmethod
     def live_telemetry(cls) -> LiveNodeTelemetry:

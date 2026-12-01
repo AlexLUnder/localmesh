@@ -37,6 +37,13 @@ def test_select_release_assets_windows_cuda_and_cpu() -> None:
     mac = select_release_assets(sample_assets, os_name="Darwin", arch="arm64", prefer_cuda=False)
     assert [a["name"] for a in mac] == ["llama-b5000-bin-macos-arm64.zip"]
 
+    linux_assets = [
+        {"name": "llama-b5000-bin-ubuntu-x64.zip", "browser_download_url": "https://example/lin-cpu.zip"},
+        {"name": "llama-b5000-bin-ubuntu-vulkan-x64.zip", "browser_download_url": "https://example/lin-vk.zip"},
+    ]
+    lin_vk = select_release_assets(linux_assets, os_name="Linux", arch="x86_64", prefer_cuda=False, prefer_vulkan=True)
+    assert [a["name"] for a in lin_vk] == ["llama-b5000-bin-ubuntu-vulkan-x64.zip"]
+
 
 def test_download_model_atomic_and_skips_existing(tmp_path: Path) -> None:
     registry = ModelRegistry.load_default()
