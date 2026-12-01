@@ -846,6 +846,29 @@ def create_app(
         state["pool"].unload_all()
         return {"status": "ok", "loaded_models": [], "used_memory_gb": 0.0}
 
+    @app.post("/api/engine/update")
+    def update_engine() -> dict:
+        if mock:
+            return {"status": "ok", "release_tag": "mock", "binary_path": "mock"}
+        state["pool"].unload_all()
+        cur_profile = state["profile"]
+        prefer_cuda = any(g.vendor == "nvidia" for g in cur_profile.gpus)
+        prefer_vulkan = any(g.vendor in {"amd", "intel"} for g in cur_profile.gpus) and not prefer_cuda
+        try:
+            res = install_llama_server(
+                bin_dir=resolved_bin_dir,
+                prefer_cuda=prefer_cuda,
+                prefer_vulkan=prefer_vulkan,
+                force=True,
+            )
+            return {
+                "status": "ok",
+                "release_tag": res.release_tag,
+                "binary_path": str(res.binary_path),
+            }
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Engine update failed: {exc}") from exc
+
     @app.get("/api/profiles")
     def list_profiles() -> dict:
         return {"profiles": [p.model_dump() for p in WORK_PROFILES.values()]}

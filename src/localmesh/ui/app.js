@@ -55,6 +55,7 @@ const contextBudgetInfo = document.getElementById("contextBudgetInfo");
 const nerdToggle = document.getElementById("nerdToggle");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
 const unloadVramBtn = document.getElementById("unloadVramBtn");
+const updateEngineBtn = document.getElementById("updateEngineBtn");
 const exportChatBtn = document.getElementById("exportChatBtn");
 const toastWrap = document.getElementById("toastWrap");
 const uxCasualBtn = document.getElementById("uxCasualBtn");
@@ -703,6 +704,78 @@ unloadVramBtn.addEventListener("click", async () => {
   await loadDiagnostics();
   showToast("VRAM / RAM cleared");
 });
+
+if (updateEngineBtn) {
+  updateEngineBtn.addEventListener("click", async () => {
+    updateEngineBtn.disabled = true;
+    updateEngineBtn.textContent = "Updating...";
+    showToast("Downloading latest llama.cpp engine...");
+    try {
+      const res = await fetch("/api/engine/update", { method: "POST" });
+      const d = await res.json();
+      if (res.ok) {
+        showToast(`Engine updated (${d.release_tag || "latest"})`);
+        await loadSystemInfo();
+      } else {
+        showToast(d.detail || "Engine update failed");
+      }
+    } catch (err) {
+      showToast("Engine update error: " + err);
+    } finally {
+      updateEngineBtn.disabled = false;
+      updateEngineBtn.innerHTML = `${icon("download", 14)} Update Engine`;
+    }
+  });
+}
+
+function renderConnectSnippets() {
+  const box = document.getElementById("connectCards");
+  if (!box) return;
+  const base = window.location.origin;
+  const items = [
+    {
+      title: "Claude Code (Anthropic Messages API)",
+      sub: "Drop-in local backend for Claude Code CLI — zero cloud data sent",
+      code: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="localmesh"\nclaude --model localmesh-auto`,
+    },
+    {
+      title: "Cline / Continue / Cursor (OpenAI API)",
+      sub: "Point any OpenAI-compatible IDE extension or SDK to this node",
+      code: `{\n  "provider": "openai",\n  "apiBase": "${base}/v1",\n  "apiKey": "localmesh",\n  "model": "localmesh-auto"\n}`,
+    },
+    {
+      title: "MCP Server (Claude Desktop / Agent Tools)",
+      sub: "Expose LocalMesh specialists and local Knowledge Base as MCP tools",
+      code: `{\n  "mcpServers": {\n    "localmesh": {\n      "command": "localmesh",\n      "args": ["mcp"]\n    }\n  }\n}`,
+    },
+    {
+      title: "Mobile App (Installable PWA via Tailscale / LAN)",
+      sub: "Open this URL on iOS Safari or Android Chrome → Add to Home Screen",
+      code: `${base}`,
+    },
+  ];
+  box.innerHTML = items
+    .map(
+      (it, idx) => `
+      <div class="spec-item" style="gap:6px;">
+        <div class="spec-top">
+          <strong style="font-size:0.82rem;">${escapeHtml(it.title)}</strong>
+          <button class="btn-ghost connect-copy-btn" type="button" data-idx="${idx}" style="padding:3px 8px;">${icon("copy", 12)} Copy</button>
+        </div>
+        <div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(it.sub)}</div>
+        <pre style="margin:2px 0 0;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:0.73rem;overflow-x:auto;color:var(--text);"><code>${escapeHtml(it.code)}</code></pre>
+      </div>`
+    )
+    .join("");
+  box.querySelectorAll(".connect-copy-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const code = items[Number(btn.dataset.idx)]?.code || "";
+      navigator.clipboard?.writeText(code);
+      showToast("Configuration copied to clipboard");
+    });
+  });
+}
+renderConnectSnippets();
 
 // Sessions
 function renderSessions(filter = "") {

@@ -562,5 +562,49 @@ def kb_search_cmd(
         console.print(Panel(h.content[:500], title=f"{h.source} (#{h.chunk_index}, score {h.score})", border_style="cyan"))
 
 
+@app.command(name="import-local")
+def import_local_cmd() -> None:
+    """Discover and zero-copy link existing GGUF models from Ollama, LM Studio, and HuggingFace cache."""
+    from localmesh.runtime.local_import import discover_and_link_local_models
+
+    registry = ModelRegistry.load_default()
+    report = discover_and_link_local_models(registry)
+    if report["linked_count"] > 0:
+        for item in report["linked"]:
+            console.print(
+                f"[green]Linked[/green] {item['filename']} ({item['size_gb']} GB) "
+                f"from [cyan]{item['source']}[/cyan] ({item['source_label']}) via {item['link_mode']}"
+            )
+        console.print(f"[bold green]Saved {report['saved_gb']} GB of disk space and bandwidth![/bold green]")
+    else:
+        console.print("[yellow]No new matching local GGUFs found in Ollama / LM Studio / HuggingFace cache.[/yellow]")
+
+
+@app.command()
+def tray(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host (use 0.0.0.0 for LAN / Tailscale)."),
+    port: int = typer.Option(8000, "--port", help="HTTP port."),
+    real: bool = typer.Option(True, "--real/--mock", help="Run with real llama-server GGUF backend."),
+    speculative: bool = typer.Option(True, "--speculative/--no-speculative", help="Enable speculative decoding."),
+    tier: Optional[int] = typer.Option(None, "--tier", min=0, max=2, help="Override hardware tier."),
+    no_browser: bool = typer.Option(False, "--no-browser", help="Start in tray without opening a browser window."),
+) -> None:
+    """Launch LocalMesh in the desktop System Tray (Windows, macOS, Linux)."""
+    from localmesh.tray import run_tray_app
+
+    try:
+        run_tray_app(
+            host=host,
+            port=port,
+            real=real,
+            speculative=speculative,
+            override_tier=tier,
+            open_on_start=not no_browser,
+        )
+    except RuntimeError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+
 if __name__ == "__main__":
     app()

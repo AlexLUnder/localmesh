@@ -2,19 +2,23 @@
 
 **Hardware-aware multi-specialist orchestrator for local open-weight AI models.**
 
-LocalMesh makes fast, practical local AI accessible on everyday consumer hardware—from 8 GB mini-PCs, laptops, and Apple Silicon Macs to NVIDIA/AMD/Intel GPU workstations—by automatically profiling your system, hot-swapping specialized models within a safe RAM/VRAM budget, executing Python data analysis and charts locally in a sandbox, and seamlessly pooling multiple devices over LAN or Tailscale.
+LocalMesh brings fast, private, frontier-grade local AI to everyday hardware — from 8 GB laptops and Apple Silicon Macs to 24 GB+ NVIDIA/AMD/Intel workstations and phones via Tailscale — with an **Obsidian + Emerald** workspace, **Casual | Pro** modes, **installable Mobile PWA**, **Zero-Copy Ollama/LM Studio model import**, and **Smart Mesh v2**.
 
 ---
 
-## Key Features
+## Highlights (v0.3.0)
 
-- **Automatic Hardware Profiling (`Tier 0 / 1 / 2`)**: Detects CPU, RAM, NVIDIA CUDA, Apple Silicon Metal, and AMD/Intel Vulkan GPUs, automatically scaling `ContextBudget` (`compact` / `auto` / `extended`), `ctx_size` clamping, KV-cache quantization (`q4_0` / `q8_0`), hybrid GPU+CPU offload, and same-family **Speculative Decoding**.
-- **Multi-Specialist Pipeline + Agentic MCP Loop**: Orchestrates focused roles (`router`, `reasoner`, `coder`, `writer`, `summarizer`, `vision`) with compact `HandoffPacket` context passing, direct single-step `writer` pass-through, short follow-up routing context, collapsible `<think>` reasoning blocks (**Fast / Deep** mode), and autonomous `<mcp_call>` tool execution.
-- **Deterministic Data & Visual Sandbox**: CSV Top-3 stats pre-processor, PDF/Excel parsing, isolated Python AST sandbox with 1-retry self-healing, automatic `matplotlib` PNG/SVG chart capture, live HTML5 interactive mini-apps, and client-side `1024 px` Retina image auto-resize for Vision.
-- **Persistent Local Knowledge Base (Zero-VRAM Folder RAG)**: Index entire local folders of Markdown, PDF, Excel, CSV, and code into SQLite FTS5 (`bm25`) via `localmesh kb-add <folder>` and toggle **📚 KB** in chat.
-- **Consumer Web UI + Right-Side Artifacts Canvas**: Dark/Light glassmorphic UI with Work Profiles, live streaming, `⏹ Stop` cancel, `✎ Edit`, `↻ Regenerate`, `📋 Copy`, `⬇ Export` Markdown, `Ctrl+V`/`Cmd+V` screenshot paste, opt-in **🌐 Web** search (offline by default), SQLite history, and Mobile Drawer.
-- **Smart Mesh v2 (Tailscale + LAN + External Engines)**: Warm-model affinity (`0s` swap), workload/burst-aware scheduling, parallel `invoke_parallel()` fan-out, UDP LAN auto-discovery + 6-digit PIN pairing, and support for heterogeneous **Ollama / LM Studio / vLLM / NVIDIA PAIR** peers with automatic local fallback.
-- **Universal Ecosystem APIs**: Drop-in **OpenAI** (`/v1/chat/completions`), **Anthropic Messages** (`/v1/messages` + `x-api-key`), and **MCP (Model Context Protocol)** both as **MCP Server** (`localmesh mcp` stdio & `POST /mcp` Streamable HTTP) and **MCP Client** (`config/mcp.yaml`).
+- **Modern UI v3 + Casual | Pro Mode**: Crisp offline Lucide-style vector SVG icons, animated **SVG Radial Gauges** (CPU, RAM, VRAM, GPU Compute), **Live Throughput (`tok/s`) Sparkline**, **Animated Mesh Topology Graph**, and 1-click **Casual** (clean everyday chat) vs **Pro** (telemetry, Deep Think, KB, Pipeline Override) switch.
+- **Installable Mobile PWA**: Full-screen iOS & Android app experience over Tailscale/LAN with native bottom navigation (`Chat`, `Canvas`, `Mesh`, `System`), safe-area insets, and offline shell caching.
+- **2026 Quality-First Model Lineup (`Tier 0 / 1 / 2`)**:
+  - **Tier 0 (Ultra-Light `≤ 4 GB`)**: Qwen 3.5 4B (Coder/Reasoner/Vision) + Gemma 4 E2B (Writer)
+  - **Tier 1 (Consumer `~8 GB`)**: Qwen 3.5 9B (Coder/Reasoner) + Gemma 4 E4B (Writer/Vision)
+  - **Tier 2 (Prosumer `18–24+ GB`)**: **Qwen 3.8 27B** (`UD-Q4_K_M`, Coder/Reasoner/Vision) + **Gemma 4 26B-A4B MoE** (Writer)
+- **Zero-Copy Local GGUF Import (`Import Local`)**: Automatically detects existing models in **Ollama**, **LM Studio**, and **HuggingFace cache** and links them via hardlink/pointer (**0 GB extra disk space**).
+- **Disk Storage Manager & 1-Click Engine Updater**: View disk usage, delete individual models, **Clean Unused** legacy GGUFs in 1 click, and update `llama.cpp` directly from the Control Center.
+- **1-Click Connect Apps & IDEs**: Built-in copyable configs for **Claude Code** (`/v1/messages`), **Cline / Continue / Cursor** (`/v1/chat/completions`), **MCP Server** (`localmesh mcp` & `POST /mcp`), and **Mobile PWA**.
+- **Desktop System Tray (`localmesh tray`)**: Run quietly in the Windows/macOS/Linux system tray with instant open and VRAM unload controls.
+- **Smart Mesh v2 + Deterministic Sandbox + Folder RAG**: Warm-model affinity (`0s` swap), UDP LAN discovery + 6-digit PIN pairing, heterogeneous Ollama/LM Studio/NVIDIA PAIR peers, Python AST/matplotlib sandbox, interactive HTML5 Canvas, Vision auto-resize, opt-in Web Search, and SQLite FTS5 Knowledge Base.
 
 ---
 
@@ -22,26 +26,26 @@ LocalMesh makes fast, practical local AI accessible on everyday consumer hardwar
 
 ### One-Command Install
 
-**Linux / macOS / Omarchy (Arch Linux):**
+**Linux / macOS / Arch (Omarchy):**
 ```bash
-git clone <YOUR_REPO_URL> localmesh && cd localmesh && bash scripts/install.sh
+git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh && bash scripts/install.sh
 ```
 
 **Windows (PowerShell):**
 ```powershell
-git clone <YOUR_REPO_URL> localmesh; cd localmesh; .\scripts\install.ps1
+git clone https://github.com/AlexLUnder/localmesh.git; cd localmesh; .\scripts\install.ps1
 ```
 
-### Pull Engine & Models, Then Launch
+### Import Existing Models (0 GB Extra) or Download, Then Launch
 
 ```bash
-# 1. Inspect hardware and recommended specialist lineup
-.venv/bin/localmesh doctor
+# 1. Reuse existing Ollama / LM Studio / HuggingFace GGUFs instantly (0 GB extra!)
+.venv/bin/localmesh import-local
 
-# 2. Download llama-server and recommended GGUF models (add --roles vision for multimodal)
+# 2. Or download llama-server and recommended Tier models
 .venv/bin/localmesh pull
 
-# 3. Launch in 1-click desktop mode (starts server and opens browser automatically)
+# 3. Launch in 1-click desktop mode (or `localmesh tray` for System Tray)
 .venv/bin/localmesh app --real
 ```
 
@@ -52,7 +56,9 @@ git clone <YOUR_REPO_URL> localmesh; cd localmesh; .\scripts\install.ps1
 | Command | Description |
 | :--- | :--- |
 | `localmesh app [--real] [--peer URL]` | 1-click desktop launcher (binds free port & opens Web UI) |
-| `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET]` | Start Web UI, OpenAI, Anthropic `/v1/messages`, and `/mcp` server |
+| `localmesh tray [--real] [--host 0.0.0.0]` | Launch in Windows/macOS/Linux System Tray (`pip install -e ".[tray]"`) |
+| `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET]` | Start Web UI, Mobile PWA, OpenAI, Anthropic `/v1/messages`, and `/mcp` |
+| `localmesh import-local` | Zero-copy link existing GGUFs from Ollama, LM Studio, and HF cache |
 | `localmesh doctor [--tier 0\|1\|2]` | Inspect CPU/RAM/GPU (NVIDIA, Apple, AMD/Intel Vulkan) and recommended models |
 | `localmesh pull [--tier 0\|1\|2] [--roles coder,writer,vision]` | Install `llama-server` and download GGUF + `mmproj` weights |
 | `localmesh status` | Show local status of `llama-server` and downloaded GGUF files |
@@ -68,14 +74,14 @@ git clone <YOUR_REPO_URL> localmesh; cd localmesh; .\scripts\install.ps1
 ### Tailscale / LAN Mesh
 ```bash
 # On GPU node:
-localmesh serve --real --tier 1 --speculative --host 0.0.0.0 --port 8000
+localmesh serve --real --speculative --host 0.0.0.0 --port 8000
 
 # On lightweight edge node (Mac / mini-PC / laptop):
 localmesh app --real --tier 0 --peer http://<GPU_NODE_TAILSCALE_IP>:8000
 ```
-You can also discover LAN peers with **🔍 Scan LAN** or add external **Ollama / LM Studio / NVIDIA PAIR** peers in [`config/mesh.yaml`](config/mesh.yaml).
+Open `http://<GPU_NODE_TAILSCALE_IP>:8000` on your phone (iOS Safari / Android Chrome) and tap **Add to Home Screen** to install the Mobile PWA.
 
-### Always-On Service on Omarchy / Linux (`systemd`)
+### Always-On Service on Linux (`systemd`)
 ```bash
 LOCALMESH_PEER="http://<GPU_NODE_TAILSCALE_IP>:8000" bash scripts/install_systemd.sh
 ```
@@ -85,26 +91,14 @@ LOCALMESH_PEER="http://<GPU_NODE_TAILSCALE_IP>:8000" bash scripts/install_system
 docker compose up -d --build
 ```
 
-### MCP Server in Claude Desktop / Cursor / VS Code
-```json
-{
-  "mcpServers": {
-    "localmesh": {
-      "command": "/path/to/localmesh/.venv/bin/localmesh",
-      "args": ["mcp", "--real", "--peer", "http://<GPU_NODE_TAILSCALE_IP>:8000"]
-    }
-  }
-}
-```
-
 ---
 
 ## Development & Testing
 
 ```bash
-pip install -e ".[dev,data]"
+pip install -e ".[dev,data,tray]"
 pytest -v
-node --check src/localmesh/ui/canvas.js && node --check src/localmesh/ui/app.js
+node --check src/localmesh/ui/icons.js && node --check src/localmesh/ui/visuals.js && node --check src/localmesh/ui/canvas.js && node --check src/localmesh/ui/app.js
 ```
 
 ## License

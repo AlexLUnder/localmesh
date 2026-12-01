@@ -206,7 +206,7 @@ class LlamaServerBackend(InferenceBackend):
         registry: Optional[ModelRegistry] = None,
         enable_speculative: bool = False,
         base_port: int = 8081,
-        startup_timeout_s: float = 60.0,
+        startup_timeout_s: float = 120.0,
     ) -> None:
         self.models_dir = models_dir or default_models_dir()
         self.bin_dir = bin_dir or default_bin_dir()

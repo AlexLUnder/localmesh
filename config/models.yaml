@@ -91,7 +91,7 @@ models:
     est_ram_gb: 18.0
     est_vram_gb: 17.0
     min_tier: 2
-    ctx_size: 32768
+    ctx_size: 16384
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
@@ -146,7 +146,7 @@ models:
     est_ram_gb: 18.0
     est_vram_gb: 17.0
     min_tier: 2
-    ctx_size: 32768
+    ctx_size: 16384
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >
@@ -199,7 +199,7 @@ models:
     est_ram_gb: 18.3
     est_vram_gb: 17.3
     min_tier: 2
-    ctx_size: 32768
+    ctx_size: 16384
     gpu_layers: -1
     kv_quant: "q8_0"
     system_prompt: >

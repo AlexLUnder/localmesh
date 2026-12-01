@@ -200,6 +200,7 @@
         <button class="seg-btn modal-tab-btn active" data-tab="models" type="button">Specialists &amp; Downloads</button>
         <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
+        <button class="seg-btn modal-tab-btn" data-tab="connect" type="button">Connect Apps &amp; IDEs</button>
       </div>
       <div class="modal-body">
         <div class="modal-tab-panel" data-panel="models">
@@ -239,9 +240,12 @@
         </div>
 
         <div class="modal-tab-panel" data-panel="diag" style="display:none;">
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
             <span style="font-size:0.82rem;color:var(--muted);">Detected Specs &amp; Live Telemetry</span>
-            <button id="unloadVramBtn" class="btn-ghost" type="button"><span data-ico="broom" data-ico-size="14"></span> Free VRAM</button>
+            <div style="display:flex;gap:6px;">
+              <button id="updateEngineBtn" class="btn-ghost" type="button" title="Download latest prebuilt llama.cpp runtime"><span data-ico="download" data-ico-size="14"></span> Update Engine</button>
+              <button id="unloadVramBtn" class="btn-ghost" type="button"><span data-ico="broom" data-ico-size="14"></span> Free VRAM</button>
+            </div>
           </div>
           <div id="diagGauges" class="gauges-grid"></div>
           <div id="diagSpark"></div>
@@ -269,6 +273,13 @@
             </select>
             <button class="btn-pull" type="submit"><span data-ico="plus" data-ico-size="14"></span> Add Peer</button>
           </form>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="connect" style="display:none;">
+          <div style="font-size:0.82rem;color:var(--muted);margin-bottom:10px;">
+            Use this LocalMesh node from <strong>Claude Code</strong>, <strong>Cline / Continue / Cursor</strong>, <strong>MCP</strong>, or your phone — 100% private.
+          </div>
+          <div id="connectCards" style="display:flex;flex-direction:column;gap:10px;"></div>
         </div>
       </div>
     </div>
