@@ -315,6 +315,19 @@
             </select>
             <button class="btn-pull" type="submit"><span data-ico="plus" data-ico-size="14"></span> Add Peer</button>
           </form>
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+              <strong style="font-size:0.82rem;">LAN VRAM Pooling (llama.cpp RPC · Optional)</strong>
+              <span id="rpcStatusBadge" style="font-size:0.72rem;color:var(--muted);">Off</span>
+            </div>
+            <div style="font-size:0.74rem;color:var(--muted);margin-bottom:8px;">
+              Pool VRAM across wired LAN PCs running <code>localmesh rpc-worker</code> to load larger single models (70B+). Trusted Ethernet LAN only.
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <input id="rpcWorkersInput" class="search-input" style="flex:1;min-width:190px;" type="text" placeholder="Comma-separated workers (e.g. 192.168.1.50:50052)" />
+              <button id="saveRpcWorkersBtn" class="btn-ghost" type="button">Save RPC</button>
+            </div>
+          </div>
         </div>
 
         <div class="modal-tab-panel" data-panel="connect" style="display:none;">

@@ -32,7 +32,7 @@ from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
 from localmesh.orchestrator.web_search import format_search_context, search_web_local
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
-from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server
+from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server
 from localmesh.runtime.mlx_backend import MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
@@ -100,6 +100,12 @@ class AddMeshPeerRequest(BaseModel):
     roles: Optional[list[str]] = None
     model_map: dict[str, str] = Field(default_factory=dict)
     api_key: Optional[str] = None
+
+
+class RpcWorkersRequest(BaseModel):
+    """Configure optional llama.cpp RPC workers (LAN VRAM pooling)."""
+
+    workers: list[str] = Field(default_factory=list)
 
 
 class PairConfirmRequest(BaseModel):
@@ -472,6 +478,7 @@ def create_app(
     mcp_client: Optional[MCPClientManager] = None,
     backend_engine: Literal["auto", "llama", "mlx"] = "auto",
     allow_code_exec: bool = False,
+    rpc_workers: Optional[list[str]] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     profile = HardwareProfiler.detect(override_tier=override_tier)
@@ -502,6 +509,7 @@ def create_app(
                 bin_dir=resolved_bin_dir,
                 registry=registry,
                 enable_speculative=speculative,
+                rpc_workers=rpc_workers,
             )
         )
     )
@@ -648,6 +656,7 @@ def create_app(
             },
             "context_preset": state["context_preset"],
             "context_budget": state["context_budget"].model_dump(),
+            "rpc_workers": list(getattr(backend, "rpc_workers", [])),
             "security": {
                 "auth_enabled": bool(auth_token),
                 "code_exec_enabled": allow_code_exec,
@@ -933,6 +942,35 @@ def create_app(
         coord.add_peer(peer_obj)
         health_res = coord.probe_peer(peer_obj)
         return {"status": "ok", "peer": health_res.model_dump()}
+
+    @app.get("/api/mesh/rpc")
+    def mesh_rpc_status() -> dict:
+        workers = list(getattr(backend, "rpc_workers", []))
+        supported = bool(backend.supports_rpc()) if hasattr(backend, "supports_rpc") else False
+        try:
+            rpc_bin = find_rpc_server(resolved_bin_dir)
+        except OSError:
+            rpc_bin = None
+        return {
+            "workers": workers,
+            "supported": supported,
+            "rpc_server_installed": rpc_bin is not None,
+        }
+
+    @app.post("/api/mesh/rpc")
+    def mesh_set_rpc_workers(req: RpcWorkersRequest) -> dict:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in req.workers:
+            w = LlamaServerBackend.normalize_rpc_worker(raw) if raw and raw.strip() else ""
+            if w and w not in seen:
+                seen.add(w)
+                cleaned.append(w)
+        if hasattr(backend, "rpc_workers"):
+            backend.rpc_workers = cleaned
+            state["pool"].unload_all()
+        supported = bool(backend.supports_rpc()) if hasattr(backend, "supports_rpc") else False
+        return {"status": "ok", "workers": cleaned, "supported": supported}
 
     @app.delete("/api/mesh/peers/{peer_name}")
     def mesh_remove_peer(peer_name: str) -> dict:

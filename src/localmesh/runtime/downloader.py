@@ -55,6 +55,10 @@ def binary_filename() -> str:
     return "llama-server.exe" if platform.system().lower() == "windows" else "llama-server"
 
 
+def rpc_binary_filename() -> str:
+    return "rpc-server.exe" if platform.system().lower() == "windows" else "rpc-server"
+
+
 def find_llama_server(bin_dir: Optional[Path] = None) -> Optional[Path]:
     """Locate an existing llama-server binary in bin_dir or system PATH."""
     target_dir = bin_dir or default_bin_dir()
@@ -63,6 +67,19 @@ def find_llama_server(bin_dir: Optional[Path] = None) -> Optional[Path]:
         return local_candidate
 
     from_path = shutil.which("llama-server")
+    if from_path:
+        return Path(from_path)
+    return None
+
+
+def find_rpc_server(bin_dir: Optional[Path] = None) -> Optional[Path]:
+    """Locate an existing llama.cpp rpc-server binary in bin_dir or system PATH."""
+    target_dir = bin_dir or default_bin_dir()
+    local_candidate = target_dir / rpc_binary_filename()
+    if local_candidate.exists():
+        return local_candidate
+
+    from_path = shutil.which("rpc-server")
     if from_path:
         return Path(from_path)
     return None

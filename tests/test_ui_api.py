@@ -348,3 +348,31 @@ def test_security_host_origin_and_default_code_exec_disabled(tmp_path: Path) -> 
     sys_info = routes["/api/system"]()
     assert sys_info["security"]["code_exec_enabled"] is False
     assert sys_info["security"]["origin_protection"] is True
+
+
+def test_rpc_workers_normalization_and_api_endpoints(tmp_path: Path) -> None:
+    from localmesh.api import RpcWorkersRequest
+    from localmesh.runtime.backend import LlamaServerBackend
+
+    assert LlamaServerBackend.normalize_rpc_worker("192.168.1.50") == "192.168.1.50:50052"
+    assert LlamaServerBackend.normalize_rpc_worker("http://192.168.1.51:50055/") == "192.168.1.51:50055"
+
+    app = create_app(
+        mock=False,
+        override_tier=HardwareTier.TIER_1_CONSUMER,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+        rpc_workers=["192.168.1.50"],
+    )
+    get_rpc = next(
+        route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/mesh/rpc" and "GET" in getattr(route, "methods", set())
+    )
+    post_rpc = next(
+        route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/mesh/rpc" and "POST" in getattr(route, "methods", set())
+    )
+    status = get_rpc()
+    assert status["workers"] == ["192.168.1.50:50052"]
+
+    updated = post_rpc(RpcWorkersRequest(workers=["192.168.1.51", "192.168.1.52:50053"]))
+    assert updated["workers"] == ["192.168.1.51:50052", "192.168.1.52:50053"]

@@ -27,6 +27,7 @@ from localmesh.runtime.downloader import (
     default_models_dir,
     download_model,
     find_llama_server,
+    find_rpc_server,
     install_llama_server,
 )
 from localmesh.runtime.pool import ModelPoolManager
@@ -501,6 +502,11 @@ def serve(
         "--allow-code-exec/--no-code-exec",
         help="Opt-in to execute LLM-generated Python scripts in a temporary folder (disabled by default for security).",
     ),
+    rpc: Optional[list[str]] = typer.Option(
+        None,
+        "--rpc",
+        help="Optional llama.cpp RPC worker address(es) (e.g. 192.168.1.50:50052) for wired LAN VRAM pooling.",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     mesh: Optional[MeshCoordinator] = None
@@ -510,6 +516,7 @@ def serve(
         mesh = MeshCoordinator.from_file(mesh_config)
 
     mesh_line = f"\n[bold]Mesh Peers:[/bold] {len(mesh.peers)} configured" if mesh else ""
+    rpc_line = f"\n[bold]LAN VRAM Pool (--rpc):[/bold] {', '.join(rpc)}" if rpc else ""
     auth_line = "\n[bold]Security:[/bold] Bearer Token enabled" if token else ""
     exec_line = "\n[bold]Python Auto-Exec:[/bold] [yellow]Enabled (--allow-code-exec)[/yellow]" if allow_code_exec else "\n[bold]Python Auto-Exec:[/bold] Disabled (safe default)"
     console.print(
@@ -518,7 +525,7 @@ def serve(
             f"[bold]Consumer Web UI:[/bold] http://{host}:{port}\n"
             f"[bold]OpenAI API:[/bold] http://{host}:{port}/v1/chat/completions\n"
             f"[bold]Mode:[/bold] {'Simulated (--mock)' if mock else 'Real GGUF (--real)'}\n"
-            f"[bold]Speculative Decoding:[/bold] {'Enabled' if speculative else 'Disabled'}{mesh_line}{auth_line}{exec_line}",
+            f"[bold]Speculative Decoding:[/bold] {'Enabled' if speculative else 'Disabled'}{mesh_line}{rpc_line}{auth_line}{exec_line}",
             title="LocalMesh Server",
         )
     )
@@ -538,8 +545,49 @@ def serve(
         advertise_port=port,
         backend_engine=engine if engine in {"auto", "llama", "mlx"} else "auto",
         allow_code_exec=allow_code_exec,
+        rpc_workers=rpc,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command(name="rpc-worker")
+def rpc_worker_cmd(
+    host: str = typer.Option("0.0.0.0", "--host", help="Bind address for llama.cpp rpc-server (use trusted wired LAN only)."),
+    port: int = typer.Option(50052, "--port", help="TCP port for llama.cpp rpc-server."),
+    mem_mb: Optional[int] = typer.Option(None, "--mem-mb", help="Optional VRAM/RAM cap in MiB exposed to remote coordinator."),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing rpc-server binary."),
+) -> None:
+    """Expose this machine's GPU/VRAM as a llama.cpp RPC worker for wired LAN VRAM pooling."""
+    import subprocess
+
+    rpc_bin = find_rpc_server(bin_dir)
+    if rpc_bin is None:
+        console.print(
+            "[bold red]rpc-server binary not found.[/bold red]\n"
+            "Prebuilt llama.cpp releases may not bundle [cyan]rpc-server[/cyan] with GGML_RPC=ON.\n"
+            "Build llama.cpp with [cyan]-DGGML_RPC=ON[/cyan] and place [cyan]rpc-server[/cyan] in "
+            f"[cyan]{bin_dir or default_bin_dir()}[/cyan] (or in your PATH)."
+        )
+        raise typer.Exit(code=1)
+
+    console.print(
+        Panel.fit(
+            f"[bold green]LocalMesh LAN VRAM Worker (llama.cpp RPC)[/bold green]\n"
+            f"[bold]Binary:[/bold] {rpc_bin}\n"
+            f"[bold]Listening:[/bold] {host}:{port}\n"
+            f"[bold yellow]Security Note:[/bold yellow] rpc-server has no built-in authentication. "
+            "Run ONLY on a trusted wired home LAN (never on public Wi-Fi).\n"
+            f"Connect from your primary node with: [cyan]localmesh serve --real --rpc <THIS_LAN_IP>:{port}[/cyan]",
+            title="LAN VRAM Pooling",
+        )
+    )
+    cmd = [str(rpc_bin), "-H", host, "-p", str(port)]
+    if mem_mb is not None and mem_mb > 0:
+        cmd.extend(["-m", str(mem_mb)])
+    try:
+        raise typer.Exit(code=subprocess.call(cmd, cwd=str(rpc_bin.parent)))
+    except KeyboardInterrupt:
+        raise typer.Exit(code=0)
 
 
 @app.command(name="app")

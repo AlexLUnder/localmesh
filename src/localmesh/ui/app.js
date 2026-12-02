@@ -665,8 +665,9 @@ async function loadMeshInfo() {
           : "Local Node";
       topoEl.innerHTML = renderMeshTopology(localLabel, data.peers || []);
     }
+    loadRpcStatus();
     if (!data.enabled || !data.peers.length) {
-      box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
+      box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN / Tailscale</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
       return;
     }
     box.innerHTML = data.peers
@@ -773,6 +774,52 @@ if (addPeerForm) {
       loadMeshInfo();
     } else {
       showToast("Could not add peer.");
+    }
+  });
+}
+
+const rpcWorkersInput = document.getElementById("rpcWorkersInput");
+const saveRpcWorkersBtn = document.getElementById("saveRpcWorkersBtn");
+const rpcStatusBadge = document.getElementById("rpcStatusBadge");
+
+async function loadRpcStatus() {
+  if (!rpcWorkersInput || !rpcStatusBadge) return;
+  try {
+    const res = await fetch("/api/mesh/rpc");
+    if (!res.ok) return;
+    const d = await res.json();
+    const workers = d.workers || [];
+    rpcWorkersInput.value = workers.join(", ");
+    if (workers.length) {
+      rpcStatusBadge.textContent = d.supported ? `${workers.length} worker(s) active` : `${workers.length} set (engine lacks --rpc)`;
+      rpcStatusBadge.style.color = d.supported ? "var(--accent)" : "var(--warn)";
+    } else {
+      rpcStatusBadge.textContent = d.supported ? "Ready (Off)" : "Off (build llama.cpp with GGML_RPC=ON)";
+      rpcStatusBadge.style.color = "var(--muted)";
+    }
+  } catch (_) {}
+}
+
+if (saveRpcWorkersBtn && rpcWorkersInput) {
+  saveRpcWorkersBtn.addEventListener("click", async () => {
+    const workers = rpcWorkersInput.value
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      const res = await fetch("/api/mesh/rpc", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workers }),
+      });
+      if (res.ok) {
+        await loadRpcStatus();
+        showToast(workers.length ? `LAN RPC pool updated (${workers.length} worker)` : "LAN RPC pool disabled");
+      } else {
+        showToast("Could not update RPC workers");
+      }
+    } catch (err) {
+      showToast("RPC update error: " + err);
     }
   });
 }

@@ -205,6 +205,7 @@ class LlamaServerBackend(InferenceBackend):
         server_binary: Optional[str] = None,
         registry: Optional[ModelRegistry] = None,
         enable_speculative: bool = False,
+        rpc_workers: Optional[list[str]] = None,
         base_port: int = 8081,
         startup_timeout_s: float = 120.0,
     ) -> None:
@@ -212,6 +213,9 @@ class LlamaServerBackend(InferenceBackend):
         self.bin_dir = bin_dir or default_bin_dir()
         self.registry = registry
         self.enable_speculative = enable_speculative
+        self.rpc_workers: list[str] = [
+            self.normalize_rpc_worker(w) for w in (rpc_workers or []) if w and w.strip()
+        ]
         discovered = find_llama_server(self.bin_dir)
         self.server_binary = server_binary or (str(discovered) if discovered else "llama-server")
         self.base_port = base_port
@@ -220,6 +224,40 @@ class LlamaServerBackend(InferenceBackend):
         self._next_port = base_port
         self.context_preset: str = "auto"
         self.last_tuned_config: Optional[TunedLaunchConfig] = None
+        self._rpc_supported_cache: Optional[bool] = None
+
+    @staticmethod
+    def normalize_rpc_worker(raw: str) -> str:
+        """Normalize an RPC worker address to host:port (defaulting to llama.cpp port 50052)."""
+        cleaned = raw.strip()
+        for prefix in ("http://", "https://", "tcp://", "rpc://"):
+            if cleaned.lower().startswith(prefix):
+                cleaned = cleaned[len(prefix):]
+        cleaned = cleaned.split("/", 1)[0].strip()
+        if ":" not in cleaned:
+            cleaned = f"{cleaned}:50052"
+        return cleaned
+
+    def supports_rpc(self) -> bool:
+        """Check whether the configured llama-server binary was built with --rpc (GGML_RPC=ON)."""
+        if self._rpc_supported_cache is not None:
+            return self._rpc_supported_cache
+        if not shutil.which(self.server_binary) and not Path(self.server_binary).exists():
+            self._rpc_supported_cache = False
+            return False
+        try:
+            proc = subprocess.run(
+                [self.server_binary, "--help"],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            self._rpc_supported_cache = "--rpc" in help_text
+        except Exception:
+            self._rpc_supported_cache = False
+        return self._rpc_supported_cache
 
     def _resolve_model_path(self, model: ModelSpec) -> Path:
         if model.local_path:
@@ -288,6 +326,10 @@ class LlamaServerBackend(InferenceBackend):
         ]
         if tuned.flash_attn:
             cmd.extend(["-fa", "on"])
+        if self.rpc_workers:
+            rpc_list = ",".join(self.rpc_workers)
+            cmd.extend(["--rpc", rpc_list])
+            tuned.notes.append(f"LAN VRAM Pooling (RPC): {rpc_list}")
         if tuned.draft_model_path is not None:
             cmd.extend(["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)])
         local_mmproj = model.local_mmproj_filename()
