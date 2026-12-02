@@ -1314,3 +1314,23 @@ html, body, .app-shell, .center-stage, .feed, .feed-inner {
   overflow-x: auto;
   box-sizing: border-box;
 }
+
+/* Topbar Layout Stability (prevent Canvas button deformation on Casual <-> Pro switch) */
+.topbar-left, .topbar-right {
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+.topbar .btn-ghost, .topbar .ux-switch, .topbar .ux-pill, #toggleCanvasBtn, #exportChatBtn {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+@media (max-width: 640px) {
+  #exportChatBtn {
+    display: none !important;
+  }
+  #profileSelect {
+    max-width: 108px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
