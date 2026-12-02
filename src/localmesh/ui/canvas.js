@@ -79,7 +79,14 @@ export function renderMarkdown(text, onToast) {
   const blocks = [];
   const blockLangs = [];
   // Extract raw code blocks BEFORE escapeHtml to prevent double-escaping (&lt;) and keep Copy raw
-  const withPlaceholders = rawWithoutThink.replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+  // Also handle a trailing unclosed ```lang block cleanly (e.g. after Stop or token limit)
+  const fencedClosed = rawWithoutThink.replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push(code.trim());
+    blockLangs.push((lang || "").trim());
+    return `\n@@CODEBLOCK_${idx}@@\n`;
+  });
+  const withPlaceholders = fencedClosed.replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]+)$/, (_, lang, code) => {
     const idx = blocks.length;
     blocks.push(code.trim());
     blockLangs.push((lang || "").trim());

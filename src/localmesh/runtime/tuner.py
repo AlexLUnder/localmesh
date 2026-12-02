@@ -46,7 +46,7 @@ class RuntimeTuner:
             handoff_token_budget=800,
             max_history_chars=2400,
             max_doc_chars=3000,
-            max_output_tokens=2560,
+            max_output_tokens=3584,
             max_turns=6,
         ),
         HardwareTier.TIER_1_CONSUMER: dict(
