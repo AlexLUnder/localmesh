@@ -317,3 +317,34 @@ def test_discover_tailscale_peers_probes_online_nodes(monkeypatch) -> None:
     assert peers[0].url == "http://100.64.0.10:8000"
     assert peers[0].tier == 2
     assert peers[0].source == "tailscale"
+
+
+def test_security_host_origin_and_default_code_exec_disabled(tmp_path: Path) -> None:
+    from localmesh.api import is_host_allowed, is_origin_allowed
+
+    # Anti-DNS rebinding host validation
+    assert is_host_allowed("localhost:8000") is True
+    assert is_host_allowed("127.0.0.1:8000") is True
+    assert is_host_allowed("myhost.tail123.ts.net") is True
+    assert is_host_allowed("100.64.0.10:8000") is True
+    assert is_host_allowed("evil-attacker.com:8000") is False
+
+    # Anti-CSRF Origin validation
+    assert is_origin_allowed(None, "127.0.0.1:8000") is True
+    assert is_origin_allowed("http://127.0.0.1:8000", "127.0.0.1:8000") is True
+    assert is_origin_allowed("https://myhost.tail123.ts.net", "myhost.tail123.ts.net") is True
+    assert is_origin_allowed("https://evil.com", "127.0.0.1:8000") is False
+    assert is_origin_allowed("null", "127.0.0.1:8000") is False
+
+    # /api/system reports safe defaults
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+    sys_info = routes["/api/system"]()
+    assert sys_info["security"]["code_exec_enabled"] is False
+    assert sys_info["security"]["origin_protection"] is True

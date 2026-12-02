@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 from contextlib import asynccontextmanager
+import ipaddress
 import json
 from pathlib import Path
 import queue
 import threading
 import time
+from urllib.parse import urlparse
 import uuid
 from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
@@ -400,6 +402,46 @@ def iter_pipeline_sse(
         yield item
 
 
+def _extract_hostname(host_or_netloc: Optional[str]) -> str:
+    """Extract lowercase hostname without port or IPv6 brackets."""
+    raw = (host_or_netloc or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+def is_host_allowed(host_header: Optional[str]) -> bool:
+    """Reject arbitrary external Host headers to mitigate DNS rebinding attacks."""
+    hostname = _extract_hostname(host_header)
+    if not hostname:
+        return True
+    if hostname in {"localhost", "testserver"} or hostname.endswith(".ts.net") or hostname.endswith(".local"):
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
+
+
+def is_origin_allowed(origin_header: Optional[str], host_header: Optional[str]) -> bool:
+    """Require browser Origin header (when present) to match the server Host (anti-CSRF)."""
+    origin = (origin_header or "").strip()
+    if not origin:
+        return True
+    if origin.lower() == "null":
+        return False
+    parsed = urlparse(origin)
+    origin_host = (parsed.hostname or "").lower()
+    req_host = _extract_hostname(host_header)
+    if not origin_host or not req_host:
+        return False
+    return origin_host == req_host
+
+
 def is_request_authorized(request: Request, expected_token: Optional[str]) -> bool:
     """Validate optional Bearer / X-LocalMesh-Token / x-api-key / ?token= auth for /api/* and /v1/* routes."""
     if not expected_token:
@@ -429,6 +471,7 @@ def create_app(
     advertise_port: int = 8000,
     mcp_client: Optional[MCPClientManager] = None,
     backend_engine: Literal["auto", "llama", "mlx"] = "auto",
+    allow_code_exec: bool = False,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     profile = HardwareProfiler.detect(override_tier=override_tier)
@@ -479,7 +522,14 @@ def create_app(
         "mesh": mesh_coord,
         "active_jobs": 0,
     }
-    state["pipeline"] = CollaborationPipeline(registry, profile, state["pool"], mesh=mesh_coord, mcp_client=mcp_mgr)
+    state["pipeline"] = CollaborationPipeline(
+        registry,
+        profile,
+        state["pool"],
+        mesh=mesh_coord,
+        mcp_client=mcp_mgr,
+        allow_code_exec=allow_code_exec,
+    )
     lan_responder: Optional[LANDiscoveryResponder] = None
     if enable_lan_discovery:
         lan_responder = LANDiscoveryResponder(
@@ -522,6 +572,17 @@ def create_app(
     active_cancels: dict[str, threading.Event] = {}
     active_runs: dict[str, dict[str, Any]] = {}
     active_runs_lock = threading.Lock()
+
+    @app.middleware("http")
+    async def _security_origin_and_host_middleware(request: Request, call_next):
+        host_hdr = request.headers.get("host")
+        if not is_host_allowed(host_hdr):
+            return JSONResponse(status_code=403, content={"detail": "Disallowed Host header (DNS rebinding protection)."})
+        if request.method.upper() in {"POST", "PUT", "DELETE", "PATCH"}:
+            origin_hdr = request.headers.get("origin")
+            if not is_origin_allowed(origin_hdr, host_hdr):
+                return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked (CSRF protection)."})
+        return await call_next(request)
 
     if auth_token:
         @app.middleware("http")
@@ -587,6 +648,11 @@ def create_app(
             },
             "context_preset": state["context_preset"],
             "context_budget": state["context_budget"].model_dump(),
+            "security": {
+                "auth_enabled": bool(auth_token),
+                "code_exec_enabled": allow_code_exec,
+                "origin_protection": True,
+            },
             "specialists": specialists,
         }
 
@@ -737,7 +803,14 @@ def create_app(
         state["pool"].unload_all()
         state["profile"] = new_profile
         state["pool"] = ModelPoolManager(backend, new_profile)
-        state["pipeline"] = CollaborationPipeline(registry, new_profile, state["pool"], mesh=state["mesh"], mcp_client=mcp_mgr)
+        state["pipeline"] = CollaborationPipeline(
+            registry,
+            new_profile,
+            state["pool"],
+            mesh=state["mesh"],
+            mcp_client=mcp_mgr,
+            allow_code_exec=allow_code_exec,
+        )
         new_budget = RuntimeTuner.context_budget(
             new_profile.tier,
             state["context_preset"],

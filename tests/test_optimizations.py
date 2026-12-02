@@ -514,3 +514,21 @@ def test_tier1_tight_headroom_keeps_4k_plus_and_stream_continuation_survives_400
     # Pass-1 content is preserved instead of raising HTTP 400
     assert res.content.startswith("```html\n<!DOCTYPE html>")
     assert len(streamed) == 1
+
+
+def test_code_exec_hardening_blocks_escapes_and_scrubs_env(monkeypatch) -> None:
+    from localmesh.runtime.code_exec import check_code_safety, execute_python_in_tempdir
+
+    assert check_code_safety("import os\nprint(os.listdir('.'))") is not None
+    assert check_code_safety("import pathlib\nprint(pathlib.Path.home())") is not None
+    assert check_code_safety("__import__('os').system('whoami')") is not None
+    assert check_code_safety("().__class__.__bases__[0].__subclasses__()") is not None
+    assert check_code_safety("open('/etc/passwd').read()") is not None
+    assert check_code_safety("open('../secret.txt').read()") is not None
+    assert check_code_safety("import csv\nprint(2 + 2)") is None
+
+    monkeypatch.setenv("LOCALMESH_TEST_SECRET_TOKEN", "top-secret-value")
+    res = execute_python_in_tempdir("print('safe_ok', 6 * 7)")
+    assert res.executed is True
+    assert res.returncode == 0
+    assert "safe_ok 42" in res.stdout

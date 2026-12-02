@@ -53,6 +53,7 @@ class CollaborationPipeline:
         router: Optional[TaskRouter] = None,
         mesh: Optional[MeshCoordinator] = None,
         mcp_client: Optional[MCPClientManager] = None,
+        allow_code_exec: bool = False,
     ) -> None:
         self.registry = registry
         self.profile = profile
@@ -60,6 +61,7 @@ class CollaborationPipeline:
         self.router = router or TaskRouter(registry=registry, profile=profile, pool=pool)
         self.mesh = mesh
         self.mcp_client = mcp_client
+        self.allow_code_exec = allow_code_exec
 
     def _mcp_tools_hint(self) -> str:
         if self.mcp_client is None or not self.mcp_client.servers:
@@ -106,7 +108,7 @@ class CollaborationPipeline:
         routing_prompt: Optional[str] = None,
         attached_files: Optional[dict[str, str]] = None,
         attached_images: Optional[list[str]] = None,
-        execute_coder_python: bool = True,
+        execute_coder_python: Optional[bool] = None,
         use_router_model: bool = True,
         explicit_roles: Optional[list[SpecialistRole]] = None,
         token_budget: int = 600,
@@ -321,9 +323,10 @@ class CollaborationPipeline:
                             step_result = step_result.model_copy(update={"output": retry_gen.content})
                             handoff.completed_steps[-1] = step_result
 
-            # If coder produced Python code, run it safely in temp dir with 1 automatic self-healing retry!
+            # If coder produced Python code, only run it when code execution is explicitly enabled
+            should_exec_python = self.allow_code_exec if execute_coder_python is None else bool(execute_coder_python)
             if (
-                execute_coder_python
+                should_exec_python
                 and role == SpecialistRole.CODER
                 and "coder_code" in handoff.artifacts
                 and (attached_files or wants_chart or "matplotlib" in handoff.artifacts["coder_code"] or "savefig" in handoff.artifacts["coder_code"])

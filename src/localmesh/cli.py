@@ -496,6 +496,11 @@ def serve(
         "--engine",
         help="Inference backend engine: auto (uses MLX on Apple Silicon if mlx-lm is installed, else llama-server), llama, or mlx.",
     ),
+    allow_code_exec: bool = typer.Option(
+        False,
+        "--allow-code-exec/--no-code-exec",
+        help="Opt-in to execute LLM-generated Python scripts in a temporary folder (disabled by default for security).",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     mesh: Optional[MeshCoordinator] = None
@@ -506,16 +511,22 @@ def serve(
 
     mesh_line = f"\n[bold]Mesh Peers:[/bold] {len(mesh.peers)} configured" if mesh else ""
     auth_line = "\n[bold]Security:[/bold] Bearer Token enabled" if token else ""
+    exec_line = "\n[bold]Python Auto-Exec:[/bold] [yellow]Enabled (--allow-code-exec)[/yellow]" if allow_code_exec else "\n[bold]Python Auto-Exec:[/bold] Disabled (safe default)"
     console.print(
         Panel.fit(
             f"[bold green]LocalMesh is live![/bold green]\n"
             f"[bold]Consumer Web UI:[/bold] http://{host}:{port}\n"
             f"[bold]OpenAI API:[/bold] http://{host}:{port}/v1/chat/completions\n"
             f"[bold]Mode:[/bold] {'Simulated (--mock)' if mock else 'Real GGUF (--real)'}\n"
-            f"[bold]Speculative Decoding:[/bold] {'Enabled' if speculative else 'Disabled'}{mesh_line}{auth_line}",
+            f"[bold]Speculative Decoding:[/bold] {'Enabled' if speculative else 'Disabled'}{mesh_line}{auth_line}{exec_line}",
             title="LocalMesh Server",
         )
     )
+    if host == "0.0.0.0" and not token:
+        console.print(
+            "[bold yellow]Security Warning:[/bold yellow] Listening on 0.0.0.0 without --token exposes the API to your local network. "
+            "Use [cyan]--token <secret>[/cyan] or bind [cyan]--host 127.0.0.1[/cyan] with [cyan]tailscale serve --bg 8000[/cyan]."
+        )
     fastapi_app = create_app(
         mock=mock,
         override_tier=_parse_tier(tier),
@@ -526,6 +537,7 @@ def serve(
         enable_lan_discovery=(host == "0.0.0.0"),
         advertise_port=port,
         backend_engine=engine if engine in {"auto", "llama", "mlx"} else "auto",
+        allow_code_exec=allow_code_exec,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

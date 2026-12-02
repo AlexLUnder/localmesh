@@ -56,8 +56,68 @@ def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]
     return None
 
 
-_BLOCKED_MODULES = {"subprocess", "socket", "http", "urllib", "requests", "httpx", "shutil", "ctypes", "winreg"}
-_BLOCKED_CALLS = {"system", "popen", "remove", "unlink", "rmdir", "rmtree", "exec", "eval"}
+_BLOCKED_MODULES = {
+    "subprocess",
+    "socket",
+    "http",
+    "urllib",
+    "urllib3",
+    "requests",
+    "httpx",
+    "aiohttp",
+    "shutil",
+    "ctypes",
+    "winreg",
+    "os",
+    "sys",
+    "pathlib",
+    "importlib",
+    "builtins",
+    "glob",
+    "tempfile",
+    "signal",
+    "multiprocessing",
+    "threading",
+    "pickle",
+    "marshal",
+    "shelve",
+    "webbrowser",
+    "ftplib",
+    "smtplib",
+    "ssl",
+}
+_BLOCKED_CALLS = {
+    "system",
+    "popen",
+    "remove",
+    "unlink",
+    "rmdir",
+    "rmtree",
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "getattr",
+    "setattr",
+    "delattr",
+    "globals",
+    "locals",
+    "vars",
+    "breakpoint",
+    "input",
+}
+_BLOCKED_DUNDER_ATTRS = {
+    "__builtins__",
+    "__globals__",
+    "__subclasses__",
+    "__class__",
+    "__bases__",
+    "__mro__",
+    "__import__",
+    "__code__",
+    "__closure__",
+    "__dict__",
+}
 
 
 class GeneratedChart(BaseModel):
@@ -96,11 +156,21 @@ def check_code_safety(code: str) -> Optional[str]:
             root = node.module.split(".")[0]
             if root in _BLOCKED_MODULES:
                 return f"Import bloccato in sandbox: '{root}'"
+        elif isinstance(node, ast.Attribute) and node.attr in _BLOCKED_DUNDER_ATTRS:
+            return f"Blocked unsafe attribute in sandbox: '{node.attr}'"
+        elif isinstance(node, ast.Name) and node.id in _BLOCKED_DUNDER_ATTRS:
+            return f"Blocked unsafe identifier in sandbox: '{node.id}'"
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id in _BLOCKED_CALLS:
-                return f"Chiamata bloccata in sandbox: '{node.func.id}'"
+                return f"Blocked call in sandbox: '{node.func.id}'"
             if isinstance(node.func, ast.Attribute) and node.func.attr in _BLOCKED_CALLS:
-                return f"Chiamata bloccata in sandbox: '{node.func.attr}'"
+                return f"Blocked call in sandbox: '{node.func.attr}'"
+            if isinstance(node.func, ast.Name) and node.func.id == "open" and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                    p = arg0.value.strip()
+                    if ".." in p or p.startswith(("/", "\\", "~")) or (len(p) >= 2 and p[1] == ":"):
+                        return f"Blocked path traversal in open(): '{p}'"
     return None
 
 
@@ -154,8 +224,16 @@ def execute_python_in_tempdir(
         script_path = tmp_path / "_localmesh_task.py"
         script_path.write_text(wrapped_code, encoding="utf-8")
 
-        env = os.environ.copy()
-        env["MPLBACKEND"] = "Agg"
+        # Scrubbed environment: never leak host API keys, tokens, or user credentials into subprocess
+        env: dict[str, str] = {
+            "MPLBACKEND": "Agg",
+            "PYTHONNOUSERSITE": "1",
+            "TEMP": str(tmp_path),
+            "TMP": str(tmp_path),
+        }
+        for safe_key in ("PATH", "SYSTEMROOT", "COMSPEC", "WINDIR", "LANG", "LC_ALL"):
+            if safe_key in os.environ:
+                env[safe_key] = os.environ[safe_key]
 
         try:
             proc = subprocess.run(
