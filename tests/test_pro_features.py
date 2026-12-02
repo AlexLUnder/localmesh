@@ -216,7 +216,7 @@ def test_coder_self_healing_retry_fixes_broken_chart_script() -> None:
     registry = ModelRegistry.load_default()
     backend = _SelfHealingTestBackend()
     with ModelPoolManager(backend, profile) as pool:
-        pipeline = CollaborationPipeline(registry, profile, pool)
+        pipeline = CollaborationPipeline(registry, profile, pool, allow_code_exec=True)
         res = pipeline.run(
             "Draw a chart of the results",
             attached_files={"test.csv": "a,b\n1,2\n"},
