@@ -384,8 +384,20 @@ export class CanvasController {
     } else if (art.kind === "html") {
       const iframe = document.createElement("iframe");
       iframe.className = "canvas-iframe";
-      iframe.setAttribute("sandbox", "allow-scripts allow-forms");
-      iframe.srcdoc = art.content;
+      // Keep strict origin isolation (no allow-same-origin), but inject an in-memory storage shim
+      // so apps calling localStorage.getItem(...) don't crash on line 1 with SecurityError.
+      iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-modals");
+      const storageShim = `<script>(function(){try{window.localStorage.getItem("__t");}catch(e){var _m=function(){var s={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null;},setItem:function(k,v){s[String(k)]=String(v);},removeItem:function(k){delete s[String(k)];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}};};try{Object.defineProperty(window,"localStorage",{value:_m(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:_m(),configurable:true});}catch(_){}}})();</script>`;
+      const rawHtml = String(art.content || "");
+      const shimmedHtml = /<head[^>]*>/i.test(rawHtml)
+        ? rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${storageShim}`)
+        : `${storageShim}\n${rawHtml}`;
+      iframe.srcdoc = shimmedHtml;
+      iframe.addEventListener("load", () => {
+        try {
+          iframe.contentWindow?.focus();
+        } catch (_) {}
+      });
       this.els.body.appendChild(iframe);
     } else if (art.kind === "svg") {
       const div = document.createElement("div");
