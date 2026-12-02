@@ -287,3 +287,76 @@ def test_extended_and_compact_context_presets_scale_llama_ctx_size() -> None:
     extended = RuntimeTuner.tune(qwen27, rtx4090, context_preset="extended")
     assert extended.ctx_size == 65536
     assert extended.kv_quant == "q4_0"
+
+
+def test_pool_auto_reloads_dead_backend_and_recovers_from_connect_error() -> None:
+    """Guardrail: dead child processes or WinError 10061 triggers clean reload & retry."""
+    import httpx
+    from localmesh.runtime.backend import GenerationResult, InferenceBackend
+    from localmesh.runtime.pool import ModelPoolManager
+
+    class _FlakyBackend(InferenceBackend):
+        def __init__(self) -> None:
+            self.alive: set[str] = set()
+            self.load_calls = 0
+            self.gen_calls = 0
+
+        def load(self, model, profile) -> float:
+            self.load_calls += 1
+            self.alive.add(model.id)
+            return 25.0
+
+        def unload(self, model_id: str) -> None:
+            self.alive.discard(model_id)
+
+        def is_loaded(self, model_id: str) -> bool:
+            return model_id in self.alive
+
+        def generate(self, model, system_prompt: str, user_prompt: str, **kwargs) -> GenerationResult:
+            self.gen_calls += 1
+            if self.gen_calls == 1:
+                raise httpx.ConnectError("[WinError 10061] Connection refused")
+            return GenerationResult(
+                content="Recovered cleanly.",
+                model_id=model.id,
+                prompt_tokens=10,
+                completion_tokens=4,
+                ttft_ms=5.0,
+                total_time_ms=15.0,
+                tokens_per_second=80.0,
+            )
+
+        def close(self) -> None:
+            self.alive.clear()
+
+    registry = ModelRegistry.load_default()
+    coder = registry.get("qwen3.8-27b-coder")
+    rtx4090 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=24,
+        ram_total_gb=32.0,
+        ram_available_gb=20.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.4)],
+    )
+
+    backend = _FlakyBackend()
+    with ModelPoolManager(backend, rtx4090) as pool:
+        loaded1, ms1 = pool.acquire(coder)
+        assert loaded1 is True
+        assert ms1 == 25.0
+
+        # Simulate OS standby killing the child server silently
+        backend.alive.clear()
+        loaded2, ms2 = pool.acquire(coder)
+        assert loaded2 is True
+        assert ms2 == 25.0
+        assert backend.load_calls == 2
+
+        # Simulate WinError 10061 on first generate() -> pool reloads & retries once
+        res, gen_load_ms = pool.generate(coder, "sys", "prompt")
+        assert res.content == "Recovered cleanly."
+        assert gen_load_ms == 25.0
+        assert backend.load_calls == 3
+        assert backend.gen_calls == 2

@@ -6,6 +6,7 @@ from collections import OrderedDict
 import threading
 from typing import Optional
 
+import httpx
 from pydantic import BaseModel, Field
 
 from localmesh.hardware.profiler import HardwareProfile
@@ -60,6 +61,13 @@ class ModelPoolManager:
         self._peak_memory_gb: float = 0.0
         self._swap_events: list[SwapEvent] = []
 
+    def _evict_stale(self, model_id: str) -> None:
+        """Drop a stale/crashed model entry from pool accounting and unload backend state."""
+        stale = self._loaded.pop(model_id, None)
+        if stale is not None:
+            self._used_memory_gb = round(max(0.0, self._used_memory_gb - stale.memory_gb), 3)
+        self.backend.unload(model_id)
+
     def acquire(self, model: ModelSpec) -> tuple[bool, float]:
         """Ensure `model` is loaded, evicting older models if needed.
 
@@ -67,8 +75,10 @@ class ModelPoolManager:
             (was_loaded_now, load_time_ms)
         """
         if model.id in self._loaded:
-            self._loaded.move_to_end(model.id)
-            return False, 0.0
+            if self.backend.is_loaded(model.id):
+                self._loaded.move_to_end(model.id)
+                return False, 0.0
+            self._evict_stale(model.id)
 
         needed_gb = model.estimated_memory_gb(self.profile.use_gpu)
         evicted: list[str] = []
@@ -119,12 +129,25 @@ class ModelPoolManager:
         }
         if images:
             kwargs["images"] = images
-        result = self.backend.generate(
-            model,
-            system_prompt,
-            user_prompt,
-            **kwargs,
-        )
+        try:
+            result = self.backend.generate(
+                model,
+                system_prompt,
+                user_prompt,
+                **kwargs,
+            )
+        except (httpx.ConnectError, httpx.RemoteProtocolError, ConnectionRefusedError):
+            if cancel_event is not None and cancel_event.is_set():
+                raise
+            self._evict_stale(model.id)
+            _, retry_load_ms = self.acquire(model)
+            load_ms = round(load_ms + retry_load_ms, 2)
+            result = self.backend.generate(
+                model,
+                system_prompt,
+                user_prompt,
+                **kwargs,
+            )
         return result, load_ms
 
     def stats(self) -> PoolStats:

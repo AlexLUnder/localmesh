@@ -238,8 +238,12 @@ class LlamaServerBackend(InferenceBackend):
         )
 
     def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
-        if model.id in self._servers:
-            return 0.0
+        existing = self._servers.get(model.id)
+        if existing is not None:
+            if existing.process.poll() is None:
+                return 0.0
+            # Dead/crashed child process (e.g. after OS standby or OOM) -> clean up and reload
+            self._servers.pop(model.id, None)
 
         model_path = self._resolve_model_path(model)
         if not shutil.which(self.server_binary) and not Path(self.server_binary).exists():
