@@ -138,10 +138,10 @@ class RuntimeTuner:
             kv_quant = "q4_0"
             notes.append(f"Extended context preset: ctx_size={ctx_size} with q4_0 KV cache.")
         elif headroom_gb < 0.8:
-            if profile.tier == HardwareTier.TIER_2_PROSUMER and est_mem <= profile.safe_memory_budget_gb:
+            if profile.tier in {HardwareTier.TIER_1_CONSUMER, HardwareTier.TIER_2_PROSUMER} and est_mem <= profile.safe_memory_budget_gb:
                 ctx_size = min(ctx_size, 8192)
             else:
-                ctx_size = min(ctx_size, 2048)
+                ctx_size = min(ctx_size, 4096)
             notes.append(f"Context window reduced to {ctx_size} to maintain RAM/VRAM safety headroom.")
         elif profile.tier == HardwareTier.TIER_0_ULTRALIGHT:
             ctx_size = min(ctx_size, 4096)

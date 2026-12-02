@@ -20,7 +20,7 @@ from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
-from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_lan_peers
+from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
 from localmesh.orchestrator.handoff import StepResult
@@ -835,7 +835,7 @@ def create_app(
 
     @app.get("/api/mesh/discover")
     def mesh_discover() -> dict:
-        found = discover_lan_peers(timeout_s=0.8)
+        found = discover_all_peers(timeout_s=1.2)
         return {"discovered": [p.model_dump() for p in found]}
 
     @app.post("/api/mesh/peers")

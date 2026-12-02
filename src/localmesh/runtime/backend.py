@@ -522,16 +522,44 @@ class LlamaServerBackend(InferenceBackend):
 
             def _build_cont_payload(so_far: str) -> dict[str, object]:
                 cp = dict(payload)
+                cont_inst = (
+                    "Continue seamlessly from the exact character where you stopped. "
+                    "Finish cleanly and close any open tags/code fences. Do not repeat any text already written."
+                )
+                # Keep continuation prompt strictly within ctx_size using a sliding tail of so_far
+                overhead_toks = (
+                    self._estimate_tokens(system_prompt)
+                    + self._estimate_tokens(cont_inst)
+                    + 128
+                )
+                # Reserve at least ~35% of ctx_size (min 256 tokens) for the new completion
+                reserve_out = max(256, min(2048, effective_max_tokens, int(srv.ctx_size * 0.35)))
+                avail_prompt_toks = max(256, srv.ctx_size - overhead_toks - reserve_out)
+
+                user_for_cont = user_content
+                if isinstance(user_for_cont, str):
+                    max_user_chars = max(200, int(avail_prompt_toks * 0.25 * 3.0))
+                    if len(user_for_cont) > max_user_chars:
+                        user_for_cont = user_for_cont[:max_user_chars] + "\n...[truncated]"
+                    used_user_toks = self._estimate_tokens(user_for_cont)
+                else:
+                    used_user_toks = 128
+
+                avail_tail_toks = max(160, avail_prompt_toks - used_user_toks)
+                max_tail_chars = max(400, int(avail_tail_toks * 3.0))
+                assistant_tail = (
+                    f"...[earlier output omitted]\n{so_far[-max_tail_chars:]}"
+                    if len(so_far) > max_tail_chars
+                    else so_far
+                )
+
                 cp["messages"] = [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                    {"role": "assistant", "content": so_far},
-                    {
-                        "role": "user",
-                        "content": "Continue seamlessly from the exact character where you stopped. Finish cleanly and close any open tags/code fences. Do not repeat any text already written.",
-                    },
+                    {"role": "user", "content": user_for_cont},
+                    {"role": "assistant", "content": assistant_tail},
+                    {"role": "user", "content": cont_inst},
                 ]
-                cp["max_tokens"] = min(2048, effective_max_tokens)
+                cp["max_tokens"] = reserve_out
                 cp["stream"] = False
                 return cp
 
@@ -550,7 +578,11 @@ class LlamaServerBackend(InferenceBackend):
                 prev_len = len(content)
                 cont_payload = _build_cont_payload(content)
                 cont_payload["stream"] = True
-                finish_reason = _stream_once(cont_payload)
+                try:
+                    finish_reason = _stream_once(cont_payload)
+                except Exception:
+                    # Never discard already-streamed content if a continuation pass hits context limits
+                    break
                 content = "".join(chunks)
                 if len(content) - prev_len < 20:
                     break
@@ -604,17 +636,36 @@ class LlamaServerBackend(InferenceBackend):
                 and (cancel_event is None or not cancel_event.is_set())
             ):
                 cont_passes += 1
+                cont_inst = (
+                    "Continue seamlessly from the exact character where you stopped. "
+                    "Finish cleanly and close any open tags/code fences. Do not repeat any text already written."
+                )
+                overhead_toks = self._estimate_tokens(system_prompt) + self._estimate_tokens(cont_inst) + 128
+                reserve_out = max(256, min(2048, effective_max_tokens, int(srv.ctx_size * 0.35)))
+                avail_prompt_toks = max(256, srv.ctx_size - overhead_toks - reserve_out)
+                user_for_cont = user_content
+                if isinstance(user_for_cont, str):
+                    max_user_chars = max(200, int(avail_prompt_toks * 0.25 * 3.0))
+                    if len(user_for_cont) > max_user_chars:
+                        user_for_cont = user_for_cont[:max_user_chars] + "\n...[truncated]"
+                    used_user_toks = self._estimate_tokens(user_for_cont)
+                else:
+                    used_user_toks = 128
+                avail_tail_toks = max(160, avail_prompt_toks - used_user_toks)
+                max_tail_chars = max(400, int(avail_tail_toks * 3.0))
+                assistant_tail = (
+                    f"...[earlier output omitted]\n{content[-max_tail_chars:]}"
+                    if len(content) > max_tail_chars
+                    else content
+                )
                 cont_payload = dict(payload)
                 cont_payload["messages"] = [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                    {"role": "assistant", "content": content},
-                    {
-                        "role": "user",
-                        "content": "Continue seamlessly from the exact character where you stopped. Finish cleanly and close any open tags/code fences. Do not repeat any text already written.",
-                    },
+                    {"role": "user", "content": user_for_cont},
+                    {"role": "assistant", "content": assistant_tail},
+                    {"role": "user", "content": cont_inst},
                 ]
-                cont_payload["max_tokens"] = min(2048, effective_max_tokens)
+                cont_payload["max_tokens"] = reserve_out
                 cont_resp = client.post(url, json=cont_payload)
                 if cont_resp.status_code >= 400:
                     break

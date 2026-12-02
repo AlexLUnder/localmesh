@@ -425,3 +425,92 @@ def test_auto_continuation_triggers_on_unclosed_code_fence_even_with_stop_reason
     assert seen_calls == 2
     assert res.content.count("```") == 2
     assert res.content.endswith("</body></html>\n```")
+
+
+def test_tier1_tight_headroom_keeps_4k_plus_and_stream_continuation_survives_400(tmp_path: Path, monkeypatch) -> None:
+    """Guardrail: Tier 1 tight headroom never clamps to 2048, and streaming continuation never discards pass-1 output on HTTP 400."""
+    import json
+    import httpx
+    from localmesh.runtime.backend import _RunningServer
+
+    registry = ModelRegistry.load_default()
+    qwen4b = registry.get("qwen3.5-4b-coder")
+    tight_mac = HardwareProfiler.classify(
+        os_name="Darwin",
+        cpu_arch="arm64",
+        cpu_cores_physical=8,
+        cpu_cores_logical=8,
+        ram_total_gb=16.0,
+        ram_available_gb=4.2,
+        gpus=[],
+    )
+    tuned = RuntimeTuner.tune(qwen4b, tight_mac)
+    assert tuned.ctx_size >= 4096
+
+    backend = LlamaServerBackend(models_dir=tmp_path, bin_dir=tmp_path)
+    backend._servers[qwen4b.id] = _RunningServer(
+        process=None,  # type: ignore[arg-type]
+        port=19997,
+        model=qwen4b,
+        ctx_size=2048,
+    )
+
+    seen_payloads: list[dict] = []
+
+    class _FakeStreamResp:
+        def __init__(self, status_code: int, lines: list[str], body: bytes = b"") -> None:
+            self.status_code = status_code
+            self._lines = lines
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return self._body
+
+        def iter_lines(self):
+            yield from self._lines
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method: str, url: str, json: dict):
+            seen_payloads.append(json)
+            if len(seen_payloads) == 1:
+                big_chunk = "```html\n<!DOCTYPE html><html><body>" + ("x" * 7000)
+                ev = f'data: {{"choices":[{{"delta":{{"content":{big_chunk!r}}},"finish_reason":"length"}}]}}'
+                # Use valid JSON serialization
+                import json as _json
+
+                ev = "data: " + _json.dumps(
+                    {"choices": [{"delta": {"content": big_chunk}, "finish_reason": "length"}]}
+                )
+                return _FakeStreamResp(200, [ev, "data: [DONE]"])
+            return _FakeStreamResp(
+                400,
+                [],
+                body=b'{"error":{"message":"request (2048 tokens) exceeds the available context size (2048 tokens)"}}',
+            )
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    streamed: list[str] = []
+    res = backend.generate(qwen4b, "Write HTML", "Make a keyboard game", max_tokens=2048, on_token=streamed.append)
+    assert len(seen_payloads) == 2
+    # Continuation assistant message must have been trimmed to a sliding tail
+    cont_assistant_msg = seen_payloads[1]["messages"][2]["content"]
+    assert len(cont_assistant_msg) < 4000
+    assert "...[earlier output omitted]" in cont_assistant_msg
+    # Pass-1 content is preserved instead of raising HTTP 400
+    assert res.content.startswith("```html\n<!DOCTYPE html>")
+    assert len(streamed) == 1

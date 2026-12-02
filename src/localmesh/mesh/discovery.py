@@ -1,15 +1,20 @@
-"""Zero-config LAN peer discovery (UDP broadcast beacon) and 6-digit PIN pairing."""
+"""Zero-config LAN (UDP broadcast) + Tailscale peer discovery and 6-digit PIN pairing."""
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+from pathlib import Path
 import platform
 import secrets
+import shutil
 import socket
+import subprocess
 import threading
 import time
 from typing import Optional
 
+import httpx
 from pydantic import BaseModel
 
 
@@ -18,7 +23,7 @@ DISCOVERY_MAGIC = "LOCALMESH_DISCOVER_V1"
 
 
 class DiscoveredPeer(BaseModel):
-    """Peer discovered automatically on the local LAN."""
+    """Peer discovered automatically on the local LAN or Tailscale tailnet."""
 
     name: str
     url: str
@@ -27,6 +32,7 @@ class DiscoveredPeer(BaseModel):
     tier: int = 1
     tier_label: str = ""
     requires_token: bool = False
+    source: str = "lan"
 
 
 class PairingSession(BaseModel):
@@ -197,3 +203,141 @@ def discover_lan_peers(
             pass
 
     return list(found.values())
+
+
+def _find_tailscale_bin() -> Optional[str]:
+    """Locate the Tailscale CLI binary across macOS, Linux, and Windows."""
+    direct = shutil.which("tailscale")
+    if direct:
+        return direct
+    candidates = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        r"C:\Program Files\Tailscale\tailscale.exe",
+    ]
+    for path in candidates:
+        if Path(path).is_file():
+            return path
+    return None
+
+
+def _probe_localmesh_http(host: str, port: int, fallback_name: str, timeout_s: float) -> Optional[DiscoveredPeer]:
+    """Probe a remote host:port for a running LocalMesh server (/api/system)."""
+    url = f"http://{host}:{port}"
+    try:
+        resp = httpx.get(f"{url}/api/system", timeout=timeout_s)
+    except Exception:
+        return None
+
+    if resp.status_code == 401:
+        return DiscoveredPeer(
+            name=fallback_name or host,
+            url=url,
+            host=host,
+            port=port,
+            tier=1,
+            tier_label="Token-Protected LocalMesh",
+            requires_token=True,
+            source="tailscale",
+        )
+    if resp.status_code != 200:
+        return None
+    try:
+        data = resp.json()
+    except Exception:
+        return None
+    if not isinstance(data, dict) or "hardware" not in data:
+        return None
+
+    hw = data.get("hardware") or {}
+    tier = int(hw.get("tier", 1))
+    tier_label = str(hw.get("tier_label") or f"Tier {tier}")
+    return DiscoveredPeer(
+        name=fallback_name or host,
+        url=url,
+        host=host,
+        port=port,
+        tier=tier,
+        tier_label=tier_label,
+        requires_token=False,
+        source="tailscale",
+    )
+
+
+def discover_tailscale_peers(
+    *,
+    timeout_s: float = 1.2,
+    ports: tuple[int, ...] = (8000,),
+) -> list[DiscoveredPeer]:
+    """Discover online LocalMesh peers across the user's Tailscale tailnet."""
+    ts_bin = _find_tailscale_bin()
+    if not ts_bin:
+        return []
+    try:
+        proc = subprocess.run(
+            [ts_bin, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        status = json.loads(proc.stdout)
+    except Exception:
+        return []
+
+    peers_map = status.get("Peer") or {}
+    if not isinstance(peers_map, dict):
+        return []
+
+    targets: list[tuple[str, int, str]] = []
+    for entry in peers_map.values():
+        if not isinstance(entry, dict) or not entry.get("Online"):
+            continue
+        ips = entry.get("TailscaleIPs") or []
+        ipv4 = next((str(ip) for ip in ips if "." in str(ip) and ":" not in str(ip)), None)
+        if not ipv4:
+            continue
+        host_name = str(entry.get("HostName") or "").strip()
+        if not host_name:
+            dns = str(entry.get("DNSName") or "").rstrip(".")
+            host_name = dns.split(".")[0] if dns else ipv4
+        for port in ports:
+            targets.append((ipv4, port, host_name))
+
+    if not targets:
+        return []
+
+    discovered: list[DiscoveredPeer] = []
+    with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+        futs = [
+            pool.submit(_probe_localmesh_http, ip, port, name, timeout_s)
+            for ip, port, name in targets
+        ]
+        for fut in futs:
+            try:
+                peer = fut.result(timeout=timeout_s + 0.5)
+                if peer is not None:
+                    discovered.append(peer)
+            except Exception:
+                continue
+    return discovered
+
+
+def discover_all_peers(*, timeout_s: float = 1.2) -> list[DiscoveredPeer]:
+    """Discover LocalMesh nodes on both local LAN (UDP) and Tailscale (tailnet HTTP probe)."""
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lan_fut = pool.submit(discover_lan_peers, timeout_s=min(0.8, timeout_s))
+        ts_fut = pool.submit(discover_tailscale_peers, timeout_s=timeout_s)
+        lan_peers = lan_fut.result()
+        ts_peers = ts_fut.result()
+
+    merged: dict[str, DiscoveredPeer] = {}
+    for p in lan_peers:
+        merged[p.url] = p
+    for p in ts_peers:
+        if p.url not in merged:
+            merged[p.url] = p
+    return list(merged.values())

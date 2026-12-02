@@ -263,3 +263,57 @@ def test_live_run_status_tracks_stream_progress_and_completion(tmp_path: Path) -
     assert run_state["session_id"] == "live-track-1"
     assert run_state["final_answer"].strip()
     assert run_state["partial_text"].strip()
+
+
+def test_discover_tailscale_peers_probes_online_nodes(monkeypatch) -> None:
+    import json
+    import subprocess
+    import httpx
+    from localmesh.mesh import discovery
+
+    monkeypatch.setattr(discovery, "_find_tailscale_bin", lambda: "/usr/bin/tailscale")
+
+    fake_ts_json = json.dumps(
+        {
+            "Peer": {
+                "k1": {
+                    "HostName": "workstation-gpu",
+                    "DNSName": "workstation-gpu.tail.ts.net.",
+                    "TailscaleIPs": ["100.64.0.10", "fd7a::1"],
+                    "Online": True,
+                },
+                "k2": {
+                    "HostName": "sleeping-pc",
+                    "TailscaleIPs": ["100.64.0.11"],
+                    "Online": False,
+                },
+            }
+        }
+    )
+
+    class _FakeProc:
+        returncode = 0
+        stdout = fake_ts_json
+
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: _FakeProc())
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"hardware": {"tier": 2, "tier_label": "Tier 2 Prosumer"}}
+
+    probed_urls: list[str] = []
+
+    def _fake_get(url: str, timeout: float = 1.0):
+        probed_urls.append(url)
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx, "get", _fake_get)
+    peers = discovery.discover_tailscale_peers(timeout_s=0.5)
+    assert probed_urls == ["http://100.64.0.10:8000/api/system"]
+    assert len(peers) == 1
+    assert peers[0].name == "workstation-gpu"
+    assert peers[0].url == "http://100.64.0.10:8000"
+    assert peers[0].tier == 2
+    assert peers[0].source == "tailscale"
