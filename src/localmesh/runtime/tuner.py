@@ -46,14 +46,14 @@ class RuntimeTuner:
             handoff_token_budget=800,
             max_history_chars=2400,
             max_doc_chars=3000,
-            max_output_tokens=1024,
+            max_output_tokens=2560,
             max_turns=6,
         ),
         HardwareTier.TIER_1_CONSUMER: dict(
             handoff_token_budget=2200,
             max_history_chars=6400,
             max_doc_chars=6000,
-            max_output_tokens=2048,
+            max_output_tokens=4096,
             max_turns=10,
         ),
         HardwareTier.TIER_2_PROSUMER: dict(

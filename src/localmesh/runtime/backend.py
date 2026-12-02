@@ -465,6 +465,15 @@ class LlamaServerBackend(InferenceBackend):
         if is_hybrid_thinking and not wants_deep:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 
+        def _looks_like_restart(so_far: str, extra_head: str) -> bool:
+            prior = so_far.lower()
+            head = extra_head.lstrip().lower()
+            if ("<!doctype html" in prior or "<html" in prior) and (
+                head.startswith("```html") or head.startswith("<!doctype html") or head.startswith("<html")
+            ):
+                return True
+            return False
+
         t0 = time.perf_counter()
         if on_token is not None:
             chunks: list[str] = []
@@ -475,9 +484,15 @@ class LlamaServerBackend(InferenceBackend):
             timings: dict = {}
             finish_reason: Optional[str] = None
 
-            def _stream_once(req_payload: dict[str, object]) -> Optional[str]:
+            def _stream_once(
+                req_payload: dict[str, object],
+                *,
+                detect_restart_against: Optional[str] = None,
+            ) -> Optional[str]:
                 nonlocal first_token_t, prompt_tokens, completion_tokens, timings
                 local_finish: Optional[str] = None
+                probe_buf: list[str] = []
+                probe_checked = detect_restart_against is None
                 with httpx.Client(timeout=180.0) as client:
                     with client.stream("POST", url, json=req_payload) as resp:
                         if resp.status_code >= 400:
@@ -512,9 +527,28 @@ class LlamaServerBackend(InferenceBackend):
                                 if delta:
                                     if first_token_t is None:
                                         first_token_t = time.perf_counter()
-                                    chunks.append(delta)
-                                    completion_tokens += 1
-                                    on_token(delta)
+                                    if not probe_checked:
+                                        probe_buf.append(delta)
+                                        joined = "".join(probe_buf)
+                                        if len(joined.lstrip()) >= 24 or "\n" in joined.lstrip():
+                                            if detect_restart_against and _looks_like_restart(detect_restart_against, joined):
+                                                return "restart_detected"
+                                            probe_checked = True
+                                            chunks.append(joined)
+                                            completion_tokens += len(probe_buf)
+                                            on_token(joined)
+                                            probe_buf.clear()
+                                    else:
+                                        chunks.append(delta)
+                                        completion_tokens += 1
+                                        on_token(delta)
+                if not probe_checked and probe_buf:
+                    joined = "".join(probe_buf)
+                    if detect_restart_against and _looks_like_restart(detect_restart_against, joined):
+                        return "restart_detected"
+                    chunks.append(joined)
+                    completion_tokens += len(probe_buf)
+                    on_token(joined)
                 return local_finish
 
             def _needs_continuation(text: str, reason: Optional[str]) -> bool:
@@ -579,9 +613,11 @@ class LlamaServerBackend(InferenceBackend):
                 cont_payload = _build_cont_payload(content)
                 cont_payload["stream"] = True
                 try:
-                    finish_reason = _stream_once(cont_payload)
+                    finish_reason = _stream_once(cont_payload, detect_restart_against=content)
                 except Exception:
                     # Never discard already-streamed content if a continuation pass hits context limits
+                    break
+                if finish_reason == "restart_detected":
                     break
                 content = "".join(chunks)
                 if len(content) - prev_len < 20:
@@ -671,7 +707,7 @@ class LlamaServerBackend(InferenceBackend):
                     break
                 cont_choice = cont_resp.json()["choices"][0]
                 extra = cont_choice["message"].get("content") or ""
-                if len(extra.strip()) < 5:
+                if len(extra.strip()) < 5 or _looks_like_restart(content, extra):
                     break
                 content += extra
                 cur_reason = cont_choice.get("finish_reason")

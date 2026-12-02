@@ -19,22 +19,39 @@ export function escapeHtml(text) {
 }
 
 export function highlightCodeHtml(code, lang = "") {
-  let s = escapeHtml(code);
+  const raw = String(code || "");
   const lower = (lang || "").toLowerCase();
-  if (!lower || lower === "text") return s;
+  if (!lower || lower === "text") return escapeHtml(raw);
 
-  // Comments
-  s = s.replace(/(#.*$|\/\/.*$)/gm, '<span class="tok-com">$1</span>');
-  // Strings
-  s = s.replace(/(&quot;.*?&quot;|&#39;.*?&#39;|&apos;.*?&apos;|"[^"\n]*"|'[^'\n]*')/g, '<span class="tok-str">$1</span>');
-  // Keywords
-  s = s.replace(
-    /\b(def|class|return|import|from|as|if|elif|else|for|while|in|try|except|with|async|await|const|let|var|function|SELECT|FROM|WHERE|GROUP BY|ORDER BY)\b/g,
-    '<span class="tok-kw">$1</span>'
-  );
-  // Numbers
-  s = s.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
-  return s;
+  // Single-pass tokenizer so generated <span class="..."> tags are NEVER re-tokenized
+  const hashCommentLangs = new Set(["py", "python", "sh", "bash", "zsh", "yaml", "yml", "toml", "ruby", "rb", "r", "dockerfile"]);
+  const tokenRe = hashCommentLangs.has(lower)
+    ? /(#[^\n]*|\/\/[^\n]*|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`|\b(?:def|class|return|import|from|as|if|elif|else|for|while|in|try|except|with|async|await|const|let|var|function|SELECT|FROM|WHERE|GROUP BY|ORDER BY)\b|\b\d+(?:\.\d+)?\b)/g
+    : /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\\n])*`|\b(?:def|class|return|import|from|as|if|elif|else|for|while|in|try|except|with|async|await|const|let|var|function|SELECT|FROM|WHERE|GROUP BY|ORDER BY)\b|\b\d+(?:\.\d+)?\b)/g;
+
+  let out = "";
+  let lastIdx = 0;
+  let m;
+  while ((m = tokenRe.exec(raw)) !== null) {
+    if (m.index > lastIdx) {
+      out += escapeHtml(raw.slice(lastIdx, m.index));
+    }
+    const tok = m[0];
+    let cls = "tok-kw";
+    if (tok.startsWith("//") || tok.startsWith("/*") || tok.startsWith("#")) {
+      cls = "tok-com";
+    } else if (tok.startsWith('"') || tok.startsWith("'") || tok.startsWith("`")) {
+      cls = "tok-str";
+    } else if (/^\d/.test(tok)) {
+      cls = "tok-num";
+    }
+    out += `<span class="${cls}">${escapeHtml(tok)}</span>`;
+    lastIdx = tokenRe.lastIndex;
+  }
+  if (lastIdx < raw.length) {
+    out += escapeHtml(raw.slice(lastIdx));
+  }
+  return out;
 }
 
 function formatInlineMarkdown(text) {
@@ -61,12 +78,14 @@ export function renderMarkdown(text, onToast) {
 
   const blocks = [];
   const blockLangs = [];
-  let safe = escapeHtml(rawWithoutThink).replace(/```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  // Extract raw code blocks BEFORE escapeHtml to prevent double-escaping (&lt;) and keep Copy raw
+  const withPlaceholders = rawWithoutThink.replace(/```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
     blocks.push(code.trim());
     blockLangs.push((lang || "").trim());
-    return `@@CODEBLOCK_${idx}@@`;
+    return `\n@@CODEBLOCK_${idx}@@\n`;
   });
+  let safe = escapeHtml(withPlaceholders);
 
   const lines = safe.split("\n");
   const htmlLines = [];
@@ -140,7 +159,9 @@ export function renderMarkdown(text, onToast) {
   blocks.forEach((code, idx) => {
     const highlighted = highlightCodeHtml(code, blockLangs[idx]);
     const snippet = `<div class="code-wrap"><button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
-    html = html.replace(`@@CODEBLOCK_${idx}@@`, snippet);
+    html = html
+      .replace(`<p>@@CODEBLOCK_${idx}@@</p>`, () => snippet)
+      .replace(`@@CODEBLOCK_${idx}@@`, () => snippet);
   });
 
   thinkBlocks.forEach((thought, idx) => {
