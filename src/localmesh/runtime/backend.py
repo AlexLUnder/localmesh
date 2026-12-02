@@ -514,12 +514,15 @@ class LlamaServerBackend(InferenceBackend):
             finish_reason = _stream_once(payload)
             content = "".join(chunks)
 
-            # Auto-continuation if generation hit max_tokens mid-output (e.g. truncated HTML/code)
-            if (
+            # Auto-continuation (up to 3 passes) if generation hits max_tokens mid-output (e.g. long HTML/code)
+            cont_passes = 0
+            while (
                 finish_reason == "length"
+                and cont_passes < 3
                 and len(content.strip()) >= 100
                 and (cancel_event is None or not cancel_event.is_set())
             ):
+                cont_passes += 1
                 cont_payload = dict(payload)
                 cont_payload["messages"] = [
                     {"role": "system", "content": system_prompt},
@@ -527,11 +530,11 @@ class LlamaServerBackend(InferenceBackend):
                     {"role": "assistant", "content": content},
                     {
                         "role": "user",
-                        "content": "Continue seamlessly from the exact character where you stopped. Do not repeat any text already written.",
+                        "content": "Continue seamlessly from the exact character where you stopped. Finish cleanly and close any open tags/code fences. Do not repeat any text already written.",
                     },
                 ]
                 cont_payload["max_tokens"] = min(2048, effective_max_tokens)
-                _stream_once(cont_payload)
+                finish_reason = _stream_once(cont_payload)
                 content = "".join(chunks)
 
             total_ms = round((time.perf_counter() - t0) * 1000.0, 2)

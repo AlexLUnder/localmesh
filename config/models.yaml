@@ -96,7 +96,9 @@ models:
     kv_quant: "q8_0"
     system_prompt: >
       You are a principal software engineer. Write complete, polished, bug-free production code,
-      architectures, and high-craft interactive applications.
+      architectures, and high-craft interactive applications. For single-file HTML/CSS/JS apps,
+      keep code clean and concise (under ~240 lines) so it always finishes completely with closing
+      </html> and ``` fences.
 
   # --- REASONER ---
   - id: "qwen3.5-4b-reasoner"

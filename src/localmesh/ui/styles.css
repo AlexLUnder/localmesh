@@ -1297,3 +1297,20 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
     padding-bottom: max(14px, env(safe-area-inset-bottom, 14px));
   }
 }
+
+/* Strict Mobile Text & Code Wrapping Safeguard (prevent horizontal bleed) */
+html, body, .app-shell, .center-stage, .feed, .feed-inner {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+.msg, .answer, .msg > div {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.answer pre, .code-wrap, .md-table-wrap {
+  max-width: 100%;
+  overflow-x: auto;
+  box-sizing: border-box;
+}
