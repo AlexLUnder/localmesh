@@ -85,6 +85,24 @@ let budgetGb = 4.0;
 let currentRunAbort = null;
 let lastSystemData = null;
 let tpsHistory = [];
+let autoScrollEnabled = true;
+
+if (feedEl) {
+  let userTouchingFeed = false;
+  feedEl.addEventListener("touchstart", () => { userTouchingFeed = true; }, { passive: true });
+  feedEl.addEventListener("touchend", () => { userTouchingFeed = false; }, { passive: true });
+  feedEl.addEventListener("wheel", (e) => {
+    if (e.deltaY < 0) autoScrollEnabled = false;
+  }, { passive: true });
+  feedEl.addEventListener("scroll", () => {
+    const dist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
+    if (dist < 60) {
+      autoScrollEnabled = true;
+    } else if (userTouchingFeed && dist > 110) {
+      autoScrollEnabled = false;
+    }
+  }, { passive: true });
+}
 
 function showToast(msg) {
   const t = document.createElement("div");
@@ -1180,6 +1198,7 @@ async function sendPrompt(text) {
     });
   }
   feedInner.appendChild(botEl);
+  autoScrollEnabled = true;
   feedEl.scrollTop = feedEl.scrollHeight;
 
   const ribbonRow = botEl.querySelector(".ribbon-row");
@@ -1222,11 +1241,10 @@ async function sendPrompt(text) {
       let localText = "";
       const res = await onDevice.generateStream(historyMsgs, {
         onToken: (tok) => {
-          const wasNearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 90;
           localText += tok;
           answerEl.style.color = "var(--text)";
           answerEl.innerHTML = escapeHtml(localText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
-          if (wasNearBottom) feedEl.scrollTop = feedEl.scrollHeight;
+          if (autoScrollEnabled) feedEl.scrollTop = feedEl.scrollHeight;
         },
       });
       shimmerBar.style.display = "none";
@@ -1311,7 +1329,6 @@ async function sendPrompt(text) {
         }
         if (!dataStr) continue;
         const payload = JSON.parse(dataStr);
-        const wasNearBottom = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight < 90;
 
         if (eventType === "step_start") {
           ribbonText.textContent = ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
@@ -1424,7 +1441,7 @@ async function sendPrompt(text) {
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
         }
-        if (wasNearBottom) {
+        if (autoScrollEnabled) {
           feedEl.scrollTop = feedEl.scrollHeight;
         }
       }
