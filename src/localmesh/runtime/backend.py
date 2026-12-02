@@ -517,31 +517,43 @@ class LlamaServerBackend(InferenceBackend):
                                     on_token(delta)
                 return local_finish
 
-            finish_reason = _stream_once(payload)
-            content = "".join(chunks)
+            def _needs_continuation(text: str, reason: Optional[str]) -> bool:
+                return (reason == "length") or (text.count("```") % 2 == 1)
 
-            # Auto-continuation (up to 3 passes) if generation hits max_tokens mid-output (e.g. long HTML/code)
-            cont_passes = 0
-            while (
-                finish_reason == "length"
-                and cont_passes < 3
-                and len(content.strip()) >= 100
-                and (cancel_event is None or not cancel_event.is_set())
-            ):
-                cont_passes += 1
-                cont_payload = dict(payload)
-                cont_payload["messages"] = [
+            def _build_cont_payload(so_far: str) -> dict[str, object]:
+                cp = dict(payload)
+                cp["messages"] = [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_content},
-                    {"role": "assistant", "content": content},
+                    {"role": "assistant", "content": so_far},
                     {
                         "role": "user",
                         "content": "Continue seamlessly from the exact character where you stopped. Finish cleanly and close any open tags/code fences. Do not repeat any text already written.",
                     },
                 ]
-                cont_payload["max_tokens"] = min(2048, effective_max_tokens)
+                cp["max_tokens"] = min(2048, effective_max_tokens)
+                cp["stream"] = False
+                return cp
+
+            finish_reason = _stream_once(payload)
+            content = "".join(chunks)
+
+            # Auto-continuation (up to 3 passes) if generation hits max_tokens or leaves an unclosed code fence
+            cont_passes = 0
+            while (
+                _needs_continuation(content, finish_reason)
+                and cont_passes < 3
+                and len(content.strip()) >= 100
+                and (cancel_event is None or not cancel_event.is_set())
+            ):
+                cont_passes += 1
+                prev_len = len(content)
+                cont_payload = _build_cont_payload(content)
+                cont_payload["stream"] = True
                 finish_reason = _stream_once(cont_payload)
                 content = "".join(chunks)
+                if len(content) - prev_len < 20:
+                    break
 
             total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             if not content.strip() and reasoning_chunks:
@@ -582,12 +594,16 @@ class LlamaServerBackend(InferenceBackend):
             if not content.strip() and msg.get("reasoning_content"):
                 content = f"<think>\n{str(msg['reasoning_content']).strip()}\n</think>"
 
-            # Auto-continuation for non-streaming calls truncated at max_tokens
-            if (
-                choice0.get("finish_reason") == "length"
+            # Auto-continuation for non-streaming calls truncated at max_tokens or unclosed code fence
+            cont_passes = 0
+            cur_reason = choice0.get("finish_reason")
+            while (
+                (cur_reason == "length" or (content.count("```") % 2 == 1))
+                and cont_passes < 3
                 and len(content.strip()) >= 100
                 and (cancel_event is None or not cancel_event.is_set())
             ):
+                cont_passes += 1
                 cont_payload = dict(payload)
                 cont_payload["messages"] = [
                     {"role": "system", "content": system_prompt},
@@ -595,16 +611,19 @@ class LlamaServerBackend(InferenceBackend):
                     {"role": "assistant", "content": content},
                     {
                         "role": "user",
-                        "content": "Continue seamlessly from the exact character where you stopped. Do not repeat any text already written.",
+                        "content": "Continue seamlessly from the exact character where you stopped. Finish cleanly and close any open tags/code fences. Do not repeat any text already written.",
                     },
                 ]
                 cont_payload["max_tokens"] = min(2048, effective_max_tokens)
                 cont_resp = client.post(url, json=cont_payload)
-                if cont_resp.status_code < 400:
-                    cont_msg = cont_resp.json()["choices"][0]["message"]
-                    extra = cont_msg.get("content") or ""
-                    if extra:
-                        content += extra
+                if cont_resp.status_code >= 400:
+                    break
+                cont_choice = cont_resp.json()["choices"][0]
+                extra = cont_choice["message"].get("content") or ""
+                if len(extra.strip()) < 5:
+                    break
+                content += extra
+                cur_reason = cont_choice.get("finish_reason")
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         usage = data.get("usage", {})
         prompt_tokens = int(usage.get("prompt_tokens", 0))

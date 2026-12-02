@@ -40,6 +40,10 @@ const useKbToggle = document.getElementById("useKbToggle");
 const fileInput = document.getElementById("fileInput");
 const attachBtn = document.getElementById("attachBtn");
 const micBtn = document.getElementById("micBtn");
+const toolsMenuBtn = document.getElementById("toolsMenuBtn");
+const toolsPopover = document.getElementById("toolsPopover");
+const activeModeChips = document.getElementById("activeModeChips");
+const scrollBottomBtn = document.getElementById("scrollBottomBtn");
 const attachmentsEl = document.getElementById("attachments");
 const compactBtn = document.getElementById("compactBtn");
 const ctxPctEl = document.getElementById("ctxPct");
@@ -83,26 +87,90 @@ let allSessions = [];
 let chatTranscript = [];
 let budgetGb = 4.0;
 let currentRunAbort = null;
+let sseSuperseded = false;
+let activeAttachSid = null;
 let lastSystemData = null;
 let tpsHistory = [];
 let autoScrollEnabled = true;
 
+function scrollFeedToBottom(force = false) {
+  if (!feedEl) return;
+  if (force) autoScrollEnabled = true;
+  if (!autoScrollEnabled) return;
+  requestAnimationFrame(() => {
+    feedEl.scrollTop = feedEl.scrollHeight;
+    if (scrollBottomBtn) scrollBottomBtn.style.display = "none";
+  });
+}
+
 if (feedEl) {
-  let userTouchingFeed = false;
-  feedEl.addEventListener("touchstart", () => { userTouchingFeed = true; }, { passive: true });
-  feedEl.addEventListener("touchend", () => { userTouchingFeed = false; }, { passive: true });
+  let lastScrollTop = 0;
   feedEl.addEventListener("wheel", (e) => {
     if (e.deltaY < 0) autoScrollEnabled = false;
   }, { passive: true });
   feedEl.addEventListener("scroll", () => {
-    const dist = feedEl.scrollHeight - feedEl.scrollTop - feedEl.clientHeight;
-    if (dist < 60) {
+    const curTop = feedEl.scrollTop;
+    const dist = feedEl.scrollHeight - curTop - feedEl.clientHeight;
+    if (dist < 75) {
       autoScrollEnabled = true;
-    } else if (userTouchingFeed && dist > 110) {
+    } else if (curTop < lastScrollTop - 8) {
+      // Only pause auto-scroll when user actively scrolls upward
       autoScrollEnabled = false;
+    }
+    lastScrollTop = curTop;
+    if (scrollBottomBtn) {
+      scrollBottomBtn.style.display = !autoScrollEnabled && dist > 90 ? "inline-flex" : "none";
     }
   }, { passive: true });
 }
+if (scrollBottomBtn) {
+  scrollBottomBtn.addEventListener("click", () => scrollFeedToBottom(true));
+}
+
+function setToolsPopoverOpen(open) {
+  if (!toolsPopover || !toolsMenuBtn) return;
+  toolsPopover.classList.toggle("open", open);
+  toolsMenuBtn.classList.toggle("active", open);
+  toolsMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+if (toolsMenuBtn && toolsPopover) {
+  toolsMenuBtn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    setToolsPopoverOpen(!toolsPopover.classList.contains("open"));
+  });
+  document.addEventListener("click", (e) => {
+    if (!toolsPopover.classList.contains("open")) return;
+    if (!toolsPopover.contains(e.target) && e.target !== toolsMenuBtn && !toolsMenuBtn.contains(e.target)) {
+      setToolsPopoverOpen(false);
+    }
+  });
+}
+
+function renderActiveModeChips() {
+  if (!activeModeChips) return;
+  const defs = [
+    { el: webSearchToggle, label: "Web" },
+    { el: onDeviceToggle, label: "On-Device" },
+    { el: deepThinkToggle, label: "Deep" },
+    { el: useKbToggle, label: "KB" },
+  ];
+  activeModeChips.innerHTML = "";
+  defs.forEach(({ el, label }) => {
+    if (!el || !el.checked) return;
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = "mode-chip";
+    chip.innerHTML = `<span>${escapeHtml(label)}</span><span>×</span>`;
+    chip.addEventListener("click", () => {
+      el.checked = false;
+      renderActiveModeChips();
+    });
+    activeModeChips.appendChild(chip);
+  });
+}
+[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle].forEach((el) => {
+  if (el) el.addEventListener("change", renderActiveModeChips);
+});
 
 function showToast(msg) {
   const t = document.createElement("div");
@@ -998,7 +1066,10 @@ async function uploadFileObj(file) {
   }
 }
 
-attachBtn.addEventListener("click", () => fileInput.click());
+attachBtn.addEventListener("click", () => {
+  setToolsPopoverOpen(false);
+  fileInput.click();
+});
 fileInput.addEventListener("change", async () => {
   await uploadFileObj(fileInput.files[0]);
   fileInput.value = "";
@@ -1015,6 +1086,7 @@ composer.addEventListener("drop", async (e) => {
 });
 
 compactBtn.addEventListener("click", async () => {
+  setToolsPopoverOpen(false);
   const res = await fetch("/api/session/compact", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -1047,7 +1119,7 @@ function setRunningButton(running) {
     sendBtn.classList.add("stop-mode");
     sendBtn.type = "button";
   } else {
-    sendBtn.innerHTML = `Send ${icon("send", 14)}`;
+    sendBtn.innerHTML = icon("send", 16);
     sendBtn.classList.remove("stop-mode");
     sendBtn.type = "submit";
   }
@@ -1073,80 +1145,7 @@ async function releaseWakeLock() {
   } catch (_) {}
 }
 
-async function recoverCompletedAnswer(sid, prevAssistantCount, ribbonRow, answerEl, shimmerBar) {
-  ribbonRow.innerHTML = `<span class="spinner"></span><span>Reconnecting after sleep — recovering answer...</span>`;
-  const waitVisible = () =>
-    document.visibilityState === "visible"
-      ? Promise.resolve()
-      : new Promise((resolve) => {
-          const onVis = () => {
-            if (document.visibilityState === "visible") {
-              document.removeEventListener("visibilitychange", onVis);
-              resolve();
-            }
-          };
-          document.addEventListener("visibilitychange", onVis);
-        });
-
-  for (let attempt = 0; attempt < 45; attempt++) {
-    await waitVisible();
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
-      if (res.ok) {
-        const data = await res.json();
-        const msgs = data.messages || [];
-        const assistants = msgs.filter((m) => m.role === "assistant");
-        if (assistants.length > prevAssistantCount) {
-          const last = assistants[assistants.length - 1];
-          shimmerBar.style.display = "none";
-          ribbonRow.classList.add("done");
-          ribbonRow.innerHTML = `<span>✓</span><span>Recovered after background sleep</span>`;
-          answerEl.style.color = "var(--text)";
-          answerEl.innerHTML = "";
-          answerEl.appendChild(renderMarkdown(last.content || "", showToast));
-          chatTranscript.push({ role: "assistant", content: last.content || "" });
-          if (last.artifacts && last.artifacts.length) {
-            canvas.register(last.artifacts, true);
-            appendArtifactCards(answerEl, last.artifacts);
-          }
-          loadSessions();
-          loadDiagnostics();
-          showToast("Response recovered from server");
-          return true;
-        }
-      }
-    } catch (_) {}
-    await new Promise((r) => setTimeout(r, 2000));
-  }
-  return false;
-}
-
-async function stopCurrentRun() {
-  if (currentRunAbort) currentRunAbort.abort();
-  try {
-    await fetch("/api/run/cancel", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId }),
-    });
-  } catch (_) {}
-  showToast("Generation stopped");
-}
-
-async function sendPrompt(text) {
-  if (!text.trim()) return;
-  if (emptyState) emptyState.style.display = "none";
-
-  const userEl = document.createElement("div");
-  userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">${icon("edit", 12)} Edit</button></span></div><div>${escapeHtml(text)}</div>`;
-  userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
-    promptInput.value = text;
-    promptInput.focus();
-  });
-  feedInner.appendChild(userEl);
-  chatTranscript.push({ role: "user", content: text });
-
+function createBotMessageCard(promptText) {
   const botEl = document.createElement("div");
   botEl.className = "msg";
   botEl.innerHTML = `
@@ -1168,7 +1167,7 @@ async function sendPrompt(text) {
   `;
   let finalAnswerText = "";
   botEl.querySelector(".regen-msg-btn").addEventListener("click", () => {
-    if (!sendBtn.classList.contains("stop-mode")) sendPrompt(text);
+    if (!sendBtn.classList.contains("stop-mode") && promptText) sendPrompt(promptText);
   });
   botEl.querySelector(".copy-msg-btn").addEventListener("click", () => {
     if (finalAnswerText) {
@@ -1197,24 +1196,243 @@ async function sendPrompt(text) {
       window.speechSynthesis.speak(utt);
     });
   }
-  feedInner.appendChild(botEl);
-  autoScrollEnabled = true;
-  feedEl.scrollTop = feedEl.scrollHeight;
+  return {
+    botEl,
+    ribbonRow: botEl.querySelector(".ribbon-row"),
+    ribbonText: botEl.querySelector(".ribbon-text"),
+    shimmerBar: botEl.querySelector(".shimmer-bar"),
+    timeline: botEl.querySelector(".timeline"),
+    answerEl: botEl.querySelector(".answer"),
+    telemetryEl: botEl.querySelector(".telemetry"),
+    setFinal: (txt) => { finalAnswerText = txt; },
+  };
+}
 
-  const ribbonRow = botEl.querySelector(".ribbon-row");
-  const ribbonText = botEl.querySelector(".ribbon-text");
-  const shimmerBar = botEl.querySelector(".shimmer-bar");
-  const timeline = botEl.querySelector(".timeline");
-  const answerEl = botEl.querySelector(".answer");
-  const telemetryEl = botEl.querySelector(".telemetry");
+async function attachToLiveRun(sid, existingEls = null) {
+  if (activeAttachSid === sid) return true;
+  activeAttachSid = sid;
+  setRunningButton(true);
+  let els = existingEls;
+  let lastPartialLen = -1;
+
+  const waitVisible = () =>
+    document.visibilityState === "visible"
+      ? Promise.resolve()
+      : new Promise((resolve) => {
+          const onVis = () => {
+            if (document.visibilityState === "visible") {
+              document.removeEventListener("visibilitychange", onVis);
+              resolve();
+            }
+          };
+          document.addEventListener("visibilitychange", onVis);
+        });
+
+  try {
+    for (let attempt = 0; attempt < 240; attempt++) {
+      await waitVisible();
+      if (localStorage.getItem("lm_active_run_sid") !== sid && !existingEls) return false;
+      try {
+        const res = await fetch(`/api/run/status/${encodeURIComponent(sid)}`);
+        if (res.ok) {
+          const d = await res.json();
+          if (d.status === "running") {
+            if (!els) {
+              sessionId = sid;
+              await restoreSession(sid).catch(() => {});
+              if (emptyState) emptyState.style.display = "none";
+              if (d.prompt && (!chatTranscript.length || chatTranscript[chatTranscript.length - 1].content !== d.prompt)) {
+                const userEl = document.createElement("div");
+                userEl.className = "msg user";
+                userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div>${escapeHtml(d.prompt)}</div>`;
+                feedInner.appendChild(userEl);
+                chatTranscript.push({ role: "user", content: d.prompt });
+              }
+              els = createBotMessageCard(d.prompt || "");
+              feedInner.appendChild(els.botEl);
+            }
+            const label = d.role ? `Running · ${d.role} (${d.model_id || "..."})` : "Running on server...";
+            els.ribbonRow.innerHTML = `<span class="spinner"></span><span class="ribbon-text">${escapeHtml(label)}</span>`;
+            const partial = d.partial_text || "";
+            if (partial && partial.length !== lastPartialLen) {
+              lastPartialLen = partial.length;
+              els.answerEl.style.color = "var(--text)";
+              els.answerEl.innerHTML = escapeHtml(partial).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
+              scrollFeedToBottom();
+            }
+          } else if (d.status === "done") {
+            localStorage.removeItem("lm_active_run_sid");
+            if (!els) {
+              sessionId = sid;
+              await restoreSession(sid);
+              showToast("Background response completed!");
+              return true;
+            }
+            els.shimmerBar.style.display = "none";
+            els.ribbonRow.classList.add("done");
+            els.ribbonRow.innerHTML = `<span>✓</span><span>Completed (reconnected)</span>`;
+            const ans = d.final_answer || "";
+            els.setFinal(ans);
+            els.answerEl.style.color = "var(--text)";
+            els.answerEl.innerHTML = "";
+            els.answerEl.appendChild(renderMarkdown(ans, showToast));
+            chatTranscript.push({ role: "assistant", content: ans });
+            if (d.ui_artifacts && d.ui_artifacts.length) {
+              canvas.register(d.ui_artifacts, true);
+              appendArtifactCards(els.answerEl, d.ui_artifacts);
+            } else if (canvas.loading) {
+              canvas.loading = false;
+              canvas.render();
+            }
+            loadSessions();
+            loadDiagnostics();
+            scrollFeedToBottom();
+            showToast("Response completed!");
+            return true;
+          } else if (d.status === "cancelled" || d.status === "error") {
+            localStorage.removeItem("lm_active_run_sid");
+            if (els) {
+              els.shimmerBar.style.display = "none";
+              if (d.status === "cancelled") {
+                els.ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
+              } else {
+                els.answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(d.error || "Run failed")}</div>`;
+              }
+            }
+            return true;
+          } else if (d.status === "idle") {
+            localStorage.removeItem("lm_active_run_sid");
+            const sRes = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+            if (sRes.ok) {
+              const sData = await sRes.json();
+              const assistants = (sData.messages || []).filter((m) => m.role === "assistant");
+              if (assistants.length) {
+                if (!els) {
+                  sessionId = sid;
+                  await restoreSession(sid);
+                  showToast("Restored completed chat");
+                  return true;
+                }
+                const last = assistants[assistants.length - 1];
+                els.shimmerBar.style.display = "none";
+                els.ribbonRow.classList.add("done");
+                els.ribbonRow.innerHTML = `<span>✓</span><span>Recovered from server</span>`;
+                els.setFinal(last.content || "");
+                els.answerEl.style.color = "var(--text)";
+                els.answerEl.innerHTML = "";
+                els.answerEl.appendChild(renderMarkdown(last.content || "", showToast));
+                chatTranscript.push({ role: "assistant", content: last.content || "" });
+                if (last.artifacts && last.artifacts.length) {
+                  canvas.register(last.artifacts, true);
+                  appendArtifactCards(els.answerEl, last.artifacts);
+                }
+                loadSessions();
+                loadDiagnostics();
+                scrollFeedToBottom();
+                return true;
+              }
+            }
+            return false;
+          }
+        }
+      } catch (_) {}
+      await new Promise((r) => setTimeout(r, 900));
+    }
+  } finally {
+    if (activeAttachSid === sid) activeAttachSid = null;
+    if (!currentRunAbort) setRunningButton(false);
+  }
+  return false;
+}
+
+async function resumePendingRunIfAny() {
+  const pendingSid = localStorage.getItem("lm_active_run_sid");
+  if (!pendingSid || currentRunAbort || activeAttachSid) return;
+  try {
+    const res = await fetch(`/api/run/status/${encodeURIComponent(pendingSid)}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    if (d.status === "running" || d.status === "done") {
+      await attachToLiveRun(pendingSid, null);
+    } else if (d.status === "idle") {
+      // Check if saved in SQLite right before eviction
+      const sRes = await fetch(`/api/sessions/${encodeURIComponent(pendingSid)}`);
+      localStorage.removeItem("lm_active_run_sid");
+      if (sRes.ok) {
+        const sData = await sRes.json();
+        if ((sData.messages || []).some((m) => m.role === "assistant")) {
+          sessionId = pendingSid;
+          await restoreSession(pendingSid);
+        }
+      }
+    } else {
+      localStorage.removeItem("lm_active_run_sid");
+    }
+  } catch (_) {}
+}
+
+document.addEventListener("visibilitychange", async () => {
+  if (document.visibilityState !== "visible") return;
+  if (currentRunAbort) {
+    // If browser froze the SSE stream in background while server already finished/progressed, hand off cleanly
+    try {
+      const res = await fetch(`/api/run/status/${encodeURIComponent(sessionId)}`);
+      if (res.ok) {
+        const d = await res.json();
+        if (d.status === "done" || d.status === "error" || d.status === "cancelled") {
+          sseSuperseded = true;
+          currentRunAbort.abort();
+        }
+      }
+    } catch (_) {}
+  } else {
+    resumePendingRunIfAny();
+  }
+});
+
+async function stopCurrentRun() {
+  sseSuperseded = false;
+  localStorage.removeItem("lm_active_run_sid");
+  if (currentRunAbort) currentRunAbort.abort();
+  try {
+    await fetch("/api/run/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId }),
+    });
+  } catch (_) {}
+  showToast("Generation stopped");
+}
+
+async function sendPrompt(text) {
+  if (!text.trim()) return;
+  if (emptyState) emptyState.style.display = "none";
+
+  const userEl = document.createElement("div");
+  userEl.className = "msg user";
+  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">${icon("edit", 12)} Edit</button></span></div><div>${escapeHtml(text)}</div>`;
+  userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
+    promptInput.value = text;
+    promptInput.focus();
+  });
+  feedInner.appendChild(userEl);
+  chatTranscript.push({ role: "user", content: text });
+
+  const botEls = createBotMessageCard(text);
+  const { botEl, ribbonRow, ribbonText, shimmerBar, timeline, answerEl, telemetryEl } = botEls;
+  let finalAnswerText = "";
+  botEls.setFinal = (txt) => { finalAnswerText = txt; };
+  feedInner.appendChild(botEl);
+  scrollFeedToBottom(true);
 
   const wantsVisual = /grafico|grafici|plot|chart|graph|draw|disegna|istogramma|histogram|mini-app|html|game|gioco|playable|giocabile|dashboard|widget|interactive|interattiv/i.test(text);
   if (wantsVisual) canvas.showLoading("Preparing Canvas...");
 
+  sseSuperseded = false;
   currentRunAbort = new AbortController();
   setRunningButton(true);
   acquireWakeLock();
-  const prevAssistantCount = chatTranscript.filter((m) => m.role === "assistant").length;
+  localStorage.setItem("lm_active_run_sid", sessionId);
 
   const useOnDeviceNow = Boolean((onDeviceToggle && onDeviceToggle.checked) || (!navigator.onLine && onDevice.isReady()));
   if (useOnDeviceNow) {
@@ -1244,7 +1462,7 @@ async function sendPrompt(text) {
           localText += tok;
           answerEl.style.color = "var(--text)";
           answerEl.innerHTML = escapeHtml(localText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
-          if (autoScrollEnabled) feedEl.scrollTop = feedEl.scrollHeight;
+          scrollFeedToBottom();
         },
       });
       shimmerBar.style.display = "none";
@@ -1275,6 +1493,7 @@ async function sendPrompt(text) {
       shimmerBar.style.display = "none";
       answerEl.innerHTML = `<div class="err-box">On-Device error: ${escapeHtml(String(err))}</div>`;
     } finally {
+      localStorage.removeItem("lm_active_run_sid");
       releaseWakeLock();
       currentRunAbort = null;
       setRunningButton(false);
@@ -1386,6 +1605,7 @@ async function sendPrompt(text) {
             renderThroughputSpark();
           }
         } else if (eventType === "done") {
+          localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           const totalSec = ((payload.total_generation_time_ms + payload.total_swap_time_ms) / 1000).toFixed(1);
           ribbonRow.classList.add("done");
@@ -1435,25 +1655,28 @@ async function sendPrompt(text) {
           loadSessions();
           loadDiagnostics();
         } else if (eventType === "cancelled") {
+          localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
         } else if (eventType === "error") {
+          localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
         }
-        if (autoScrollEnabled) {
-          feedEl.scrollTop = feedEl.scrollHeight;
-        }
+        scrollFeedToBottom();
       }
     }
   } catch (err) {
-    if (err.name === "AbortError") {
+    if (err.name === "AbortError" && !sseSuperseded) {
+      localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
     } else {
-      // Mobile sleep / network switch drops SSE stream while server finishes & saves to SQLite
-      const recovered = await recoverCompletedAnswer(sessionId, prevAssistantCount, ribbonRow, answerEl, shimmerBar);
+      // Mobile sleep / network switch / app-switch drops SSE stream while server finishes & saves
+      currentRunAbort = null;
+      const recovered = await attachToLiveRun(sessionId, botEls);
       if (!recovered) {
+        localStorage.removeItem("lm_active_run_sid");
         shimmerBar.style.display = "none";
         answerEl.innerHTML = `<div class="err-box">Connection interrupted: ${escapeHtml(String(err))}. Reopen the chat from History to check if it finished.</div>`;
       }
@@ -1461,7 +1684,7 @@ async function sendPrompt(text) {
   } finally {
     releaseWakeLock();
     currentRunAbort = null;
-    setRunningButton(false);
+    if (!activeAttachSid) setRunningButton(false);
   }
 }
 
@@ -1541,7 +1764,8 @@ if (micBtn) {
     recognition.lang = navigator.language || "en-US";
     recognition.onstart = () => {
       listening = true;
-      micBtn.innerHTML = `${icon("stop", 14)} Listening...`;
+      micBtn.classList.add("mic-active");
+      micBtn.innerHTML = icon("stop", 15);
     };
     recognition.onresult = (ev) => {
       const transcript = ev.results?.[0]?.[0]?.transcript || "";
@@ -1553,7 +1777,8 @@ if (micBtn) {
     recognition.onerror = () => showToast("Voice dictation interrupted");
     recognition.onend = () => {
       listening = false;
-      micBtn.innerHTML = `${icon("mic", 14)} Mic`;
+      micBtn.classList.remove("mic-active");
+      micBtn.innerHTML = icon("mic", 16);
     };
     recognition.start();
   });
@@ -1659,7 +1884,8 @@ async function loadOnDeviceModel() {
 initOnDeviceUI();
 hydrateIcons();
 initPreferences();
+renderActiveModeChips();
 loadSystemInfo().then(() => loadMeshInfo());
-loadSessions();
+loadSessions().then(() => resumePendingRunIfAny());
 loadDiagnostics();
 setInterval(loadDiagnostics, 10000);

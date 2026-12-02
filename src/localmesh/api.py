@@ -176,6 +176,8 @@ def iter_pipeline_sse(
     default_max_tokens: int = 1024,
     cancel_event: Optional[threading.Event] = None,
     on_finished: Optional[Callable[[], None]] = None,
+    run_state: Optional[dict[str, Any]] = None,
+    run_state_lock: Optional[threading.Lock] = None,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events."""
     work_profile = get_work_profile(req.profile)
@@ -205,9 +207,19 @@ def iter_pipeline_sse(
     )
     event_queue: queue.Queue[Optional[str]] = queue.Queue()
 
+    def _update_run_state(updates: dict[str, Any]) -> None:
+        if run_state is None:
+            return
+        if run_state_lock is not None:
+            with run_state_lock:
+                run_state.update(updates)
+        else:
+            run_state.update(updates)
+
     def worker() -> None:
         try:
             def _on_start(idx: int, total: int, role: SpecialistRole, model_id: str) -> None:
+                _update_run_state({"role": role.value, "model_id": model_id})
                 event_queue.put(
                     _format_sse(
                         "step_start",
@@ -221,6 +233,12 @@ def iter_pipeline_sse(
                 )
 
             def _on_token(idx: int, total: int, role: SpecialistRole, token: str) -> None:
+                if run_state is not None:
+                    if run_state_lock is not None:
+                        with run_state_lock:
+                            run_state["partial_text"] = run_state.get("partial_text", "") + token
+                    else:
+                        run_state["partial_text"] = run_state.get("partial_text", "") + token
                 event_queue.put(
                     _format_sse(
                         "token",
@@ -278,6 +296,7 @@ def iter_pipeline_sse(
             )
 
             if cancel_event is not None and cancel_event.is_set():
+                _update_run_state({"status": "cancelled"})
                 event_queue.put(_format_sse("cancelled", {"message": "Generation cancelled by user."}))
                 return
 
@@ -326,6 +345,16 @@ def iter_pipeline_sse(
                 except Exception:
                     pass
 
+            _update_run_state(
+                {
+                    "status": "done",
+                    "final_answer": res.final_answer,
+                    "ui_artifacts": ui_artifacts_dicts,
+                    "telemetry": telemetry_payload,
+                    "compaction": compaction,
+                    "compressed_context": res.handoff.compressed_context,
+                }
+            )
             event_queue.put(
                 _format_sse(
                     "done",
@@ -346,6 +375,7 @@ def iter_pipeline_sse(
                 )
             )
         except Exception as exc:
+            _update_run_state({"status": "error", "error": str(exc)})
             event_queue.put(_format_sse("error", {"message": str(exc)}))
         finally:
             if on_finished is not None:
@@ -490,6 +520,8 @@ def create_app(
 
     app = FastAPI(title="LocalMesh API & UI", version="0.1.0", lifespan=lifespan)
     active_cancels: dict[str, threading.Event] = {}
+    active_runs: dict[str, dict[str, Any]] = {}
+    active_runs_lock = threading.Lock()
 
     if auth_token:
         @app.middleware("http")
@@ -1029,11 +1061,59 @@ def create_app(
             ev.set()
         return {"status": "ok", "session_id": req.session_id}
 
+    @app.get("/api/run/status/{session_id}")
+    def run_status(session_id: str) -> dict:
+        with active_runs_lock:
+            entry = active_runs.get(session_id)
+            if entry is None:
+                return {"status": "idle", "session_id": session_id}
+            return {
+                "session_id": entry.get("session_id", session_id),
+                "prompt": entry.get("prompt", ""),
+                "status": entry.get("status", "idle"),
+                "role": entry.get("role", ""),
+                "model_id": entry.get("model_id", ""),
+                "partial_text": entry.get("partial_text", ""),
+                "final_answer": entry.get("final_answer", ""),
+                "ui_artifacts": list(entry.get("ui_artifacts") or []),
+                "telemetry": dict(entry.get("telemetry") or {}),
+                "compaction": dict(entry.get("compaction") or {}),
+                "compressed_context": entry.get("compressed_context", ""),
+                "error": entry.get("error", ""),
+            }
+
     @app.post("/api/run/stream")
     def stream_run(req: StreamRunRequest) -> StreamingResponse:
         cancel_ev = threading.Event()
+        run_entry: Optional[dict[str, Any]] = None
         if req.session_id:
             active_cancels[req.session_id] = cancel_ev
+            run_entry = {
+                "session_id": req.session_id,
+                "prompt": req.prompt,
+                "status": "running",
+                "role": "",
+                "model_id": "",
+                "partial_text": "",
+                "final_answer": "",
+                "ui_artifacts": [],
+                "telemetry": {},
+                "compaction": {},
+                "compressed_context": "",
+                "error": "",
+                "started_at": time.time(),
+            }
+            with active_runs_lock:
+                active_runs[req.session_id] = run_entry
+                if len(active_runs) > 20:
+                    removable = [
+                        (k, v.get("started_at", 0.0))
+                        for k, v in active_runs.items()
+                        if k != req.session_id and v.get("status") != "running"
+                    ]
+                    removable.sort(key=lambda item: item[1])
+                    for k, _ in removable[: len(active_runs) - 20]:
+                        active_runs.pop(k, None)
         with active_jobs_lock:
             state["active_jobs"] += 1
 
@@ -1055,6 +1135,8 @@ def create_app(
                 default_max_tokens=budget.max_output_tokens,
                 cancel_event=cancel_ev,
                 on_finished=_cleanup,
+                run_state=run_entry,
+                run_state_lock=active_runs_lock,
             ),
             media_type="text/event-stream",
             headers={

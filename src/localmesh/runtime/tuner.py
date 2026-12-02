@@ -60,7 +60,7 @@ class RuntimeTuner:
             handoff_token_budget=4500,
             max_history_chars=14000,
             max_doc_chars=12000,
-            max_output_tokens=4096,
+            max_output_tokens=6144,
             max_turns=16,
         ),
     }
@@ -90,7 +90,7 @@ class RuntimeTuner:
             handoff_token_budget=max(400, min(8192, int(round(base["handoff_token_budget"] * scale)))),
             max_history_chars=max(1200, min(28000, int(round(base["max_history_chars"] * scale)))),
             max_doc_chars=max(1500, min(24000, int(round(base["max_doc_chars"] * scale)))),
-            max_output_tokens=max(512, min(6144, int(round(base["max_output_tokens"] * scale)))),
+            max_output_tokens=max(512, min(8192, int(round(base["max_output_tokens"] * scale)))),
             max_turns=max(3, min(30, int(round(base["max_turns"] * scale)))),
         )
 

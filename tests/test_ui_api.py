@@ -213,3 +213,53 @@ def test_disk_models_list_and_delete(tmp_path: Path) -> None:
     with pytest.raises(HTTPException) as exc:
         routes["/api/models/disk/{filename}"]("../secret.gguf")
     assert exc.value.status_code == 400
+
+
+def test_live_run_status_tracks_stream_progress_and_completion(tmp_path: Path) -> None:
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_0_ULTRALIGHT,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+    )
+    routes = {route.path: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+
+    idle = routes["/api/run/status/{session_id}"]("non-existent-sid")
+    assert idle["status"] == "idle"
+
+    profile = HardwareProfiler.detect(override_tier=HardwareTier.TIER_0_ULTRALIGHT)
+    registry = ModelRegistry.load_default()
+    pool = ModelPoolManager(MockBackend(), profile)
+    pipeline = CollaborationPipeline(registry=registry, profile=profile, pool=pool)
+
+    import threading
+
+    run_state: dict = {
+        "session_id": "live-track-1",
+        "status": "running",
+        "steps": [],
+        "partial_text": "",
+        "final_answer": "",
+        "error": None,
+        "updated_at": 0.0,
+    }
+    run_state_lock = threading.Lock()
+    events = list(
+        iter_pipeline_sse(
+            pipeline,
+            StreamRunRequest(
+                prompt="Say hello briefly",
+                session_id="live-track-1",
+                roles=["writer"],
+                use_router_model=False,
+            ),
+            run_state=run_state,
+            run_state_lock=run_state_lock,
+        )
+    )
+    assert events
+    assert run_state["status"] == "done"
+    assert run_state["session_id"] == "live-track-1"
+    assert run_state["final_answer"].strip()
+    assert run_state["partial_text"].strip()

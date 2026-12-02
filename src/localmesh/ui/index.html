@@ -111,51 +111,74 @@
       </div>
 
       <div class="composer-wrap">
+        <button id="scrollBottomBtn" class="scroll-bottom-btn" type="button" title="Jump to bottom" aria-label="Jump to bottom" style="display:none;">
+          <span data-ico="download" data-ico-size="15"></span>
+        </button>
         <form id="composer" class="composer">
-          <div class="composer-controls">
-            <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
-            <button id="attachBtn" class="btn-ghost" type="button"><span data-ico="paperclip" data-ico-size="14"></span> Attach file / image</button>
-            <button id="micBtn" class="btn-ghost" type="button" title="Voice dictation (browser speech recognition)"><span data-ico="mic" data-ico-size="14"></span> Mic</button>
-            <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Opt-in live web search (off by default for 100% offline privacy)">
-              <input type="checkbox" id="webSearchToggle" />
-              <span data-ico="globe" data-ico-size="14"></span> Web
+          <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
+
+          <!-- Floating Tools & Modes Popover (ChatGPT / Claude style) -->
+          <div id="toolsPopover" class="tools-popover" role="menu" aria-label="Tools and modes">
+            <button id="attachBtn" class="tool-row tool-btn" type="button">
+              <span class="tool-row-left"><span data-ico="paperclip" data-ico-size="15"></span> Attach file or image</span>
+              <span class="tool-row-hint">CSV, PDF, Image</span>
+            </button>
+            <label class="tool-row" title="Opt-in live web search (off by default for 100% offline privacy)">
+              <span class="tool-row-left"><span data-ico="globe" data-ico-size="15"></span> Web Search</span>
+              <span class="switch-pill"><input type="checkbox" id="webSearchToggle" /><span class="switch-track"></span></span>
             </label>
-            <label id="onDeviceLabel" class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Run a compact AI model directly on this phone/browser via WebGPU (works 100% offline)">
-              <input type="checkbox" id="onDeviceToggle" />
-              <span data-ico="cpu" data-ico-size="14"></span> On-Device
+            <label id="onDeviceLabel" class="tool-row" title="Run a compact AI model directly on this device via WebGPU (offline)">
+              <span class="tool-row-left"><span data-ico="cpu" data-ico-size="15"></span> On-Device (WebGPU)</span>
+              <span class="switch-pill"><input type="checkbox" id="onDeviceToggle" /><span class="switch-track"></span></span>
             </label>
-            <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Deep Think allows longer reasoning chains (off = Fast mode)">
-              <input type="checkbox" id="deepThinkToggle" />
-              <span data-ico="brain" data-ico-size="14"></span> Deep
+            <label class="tool-row pro-only" title="Deep Think allows longer reasoning chains (off = Fast mode)">
+              <span class="tool-row-left"><span data-ico="brain" data-ico-size="15"></span> Deep Think</span>
+              <span class="switch-pill"><input type="checkbox" id="deepThinkToggle" /><span class="switch-track"></span></span>
             </label>
-            <label class="btn-ghost pro-only" style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
-              <input type="checkbox" id="useKbToggle" />
-              <span data-ico="book" data-ico-size="14"></span> KB
+            <label class="tool-row pro-only" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
+              <span class="tool-row-left"><span data-ico="book" data-ico-size="15"></span> Knowledge Base</span>
+              <span class="switch-pill"><input type="checkbox" id="useKbToggle" /><span class="switch-track"></span></span>
             </label>
-            <button id="compactBtn" class="btn-ghost pro-only" type="button" title="Compact earlier turns"><span data-ico="minimize" data-ico-size="14"></span> Compact (<span id="ctxPct">0%</span>)</button>
-            <button id="advToggleBtn" class="btn-ghost pro-only" type="button"><span data-ico="sliders" data-ico-size="14"></span> Advanced</button>
+            <button id="compactBtn" class="tool-row tool-btn pro-only" type="button" title="Compact earlier turns">
+              <span class="tool-row-left"><span data-ico="minimize" data-ico-size="15"></span> Compact Context</span>
+              <span class="tool-row-hint"><span id="ctxPct">0%</span></span>
+            </button>
+            <button id="advToggleBtn" class="tool-row tool-btn pro-only" type="button">
+              <span class="tool-row-left"><span data-ico="sliders" data-ico-size="15"></span> Pipeline Override</span>
+              <span class="tool-row-hint">Pro</span>
+            </button>
+            <div id="advBox" class="adv-box">
+              <label>
+                Pipeline:
+                <select id="presetSelect">
+                  <option value="auto">Follow Mode</option>
+                  <option value="coder,writer">Coder → Writer</option>
+                  <option value="reasoner,writer">Reasoner → Writer</option>
+                  <option value="reasoner,coder,writer">Reasoner → Coder → Writer</option>
+                  <option value="writer">Writer Only</option>
+                  <option value="coder">Coder Only</option>
+                </select>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" id="useRouterModel" />
+                AI Router (1.5B)
+              </label>
+            </div>
           </div>
-          <div id="advBox" class="adv-box">
-            <label>
-              Pipeline Override:
-              <select id="presetSelect">
-                <option value="auto">Follow Mode</option>
-                <option value="coder,writer">Coder → Writer</option>
-                <option value="reasoner,writer">Reasoner → Writer</option>
-                <option value="reasoner,coder,writer">Reasoner → Coder → Writer</option>
-                <option value="writer">Writer Only</option>
-                <option value="coder">Coder Only</option>
-              </select>
-            </label>
-            <label style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-              <input type="checkbox" id="useRouterModel" />
-              AI Router (1.5B)
-            </label>
-          </div>
+
+          <div id="activeModeChips" class="active-mode-chips"></div>
           <div id="attachments" class="attachments"></div>
           <div class="composer-row">
-            <textarea id="promptInput" rows="1" placeholder="Ask anything or drop a file..."></textarea>
-            <button id="sendBtn" class="btn-send" type="submit">Send <span data-ico="send" data-ico-size="14"></span></button>
+            <button id="toolsMenuBtn" class="composer-circle-btn" type="button" title="Tools, files &amp; modes" aria-expanded="false">
+              <span data-ico="plus" data-ico-size="17"></span>
+            </button>
+            <textarea id="promptInput" rows="1" placeholder="Ask anything..."></textarea>
+            <button id="micBtn" class="composer-circle-btn" type="button" title="Voice dictation">
+              <span data-ico="mic" data-ico-size="16"></span>
+            </button>
+            <button id="sendBtn" class="btn-send" type="submit" title="Send">
+              <span data-ico="send" data-ico-size="16"></span>
+            </button>
           </div>
         </form>
       </div>

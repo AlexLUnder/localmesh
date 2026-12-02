@@ -360,3 +360,68 @@ def test_pool_auto_reloads_dead_backend_and_recovers_from_connect_error() -> Non
         assert gen_load_ms == 25.0
         assert backend.load_calls == 3
         assert backend.gen_calls == 2
+
+
+def test_auto_continuation_triggers_on_unclosed_code_fence_even_with_stop_reason(tmp_path: Path, monkeypatch) -> None:
+    """Guardrail: unclosed ```html fence triggers auto-continuation even if finish_reason is 'stop'."""
+    import httpx
+    from localmesh.runtime.backend import _RunningServer
+
+    registry = ModelRegistry.load_default()
+    qwen = registry.get("qwen3.8-27b-coder")
+    backend = LlamaServerBackend(models_dir=tmp_path, bin_dir=tmp_path, registry=registry)
+    backend._servers[qwen.id] = _RunningServer(process=None, port=9999, model=qwen, ctx_size=16384)  # type: ignore[arg-type]
+
+    seen_calls = 0
+
+    class _FakeResp:
+        def __init__(self, payload: dict) -> None:
+            self.status_code = 200
+            self._payload = payload
+            self.content = b""
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None:
+            return None
+
+        def post(self, url: str, json: dict):
+            nonlocal seen_calls
+            seen_calls += 1
+            if seen_calls == 1:
+                return _FakeResp(
+                    {
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {"content": "```html\n<!DOCTYPE html><html><body>" + ("a" * 120)},
+                            }
+                        ],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 100},
+                    }
+                )
+            return _FakeResp(
+                {
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": "</body></html>\n```"},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 10},
+                }
+            )
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    res = backend.generate(qwen, "Write HTML", "Make a 2D touch game", max_tokens=512)
+    assert seen_calls == 2
+    assert res.content.count("```") == 2
+    assert res.content.endswith("</body></html>\n```")
