@@ -267,3 +267,23 @@ def test_qwen38_fast_mode_disables_thinking_and_auto_continues_on_length(tmp_pat
     assert seen_payloads[0].get("chat_template_kwargs") == {"enable_thinking": False}
     assert res.content.startswith("<!DOCTYPE html>")
     assert res.content.endswith("</body></html>")
+
+
+def test_extended_and_compact_context_presets_scale_llama_ctx_size() -> None:
+    registry = ModelRegistry.load_default()
+    qwen27 = registry.get("qwen3.8-27b-coder")
+    rtx4090 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=24,
+        ram_total_gb=32.0,
+        ram_available_gb=20.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.4)],
+    )
+    compact = RuntimeTuner.tune(qwen27, rtx4090, context_preset="compact")
+    assert compact.ctx_size == 8192
+
+    extended = RuntimeTuner.tune(qwen27, rtx4090, context_preset="extended")
+    assert extended.ctx_size == 65536
+    assert extended.kv_quant == "q4_0"

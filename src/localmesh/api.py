@@ -722,6 +722,9 @@ def create_app(
     @app.post("/api/context")
     def switch_context_preset(req: ContextConfigRequest) -> dict:
         state["context_preset"] = req.preset
+        if hasattr(backend, "context_preset"):
+            backend.context_preset = req.preset
+        state["pool"].unload_all()
         new_budget = RuntimeTuner.context_budget(
             state["profile"].tier,
             req.preset,

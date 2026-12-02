@@ -218,6 +218,7 @@ class LlamaServerBackend(InferenceBackend):
         self.startup_timeout_s = startup_timeout_s
         self._servers: dict[str, _RunningServer] = {}
         self._next_port = base_port
+        self.context_preset: str = "auto"
         self.last_tuned_config: Optional[TunedLaunchConfig] = None
 
     def _resolve_model_path(self, model: ModelSpec) -> Path:
@@ -256,6 +257,7 @@ class LlamaServerBackend(InferenceBackend):
             registry=self.registry,
             models_dir=self.models_dir,
             enable_speculative=self.enable_speculative,
+            context_preset=self.context_preset,
         )
         self.last_tuned_config = tuned
 

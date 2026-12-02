@@ -103,6 +103,7 @@ class RuntimeTuner:
         registry: Optional[ModelRegistry] = None,
         models_dir: Optional[Path] = None,
         enable_speculative: bool = False,
+        context_preset: str = "auto",
     ) -> TunedLaunchConfig:
         notes: list[str] = []
         est_mem = model.estimated_memory_gb(profile.use_gpu)
@@ -121,7 +122,22 @@ class RuntimeTuner:
 
         # 2. Adaptive context window so KV cache never triggers OOM
         ctx_size = model.ctx_size
-        if headroom_gb < 0.8:
+        is_vision = model.role == SpecialistRole.VISION or bool(model.mmproj_filename)
+        norm_preset = context_preset if context_preset in {"compact", "auto", "extended"} else "auto"
+
+        if norm_preset == "compact":
+            ctx_size = min(ctx_size, 8192 if profile.tier == HardwareTier.TIER_2_PROSUMER else 4096)
+            notes.append(f"Compact context preset: ctx_size={ctx_size}.")
+        elif norm_preset == "extended" and not is_vision:
+            ext_target = {
+                HardwareTier.TIER_0_ULTRALIGHT: 8192,
+                HardwareTier.TIER_1_CONSUMER: 24576,
+                HardwareTier.TIER_2_PROSUMER: 65536,
+            }[profile.tier]
+            ctx_size = max(ctx_size, ext_target)
+            kv_quant = "q4_0"
+            notes.append(f"Extended context preset: ctx_size={ctx_size} with q4_0 KV cache.")
+        elif headroom_gb < 0.8:
             if profile.tier == HardwareTier.TIER_2_PROSUMER and est_mem <= profile.safe_memory_budget_gb:
                 ctx_size = min(ctx_size, 8192)
             else:
