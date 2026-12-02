@@ -393,7 +393,7 @@
           <button class="tab-btn" data-cmd="tray" type="button">Desktop Tray</button>
         </div>
         <div class="code-row">
-          <code id="installCode">git clone https://github.com/AlexLUnder/localmesh.git; cd localmesh; .\scripts\install.ps1; .\.venv\Scripts\localmesh import-local; .\.venv\Scripts\localmesh app --real</code>
+          <code id="installCode">irm https://alexlunder.github.io/localmesh/install.ps1 | iex</code>
           <button id="copyInstallBtn" class="copy-btn" type="button">Copy</button>
         </div>
       </div>
@@ -408,8 +408,8 @@
 
   <script>
     const cmds = {
-      win: 'git clone https://github.com/AlexLUnder/localmesh.git; cd localmesh; .\\scripts\\install.ps1; .\\.venv\\Scripts\\localmesh import-local; .\\.venv\\Scripts\\localmesh app --real',
-      unix: 'git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh && bash scripts/install.sh && .venv/bin/localmesh import-local && .venv/bin/localmesh app --real',
+      win: 'irm https://alexlunder.github.io/localmesh/install.ps1 | iex',
+      unix: 'curl -fsSL https://alexlunder.github.io/localmesh/install.sh | bash',
       docker: 'git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh && docker compose up -d --build',
       tray: 'pip install -e ".[tray]" && localmesh tray --real --host 0.0.0.0'
     };

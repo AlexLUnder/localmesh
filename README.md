@@ -24,16 +24,16 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 
 ## Quickstart
 
-### One-Command Install
+### One-Command Install (No Manual Clone Needed)
 
-**Linux / macOS / Arch (Omarchy):**
+**Linux / macOS / WSL:**
 ```bash
-git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh && bash scripts/install.sh
+curl -fsSL https://alexlunder.github.io/localmesh/install.sh | bash
 ```
 
 **Windows (PowerShell):**
 ```powershell
-git clone https://github.com/AlexLUnder/localmesh.git; cd localmesh; .\scripts\install.ps1
+irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 ```
 
 ### Import Existing Models (0 GB Extra) or Download, Then Launch
