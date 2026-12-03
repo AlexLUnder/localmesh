@@ -32,7 +32,7 @@ def test_knowledge_base_indexes_folder_and_ranks_bm25(tmp_path: Path) -> None:
 
     hits = kb.search("Tailscale hot-swapping")
     assert len(hits) >= 1
-    assert hits[0].source == "architecture.md"
+    assert hits[0].source == "notes/architecture.md"
 
     ctx = kb.format_context("pecorino carbonara")
     assert "recipes.txt" in ctx
@@ -65,3 +65,23 @@ def test_knowledge_base_api_routes(tmp_path: Path) -> None:
 
     routes["/api/kb/clear"]()
     assert routes["/api/kb/status"]()["files"] == 0
+
+
+def test_knowledge_base_unicode_search_and_folder_isolation(tmp_path: Path) -> None:
+    import pytest
+
+    a = tmp_path / "progetto-a"
+    b = tmp_path / "progetto-b"
+    a.mkdir()
+    b.mkdir()
+    (a / "README.md").write_text("La città di Bologna ha i portici più lunghi.", encoding="utf-8")
+    (b / "README.md").write_text("Manuale della caldaia: pressione e manutenzione.", encoding="utf-8")
+    kb = KnowledgeBase(db_path=tmp_path / "kb.db")
+    kb.index_folder(a)
+    kb.index_folder(b)
+    assert kb.status()["files"] == 2  # same file name in two folders: both kept
+    hits = kb.search("città portici")
+    assert hits and hits[0].source == "progetto-a/README.md"
+    assert kb.search('caldaia AND "NEAR( -*')  # FTS operators in user text don't crash
+    with pytest.raises(ValueError):
+        kb.index_folder(Path(tmp_path.anchor))

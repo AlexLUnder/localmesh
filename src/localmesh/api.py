@@ -2279,6 +2279,8 @@ def create_app(
             return {"status": "ok", **stats}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/kb/clear")
     def kb_clear(request: Request = None) -> dict:

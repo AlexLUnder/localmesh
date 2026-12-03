@@ -310,9 +310,81 @@ function closeModal() {
   }
 }
 function switchModalTab(tabName) {
-  document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".modal-tab-btn").forEach((b) => {
+    const active = b.dataset.tab === tabName;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
   document.querySelectorAll(".modal-tab-panel").forEach((p) => {
     p.style.display = p.dataset.panel === tabName ? "block" : "none";
+  });
+  if (tabName === "kb") loadKnowledgeBase();
+}
+
+// ---- Knowledge Base panel ----
+async function loadKnowledgeBase() {
+  const statusEl = document.getElementById("kbStatus");
+  const listEl = document.getElementById("kbSources");
+  if (!statusEl || !listEl) return;
+  try {
+    const res = await apiFetch("/api/kb/status");
+    if (!res.ok) throw new Error(await errorMessage(res));
+    const d = await res.json();
+    statusEl.textContent = d.files
+      ? `${d.files} files · ${d.chunks} searchable chunks${d.files > (d.sources || []).length ? ` (showing the ${d.sources.length} most recent)` : ""}`
+      : "Empty — index a folder to get started.";
+    listEl.innerHTML = (d.sources || [])
+      .map(
+        (src) => `<div class="mesh-row" style="padding:5px 8px;"><span style="font-size:0.75rem;overflow-wrap:anywhere;">${escapeHtml(src.source)}</span><span style="font-size:0.7rem;color:var(--muted);white-space:nowrap;">${num(src.chunk_count, "0")} chunks</span></div>`
+      )
+      .join("");
+  } catch (err) {
+    statusEl.textContent = `Knowledge Base unavailable: ${err.message || err}`;
+  }
+}
+
+const kbIndexForm = document.getElementById("kbIndexForm");
+if (kbIndexForm) {
+  kbIndexForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("kbPathInput");
+    const btn = document.getElementById("kbIndexBtn");
+    const path = input.value.trim();
+    if (!path) return;
+    btn.disabled = true;
+    btn.textContent = "Indexing…";
+    try {
+      const res = await apiFetch("/api/kb/index", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      if (!res.ok) {
+        showToast(`Indexing failed: ${await errorMessage(res)}`);
+      } else {
+        const d = await res.json();
+        showToast(`Indexed ${d.files_indexed} files (${d.chunks_indexed} chunks)${d.truncated ? " — limit reached, pick a smaller folder for the rest" : ""}`);
+        input.value = "";
+        if (useKbToggle && !useKbToggle.checked) {
+          useKbToggle.checked = true;
+          useKbToggle.dispatchEvent(new Event("change"));
+        }
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Index folder";
+      loadKnowledgeBase();
+    }
+  });
+}
+
+const kbClearBtn = document.getElementById("kbClearBtn");
+if (kbClearBtn) {
+  kbClearBtn.addEventListener("click", async () => {
+    if (!window.confirm("Remove every indexed document from the Knowledge Base? Your files are not touched.")) return;
+    const res = await apiFetch("/api/kb/clear", { method: "POST" });
+    showToast(res.ok ? "Knowledge Base cleared" : `Could not clear: ${await errorMessage(res)}`);
+    loadKnowledgeBase();
   });
 }
 statusPillBtn.addEventListener("click", () => openModal("models"));
@@ -571,6 +643,44 @@ async function pullModelInUI(modelId, btn, cardEl) {
     resetButtons("Show progress");
   }
   return succeeded;
+}
+
+// Throttled live Markdown rendering: re-render at most every ~90 ms instead of rebuilding the
+// whole answer as raw text on every token (quadratic, flickery, and showed unformatted Markdown).
+function createStreamRenderer(targetEl) {
+  let pending = null;
+  let timer = null;
+  let lastRender = 0;
+  const flush = () => {
+    timer = null;
+    if (pending == null) return;
+    const text = pending;
+    pending = null;
+    lastRender = performance.now();
+    const frag = renderMarkdown(text, showToast);
+    const cursor = document.createElement("span");
+    cursor.className = "cursor";
+    targetEl.replaceChildren(frag, cursor);
+  };
+  return {
+    schedule(text) {
+      pending = text;
+      if (timer) return;
+      const wait = Math.max(0, 90 - (performance.now() - lastRender));
+      timer = setTimeout(() => requestAnimationFrame(flush), wait);
+    },
+    reset() {
+      pending = null;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      targetEl.replaceChildren();
+    },
+    cancel() {
+      pending = null;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    },
+  };
 }
 
 function formatEta(seconds) {
@@ -1945,6 +2055,7 @@ async function sendPrompt(text) {
 
   const chips = {};
   let streamedText = "";
+  const streamRenderer = createStreamRenderer(answerEl);
   let activeChip = null;
   let activeStepLabel = "";
   let liveTokCount = 0;
@@ -2004,10 +2115,15 @@ async function sendPrompt(text) {
           activeChip = chip;
           liveTokCount = 0;
           liveWindowStart = performance.now();
+          // Each specialist's live text replaces the previous one (only the final answer is kept)
+          if (streamedText) {
+            streamedText = "";
+            streamRenderer.reset();
+          }
         } else if (eventType === "token") {
           streamedText += payload.text;
           answerEl.style.color = "var(--text)";
-          answerEl.innerHTML = escapeHtml(streamedText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
+          streamRenderer.schedule(streamedText);
           liveTokCount += 1;
           const now = performance.now();
           if (!liveWindowStart) liveWindowStart = now;
@@ -2043,6 +2159,7 @@ async function sendPrompt(text) {
             renderThroughputSpark();
           }
         } else if (eventType === "done") {
+          streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           const totalSec = ((payload.total_generation_time_ms + payload.total_swap_time_ms) / 1000).toFixed(1);
@@ -2094,10 +2211,14 @@ async function sendPrompt(text) {
           loadSessions();
           loadDiagnostics();
         } else if (eventType === "cancelled") {
+          streamRenderer.cancel();
+          // Keep what was generated so far, without the blinking cursor
+          if (streamedText) answerEl.replaceChildren(renderMarkdown(streamedText, showToast));
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
         } else if (eventType === "error") {
+          streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
@@ -2106,7 +2227,9 @@ async function sendPrompt(text) {
       }
     }
   } catch (err) {
+    streamRenderer.cancel();
     if (err.name === "AbortError" && !sseSuperseded) {
+      if (streamedText) answerEl.replaceChildren(renderMarkdown(streamedText, showToast));
       localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;

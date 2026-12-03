@@ -136,7 +136,7 @@
               <span class="tool-row-left"><span data-ico="brain" data-ico-size="15"></span> Deep Think</span>
               <span class="switch-pill"><input type="checkbox" id="deepThinkToggle" /><span class="switch-track"></span></span>
             </label>
-            <label class="tool-row pro-only" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
+            <label class="tool-row pro-only" title="Search your indexed local folders (manage them in System &amp; Models → Knowledge Base)">
               <span class="tool-row-left"><span data-ico="book" data-ico-size="15"></span> Knowledge Base</span>
               <span class="switch-pill"><input type="checkbox" id="useKbToggle" /><span class="switch-track"></span></span>
             </label>
@@ -229,6 +229,7 @@
         <button class="seg-btn modal-tab-btn active" data-tab="models" type="button">Specialists &amp; Downloads</button>
         <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
+        <button class="seg-btn modal-tab-btn" data-tab="kb" type="button">Knowledge Base</button>
         <button class="seg-btn modal-tab-btn" data-tab="connect" type="button">Connect Apps &amp; IDEs</button>
       </div>
       <div class="modal-body">
@@ -342,6 +343,20 @@
               <button id="saveRpcWorkersBtn" class="btn-ghost" type="button">Save RPC</button>
             </div>
           </div>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="kb" style="display:none;">
+          <div style="font-size:0.82rem;color:var(--muted);margin-bottom:10px;">
+            Index local folders (Markdown, text, code, CSV, PDF, Excel) into an on-disk search index. Turn on
+            <strong>Knowledge Base</strong> in the composer's <strong>+</strong> menu to let answers cite them. Nothing leaves this machine, and no VRAM is used.
+          </div>
+          <form id="kbIndexForm" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+            <input id="kbPathInput" class="search-input" style="flex:1;min-width:220px;" type="text" placeholder="Folder path on this machine (e.g. ~/Documents/progetti)" aria-label="Folder to index" required />
+            <button id="kbIndexBtn" class="btn-pull" type="submit">Index folder</button>
+          </form>
+          <div id="kbStatus" style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">Loading…</div>
+          <div id="kbSources" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow:auto;margin-bottom:10px;"></div>
+          <button id="kbClearBtn" class="btn-ghost" type="button" style="color:var(--err);">Clear Knowledge Base</button>
         </div>
 
         <div class="modal-tab-panel" data-panel="connect" style="display:none;">
