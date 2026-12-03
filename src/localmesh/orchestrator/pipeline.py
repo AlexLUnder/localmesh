@@ -252,8 +252,13 @@ class CollaborationPipeline:
                         )
                         if on_token is not None and idx == total_steps - 1 and step_result.output:
                             on_token(idx + 1, total_steps, role, step_result.output)
-                    except Exception:
-                        step_result = None  # Automatic fallback to local model
+                    except Exception as exc:
+                        import sys as _sys
+
+                        print(f"[LocalMesh Mesh] Remote peer '{remote_peer.name}' failed: {exc}", file=_sys.stderr)
+                        if self.mesh.preferred_node.lower() == remote_peer.name.lower():
+                            raise RuntimeError(f"Forced Mesh peer '{remote_peer.name}' failed: {exc}") from exc
+                        step_result = None  # Automatic fallback to local model in auto mode
 
             if step_result is None:
                 model = self.registry.select_best_model(role, self.profile)
