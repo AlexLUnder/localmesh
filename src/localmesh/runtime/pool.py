@@ -38,9 +38,11 @@ class PoolStats(BaseModel):
 
 
 class _PoolEntry:
-    def __init__(self, model: ModelSpec, memory_gb: float) -> None:
+    def __init__(self, model: ModelSpec, memory_gb: float, key: str = "") -> None:
         self.model = model
         self.memory_gb = memory_gb
+        # Weights identity: entries with the same key share one loaded instance (and its memory).
+        self.key = key or model.id
 
 
 class ModelPoolManager:
@@ -74,28 +76,50 @@ class ModelPoolManager:
         self._in_use: dict[str, int] = {}
         self._pending_unload: set[str] = set()
 
+    def _key(self, model: ModelSpec) -> str:
+        try:
+            return str(self.backend.weights_key(model))
+        except Exception:
+            return model.id
+
+    def _drop_entry(self, model_id: str) -> None:
+        """Remove a pool entry and unload it from the backend, keeping shared-weights memory accounting right.
+
+        If another role still uses the same weights, the memory charge moves to that sibling instead of
+        being released (the backend keeps the shared server running).
+        """
+        entry = self._loaded.pop(model_id, None)
+        self.backend.unload(model_id)
+        self._pending_unload.discard(model_id)
+        if entry is None:
+            return
+        sibling = next((e for e in self._loaded.values() if e.key == entry.key), None)
+        if sibling is not None:
+            sibling.memory_gb = max(sibling.memory_gb, entry.memory_gb)
+        else:
+            self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+
+    def _key_in_use(self, key: str) -> bool:
+        return any(self._in_use.get(mid, 0) and e.key == key for mid, e in self._loaded.items())
+
     def _evict_stale(self, model_id: str) -> None:
         """Drop a stale/crashed model entry from pool accounting and unload backend state."""
         with self._cond:
-            stale = self._loaded.pop(model_id, None)
-            if stale is not None:
-                self._used_memory_gb = round(max(0.0, self._used_memory_gb - stale.memory_gb), 3)
-            self.backend.unload(model_id)
+            self._drop_entry(model_id)
             self._cond.notify_all()
 
     def _needs_room(self, needed_gb: float) -> bool:
+        distinct_weights = len({e.key for e in self._loaded.values()})
         return bool(self._loaded) and (
-            len(self._loaded) >= self.max_concurrent_models
+            distinct_weights >= self.max_concurrent_models
             or (self._used_memory_gb + needed_gb) > self.memory_budget_gb
         )
 
     def _evict_one_idle(self) -> Optional[str]:
-        for model_id, entry in self._loaded.items():  # oldest first (LRU)
-            if self._in_use.get(model_id, 0) == 0:
-                del self._loaded[model_id]
-                self.backend.unload(model_id)
-                self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
-                self._pending_unload.discard(model_id)
+        for model_id, entry in list(self._loaded.items()):  # oldest first (LRU)
+            # Skip idle aliases whose weights a busy sibling is using: unloading them frees nothing.
+            if self._in_use.get(model_id, 0) == 0 and not self._key_in_use(entry.key):
+                self._drop_entry(model_id)
                 return model_id
         return None
 
@@ -109,9 +133,14 @@ class ModelPoolManager:
                 self._evict_stale(model.id)
             else:
                 # Another request is using a server that just died: drop the entry, we reload below.
-                dead = self._loaded.pop(model.id, None)
-                if dead is not None:
-                    self._used_memory_gb = round(max(0.0, self._used_memory_gb - dead.memory_gb), 3)
+                self._drop_entry(model.id)
+
+        key = self._key(model)
+        if any(e.key == key for e in self._loaded.values()):
+            # Same weights already resident for another role: share them (no eviction, no load time).
+            load_ms = self.backend.load(model, self.profile)
+            self._loaded[model.id] = _PoolEntry(model=model, memory_gb=0.0, key=key)
+            return False, load_ms
 
         needed_gb = model.estimated_memory_gb(self.profile.use_gpu)
         evicted: list[str] = []
@@ -135,7 +164,7 @@ class ModelPoolManager:
                 return False, 0.0
 
         load_ms = self.backend.load(model, self.profile)
-        self._loaded[model.id] = _PoolEntry(model=model, memory_gb=needed_gb)
+        self._loaded[model.id] = _PoolEntry(model=model, memory_gb=needed_gb, key=key)
         self._used_memory_gb = round(self._used_memory_gb + needed_gb, 3)
         self._peak_memory_gb = max(self._peak_memory_gb, self._used_memory_gb)
 
@@ -172,11 +201,7 @@ class ModelPoolManager:
             else:
                 self._in_use.pop(model_id, None)
                 if model_id in self._pending_unload:
-                    self._pending_unload.discard(model_id)
-                    entry = self._loaded.pop(model_id, None)
-                    if entry is not None:
-                        self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
-                    self.backend.unload(model_id)
+                    self._drop_entry(model_id)
             self._cond.notify_all()
 
     @contextmanager
@@ -191,10 +216,7 @@ class ModelPoolManager:
     def reload(self, model: ModelSpec) -> float:
         """Drop a dead server for `model` (caller holds a lease) and load it again."""
         with self._cond:
-            entry = self._loaded.pop(model.id, None)
-            if entry is not None:
-                self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
-            self.backend.unload(model.id)
+            self._drop_entry(model.id)
             _, load_ms = self._acquire_locked(model)
             return load_ms
 
@@ -233,10 +255,7 @@ class ModelPoolManager:
                     raise
                 # The server died (sleep/crash): drop it and reload once, still holding our checkout.
                 with self._cond:
-                    entry = self._loaded.pop(model.id, None)
-                    if entry is not None:
-                        self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
-                    self.backend.unload(model.id)
+                    self._drop_entry(model.id)
                     _, retry_load_ms = self._acquire_locked(model)
                 load_ms = round(load_ms + retry_load_ms, 2)
                 result = self.backend.generate(
@@ -271,9 +290,7 @@ class ModelPoolManager:
                 if self._in_use.get(model_id, 0):
                     self._pending_unload.add(model_id)
                     continue
-                entry = self._loaded.pop(model_id)
-                self.backend.unload(model_id)
-                self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+                self._drop_entry(model_id)
             if not self._loaded:
                 self._used_memory_gb = 0.0
             self._cond.notify_all()

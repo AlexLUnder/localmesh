@@ -71,6 +71,11 @@ class InferenceBackend(ABC):
     ) -> GenerationResult:
         """Run inference on an already-loaded model."""
 
+    def weights_key(self, model: ModelSpec) -> str:
+        """Identity of the weights a model needs. Specs with the same key share one loaded instance
+        (e.g. coder / reasoner / vision built on the same GGUF), so switching role costs nothing."""
+        return model.id
+
     def openai_base_url(self, model_id: str) -> Optional[str]:
         """OpenAI-compatible base URL (".../v1") of the server hosting a loaded model, if any.
 
@@ -103,6 +108,9 @@ class MockBackend(InferenceBackend):
 
     def is_loaded(self, model_id: str) -> bool:
         return model_id in self._loaded
+
+    def weights_key(self, model: ModelSpec) -> str:
+        return f"{model.filename}|{model.local_mmproj_filename() or ''}"
 
     def generate(
         self,
@@ -352,6 +360,20 @@ class LlamaServerBackend(InferenceBackend):
             f"or run with --mock to test without local weights."
         )
 
+    def weights_key(self, model: ModelSpec) -> str:
+        # Same GGUF (+ same vision projector) => one llama-server serves every role built on it;
+        # the role's system prompt is sent per request.
+        return f"{model.filename}|{model.local_mmproj_filename() or ''}"
+
+    def _find_sibling_server(self, model: ModelSpec) -> Optional[_RunningServer]:
+        want_mmproj = model.local_mmproj_filename()
+        for srv in self._servers.values():
+            if srv.process.poll() is not None or srv.model.filename != model.filename:
+                continue
+            if (srv.model.local_mmproj_filename() or None) == (want_mmproj or None):
+                return srv
+        return None
+
     def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
         existing = self._servers.get(model.id)
         if existing is not None:
@@ -359,6 +381,12 @@ class LlamaServerBackend(InferenceBackend):
                 return 0.0
             # Dead/crashed child process (e.g. after OS standby or OOM) -> clean up and reload
             self._servers.pop(model.id, None)
+
+        sibling = self._find_sibling_server(model)
+        if sibling is not None:
+            # Weights already resident for another role: share the server, zero load time.
+            self._servers[model.id] = sibling
+            return 0.0
 
         model_path = self._resolve_model_path(model)
         if not shutil.which(self.server_binary) and not Path(self.server_binary).exists():
@@ -499,6 +527,8 @@ class LlamaServerBackend(InferenceBackend):
         srv = self._servers.pop(model_id, None)
         if not srv:
             return
+        if any(other is srv for other in self._servers.values()):
+            return  # still serving a sibling role on the same weights
         srv.process.terminate()
         try:
             srv.process.wait(timeout=5)

@@ -264,6 +264,9 @@ class HybridAppleBackend(InferenceBackend):
         backend = self._owner.get(model_id)
         return backend is not None and backend.is_loaded(model_id)
 
+    def weights_key(self, model: ModelSpec) -> str:
+        return self._pick(model).weights_key(model)
+
     def openai_base_url(self, model_id: str) -> Optional[str]:
         backend = self._owner.get(model_id)
         return backend.openai_base_url(model_id) if backend is not None else None
