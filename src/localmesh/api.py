@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import hmac
 import os
 from contextlib import asynccontextmanager
@@ -17,10 +18,24 @@ import uuid
 from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from localmesh import __version__
+from localmesh.compat import (
+    AnthropicStreamTranslator,
+    anthropic_error,
+    anthropic_error_type,
+    anthropic_to_openai_messages,
+    anthropic_tool_choice_to_openai,
+    anthropic_tools_to_openai,
+    estimate_tokens,
+    flatten_text,
+    openai_error,
+    openai_to_anthropic_response,
+    sse,
+)
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
@@ -47,15 +62,26 @@ from localmesh.updater import apply_app_update, check_app_update
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str
+    """OpenAI chat message: string or multi-part content, tool calls and tool results are preserved."""
+
+    model_config = ConfigDict(extra="allow")
+
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: Optional[Union[str, list[Any]]] = None
 
 
 class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str = "localmesh-auto"
     messages: list[ChatMessage] = Field(min_length=1)
-    max_tokens: int = 1024
-    temperature: float = 0.2
+    max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
+    temperature: Optional[float] = 0.2
+    stream: bool = False
+    tools: Optional[list[dict[str, Any]]] = None
+    tool_choice: Optional[Union[str, dict[str, Any]]] = None
+    stop: Optional[Union[str, list[str]]] = None
 
 
 class StreamRunRequest(BaseModel):
@@ -154,12 +180,27 @@ class AnthropicMessage(BaseModel):
 
 
 class AnthropicMessagesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str = "localmesh-auto"
     messages: list[AnthropicMessage] = Field(min_length=1)
     system: Optional[Union[str, list[dict[str, Any]]]] = None
     max_tokens: int = 1024
     temperature: Optional[float] = 0.2
     stream: bool = False
+    tools: Optional[list[dict[str, Any]]] = None
+    tool_choice: Optional[dict[str, Any]] = None
+    stop_sequences: Optional[list[str]] = None
+    thinking: Optional[dict[str, Any]] = None
+
+
+class AnthropicCountTokensRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "localmesh-auto"
+    messages: list[AnthropicMessage] = Field(default_factory=list)
+    system: Optional[Union[str, list[dict[str, Any]]]] = None
+    tools: Optional[list[dict[str, Any]]] = None
 
 
 def _flatten_anthropic_content(content: Union[str, list[dict[str, Any]]]) -> str:
@@ -1593,139 +1634,494 @@ def create_app(
     def list_models() -> dict:
         now = int(time.time())
         data = [{"id": "localmesh-auto", "object": "model", "created": now, "owned_by": "localmesh"}]
+        # Direct single-model aliases for IDEs / agents (full history, tools, streaming)
+        for alias in ("localmesh-coder", "localmesh-writer", "localmesh-reasoner", "localmesh-vision"):
+            data.append({"id": alias, "object": "model", "created": now, "owned_by": "localmesh"})
         for m in registry.models:
             data.append({"id": m.id, "object": "model", "created": now, "owned_by": m.hf_repo})
         return {"object": "list", "data": data}
 
-    @app.post("/v1/chat/completions")
-    def chat_completions(req: ChatCompletionRequest) -> dict:
-        user_messages = [m.content for m in req.messages if m.role == "user"]
-        if not user_messages:
-            raise HTTPException(status_code=400, detail="At least one user message is required.")
+    # ------------------------------------------------------------------------------------------
+    # OpenAI / Anthropic compatible endpoints
+    #
+    # Two execution modes:
+    #   * pipeline: `localmesh-auto` (or legacy `role:<name>`) with a single user turn and no tools
+    #               -> the multi-specialist pipeline (router, hand-off, canvas artifacts).
+    #   * direct:   anything an IDE/agent sends (tools, multi-turn history, other model names)
+    #               -> the full conversation, tools and streaming go straight to ONE local model
+    #                  (the coder by default) through llama-server's OpenAI endpoint.
+    # ------------------------------------------------------------------------------------------
 
+    import httpx as _httpx
+
+    _direct_role_aliases = {
+        "localmesh-coder": SpecialistRole.CODER,
+        "localmesh-writer": SpecialistRole.WRITER,
+        "localmesh-reasoner": SpecialistRole.REASONER,
+        "localmesh-vision": SpecialistRole.VISION,
+    }
+    _gen_timeout = _httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+
+    class _UpstreamError(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.status = status
+            self.message = message
+
+    def _explain_upstream(status: int, detail: str) -> str:
+        low = detail.lower()
+        if "context" in low and ("exceed" in low or "too long" in low or "size" in low):
+            return (
+                f"{detail} — the conversation does not fit the loaded context window. In LocalMesh open "
+                "System & Models -> Context and pick Extended (64K); agents like Claude Code need >= 32K."
+            )
+        return detail or f"llama-server HTTP {status}"
+
+    def _wants_pipeline(model_name: str, roles: list[str], has_tools: bool) -> bool:
+        if has_tools:
+            return False
+        if model_name.startswith("role:"):
+            return True  # legacy single-specialist path (used by mesh delegation)
+        if model_name != "localmesh-auto":
+            return False
+        turns = [r for r in roles if r not in {"system", "developer"}]
+        return turns == ["user"]
+
+    def _resolve_direct_model(model_name: str, has_images: bool):
+        cur_profile = state["profile"]
+        spec = None
+        try:
+            spec = registry.get(model_name)
+        except KeyError:
+            spec = None
+        if spec is None:
+            role = _direct_role_aliases.get(model_name)
+            if role is None:
+                role = SpecialistRole.VISION if has_images else SpecialistRole.CODER
+            spec = registry.select_best_model(role, cur_profile)
+        if has_images and not spec.mmproj_filename:
+            spec = registry.select_best_model(SpecialistRole.VISION, cur_profile)
+        return spec
+
+    def _has_images(messages: list[dict[str, Any]]) -> bool:
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") in {"image_url", "input_image"} for part in content
+            ):
+                return True
+        return False
+
+    def _build_direct_payload(
+        model_spec,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: Optional[int],
+        temperature: Optional[float],
+        tools: Optional[list[dict[str, Any]]],
+        tool_choice: Any,
+        stop: Any,
+        thinking: bool,
+    ) -> dict[str, Any]:
+        msgs: list[dict[str, Any]] = []
+        for m in messages:
+            mm = {k: v for k, v in m.items() if v is not None or k == "content"}
+            if mm.get("role") == "developer":
+                mm["role"] = "system"
+            msgs.append(mm)
+        if not any(m.get("role") == "system" for m in msgs) and model_spec.system_prompt:
+            msgs.insert(0, {"role": "system", "content": model_spec.system_prompt})
+        payload: dict[str, Any] = {
+            "model": model_spec.id,
+            "messages": msgs,
+            "max_tokens": int(max_tokens or 4096),
+            # Qwen-style templates: no hidden <think> phase unless the client asked for reasoning
+            "chat_template_kwargs": {"enable_thinking": bool(thinking)},
+        }
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+        if stop:
+            payload["stop"] = stop
+        return payload
+
+    def _mock_direct_text(model_spec, payload: dict[str, Any]) -> tuple[str, int]:
+        msgs = payload["messages"]
+        system = "\n".join(flatten_text(m.get("content")) for m in msgs if m.get("role") == "system")
+        last_user = next((flatten_text(m.get("content")) for m in reversed(msgs) if m.get("role") == "user"), "")
+        gen = state["pool"].backend.generate(
+            model_spec, system, last_user, max_tokens=int(payload.get("max_tokens") or 512)
+        )
+        return gen.content, gen.completion_tokens
+
+    def _direct_completion(model_spec, payload: dict[str, Any]) -> dict[str, Any]:
+        """Non-streaming OpenAI chat completion against the local server hosting `model_spec`."""
+        pool = state["pool"]
+        with active_jobs_lock:
+            state["active_jobs"] += 1
+        try:
+            with pool.lease(model_spec):
+                base = pool.backend.openai_base_url(model_spec.id)
+                if base is None:
+                    text, n_out = _mock_direct_text(model_spec, payload)
+                    n_in = estimate_tokens(json.dumps(payload["messages"]))
+                    return {
+                        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": model_spec.id,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out},
+                    }
+                body = {**payload, "stream": False}
+                try:
+                    resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                except _httpx.ConnectError:
+                    pool.reload(model_spec)  # server died (sleep/OOM): reload once
+                    base = pool.backend.openai_base_url(model_spec.id)
+                    resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                if resp.status_code >= 400:
+                    raise _UpstreamError(resp.status_code, _explain_upstream(resp.status_code, _upstream_detail(resp.text)))
+                return resp.json()
+        finally:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+
+    def _upstream_detail(text: str) -> str:
+        try:
+            data = json.loads(text)
+            err = data.get("error")
+            if isinstance(err, dict):
+                return str(err.get("message") or err)
+            return str(err or data.get("detail") or text)[:600]
+        except Exception:
+            return (text or "")[:600]
+
+    _OPENED = object()
+
+    def _direct_stream(model_spec, payload: dict[str, Any]) -> Iterator[Any]:
+        """Yield `_OPENED` once the upstream accepted the request, then OpenAI chunk dicts.
+
+        Holds a pool lease for the whole stream; closing the generator (client disconnect) closes the
+        upstream connection, which makes llama-server stop generating.
+        """
+        pool = state["pool"]
+        with active_jobs_lock:
+            state["active_jobs"] += 1
+        try:
+            with pool.lease(model_spec):
+                base = pool.backend.openai_base_url(model_spec.id)
+                if base is None:
+                    yield _OPENED
+                    text, n_out = _mock_direct_text(model_spec, payload)
+                    for i, word in enumerate(text.split(" ")):
+                        yield {"choices": [{"index": 0, "delta": {"content": word if i == 0 else " " + word}}]}
+                    yield {
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": estimate_tokens(json.dumps(payload["messages"])), "completion_tokens": n_out},
+                    }
+                    return
+                body = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+                for attempt in (0, 1):
+                    try:
+                        with _httpx.Client(timeout=_gen_timeout) as client:
+                            with client.stream("POST", f"{base}/chat/completions", json=body) as resp:
+                                if resp.status_code >= 400:
+                                    raw = resp.read().decode("utf-8", errors="replace")
+                                    raise _UpstreamError(resp.status_code, _explain_upstream(resp.status_code, _upstream_detail(raw)))
+                                yield _OPENED
+                                for line in resp.iter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data_str = line[5:].strip()
+                                    if data_str == "[DONE]":
+                                        return
+                                    try:
+                                        chunk = json.loads(data_str)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(chunk, dict) and chunk.get("error"):
+                                        err = chunk["error"]
+                                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                                        raise _UpstreamError(500, _explain_upstream(500, str(msg)))
+                                    yield chunk
+                                return
+                    except _httpx.ConnectError:
+                        if attempt:
+                            raise
+                        pool.reload(model_spec)
+                        base = pool.backend.openai_base_url(model_spec.id)
+        finally:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+
+    def _open_stream(gen: Iterator[Any]) -> Iterator[Any]:
+        """Run the stream up to the upstream's HTTP status so errors become proper HTTP errors."""
+        first = next(gen)
+        if first is not _OPENED:
+            return itertools.chain([first], gen)
+        return gen
+
+    def _pipeline_run(prompt: str, *, routing_prompt: Optional[str], model_name: str, max_tokens: int, on_token=None):
         explicit_roles: Optional[list[SpecialistRole]] = None
-        if req.model.startswith("role:"):
-            role_name = req.model.split(":", 1)[1].strip().lower()
+        if model_name.startswith("role:"):
+            role_name = model_name.split(":", 1)[1].strip().lower()
             try:
                 explicit_roles = [SpecialistRole(role_name)]
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
-
         # Single-role remote delegation runs locally on this node (no recursive re-delegation)
-        local_only = explicit_roles is not None and req.model.startswith("role:")
-        cur_profile = state["profile"]
-        cur_pool = state["pool"]
         active_pipeline = (
-            CollaborationPipeline(registry, cur_profile, cur_pool, mesh=None)
-            if local_only
+            CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None)
+            if explicit_roles is not None
             else state["pipeline"]
         )
         with active_jobs_lock:
             state["active_jobs"] += 1
         try:
-            run_res = active_pipeline.run(
-                user_messages[-1],
+            return active_pipeline.run(
+                prompt,
+                routing_prompt=routing_prompt,
                 explicit_roles=explicit_roles,
-                max_tokens=req.max_tokens,
+                max_tokens=max_tokens,
+                on_token=on_token,
             )
         finally:
             with active_jobs_lock:
                 state["active_jobs"] = max(0, state["active_jobs"] - 1)
-        prompt_tokens = sum(s.prompt_tokens for s in run_res.steps)
-        completion_tokens = sum(s.completion_tokens for s in run_res.steps)
 
-        return {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": req.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": run_res.final_answer},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
-            "localmesh_telemetry": {
-                "tier": cur_profile.tier.label,
-                "steps": [
-                    {
-                        "role": s.role.value,
-                        "model_id": s.model_id,
-                        "swap_time_ms": s.swap_time_ms,
-                        "tokens_per_second": s.tokens_per_second,
-                    }
-                    for s in run_res.steps
+    def _pipeline_stream_chunks(prompt: str, *, routing_prompt: Optional[str], model_name: str, max_tokens: int) -> Iterator[dict[str, Any]]:
+        """Run the multi-specialist pipeline in a worker and stream the final specialist's tokens."""
+        q: "queue.Queue[Any]" = queue.Queue()
+        done = object()
+        streamed: list[str] = []
+
+        def on_token(step: int, total: int, role: SpecialistRole, tok: str) -> None:
+            q.put({"choices": [{"index": 0, "delta": {"content": tok}}]})
+
+        def worker() -> None:
+            try:
+                res = _pipeline_run(prompt, routing_prompt=routing_prompt, model_name=model_name, max_tokens=max_tokens, on_token=on_token)
+                q.put(res)
+            except Exception as exc:  # surfaced to the client as a stream error
+                q.put(exc)
+            finally:
+                q.put(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+        while True:
+            item = q.get()
+            if item is done:
+                return
+            if isinstance(item, Exception):
+                raise _UpstreamError(500, str(item))
+            if isinstance(item, dict):
+                streamed.append(item["choices"][0]["delta"].get("content") or "")
+                yield item
+                continue
+            # PipelineRunResult: emit any final text that was not streamed (e.g. remote peer, appended code)
+            final = item.final_answer or ""
+            already = "".join(streamed)
+            if final and not already:
+                yield {"choices": [{"index": 0, "delta": {"content": final}}]}
+            yield {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": sum(s.prompt_tokens for s in item.steps),
+                    "completion_tokens": sum(s.completion_tokens for s in item.steps),
+                },
+            }
+
+    def _openai_sse(chunks: Iterator[dict[str, Any]], model_name: str) -> Iterator[str]:
+        cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+        try:
+            for chunk in chunks:
+                chunk.setdefault("id", cid)
+                chunk["object"] = "chat.completion.chunk"
+                chunk.setdefault("created", created)
+                chunk["model"] = model_name
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        except _UpstreamError as exc:
+            yield f"data: {json.dumps(openai_error(exc.message, status=exc.status, err_type='server_error'))}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps(openai_error(str(exc), status=500, err_type='server_error'))}\n\n"
+        yield "data: [DONE]\n\n"
+
+    def _anthropic_sse(chunks: Iterator[dict[str, Any]], model_name: str, input_tokens: int) -> Iterator[str]:
+        tr = AnthropicStreamTranslator(model=model_name, input_tokens=input_tokens)
+        yield tr.start()
+        try:
+            for chunk in chunks:
+                out = tr.feed(chunk)
+                if out:
+                    yield out
+        except _UpstreamError as exc:
+            yield sse(anthropic_error(exc.message, err_type=anthropic_error_type(exc.status)), "error")
+            return
+        except Exception as exc:
+            yield sse(anthropic_error(str(exc), err_type="api_error"), "error")
+            return
+        yield tr.finish()
+
+    _sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+    @app.post("/v1/chat/completions")
+    def chat_completions(req: ChatCompletionRequest) -> Any:
+        messages = [m.model_dump(exclude_none=True) for m in req.messages]
+        roles = [m["role"] for m in messages]
+        max_tokens = req.max_completion_tokens or req.max_tokens
+
+        if _wants_pipeline(req.model, roles, bool(req.tools)):
+            user_messages = [flatten_text(m.get("content")) for m in messages if m["role"] == "user"]
+            prompt = user_messages[-1] if user_messages else ""
+            if not prompt.strip():
+                return JSONResponse(status_code=400, content=openai_error("At least one non-empty user message is required."))
+            if req.stream:
+                chunks = _pipeline_stream_chunks(prompt, routing_prompt=None, model_name=req.model, max_tokens=max_tokens or 1024)
+                return StreamingResponse(_openai_sse(chunks, req.model), media_type="text/event-stream", headers=_sse_headers)
+            run_res = _pipeline_run(prompt, routing_prompt=None, model_name=req.model, max_tokens=max_tokens or 1024)
+            prompt_tokens = sum(s.prompt_tokens for s in run_res.steps)
+            completion_tokens = sum(s.completion_tokens for s in run_res.steps)
+            cur_profile = state["profile"]
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": req.model,
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": run_res.final_answer}, "finish_reason": "stop"}
                 ],
-                "total_swap_time_ms": run_res.total_swap_time_ms,
-                "peak_memory_gb": run_res.pool_stats.peak_memory_gb,
-            },
-        }
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+                "localmesh_telemetry": {
+                    "tier": cur_profile.tier.label,
+                    "steps": [
+                        {
+                            "role": s.role.value,
+                            "model_id": s.model_id,
+                            "swap_time_ms": s.swap_time_ms,
+                            "tokens_per_second": s.tokens_per_second,
+                        }
+                        for s in run_res.steps
+                    ],
+                    "total_swap_time_ms": run_res.total_swap_time_ms,
+                    "peak_memory_gb": run_res.pool_stats.peak_memory_gb,
+                },
+            }
+
+        model_spec = _resolve_direct_model(req.model, _has_images(messages))
+        payload = _build_direct_payload(
+            model_spec,
+            messages,
+            max_tokens=max_tokens,
+            temperature=req.temperature,
+            tools=req.tools,
+            tool_choice=req.tool_choice,
+            stop=req.stop,
+            thinking=bool((req.model_extra or {}).get("reasoning_effort")),
+        )
+        try:
+            if req.stream:
+                chunks = _open_stream(_direct_stream(model_spec, payload))
+                return StreamingResponse(_openai_sse(chunks, req.model), media_type="text/event-stream", headers=_sse_headers)
+            data = _direct_completion(model_spec, payload)
+        except _UpstreamError as exc:
+            return JSONResponse(status_code=exc.status if exc.status < 500 else 502, content=openai_error(exc.message, status=exc.status))
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
+        data["model"] = req.model
+        return data
 
     @app.post("/v1/messages")
-    def anthropic_messages(req: AnthropicMessagesRequest) -> dict:
-        """Anthropic Messages API-compatible endpoint for drop-in agent/IDE compatibility."""
-        user_texts = [
-            _flatten_anthropic_content(m.content)
-            for m in req.messages
-            if m.role == "user"
-        ]
-        user_texts = [t for t in user_texts if t]
-        if not user_texts:
-            raise HTTPException(status_code=400, detail="At least one non-empty user message is required.")
+    def anthropic_messages(req: AnthropicMessagesRequest) -> Any:
+        """Anthropic Messages API (Claude Code compatible): tools, tool_use/tool_result, images, SSE streaming."""
+        roles = [m.role for m in req.messages]
 
-        sys_text = _flatten_anthropic_content(req.system) if req.system else ""
-        prompt_text = f"{sys_text}\n\n{user_texts[-1]}" if sys_text else user_texts[-1]
+        if _wants_pipeline(req.model, roles, bool(req.tools)):
+            user_text = flatten_text(req.messages[-1].content) if req.messages else ""
+            if not user_text:
+                return JSONResponse(status_code=400, content=anthropic_error("At least one non-empty user message is required."))
+            sys_text = flatten_text(req.system) if req.system else ""
+            prompt_text = f"{sys_text}\n\n{user_text}" if sys_text else user_text
+            if req.stream:
+                chunks = _pipeline_stream_chunks(prompt_text, routing_prompt=user_text, model_name=req.model, max_tokens=req.max_tokens)
+                return StreamingResponse(
+                    _anthropic_sse(chunks, req.model, estimate_tokens(prompt_text)),
+                    media_type="text/event-stream",
+                    headers=_sse_headers,
+                )
+            run_res = _pipeline_run(prompt_text, routing_prompt=user_text, model_name=req.model, max_tokens=req.max_tokens)
+            return {
+                "id": f"msg_{uuid.uuid4().hex[:16]}",
+                "type": "message",
+                "role": "assistant",
+                "model": req.model,
+                "content": [{"type": "text", "text": run_res.final_answer}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": sum(s.prompt_tokens for s in run_res.steps),
+                    "output_tokens": sum(s.completion_tokens for s in run_res.steps),
+                },
+            }
 
-        explicit_roles: Optional[list[SpecialistRole]] = None
-        if req.model.startswith("role:"):
-            role_name = req.model.split(":", 1)[1].strip().lower()
-            try:
-                explicit_roles = [SpecialistRole(role_name)]
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
-
-        local_only = explicit_roles is not None and req.model.startswith("role:")
-        cur_profile = state["profile"]
-        cur_pool = state["pool"]
-        active_pipeline = (
-            CollaborationPipeline(registry, cur_profile, cur_pool, mesh=None)
-            if local_only
-            else state["pipeline"]
+        messages = anthropic_to_openai_messages(req.system, req.messages)
+        model_spec = _resolve_direct_model(req.model, _has_images(messages))
+        thinking = bool(req.thinking and req.thinking.get("type") == "enabled")
+        payload = _build_direct_payload(
+            model_spec,
+            messages,
+            max_tokens=req.max_tokens,
+            temperature=req.temperature,
+            tools=anthropic_tools_to_openai(req.tools),
+            tool_choice=anthropic_tool_choice_to_openai(req.tool_choice),
+            stop=req.stop_sequences,
+            thinking=thinking,
         )
-        with active_jobs_lock:
-            state["active_jobs"] += 1
         try:
-            run_res = active_pipeline.run(
-                prompt_text,
-                routing_prompt=user_texts[-1],
-                explicit_roles=explicit_roles,
-                max_tokens=req.max_tokens,
-            )
-        finally:
-            with active_jobs_lock:
-                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+            if req.stream:
+                chunks = _open_stream(_direct_stream(model_spec, payload))
+                return StreamingResponse(
+                    _anthropic_sse(chunks, req.model, estimate_tokens(json.dumps(messages))),
+                    media_type="text/event-stream",
+                    headers=_sse_headers,
+                )
+            data = _direct_completion(model_spec, payload)
+        except _UpstreamError as exc:
+            status = exc.status if exc.status < 500 else 502
+            return JSONResponse(status_code=status, content=anthropic_error(exc.message, err_type=anthropic_error_type(status)))
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content=anthropic_error(str(exc), err_type="overloaded_error"))
+        return openai_to_anthropic_response(data, model=req.model)
 
-        input_tokens = sum(s.prompt_tokens for s in run_res.steps)
-        output_tokens = sum(s.completion_tokens for s in run_res.steps)
-        return {
-            "id": f"msg_{uuid.uuid4().hex[:16]}",
-            "type": "message",
-            "role": "assistant",
-            "model": req.model,
-            "content": [{"type": "text", "text": run_res.final_answer}],
-            "stop_reason": "end_turn",
-            "stop_sequence": None,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-            },
-        }
+    @app.post("/v1/messages/count_tokens")
+    def anthropic_count_tokens(req: AnthropicCountTokensRequest) -> dict:
+        """Approximate token count (Claude Code calls this to manage its context window)."""
+        messages = anthropic_to_openai_messages(req.system, req.messages)
+        text = json.dumps(messages, ensure_ascii=False) + json.dumps(req.tools or [], ensure_ascii=False)
+        return {"input_tokens": estimate_tokens(text)}
+
+    @app.exception_handler(RequestValidationError)
+    async def _v1_validation_errors(request: Request, exc: RequestValidationError):
+        """Return OpenAI / Anthropic-shaped errors to SDK clients instead of FastAPI's 422 detail list."""
+        path = request.url.path
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(x) for x in first.get("loc", []) if x != "body")
+        msg = f"{loc}: {first.get('msg', 'invalid request')}" if loc else str(first.get("msg", "invalid request"))
+        if path.startswith("/v1/messages"):
+            return JSONResponse(status_code=400, content=anthropic_error(msg))
+        if path.startswith("/v1/"):
+            return JSONResponse(status_code=400, content=openai_error(msg))
+        from fastapi.exception_handlers import request_validation_exception_handler
+
+        return await request_validation_exception_handler(request, exc)
 
     @app.post("/mcp")
     def mcp_http_endpoint(payload: dict[str, Any]) -> Response:

@@ -1,4 +1,4 @@
-import { apiFetch, errorMessage } from "/assets/api.js";
+import { apiFetch, errorMessage, getToken } from "/assets/api.js";
 import { ARTIFACT_ICONS, CanvasController, copyText, escapeHtml, renderMarkdown } from "/assets/canvas.js";
 import { hydrateIcons, icon } from "/assets/icons.js";
 import { ONDEVICE_MODELS, OnDeviceEngine } from "/assets/ondevice.js";
@@ -1200,16 +1200,17 @@ function renderConnectSnippets() {
   const box = document.getElementById("connectCards");
   if (!box) return;
   const base = window.location.origin;
+  const key = getToken() || "localmesh";
   const items = [
     {
       title: "Claude Code (Anthropic Messages API)",
-      sub: "Drop-in local backend for Claude Code CLI — zero cloud data sent",
-      code: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="localmesh"\nclaude --model localmesh-auto`,
+      sub: "Local backend for Claude Code: tools, streaming and full history go to your local coder model. Agents send ~20K-token prompts — set Context to Extended (64K) first.",
+      code: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="${key}"\nexport ANTHROPIC_MODEL="localmesh-coder"\nexport ANTHROPIC_SMALL_FAST_MODEL="localmesh-coder"\nclaude`,
     },
     {
       title: "Cline / Continue / Cursor (OpenAI API)",
-      sub: "Point any OpenAI-compatible IDE extension or SDK to this node",
-      code: `{\n  "provider": "openai",\n  "apiBase": "${base}/v1",\n  "apiKey": "localmesh",\n  "model": "localmesh-auto"\n}`,
+      sub: "Use localmesh-coder for agents (tools + full history). localmesh-auto runs the multi-specialist pipeline for single questions.",
+      code: `{\n  "provider": "openai",\n  "apiBase": "${base}/v1",\n  "apiKey": "${key}",\n  "model": "localmesh-coder"\n}`,
     },
     {
       title: "MCP Server (Claude Desktop / Agent Tools)",

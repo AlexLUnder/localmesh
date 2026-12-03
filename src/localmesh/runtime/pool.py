@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import contextmanager
 import threading
 import time
-from typing import Optional
+from typing import Iterator, Optional
 
 import httpx
 from pydantic import BaseModel, Field
@@ -177,6 +178,25 @@ class ModelPoolManager:
                         self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
                     self.backend.unload(model_id)
             self._cond.notify_all()
+
+    @contextmanager
+    def lease(self, model: ModelSpec) -> Iterator[float]:
+        """Hold `model` loaded (never evicted) for the duration of the block; yields load time in ms."""
+        load_ms = self._checkout(model)
+        try:
+            yield load_ms
+        finally:
+            self._release(model.id)
+
+    def reload(self, model: ModelSpec) -> float:
+        """Drop a dead server for `model` (caller holds a lease) and load it again."""
+        with self._cond:
+            entry = self._loaded.pop(model.id, None)
+            if entry is not None:
+                self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+            self.backend.unload(model.id)
+            _, load_ms = self._acquire_locked(model)
+            return load_ms
 
     def generate(
         self,

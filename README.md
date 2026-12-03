@@ -69,6 +69,23 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 
 ---
 
+## Use with Claude Code, Cline, Cursor, Continue
+
+`/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) run in two modes:
+
+- **Direct mode** (model `localmesh-coder`, any non-`localmesh-auto` name, tools, or multi-turn history): the full conversation, tool definitions and streaming go to one local model through llama-server. Tool calls, `tool_use`/`tool_result` blocks, images and SSE events follow the official formats (tested with the `anthropic` and `openai` SDKs). Errors use the native error envelopes.
+- **Pipeline mode** (`localmesh-auto`, a single user message, no tools): the multi-specialist router/hand-off pipeline; `stream: true` streams the final specialist.
+
+```bash
+# Claude Code — set Context to Extended (64K) in System & Models first: agent prompts are ~20K tokens
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
+export ANTHROPIC_AUTH_TOKEN="<token or any string on loopback>"
+export ANTHROPIC_MODEL="localmesh-coder" ANTHROPIC_SMALL_FAST_MODEL="localmesh-coder"
+claude
+```
+
+Tool calling needs a model whose chat template supports tools (Qwen 3.x coders do) and a llama.cpp build with `--jinja` (LocalMesh passes it automatically).
+
 ## Security & Access Tokens
 
 - Binding to `127.0.0.1` (default) needs no token: only this machine can connect.

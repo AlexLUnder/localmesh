@@ -1,0 +1,269 @@
+"""Wire-format tests for /v1/chat/completions and /v1/messages in direct (IDE/agent) mode.
+
+A fake OpenAI-compatible upstream (standing in for llama-server) returns text and tool calls; the
+official `anthropic` / `openai` SDKs are used as clients when installed, so the SSE events and JSON
+shapes are validated by real parsers.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Optional
+
+import pytest
+import uvicorn
+
+from localmesh.api import create_app
+from localmesh.compat import AnthropicStreamTranslator, anthropic_to_openai_messages
+from localmesh.hardware.profiler import HardwareTier
+from localmesh.runtime.backend import MockBackend
+
+RECEIVED: list[dict] = []
+
+
+def _chunk(delta: dict, finish: Optional[str] = None, usage: Optional[dict] = None) -> bytes:
+    obj: dict = {"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+    if usage:
+        obj["usage"] = usage
+    return f"data: {json.dumps(obj)}\n\n".encode()
+
+
+class _FakeLlama(BaseHTTPRequestHandler):
+    def log_message(self, *args):  # quiet
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        RECEIVED.append(body)
+        wants_tool = bool(body.get("tools")) and body["messages"][-1]["role"] != "tool"
+        if "OVERFLOW" in json.dumps(body["messages"]):
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"error": {"message": "the request exceeds the available context size"}}).encode())
+            return
+        if body.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            if wants_tool:
+                self.wfile.write(_chunk({"content": "Let me check."}))
+                self.wfile.write(_chunk({"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": ""}}]}))
+                self.wfile.write(_chunk({"tool_calls": [{"index": 0, "function": {"arguments": '{"path": '}}]}))
+                self.wfile.write(_chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"main.py"}'}}]}))
+                self.wfile.write(_chunk({}, "tool_calls", {"prompt_tokens": 50, "completion_tokens": 12}))
+            else:
+                for piece in ["Hello", " from", " local"]:
+                    self.wfile.write(_chunk({"content": piece}))
+                self.wfile.write(_chunk({}, "stop", {"prompt_tokens": 40, "completion_tokens": 3}))
+            self.wfile.write(b"data: [DONE]\n\n")
+            return
+        msg: dict = {"role": "assistant", "content": "Hello from local"}
+        finish = "stop"
+        if wants_tool:
+            msg = {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "call_9", "type": "function", "function": {"name": "read_file", "arguments": '{"path": "a.py"}'}}],
+            }
+            finish = "tool_calls"
+        data = {"choices": [{"index": 0, "message": msg, "finish_reason": finish}], "usage": {"prompt_tokens": 30, "completion_tokens": 5}}
+        out = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+@pytest.fixture(scope="module")
+def server(tmp_path_factory):
+    fake = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLlama)
+    threading.Thread(target=fake.serve_forever, daemon=True).start()
+    upstream = f"http://127.0.0.1:{fake.server_address[1]}/v1"
+
+    class UpstreamBackend(MockBackend):
+        def openai_base_url(self, model_id):
+            return upstream if self.is_loaded(model_id) else None
+
+    tmp = tmp_path_factory.mktemp("v1")
+    app = create_app(mock=True, override_tier=HardwareTier.TIER_1_CONSUMER, models_dir=tmp, bin_dir=tmp, db_path=tmp / "s.db")
+    port = _free_port()
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    srv = uvicorn.Server(config)
+    t = threading.Thread(target=srv.run, daemon=True)
+    t.start()
+    import time
+
+    import httpx
+
+    for _ in range(100):
+        try:
+            httpx.get(f"http://127.0.0.1:{port}/health", timeout=0.5)
+            break
+        except Exception:
+            time.sleep(0.05)
+    # Swap the live pool's backend for one that exposes the fake upstream (state lives in route closures).
+    state = _find_state(app)
+    state["pool"].backend = UpstreamBackend()
+    yield f"http://127.0.0.1:{port}"
+    srv.should_exit = True
+    t.join(5)
+    fake.shutdown()
+
+
+def _find_state(app) -> dict:
+    for route in app.routes:
+        fn = getattr(route, "endpoint", None)
+        for cell in (getattr(fn, "__closure__", None) or ()):
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(val, dict) and "pool" in val and "profile" in val:
+                return val
+    raise RuntimeError("state not found")
+
+
+TOOLS_ANTHROPIC = [
+    {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]},
+    }
+]
+
+
+def test_anthropic_streaming_tool_use_with_official_sdk(server):
+    anthropic = pytest.importorskip("anthropic")
+    client = anthropic.Anthropic(base_url=server, api_key="localmesh")
+    with client.messages.stream(
+        model="claude-sonnet-4-5",
+        max_tokens=512,
+        system=[{"type": "text", "text": "You are a coding agent.", "cache_control": {"type": "ephemeral"}}],
+        tools=TOOLS_ANTHROPIC,
+        messages=[{"role": "user", "content": "open main.py"}],
+    ) as stream:
+        final = stream.get_final_message()
+    assert final.stop_reason == "tool_use"
+    kinds = [b.type for b in final.content]
+    assert kinds == ["text", "tool_use"]
+    tool = final.content[1]
+    assert tool.name == "read_file" and tool.input == {"path": "main.py"}
+    assert final.usage.output_tokens == 12
+    sent = RECEIVED[-1]
+    assert sent["tools"][0]["function"]["name"] == "read_file"
+    assert sent["messages"][0] == {"role": "system", "content": "You are a coding agent."}
+
+
+def test_anthropic_tool_result_roundtrip_non_streaming(server):
+    anthropic = pytest.importorskip("anthropic")
+    client = anthropic.Anthropic(base_url=server, api_key="localmesh")
+    msg = client.messages.create(
+        model="localmesh-coder",
+        max_tokens=256,
+        tools=TOOLS_ANTHROPIC,
+        messages=[
+            {"role": "user", "content": "open a.py"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "read_file", "input": {"path": "a.py"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "print(1)"}]},
+        ],
+    )
+    assert msg.content[0].type == "text" and "Hello" in msg.content[0].text
+    sent = RECEIVED[-1]["messages"]
+    assert sent[-2]["tool_calls"][0]["id"] == "toolu_1"
+    assert sent[-1] == {"role": "tool", "tool_call_id": "toolu_1", "content": "print(1)"}
+
+
+def test_openai_streaming_with_history_and_tools_official_sdk(server):
+    openai = pytest.importorskip("openai")
+    client = openai.OpenAI(base_url=f"{server}/v1", api_key="localmesh")
+    stream = client.chat.completions.create(
+        model="localmesh-auto",
+        stream=True,
+        messages=[
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "hello"},
+            {"role": "user", "content": "say it again"},
+        ],
+    )
+    text = "".join((c.choices[0].delta.content or "") for c in stream if c.choices)
+    assert text == "Hello from local"
+    sent = RECEIVED[-1]["messages"]
+    assert [m["role"] for m in sent] == ["system", "user", "assistant", "user"]  # full history kept
+
+
+def test_openai_non_streaming_tool_calls(server):
+    openai = pytest.importorskip("openai")
+    client = openai.OpenAI(base_url=f"{server}/v1", api_key="localmesh")
+    resp = client.chat.completions.create(
+        model="localmesh-coder",
+        messages=[{"role": "user", "content": "read a.py"}],
+        tools=[{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {}}}}],
+    )
+    assert resp.choices[0].finish_reason == "tool_calls"
+    assert resp.choices[0].message.tool_calls[0].function.name == "read_file"
+
+
+def test_context_overflow_becomes_actionable_http_error(server):
+    import httpx
+
+    r = httpx.post(
+        f"{server}/v1/messages",
+        json={"model": "x", "max_tokens": 10, "stream": True, "messages": [{"role": "user", "content": "OVERFLOW"}]},
+        timeout=10,
+    )
+    assert r.status_code == 400
+    body = r.json()
+    assert body["type"] == "error" and "Extended" in body["error"]["message"]
+    r = httpx.post(f"{server}/v1/chat/completions", json={"model": "x", "messages": "nope"}, timeout=10)
+    assert r.status_code == 400 and "error" in r.json()
+
+
+def test_count_tokens(server):
+    import httpx
+
+    r = httpx.post(
+        f"{server}/v1/messages/count_tokens",
+        json={"model": "x", "messages": [{"role": "user", "content": "hello world " * 50}]},
+        timeout=5,
+    )
+    assert r.status_code == 200 and r.json()["input_tokens"] > 50
+
+
+def test_translator_unit_sequence():
+    tr = AnthropicStreamTranslator(model="m")
+    out = tr.start() + tr.feed({"choices": [{"delta": {"content": "hi"}}]}) + tr.finish()
+    events = [line.split(": ", 1)[1] for line in out.splitlines() if line.startswith("event: ")]
+    assert events == ["message_start", "ping", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+
+
+def test_image_blocks_become_image_url_parts():
+    msgs = anthropic_to_openai_messages(
+        None,
+        [{"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}, {"type": "text", "text": "what?"}]}],
+    )
+    assert msgs[0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_direct_mode_without_upstream_falls_back_to_backend(tmp_path):
+    """MockBackend has no OpenAI server: direct mode must still answer (non-stream and stream)."""
+    from fastapi.testclient import TestClient
+
+    app = create_app(mock=True, override_tier=HardwareTier.TIER_0_ULTRALIGHT, models_dir=tmp_path, bin_dir=tmp_path, db_path=tmp_path / "s.db")
+    with TestClient(app) as c:
+        r = c.post("/v1/messages", json={"model": "claude-x", "max_tokens": 64, "tools": TOOLS_ANTHROPIC, "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200 and r.json()["content"][0]["type"] == "text"
+        with c.stream("POST", "/v1/chat/completions", json={"model": "localmesh-coder", "stream": True, "messages": [{"role": "user", "content": "hi"}]}) as s:
+            body = "".join(s.iter_text())
+        assert body.rstrip().endswith("data: [DONE]")

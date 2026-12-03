@@ -71,6 +71,14 @@ class InferenceBackend(ABC):
     ) -> GenerationResult:
         """Run inference on an already-loaded model."""
 
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        """OpenAI-compatible base URL (".../v1") of the server hosting a loaded model, if any.
+
+        Used by the /v1 endpoints to pass full conversations, tools and streaming straight through.
+        Backends without a real server (MockBackend) return None.
+        """
+        return None
+
     @abstractmethod
     def close(self) -> None:
         """Release all loaded models and background processes."""
@@ -391,6 +399,8 @@ class LlamaServerBackend(InferenceBackend):
             str(tuned.batch_size),
             "-t",
             str(tuned.threads),
+            # Jinja chat templates are required for OpenAI tool calling (Claude Code / Cline / Cursor agents)
+            "--jinja",
         ]
         if tuned.flash_attn:
             cmd.extend(["-fa", "on"])
@@ -478,6 +488,12 @@ class LlamaServerBackend(InferenceBackend):
         load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._servers[model.id] = _RunningServer(process=proc, port=port, model=model, ctx_size=tuned.ctx_size)
         return load_ms
+
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        srv = self._servers.get(model_id)
+        if srv is None or srv.process.poll() is not None:
+            return None
+        return f"http://127.0.0.1:{srv.port}/v1"
 
     def unload(self, model_id: str) -> None:
         srv = self._servers.pop(model_id, None)

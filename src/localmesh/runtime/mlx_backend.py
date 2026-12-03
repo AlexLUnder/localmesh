@@ -115,6 +115,12 @@ class MLXBackend(InferenceBackend):
         srv = self._servers.get(model_id)
         return srv is not None and srv.process.poll() is None
 
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        srv = self._servers.get(model_id)
+        if srv is None or srv.process.poll() is not None:
+            return None
+        return f"http://127.0.0.1:{srv.port}/v1"
+
     def generate(
         self,
         model: ModelSpec,
@@ -257,6 +263,10 @@ class HybridAppleBackend(InferenceBackend):
     def is_loaded(self, model_id: str) -> bool:
         backend = self._owner.get(model_id)
         return backend is not None and backend.is_loaded(model_id)
+
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        backend = self._owner.get(model_id)
+        return backend.openai_base_url(model_id) if backend is not None else None
 
     def generate(self, model: ModelSpec, system_prompt: str, user_prompt: str, **kwargs) -> GenerationResult:
         backend = self._owner.get(model.id) or self._pick(model)
