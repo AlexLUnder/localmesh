@@ -119,3 +119,12 @@ def test_validate_html_js_and_self_healing_html_retry() -> None:
     fixed = extract_best_html_block(res.steps[0].output)
     assert fixed is not None
     assert validate_html_js(fixed) is None
+
+
+def test_extracts_mermaid_interactive_diagram() -> None:
+    answer = "Here is the architecture:\n```mermaid\nflowchart LR\n  Mac --> Tailscale --> GPU_PC\n```\n"
+    arts = extract_artifacts_from_run(final_answer=answer, step_outputs=[], handoff_artifacts={})
+    assert len(arts) == 1
+    assert arts[0].kind == "mermaid"
+    assert arts[0].filename.endswith(".mmd")
+    assert "flowchart LR" in arts[0].content

@@ -27,6 +27,7 @@ _LANG_EXT = {
     "sh": "sh",
     "markdown": "md",
     "md": "md",
+    "mermaid": "mmd",
     "csv": "csv",
 }
 
@@ -36,7 +37,7 @@ class UIArtifact(BaseModel):
 
     id: str
     title: str
-    kind: Literal["html", "svg", "image", "code", "document", "csv", "output"]
+    kind: Literal["html", "svg", "mermaid", "model3d", "image", "code", "document", "csv", "output"]
     language: str = ""
     content: str
     filename: str
@@ -48,13 +49,13 @@ def extract_artifacts_from_run(
     step_outputs: list[str],
     handoff_artifacts: dict[str, str],
 ) -> list[UIArtifact]:
-    """Extract displayable HTML apps, SVGs, PNG charts, code scripts, execution outputs, and rich docs."""
+    """Extract displayable HTML apps, SVGs, Mermaid diagrams, PNG charts, code scripts, execution outputs, and rich docs."""
     results: list[UIArtifact] = []
     seen_contents: set[str] = set()
 
     def _add(
         title: str,
-        kind: Literal["html", "svg", "image", "code", "document", "csv", "output"],
+        kind: Literal["html", "svg", "mermaid", "model3d", "image", "code", "document", "csv", "output"],
         language: str,
         content: str,
         filename: str,
@@ -110,6 +111,14 @@ def extract_artifacts_from_run(
                     content=body,
                     filename=f"graphic_{code_idx}.svg",
                 )
+            elif lang == "mermaid":
+                _add(
+                    title="Interactive Diagram (Mermaid)",
+                    kind="mermaid",
+                    language="mermaid",
+                    content=body,
+                    filename=f"diagram_{code_idx}.mmd",
+                )
             else:
                 ext = _LANG_EXT.get(lang, "txt")
                 label = lang.upper() if lang else "Code"
@@ -134,7 +143,7 @@ def extract_artifacts_from_run(
         )
 
     # 3. If final answer is a rich structured document/report (no visual app/chart), offer Document view
-    has_visual = any(a.kind in {"html", "svg", "image"} for a in results)
+    has_visual = any(a.kind in {"html", "svg", "mermaid", "model3d", "image"} for a in results)
     looks_structured = (
         len(final_answer.strip()) >= 420
         and ("\n*" in final_answer or "\n-" in final_answer or "\n#" in final_answer or "\n1." in final_answer)

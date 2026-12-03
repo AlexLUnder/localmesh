@@ -2174,6 +2174,24 @@ async function loadOnDeviceModel() {
   }
 }
 
+window.addEventListener("localmesh:open-mermaid", (e) => {
+  const { code } = e.detail || {};
+  if (!code) return;
+  canvas.register(
+    [
+      {
+        id: "art-mmd-" + Math.random().toString(36).slice(2, 8),
+        kind: "mermaid",
+        title: "Interactive Diagram (Mermaid)",
+        filename: "diagram.mmd",
+        language: "mermaid",
+        content: code,
+      },
+    ],
+    true
+  );
+});
+
 window.addEventListener("localmesh:run-blender", async (e) => {
   const { code, button } = e.detail || {};
   if (!code) return;

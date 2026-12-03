@@ -3,6 +3,7 @@ import { icon } from "/assets/icons.js";
 
 export const ARTIFACT_ICONS = {
   html: icon("layout", 14),
+  mermaid: icon("network", 14),
   model3d: icon("cpu", 14),
   svg: icon("image", 14),
   image: icon("chart", 14),
@@ -166,11 +167,15 @@ export function renderMarkdown(text, onToast) {
 
   blocks.forEach((code, idx) => {
     const highlighted = highlightCodeHtml(code, blockLangs[idx]);
+    const langLower = (blockLangs[idx] || "").toLowerCase();
     const isBlender = /\b(import\s+bpy|from\s+bpy\b)/.test(code);
-    const blenderBtn = isBlender
+    const isMermaid = langLower === "mermaid";
+    const actionBtn = isBlender
       ? `<button class="copy-btn run-blender-btn" type="button" data-blender-idx="${idx}" style="right:68px;background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.55);color:#6ee7b7;">▶ Run in Blender (3D)</button>`
-      : "";
-    const snippet = `<div class="code-wrap">${blenderBtn}<button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
+      : isMermaid
+        ? `<button class="copy-btn open-mermaid-btn" type="button" data-mermaid-idx="${idx}" style="right:68px;background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.55);color:#6ee7b7;">▶ Open Diagram</button>`
+        : "";
+    const snippet = `<div class="code-wrap">${actionBtn}<button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
     html = html
       .replace(`<p>@@CODEBLOCK_${idx}@@</p>`, () => snippet)
       .replace(`@@CODEBLOCK_${idx}@@`, () => snippet);
@@ -184,7 +189,7 @@ export function renderMarkdown(text, onToast) {
 
   const wrapper = document.createElement("div");
   wrapper.innerHTML = html;
-  wrapper.querySelectorAll(".copy-btn:not(.run-blender-btn)").forEach((btn) => {
+  wrapper.querySelectorAll(".copy-btn:not(.run-blender-btn):not(.open-mermaid-btn)").forEach((btn) => {
     btn.addEventListener("click", () => {
       const code = blocks[Number(btn.dataset.copyIdx)] || "";
       navigator.clipboard?.writeText(code);
@@ -199,7 +204,96 @@ export function renderMarkdown(text, onToast) {
       window.dispatchEvent(new CustomEvent("localmesh:run-blender", { detail: { code, button: btn } }));
     });
   });
+  wrapper.querySelectorAll(".open-mermaid-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const code = blocks[Number(btn.dataset.mermaidIdx)] || "";
+      window.dispatchEvent(new CustomEvent("localmesh:open-mermaid", { detail: { code } }));
+    });
+  });
   return wrapper;
+}
+
+function buildMermaidViewerHtml(mermaidSrc, title = "Diagram") {
+  const safeTitle = escapeHtml(title);
+  const safeCodeJson = JSON.stringify(String(mermaidSrc || ""));
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:radial-gradient(circle at 50% 30%,#111c26 0%,#070b10 80%);color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;user-select:none;touch-action:none;}
+  .hud{position:fixed;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;z-index:5;pointer-events:none;flex-wrap:wrap;}
+  .pill{pointer-events:auto;background:rgba(10,16,24,0.82);border:1px solid rgba(16,185,129,0.35);border-radius:999px;padding:5px 11px;font-size:12px;backdrop-filter:blur(8px);display:inline-flex;align-items:center;gap:6px;}
+  .btns{pointer-events:auto;display:flex;gap:6px;}
+  button{background:rgba(10,16,24,0.86);color:#e2e8f0;border:1px solid rgba(255,255,255,0.16);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer;}
+  button:hover{border-color:#10b981;color:#6ee7b7;}
+  #stage{width:100%;height:100%;display:flex;align-items:center;justify-content:center;cursor:grab;overflow:hidden;}
+  #stage.dragging{cursor:grabbing;}
+  #viewport{transform-origin:center center;transition:transform 0.04s linear;padding:40px;}
+  #viewport svg{max-width:none;height:auto;filter:drop-shadow(0 8px 28px rgba(0,0,0,0.45));}
+  pre.fallback{max-width:90vw;max-height:75vh;overflow:auto;background:#0d141c;border:1px solid rgba(255,255,255,0.12);padding:14px;border-radius:10px;color:#cbd5e1;font-size:12px;user-select:text;}
+</style></head><body>
+<div class="hud">
+  <div class="pill"><span style="color:#10b981;">●</span><strong>${safeTitle}</strong><span id="status" style="color:#94a3b8;">Rendering...</span></div>
+  <div class="btns">
+    <button id="zoomOut" type="button">−</button>
+    <button id="zoomIn" type="button">+</button>
+    <button id="resetBtn" type="button">Reset</button>
+    <button id="exportSvgBtn" type="button">Export SVG</button>
+  </div>
+</div>
+<div id="stage"><div id="viewport"></div></div>
+<script type="module">
+const CODE = ${safeCodeJson};
+const stage = document.getElementById("stage");
+const vp = document.getElementById("viewport");
+const statusEl = document.getElementById("status");
+let scale = 1, tx = 0, ty = 0, dragging = false, lx = 0, ly = 0;
+function applyTf(){ vp.style.transform = "translate(" + tx + "px," + ty + "px) scale(" + scale + ")"; }
+document.getElementById("zoomIn").onclick = () => { scale = Math.min(4, scale * 1.2); applyTf(); };
+document.getElementById("zoomOut").onclick = () => { scale = Math.max(0.25, scale / 1.2); applyTf(); };
+document.getElementById("resetBtn").onclick = () => { scale = 1; tx = 0; ty = 0; applyTf(); };
+stage.addEventListener("pointerdown", e => { dragging = true; lx = e.clientX; ly = e.clientY; stage.classList.add("dragging"); stage.setPointerCapture(e.pointerId); });
+stage.addEventListener("pointermove", e => { if (!dragging) return; tx += e.clientX - lx; ty += e.clientY - ly; lx = e.clientX; ly = e.clientY; applyTf(); });
+stage.addEventListener("pointerup", () => { dragging = false; stage.classList.remove("dragging"); });
+stage.addEventListener("wheel", e => { e.preventDefault(); const f = e.deltaY < 0 ? 1.12 : 0.89; scale = Math.max(0.25, Math.min(4, scale * f)); applyTf(); }, { passive: false });
+
+let renderedSvg = "";
+document.getElementById("exportSvgBtn").onclick = () => {
+  if (!renderedSvg) return;
+  const blob = new Blob([renderedSvg], { type: "image/svg+xml;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "diagram.svg";
+  a.click();
+};
+
+try {
+  const mod = await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs");
+  const mermaid = mod.default;
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: "dark",
+    themeVariables: {
+      primaryColor: "#0f2922",
+      primaryBorderColor: "#10b981",
+      primaryTextColor: "#ecfdf5",
+      lineColor: "#34d399",
+      secondaryColor: "#111c26",
+      tertiaryColor: "#0b131b",
+      background: "#070b10"
+    }
+  });
+  const { svg } = await mermaid.render("lm_mmd_" + Date.now(), CODE);
+  renderedSvg = svg;
+  vp.innerHTML = svg;
+  statusEl.textContent = "Interactive · Drag & Zoom";
+} catch (err) {
+  statusEl.textContent = "Fallback (syntax or offline)";
+  const pre = document.createElement("pre");
+  pre.className = "fallback";
+  pre.textContent = CODE + "\\n\\n/* " + (err && err.message ? err.message : String(err)) + " */";
+  vp.appendChild(pre);
+}
+</script></body></html>`;
 }
 
 function buildGlbViewerHtml(glbDataUrl, title = "3D Scene") {
@@ -560,7 +654,13 @@ export class CanvasController {
       return;
     }
 
-    if (art.kind === "model3d") {
+    if (art.kind === "mermaid") {
+      const iframe = document.createElement("iframe");
+      iframe.className = "canvas-iframe";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.srcdoc = buildMermaidViewerHtml(art.content, art.title);
+      this.els.body.appendChild(iframe);
+    } else if (art.kind === "model3d") {
       const iframe = document.createElement("iframe");
       iframe.className = "canvas-iframe";
       iframe.setAttribute("sandbox", "allow-scripts");
