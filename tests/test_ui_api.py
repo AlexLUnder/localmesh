@@ -540,3 +540,13 @@ def test_blender_script_safety_guard() -> None:
     assert check_blender_script_safety("import subprocess\nsubprocess.run(['whoami'])") is not None
     assert check_blender_script_safety("import os\nos.system('calc')") is not None
     assert check_blender_script_safety("import os\nos.remove('secret.txt')") is not None
+
+
+def test_blender_guard_rejects_non_blender_scripts_with_actionable_message():
+    from localmesh.runtime.blender_exec import check_blender_script_safety
+
+    hybrid = "import bpy\nimport matplotlib.pyplot as plt\nplt.plot([1, 2])"
+    msg = check_blender_script_safety(hybrid)
+    assert msg and "matplotlib" in msg and "Regenerate" in msg
+    assert "not a Blender script" in (check_blender_script_safety("import math\nprint(1)") or "")
+    assert check_blender_script_safety("import bpy, math, mathutils\nbpy.ops.mesh.primitive_cube_add()") is None

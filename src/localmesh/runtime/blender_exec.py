@@ -93,12 +93,32 @@ def find_blender_binary() -> Optional[Path]:
     return None
 
 
+# Third-party packages that are NOT bundled with Blender's Python: a script importing them is not a
+# Blender script (usually the model mixed up a matplotlib chart with a 3D scene).
+_NOT_IN_BLENDER = {"matplotlib", "pandas", "seaborn", "plotly", "scipy", "sklearn", "torch", "cv2", "PIL"}
+
+
 def check_blender_script_safety(code: str) -> Optional[str]:
     """Static AST guard rejecting network/process/destructive calls in bpy scripts."""
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
         return f"SyntaxError: {exc}"
+
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    if "bpy" not in imported:
+        return "This is not a Blender script (it never imports bpy). Press Regenerate to get a Blender 3D script."
+    foreign = sorted(imported & _NOT_IN_BLENDER)
+    if foreign:
+        return (
+            f"The script imports {', '.join(foreign)}, which is not available inside Blender. "
+            "Press Regenerate to get a pure Blender (bpy) script."
+        )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):

@@ -160,6 +160,11 @@ class CollaborationPipeline:
         )
         wants_3d_model = detect_3d_intent(routing_prompt or user_request)
         wants_diagram = detect_diagram_intent(routing_prompt or user_request)
+        # "Disegna un modello 3D in Blender" / "disegna un diagramma" also match the chart verbs ("disegna",
+        # "draw"): a 3D model or a diagram is never a matplotlib chart, otherwise the coder gets two
+        # contradictory REQUIRED instructions and writes a hybrid script Blender cannot run.
+        if wants_3d_model or wants_diagram:
+            wants_chart = False
         wants_web_app = not wants_3d_model and not wants_diagram and _kw((routing_prompt or user_request).lower(), (
                 "html",
                 "mini-app",
@@ -203,7 +208,14 @@ class CollaborationPipeline:
                     else user_request[: max_chars - 24] + "\n...[compressed context]"
                 )
             else:
-                prompt = handoff.render_for_specialist(role)
+                render_packet = handoff
+                if role == SpecialistRole.CODER and (wants_3d_model or wants_diagram or wants_web_app) and not attached_files:
+                    # The generic coder instruction mentions matplotlib charts; for 3D / diagrams / web apps that
+                    # only competes with the REQUIRED format appended below.
+                    render_packet = handoff.model_copy(
+                        update={"next_instruction": "Produce exactly what the user asked for, following the REQUIRED output format below."}
+                    )
+                prompt = render_packet.render_for_specialist(role)
             if role == SpecialistRole.CODER and (attached_files or wants_chart):
                 file_hint = (
                     f"FILES AVAILABLE IN CURRENT DIRECTORY: {', '.join(attached_files.keys())}\n"
