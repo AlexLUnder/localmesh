@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import threading
 import time
@@ -81,10 +82,12 @@ class MeshCoordinator:
         self,
         peers: Optional[list[MeshPeer]] = None,
         *,
+        preferred_node: str = "auto",
         health_timeout_s: float = 1.5,
         inference_timeout_s: float = 180.0,
     ) -> None:
         self.peers = [p for p in (peers or []) if p.enabled]
+        self.preferred_node: str = (preferred_node or "auto").strip() or "auto"
         self.health_timeout_s = health_timeout_s
         self.inference_timeout_s = inference_timeout_s
         self._lock = threading.Lock()
@@ -121,7 +124,57 @@ class MeshCoordinator:
         with self._lock:
             before = len(self.peers)
             self.peers = [p for p in self.peers if p.name != target and p.base_url != target]
+            if self.preferred_node.lower() == target.lower():
+                self.preferred_node = "auto"
             return len(self.peers) < before
+
+    def set_preferred_node(self, node: str) -> str:
+        """Set execution preference: 'auto' (best in mesh), 'local' (this device only), or a peer name."""
+        cleaned = (node or "auto").strip() or "auto"
+        with self._lock:
+            self.preferred_node = cleaned
+            return self.preferred_node
+
+    def save_state(self, path: Path) -> None:
+        """Persist configured mesh peers and preferred execution node to disk."""
+        with self._lock:
+            payload = {
+                "preferred_node": self.preferred_node,
+                "peers": [p.model_dump(mode="json") for p in self.peers],
+            }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(path)
+
+    def load_state(self, path: Path) -> bool:
+        """Restore persisted mesh peers and execution preference if state file exists."""
+        if not path.exists():
+            return False
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(raw, dict):
+            return False
+        restored: list[MeshPeer] = []
+        for item in raw.get("peers") or []:
+            try:
+                peer = MeshPeer.model_validate(item)
+                if peer.enabled:
+                    restored.append(peer)
+            except Exception:
+                continue
+        pref = str(raw.get("preferred_node") or "auto").strip() or "auto"
+        with self._lock:
+            existing_urls = {p.base_url for p in self.peers}
+            for peer in restored:
+                if peer.base_url not in existing_urls:
+                    self.peers.append(peer)
+                    existing_urls.add(peer.base_url)
+            if self.preferred_node == "auto" and pref:
+                self.preferred_node = pref
+        return True
 
     def _record_dispatch(self, peer_name: str) -> None:
         now = time.monotonic()
@@ -229,12 +282,26 @@ class MeshCoordinator:
     ) -> Optional[MeshPeer]:
         """Select the best online peer for `role` using warm-model affinity and workload-aware ranking."""
         with self._lock:
+            pref = self.preferred_node
+            if pref.lower() == "local":
+                return None
+            if pref.lower() != "auto":
+                forced = [p for p in self.peers if p.name.lower() == pref.lower() and p.enabled]
+                if not forced:
+                    return None
+                target_peer = forced[0]
+            else:
+                target_peer = None
             eligible = [
                 p
                 for p in self.peers
                 if role in p.roles
                 and (p.tier > local_tier or (p.engine == "openai" and role.value in p.model_map))
             ]
+
+        if target_peer is not None:
+            health = self.probe_peer(target_peer, client=client)
+            return target_peer if health.online else None
 
         scored: list[tuple[float, MeshPeer]] = []
         for peer in eligible:

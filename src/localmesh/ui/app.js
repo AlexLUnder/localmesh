@@ -714,6 +714,20 @@ async function loadMeshInfo() {
       }
     }
     loadRpcStatus();
+    const targetSel = document.getElementById("meshTargetSelect");
+    if (targetSel) {
+      const curPref = data.preferred_node || "auto";
+      const opts = [
+        `<option value="auto">Auto (Best in Mesh)</option>`,
+        `<option value="local">This Device Only (Local)</option>`,
+        ...(data.peers || []).map(
+          (p) =>
+            `<option value="${escapeHtml(p.name)}">Force: ${escapeHtml(p.name)} (${p.online ? `${p.latency_ms} ms` : "offline"})</option>`
+        ),
+      ];
+      targetSel.innerHTML = opts.join("");
+      targetSel.value = curPref;
+    }
     if (!data.enabled || !data.peers.length) {
       box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN / Tailscale</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
       return;
@@ -728,12 +742,26 @@ async function loadMeshInfo() {
           <strong>${escapeHtml(p.name)}</strong> <span style="font-size:0.7rem;color:var(--accent);">[${escapeHtml(p.engine || "localmesh")}]</span>
           <div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(p.url)}${warm}${jobs}</div>
         </div>
-        <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
-          ${p.online ? `● ${p.latency_ms} ms` : "○ Offline"}
-        </span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
+            ${p.online ? `● ${p.latency_ms} ms` : "○ Offline"}
+          </span>
+          <button class="btn-ghost btn-remove-peer" type="button" data-peer-name="${escapeHtml(p.name)}" title="Remove peer" style="padding:2px 7px;font-size:0.74rem;">×</button>
+        </div>
       </div>`;
       })
       .join("");
+    box.querySelectorAll(".btn-remove-peer").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const pname = btn.dataset.peerName;
+        if (!pname) return;
+        const r = await fetch(`/api/mesh/peers/${encodeURIComponent(pname)}`, { method: "DELETE" });
+        if (r.ok) {
+          showToast(`Removed peer: ${pname}`);
+          loadMeshInfo();
+        }
+      });
+    });
   } catch (_) {}
 }
 
@@ -822,6 +850,26 @@ if (addPeerForm) {
       loadMeshInfo();
     } else {
       showToast("Could not add peer.");
+    }
+  });
+}
+
+const meshTargetSelect = document.getElementById("meshTargetSelect");
+if (meshTargetSelect) {
+  meshTargetSelect.addEventListener("change", async () => {
+    const pref = meshTargetSelect.value || "auto";
+    try {
+      const res = await fetch("/api/mesh/preference", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ preferred_node: pref }),
+      });
+      if (res.ok) {
+        const lbl = pref === "auto" ? "Auto (Best in Mesh)" : pref === "local" ? "This Device Only" : `Force: ${pref}`;
+        showToast(`Execution target saved: ${lbl}`);
+      }
+    } catch (err) {
+      showToast("Could not save target preference: " + err);
     }
   });
 }

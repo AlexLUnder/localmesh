@@ -479,3 +479,55 @@ def test_app_update_checker_detects_new_commit(tmp_path: Path, monkeypatch) -> N
     assert st.installed_commit == "1111111"
     assert st.latest_commit == "2222222"
     assert st.update_available is True
+
+
+def test_mesh_peer_persistence_and_preferred_node_selection(tmp_path: Path, monkeypatch) -> None:
+    from localmesh.api import AddMeshPeerRequest, MeshPreferenceRequest
+    from localmesh.mesh.coordinator import MeshCoordinator, PeerHealth
+    from localmesh.registry.catalog import SpecialistRole
+
+    db_file = tmp_path / "sessions.db"
+    app1 = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_1_CONSUMER,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=db_file,
+    )
+    add_peer = next(
+        r.endpoint for r in app1.routes if getattr(r, "path", None) == "/api/mesh/peers" and "POST" in getattr(r, "methods", set())
+    )
+    set_pref = next(
+        r.endpoint for r in app1.routes if getattr(r, "path", None) == "/api/mesh/preference" and "POST" in getattr(r, "methods", set())
+    )
+    add_peer(AddMeshPeerRequest(name="workstation-gpu", url="http://100.64.0.10:8000", engine="localmesh", tier=2))
+    set_pref(MeshPreferenceRequest(preferred_node="workstation-gpu"))
+
+    # Simulate server restart: new create_app pointing at the same db_path restores peer + preference
+    app2 = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_1_CONSUMER,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=db_file,
+    )
+    get_mesh = next(
+        r.endpoint for r in app2.routes if getattr(r, "path", None) == "/api/mesh" and "GET" in getattr(r, "methods", set())
+    )
+    mesh_data = get_mesh()
+    assert mesh_data["preferred_node"] == "workstation-gpu"
+    assert any(p["name"] == "workstation-gpu" for p in mesh_data["peers"])
+
+    # Verify select_remote_peer respects 'local' vs forced peer name
+    coord = MeshCoordinator()
+    coord.load_state(tmp_path / "mesh_state.json")
+    monkeypatch.setattr(
+        coord,
+        "probe_peer",
+        lambda peer, client=None: PeerHealth(name=peer.name, url=peer.base_url, online=True, latency_ms=12.0, tier_level=2),
+    )
+    chosen = coord.select_remote_peer(SpecialistRole.CODER, local_tier=2)
+    assert chosen is not None and chosen.name == "workstation-gpu"
+
+    coord.set_preferred_node("local")
+    assert coord.select_remote_peer(SpecialistRole.CODER, local_tier=0) is None

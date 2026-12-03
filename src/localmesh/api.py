@@ -110,6 +110,12 @@ class RpcWorkersRequest(BaseModel):
     workers: list[str] = Field(default_factory=list)
 
 
+class MeshPreferenceRequest(BaseModel):
+    """Set preferred execution target: 'auto', 'local', or a specific peer name."""
+
+    preferred_node: str = Field(default="auto", min_length=1)
+
+
 class PairConfirmRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=12)
 
@@ -521,6 +527,12 @@ def create_app(
         safe_memory_budget_gb=profile.safe_memory_budget_gb,
     )
     mesh_coord = mesh if mesh is not None else MeshCoordinator(peers=[])
+    mesh_state_path = (db_path.parent / "mesh_state.json") if db_path is not None else (default_models_dir().parent / "mesh_state.json")
+    if mesh is None:
+        try:
+            mesh_coord.load_state(mesh_state_path)
+        except Exception:
+            pass
     mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
     pairing_mgr = PairingManager(auth_token=auth_token)
     active_jobs_lock = threading.Lock()
@@ -925,6 +937,7 @@ def create_app(
         )
         return {
             "enabled": bool(coord.peers),
+            "preferred_node": coord.preferred_node,
             "peers": [p.model_dump() for p in probed],
             "advice": advice.model_dump(),
         }
@@ -968,8 +981,22 @@ def create_app(
         )
         coord: MeshCoordinator = state["mesh"]
         coord.add_peer(peer_obj)
+        try:
+            coord.save_state(mesh_state_path)
+        except Exception:
+            pass
         health_res = coord.probe_peer(peer_obj)
         return {"status": "ok", "peer": health_res.model_dump()}
+
+    @app.post("/api/mesh/preference")
+    def mesh_set_preference(req: MeshPreferenceRequest) -> dict:
+        coord: MeshCoordinator = state["mesh"]
+        pref = coord.set_preferred_node(req.preferred_node)
+        try:
+            coord.save_state(mesh_state_path)
+        except Exception:
+            pass
+        return {"status": "ok", "preferred_node": pref}
 
     @app.get("/api/mesh/rpc")
     def mesh_rpc_status() -> dict:
@@ -1004,7 +1031,12 @@ def create_app(
     def mesh_remove_peer(peer_name: str) -> dict:
         coord: MeshCoordinator = state["mesh"]
         removed = coord.remove_peer(peer_name)
-        return {"status": "ok", "removed": removed}
+        if removed:
+            try:
+                coord.save_state(mesh_state_path)
+            except Exception:
+                pass
+        return {"status": "ok", "removed": removed, "preferred_node": coord.preferred_node}
 
     @app.post("/api/mesh/pair/start")
     def mesh_pair_start() -> dict:
