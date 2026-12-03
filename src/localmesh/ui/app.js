@@ -2174,6 +2174,44 @@ async function loadOnDeviceModel() {
   }
 }
 
+window.addEventListener("localmesh:run-blender", async (e) => {
+  const { code, button } = e.detail || {};
+  if (!code) return;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Rendering in Blender...";
+  }
+  canvas.showLoading("Running script in Blender (3D GLB)...");
+  try {
+    const res = await fetch("/api/tools/blender/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, filename: "blender_scene.glb" }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast("Blender error: " + (data.detail || res.statusText));
+      canvas.close();
+      return;
+    }
+    if (data.artifacts && data.artifacts.length) {
+      canvas.register(data.artifacts, true);
+      showToast(`Blender 3D ready (${(data.elapsed_ms / 1000).toFixed(1)}s · ${(data.glb_size_bytes / 1024).toFixed(1)} KB)`);
+    } else {
+      showToast("Blender finished without 3D output");
+      canvas.close();
+    }
+  } catch (err) {
+    showToast("Blender request error: " + err);
+    canvas.close();
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "▶ Run in Blender (3D)";
+    }
+  }
+});
+
 initOnDeviceUI();
 hydrateIcons();
 initPreferences();

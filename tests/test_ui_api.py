@@ -531,3 +531,11 @@ def test_mesh_peer_persistence_and_preferred_node_selection(tmp_path: Path, monk
 
     coord.set_preferred_node("local")
     assert coord.select_remote_peer(SpecialistRole.CODER, local_tier=0) is None
+
+
+def test_blender_script_safety_guard() -> None:
+    from localmesh.runtime.blender_exec import check_blender_script_safety
+
+    assert check_blender_script_safety("import bpy\nbpy.ops.mesh.primitive_monkey_add()") is None
+    assert check_blender_script_safety("import subprocess\nsubprocess.run(['whoami'])") is not None
+    assert check_blender_script_safety("import os\nos.system('calc')") is not None

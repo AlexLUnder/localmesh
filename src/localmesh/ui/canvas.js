@@ -3,6 +3,7 @@ import { icon } from "/assets/icons.js";
 
 export const ARTIFACT_ICONS = {
   html: icon("layout", 14),
+  model3d: icon("cpu", 14),
   svg: icon("image", 14),
   image: icon("chart", 14),
   code: icon("code", 14),
@@ -165,7 +166,11 @@ export function renderMarkdown(text, onToast) {
 
   blocks.forEach((code, idx) => {
     const highlighted = highlightCodeHtml(code, blockLangs[idx]);
-    const snippet = `<div class="code-wrap"><button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
+    const isBlender = /\b(import\s+bpy|from\s+bpy\b)/.test(code);
+    const blenderBtn = isBlender
+      ? `<button class="copy-btn run-blender-btn" type="button" data-blender-idx="${idx}" style="right:68px;background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.55);color:#6ee7b7;">▶ Run in Blender (3D)</button>`
+      : "";
+    const snippet = `<div class="code-wrap">${blenderBtn}<button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
     html = html
       .replace(`<p>@@CODEBLOCK_${idx}@@</p>`, () => snippet)
       .replace(`@@CODEBLOCK_${idx}@@`, () => snippet);
@@ -179,7 +184,7 @@ export function renderMarkdown(text, onToast) {
 
   const wrapper = document.createElement("div");
   wrapper.innerHTML = html;
-  wrapper.querySelectorAll(".copy-btn").forEach((btn) => {
+  wrapper.querySelectorAll(".copy-btn:not(.run-blender-btn)").forEach((btn) => {
     btn.addEventListener("click", () => {
       const code = blocks[Number(btn.dataset.copyIdx)] || "";
       navigator.clipboard?.writeText(code);
@@ -188,7 +193,189 @@ export function renderMarkdown(text, onToast) {
       setTimeout(() => (btn.textContent = "Copy"), 1600);
     });
   });
+  wrapper.querySelectorAll(".run-blender-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const code = blocks[Number(btn.dataset.blenderIdx)] || "";
+      window.dispatchEvent(new CustomEvent("localmesh:run-blender", { detail: { code, button: btn } }));
+    });
+  });
   return wrapper;
+}
+
+function buildGlbViewerHtml(glbDataUrl, title = "3D Scene") {
+  const safeTitle = escapeHtml(title);
+  const safeData = JSON.stringify(String(glbDataUrl || ""));
+  return `<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:radial-gradient(circle at 50% 35%,#13202b 0%,#070b10 75%);color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif;user-select:none;touch-action:none;}
+  canvas{display:block;width:100%;height:100%;}
+  .hud{position:fixed;top:10px;left:10px;right:10px;display:flex;justify-content:space-between;align-items:center;gap:8px;pointer-events:none;flex-wrap:wrap;}
+  .pill{pointer-events:auto;background:rgba(10,16,24,0.78);border:1px solid rgba(16,185,129,0.35);border-radius:999px;padding:5px 11px;font-size:12px;backdrop-filter:blur(8px);display:inline-flex;align-items:center;gap:6px;}
+  .btns{pointer-events:auto;display:flex;gap:6px;}
+  button{background:rgba(10,16,24,0.82);color:#e2e8f0;border:1px solid rgba(255,255,255,0.16);border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer;}
+  button.active{border-color:#10b981;color:#6ee7b7;background:rgba(16,185,129,0.18);}
+  .hint{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);font-size:11px;color:#94a3b8;background:rgba(7,11,16,0.72);padding:4px 10px;border-radius:999px;pointer-events:none;}
+</style></head><body>
+<canvas id="c"></canvas>
+<div class="hud">
+  <div class="pill"><span style="color:#10b981;">●</span><strong>${safeTitle}</strong><span id="stats" style="color:#94a3b8;">Loading GLB...</span></div>
+  <div class="btns">
+    <button id="spinBtn" class="active" type="button">Auto-Spin</button>
+    <button id="wireBtn" type="button">Wireframe</button>
+    <button id="resetBtn" type="button">Reset</button>
+  </div>
+</div>
+<div class="hint">Drag to orbit · Scroll / pinch to zoom</div>
+<script>
+const GLB_DATA_URL = ${safeData};
+const canvas = document.getElementById("c");
+const gl = canvas.getContext("webgl", { antialias: true, alpha: true });
+const statsEl = document.getElementById("stats");
+
+function decodeDataUrl(url) {
+  const b64 = url.includes(",") ? url.split(",")[1] : url;
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out.buffer;
+}
+
+function parseGlb(buf) {
+  const dv = new DataView(buf);
+  if (dv.getUint32(0, true) !== 0x46546c67) throw new Error("Not a valid GLB binary");
+  let offset = 12, json = null, binChunk = null;
+  while (offset < buf.byteLength) {
+    const len = dv.getUint32(offset, true);
+    const type = dv.getUint32(offset + 4, true);
+    offset += 8;
+    if (type === 0x4e4f534a) json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, offset, len)));
+    else if (type === 0x004e4942) binChunk = buf.slice(offset, offset + len);
+    offset += len;
+  }
+  const typeSize = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 };
+  function readAccessor(idx) {
+    const acc = json.accessors[idx];
+    const bv = json.bufferViews[acc.bufferView];
+    const byteOff = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+    const n = acc.count * (typeSize[acc.type] || 1);
+    if (acc.componentType === 5126) return new Float32Array(binChunk, byteOff, n);
+    if (acc.componentType === 5123) return new Uint16Array(binChunk, byteOff, n);
+    if (acc.componentType === 5125) return new Uint32Array(binChunk, byteOff, n);
+    if (acc.componentType === 5121) return new Uint8Array(binChunk, byteOff, n);
+    return new Float32Array(n);
+  }
+  const draws = [];
+  let minX=1e9,minY=1e9,minZ=1e9,maxX=-1e9,maxY=-1e9,maxZ=-1e9, totalTris=0;
+  function addMesh(meshIdx, tx, ty, tz, sx, sy, sz) {
+    const mesh = (json.meshes || [])[meshIdx];
+    if (!mesh) return;
+    for (const prim of (mesh.primitives || [])) {
+      if (prim.attributes.POSITION === undefined) continue;
+      const rawPos = readAccessor(prim.attributes.POSITION);
+      const rawNorm = prim.attributes.NORMAL !== undefined ? readAccessor(prim.attributes.NORMAL) : null;
+      const idxArr = prim.indices !== undefined ? readAccessor(prim.indices) : null;
+      const count = idxArr ? idxArr.length : rawPos.length / 3;
+      const pos = new Float32Array(count * 3);
+      const norm = new Float32Array(count * 3);
+      for (let i = 0; i < count; i++) {
+        const vi = idxArr ? idxArr[i] : i;
+        const x = rawPos[vi*3]*sx + tx, y = rawPos[vi*3+1]*sy + ty, z = rawPos[vi*3+2]*sz + tz;
+        pos[i*3]=x; pos[i*3+1]=y; pos[i*3+2]=z;
+        if (x<minX) minX=x; if (y<minY) minY=y; if (z<minZ) minZ=z;
+        if (x>maxX) maxX=x; if (y>maxY) maxY=y; if (z>maxZ) maxZ=z;
+        if (rawNorm) { norm[i*3]=rawNorm[vi*3]; norm[i*3+1]=rawNorm[vi*3+1]; norm[i*3+2]=rawNorm[vi*3+2]; }
+      }
+      if (!rawNorm) {
+        for (let i = 0; i < count; i += 3) {
+          const ax=pos[i*3],ay=pos[i*3+1],az=pos[i*3+2];
+          const bx=pos[(i+1)*3]-ax,by=pos[(i+1)*3+1]-ay,bz=pos[(i+1)*3+2]-az;
+          const cx=pos[(i+2)*3]-ax,cy=pos[(i+2)*3+1]-ay,cz=pos[(i+2)*3+2]-az;
+          let nx=by*cz-bz*cy, ny=bz*cx-bx*cz, nz=bx*cy-by*cx;
+          const l=Math.hypot(nx,ny,nz)||1; nx/=l; ny/=l; nz/=l;
+          for (let k=0;k<3;k++){norm[(i+k)*3]=nx;norm[(i+k)*3+1]=ny;norm[(i+k)*3+2]=nz;}
+        }
+      }
+      const mat = prim.material !== undefined ? (json.materials || [])[prim.material] : null;
+      const bc = mat?.pbrMetallicRoughness?.baseColorFactor || [0.22, 0.82, 0.62, 1.0];
+      draws.push({ pos, norm, count, color: [bc[0], bc[1], bc[2]] });
+      totalTris += Math.floor(count / 3);
+    }
+  }
+  const nodes = json.nodes || [];
+  if (nodes.length) {
+    for (const nd of nodes) {
+      if (nd.mesh === undefined) continue;
+      const t = nd.translation || [0,0,0], s = nd.scale || [1,1,1];
+      addMesh(nd.mesh, t[0], t[1], t[2], s[0], s[1], s[2]);
+    }
+  } else {
+    (json.meshes || []).forEach((_, idx) => addMesh(idx, 0,0,0, 1,1,1));
+  }
+  const cx=(minX+maxX)/2, cy=(minY+maxY)/2, cz=(minZ+maxZ)/2;
+  const span = Math.max(maxX-minX, maxY-minY, maxZ-minZ, 0.001);
+  const normScale = 2.0 / span;
+  for (const d of draws) {
+    for (let i = 0; i < d.pos.length; i += 3) {
+      d.pos[i] = (d.pos[i]-cx)*normScale;
+      d.pos[i+1] = (d.pos[i+1]-cy)*normScale;
+      d.pos[i+2] = (d.pos[i+2]-cz)*normScale;
+    }
+  }
+  return { draws, totalTris };
+}
+
+const vsSrc = "attribute vec3 aPos;attribute vec3 aNorm;uniform mat4 uMVP;varying vec3 vN;void main(){vN=aNorm;gl_Position=uMVP*vec4(aPos,1.0);}";
+const fsSrc = "precision mediump float;varying vec3 vN;uniform vec3 uColor;void main(){vec3 n=normalize(vN);float d1=max(dot(n,normalize(vec3(0.7,1.0,0.8))),0.0);float d2=max(dot(n,normalize(vec3(-0.8,0.3,-0.6))),0.0);vec3 col=uColor*(0.24+0.72*d1)+vec3(0.08,0.22,0.28)*d2;gl_FragColor=vec4(col,1.0);}";
+function sh(t,s){const o=gl.createShader(t);gl.shaderSource(o,s);gl.compileShader(o);return o;}
+const prog=gl.createProgram();gl.attachShader(prog,sh(gl.VERTEX_SHADER,vsSrc));gl.attachShader(prog,sh(gl.FRAGMENT_SHADER,fsSrc));gl.linkProgram(prog);gl.useProgram(prog);
+const aPos=gl.getAttribLocation(prog,"aPos"),aNorm=gl.getAttribLocation(prog,"aNorm"),uMVP=gl.getUniformLocation(prog,"uMVP"),uColor=gl.getUniformLocation(prog,"uColor");
+
+function mul(a,b){const r=new Float32Array(16);for(let c=0;c<4;c++)for(let row=0;row<4;row++){r[c*4+row]=a[row]*b[c*4]+a[4+row]*b[c*4+1]+a[8+row]*b[c*4+2]+a[12+row]*b[c*4+3];}return r;}
+function persp(fov,asp,n,f){const t=1/Math.tan(fov/2);return new Float32Array([t/asp,0,0,0, 0,t,0,0, 0,0,(f+n)/(n-f),-1, 0,0,(2*f*n)/(n-f),0]);}
+function rotY(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]);}
+function rotX(a){const c=Math.cos(a),s=Math.sin(a);return new Float32Array([1,0,0,0, 0,c,s,0, 0,-s,c,0, 0,0,0,1]);}
+function transZ(z){return new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,z,1]);}
+
+let yaw=0.6, pitch=0.35, dist=3.6, autoSpin=true, wire=false, dragging=false, lx=0, ly=0;
+document.getElementById("spinBtn").onclick=function(){autoSpin=!autoSpin;this.classList.toggle("active",autoSpin);};
+document.getElementById("wireBtn").onclick=function(){wire=!wire;this.classList.toggle("active",wire);};
+document.getElementById("resetBtn").onclick=function(){yaw=0.6;pitch=0.35;dist=3.6;};
+canvas.addEventListener("pointerdown",e=>{dragging=true;lx=e.clientX;ly=e.clientY;canvas.setPointerCapture(e.pointerId);});
+canvas.addEventListener("pointermove",e=>{if(!dragging)return;yaw+=(e.clientX-lx)*0.01;pitch=Math.max(-1.45,Math.min(1.45,pitch+(e.clientY-ly)*0.01));lx=e.clientX;ly=e.clientY;});
+canvas.addEventListener("pointerup",()=>{dragging=false;});
+canvas.addEventListener("wheel",e=>{e.preventDefault();dist=Math.max(1.2,Math.min(12,dist+e.deltaY*0.003));},{passive:false});
+
+try {
+  const { draws, totalTris } = parseGlb(decodeDataUrl(GLB_DATA_URL));
+  statsEl.textContent = draws.length + " mesh · " + totalTris.toLocaleString() + " tris";
+  const gpuDraws = draws.map(d => {
+    const pb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,pb);gl.bufferData(gl.ARRAY_BUFFER,d.pos,gl.STATIC_DRAW);
+    const nb=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,nb);gl.bufferData(gl.ARRAY_BUFFER,d.norm,gl.STATIC_DRAW);
+    return { pb, nb, count: d.count, color: d.color };
+  });
+  gl.enable(gl.DEPTH_TEST);
+  function frame() {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.floor(canvas.clientWidth * dpr), h = Math.floor(canvas.clientHeight * dpr);
+    if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; gl.viewport(0, 0, w, h); }
+    gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (autoSpin && !dragging) yaw += 0.008;
+    const mvp = mul(persp(0.85, w / Math.max(1, h), 0.1, 50), mul(transZ(-dist), mul(rotX(pitch), rotY(yaw))));
+    gl.uniformMatrix4fv(uMVP, false, mvp);
+    for (const d of gpuDraws) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, d.pb); gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+      gl.bindBuffer(gl.ARRAY_BUFFER, d.nb); gl.enableVertexAttribArray(aNorm); gl.vertexAttribPointer(aNorm, 3, gl.FLOAT, false, 0, 0);
+      gl.uniform3fv(uColor, d.color);
+      gl.drawArrays(wire ? gl.LINES : gl.TRIANGLES, 0, d.count);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+} catch (err) {
+  statsEl.textContent = "Viewer error: " + err.message;
+}
+</script></body></html>`;
 }
 
 function parseCsvRows(text) {
@@ -246,7 +433,7 @@ export class CanvasController {
       const art = this.current();
       if (!art) return;
       const a = document.createElement("a");
-      if (art.kind === "image" && art.content.startsWith("data:")) {
+      if ((art.kind === "image" || art.kind === "model3d") && art.content.startsWith("data:")) {
         a.href = art.content;
         a.download = art.filename;
         a.click();
@@ -373,7 +560,13 @@ export class CanvasController {
       return;
     }
 
-    if (art.kind === "image") {
+    if (art.kind === "model3d") {
+      const iframe = document.createElement("iframe");
+      iframe.className = "canvas-iframe";
+      iframe.setAttribute("sandbox", "allow-scripts");
+      iframe.srcdoc = buildGlbViewerHtml(art.content, art.title);
+      this.els.body.appendChild(iframe);
+    } else if (art.kind === "image") {
       const wrap = document.createElement("div");
       wrap.className = "canvas-img-wrap";
       const img = document.createElement("img");

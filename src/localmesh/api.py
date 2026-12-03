@@ -33,6 +33,7 @@ from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
 from localmesh.orchestrator.web_search import format_search_context, search_web_local
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
+from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
 from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
 from localmesh.runtime.mlx_backend import MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
@@ -114,6 +115,13 @@ class MeshPreferenceRequest(BaseModel):
     """Set preferred execution target: 'auto', 'local', or a specific peer name."""
 
     preferred_node: str = Field(default="auto", min_length=1)
+
+
+class BlenderRunRequest(BaseModel):
+    """Explicit user-triggered execution of a Blender Python (bpy) script."""
+
+    code: str = Field(min_length=5)
+    filename: str = "scene.glb"
 
 
 class PairConfirmRequest(BaseModel):
@@ -1115,6 +1123,50 @@ def create_app(
         if not res.updated and "Could not" in res.message:
             raise HTTPException(status_code=500, detail=res.message)
         return res.model_dump()
+
+    @app.get("/api/tools/blender")
+    def blender_tool_status() -> dict:
+        b = find_blender_binary()
+        return {"installed": b is not None, "path": str(b) if b else None}
+
+    @app.post("/api/tools/blender/run")
+    def blender_tool_run(req: BlenderRunRequest) -> dict:
+        res = run_blender_script(req.code)
+        if res.blocked_reason:
+            raise HTTPException(status_code=400, detail=res.blocked_reason)
+        if not res.glb_base64 and not res.preview_png:
+            err = (res.stderr or res.stdout or "Blender finished without producing a 3D GLB scene.").strip()[-400:]
+            raise HTTPException(status_code=500, detail=err)
+        artifacts: list[dict] = []
+        if res.glb_base64:
+            artifacts.append(
+                {
+                    "id": f"art-3d-{uuid.uuid4().hex[:6]}",
+                    "kind": "model3d",
+                    "title": "Blender 3D Scene (Interactive)",
+                    "filename": req.filename if req.filename.endswith(".glb") else "scene.glb",
+                    "language": "glb",
+                    "content": res.glb_base64,
+                }
+            )
+        if res.preview_png:
+            artifacts.append(
+                {
+                    "id": f"art-img-{uuid.uuid4().hex[:6]}",
+                    "kind": "image",
+                    "title": "Blender Render Preview",
+                    "filename": "render.png",
+                    "language": "png",
+                    "content": res.preview_png,
+                }
+            )
+        return {
+            "status": "ok",
+            "elapsed_ms": res.elapsed_ms,
+            "glb_size_bytes": res.glb_size_bytes,
+            "artifacts": artifacts,
+            "stdout": res.stdout,
+        }
 
     @app.post("/api/engine/update")
     def update_engine() -> dict:
