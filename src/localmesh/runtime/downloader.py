@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import re
+import threading
 import platform
 import shutil
 import tarfile
@@ -20,6 +23,37 @@ from localmesh.registry.catalog import ModelSpec
 LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
 
 ProgressCallback = Callable[[int, int], None]
+
+
+class DownloadCancelled(Exception):
+    """Raised when a download is cancelled; the .part file is kept so it can resume later."""
+
+
+class DownloadIntegrityError(Exception):
+    """The downloaded file does not match the size/SHA-256 published by the server."""
+
+
+# One writer per destination file inside this process (two clicks / two models sharing a GGUF).
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _file_lock(path: Path) -> threading.Lock:
+    with _FILE_LOCKS_GUARD:
+        return _FILE_LOCKS.setdefault(str(path.resolve()), threading.Lock())
+
+
+def _expected_sha256(resp: httpx.Response) -> Optional[str]:
+    """Hugging Face publishes the LFS SHA-256 as X-Linked-ETag on the resolve redirect."""
+    for r in [*resp.history, resp]:
+        for header in ("x-linked-etag", "etag"):
+            raw = (r.headers.get(header) or "").strip().strip('"').lower()
+            if raw.startswith("w/"):
+                raw = raw[2:].strip('"')
+            if _SHA256_RE.match(raw):
+                return raw
+    return None
 
 
 class EngineInstallResult(BaseModel):
@@ -239,8 +273,13 @@ def download_model(
     force: bool = False,
     progress_callback: Optional[ProgressCallback] = None,
     client: Optional[httpx.Client] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> ModelDownloadResult:
-    """Download a GGUF model (and optional mmproj projector) from HuggingFace atomically."""
+    """Download a GGUF model (and optional mmproj projector) from HuggingFace atomically.
+
+    Interrupted downloads resume from the .part file; files are verified against the SHA-256 that
+    Hugging Face publishes; setting `cancel_event` stops the transfer (keeping the .part).
+    """
     target_dir = models_dir or default_models_dir()
     target_dir.mkdir(parents=True, exist_ok=True)
     from localmesh.runtime.local_import import resolve_model_file
@@ -270,25 +309,62 @@ def download_model(
     )
 
     def _stream_file(url: str, target_path: Path, *, report_progress: bool) -> None:
+        """Download to <name>.part with HTTP Range resume, SHA-256 verification and cancellation."""
         part_path = target_dir / f"{target_path.name}.part"
+        lock = _file_lock(target_path)
+        if not lock.acquire(timeout=1.0):
+            raise RuntimeError(f"'{target_path.name}' is already being downloaded.")
         try:
-            with http.stream("GET", url) as resp:
+            offset = part_path.stat().st_size if part_path.exists() else 0
+            headers = {"Range": f"bytes={offset}-"} if offset else {}
+            with http.stream("GET", url, headers=headers) as resp:
+                if resp.status_code == 416:  # .part already complete (or stale): start over
+                    part_path.unlink(missing_ok=True)
+                    offset = 0
+                    resp.close()
+                    return _stream_file(url, target_path, report_progress=report_progress)
                 resp.raise_for_status()
-                total = int(resp.headers.get("content-length", "0") or 0)
-                downloaded = 0
-                with part_path.open("wb") as f:
+                resumed = offset > 0 and resp.status_code == 206
+                if not resumed:
+                    offset = 0
+                length = int(resp.headers.get("content-length", "0") or 0)
+                total = offset + length if length else 0
+                expected_sha = _expected_sha256(resp)
+                hasher = hashlib.sha256() if expected_sha else None
+                if hasher is not None and resumed:
+                    with part_path.open("rb") as existing:
+                        for block in iter(lambda: existing.read(1024 * 1024), b""):
+                            hasher.update(block)
+                downloaded = offset
+                with part_path.open("ab" if resumed else "wb") as f:
                     for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise DownloadCancelled(f"Download of '{target_path.name}' cancelled.")
                         if not chunk:
                             continue
                         f.write(chunk)
+                        if hasher is not None:
+                            hasher.update(chunk)
                         downloaded += len(chunk)
                         if report_progress and progress_callback:
                             progress_callback(downloaded, total)
-            part_path.replace(target_path)
-        except Exception:
-            if part_path.exists():
+            if total and downloaded != total:
+                raise DownloadIntegrityError(
+                    f"'{target_path.name}' is incomplete ({downloaded} of {total} bytes); retry to resume."
+                )
+            if hasher is not None and expected_sha and hasher.hexdigest() != expected_sha:
                 part_path.unlink(missing_ok=True)
+                raise DownloadIntegrityError(
+                    f"SHA-256 mismatch for '{target_path.name}' (expected {expected_sha[:12]}..., got "
+                    f"{hasher.hexdigest()[:12]}...). The corrupt file was deleted; download it again."
+                )
+            part_path.replace(target_path)
+        except httpx.HTTPStatusError:
+            # Wrong URL / auth problem: a partial file is useless
+            part_path.unlink(missing_ok=True)
             raise
+        finally:
+            lock.release()
 
     try:
         if not main_exists:
@@ -300,10 +376,11 @@ def download_model(
         if owns_client:
             http.close()
 
+    final_path = dest if dest.exists() else resolve_model_file(target_dir, model.filename)
     return ModelDownloadResult(
         model_id=model.id,
-        file_path=dest,
-        size_bytes=dest.stat().st_size,
+        file_path=final_path,
+        size_bytes=final_path.stat().st_size if final_path.exists() else 0,
         already_downloaded=False,
     )
 

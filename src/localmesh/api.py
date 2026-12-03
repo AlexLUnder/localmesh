@@ -52,7 +52,7 @@ from localmesh.orchestrator.web_search import format_search_context, search_web_
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
-from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
+from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
 from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
@@ -1005,61 +1005,128 @@ def create_app(
         )
         return _build_system_payload()
 
+    # ---- Download manager: one job per GGUF file, survives page reloads, resumable, cancellable ----
+    download_jobs: dict[str, dict[str, Any]] = {}
+    download_jobs_lock = threading.Lock()
+
+    def _job_view(job: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in job.items() if k not in {"cancel", "thread", "_samples"}}
+
+    def _start_download_job(model) -> dict[str, Any]:
+        key = model.filename  # roles sharing a GGUF share the job (and the .part file)
+        with download_jobs_lock:
+            job = download_jobs.get(key)
+            if job is not None and job["status"] == "running":
+                job["model_ids"] = sorted(set(job["model_ids"]) | {model.id})
+                return job
+            job = {
+                "key": key,
+                "model_id": model.id,
+                "model_ids": [model.id],
+                "status": "running",
+                "bytes_done": 0,
+                "bytes_total": 0,
+                "speed_bps": 0.0,
+                "eta_s": None,
+                "error": None,
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "cancel": threading.Event(),
+                "_samples": [],
+            }
+            download_jobs[key] = job
+
+        def _progress(done: int, total: int) -> None:
+            now = time.time()
+            samples = job["_samples"]
+            samples.append((now, done))
+            while samples and now - samples[0][0] > 5.0:  # 5 s sliding window for a stable speed
+                samples.pop(0)
+            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
+                job["speed_bps"] = round((samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]), 1)
+            job["bytes_done"], job["bytes_total"], job["updated_at"] = done, total, now
+            if job["speed_bps"] > 0 and total > done:
+                job["eta_s"] = round((total - done) / job["speed_bps"])
+
+        def _run() -> None:
+            try:
+                dl = download_model(model, models_dir=resolved_models_dir, progress_callback=_progress, cancel_event=job["cancel"])
+                job["status"] = "done"
+                job["already_downloaded"] = dl.already_downloaded
+                job["size_mb"] = round(dl.size_bytes / (1024**2), 1)
+            except DownloadCancelled:
+                job["status"] = "cancelled"
+            except Exception as exc:
+                job["status"] = "error"
+                job["error"] = str(exc)
+            finally:
+                job["updated_at"] = time.time()
+                job["eta_s"] = None
+
+        job["thread"] = threading.Thread(target=_run, daemon=True)
+        job["thread"].start()
+        return job
+
+    @app.get("/api/models/downloads")
+    def list_downloads() -> dict:
+        """Running and recent downloads (the UI re-attaches to these after a reload)."""
+        with download_jobs_lock:
+            return {"downloads": [_job_view(j) for j in download_jobs.values()]}
+
+    @app.post("/api/models/downloads/{model_id}/cancel")
+    def cancel_download(model_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        with download_jobs_lock:
+            jobs = [j for j in download_jobs.values() if model_id in j["model_ids"] and j["status"] == "running"]
+        for j in jobs:
+            j["cancel"].set()
+        return {"status": "ok", "cancelled": len(jobs)}
+
     @app.post("/api/models/pull")
-    def pull_model_stream(req: PullModelRequest) -> StreamingResponse:
+    def pull_model_stream(req: PullModelRequest, request: Request = None) -> StreamingResponse:
+        """Start (or attach to) the download of a model and stream its progress as SSE."""
+        _require_admin(request)
         try:
             model = registry.get(req.model_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Unknown model: {req.model_id}") from exc
-
-        ev_q: queue.Queue[Optional[str]] = queue.Queue()
-
-        def _worker() -> None:
-            last_pct = -1
-            try:
-                def _cb(done: int, total: int) -> None:
-                    nonlocal last_pct
-                    pct = int((done / total) * 100) if total > 0 else 0
-                    if pct != last_pct:
-                        last_pct = pct
-                        ev_q.put(
-                            _format_sse(
-                                "progress",
-                                {
-                                    "model_id": model.id,
-                                    "percent": pct,
-                                    "mb_done": round(done / (1024**2), 1),
-                                    "mb_total": round(total / (1024**2), 1),
-                                },
-                            )
-                        )
-
-                dl = download_model(model, models_dir=resolved_models_dir, progress_callback=_cb)
-                ev_q.put(
-                    _format_sse(
-                        "done",
-                        {
-                            "model_id": model.id,
-                            "already_downloaded": dl.already_downloaded,
-                            "size_mb": round(dl.size_bytes / (1024**2), 1),
-                        },
-                    )
-                )
-            except Exception as exc:
-                ev_q.put(_format_sse("error", {"model_id": model.id, "message": str(exc)}))
-            finally:
-                ev_q.put(None)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        job = _start_download_job(model)
 
         def _gen() -> Iterator[str]:
+            last = None
             while True:
-                item = ev_q.get()
-                if item is None:
-                    break
-                yield item
+                status = job["status"]
+                done, total = job["bytes_done"], job["bytes_total"]
+                pct = int(done * 100 / total) if total else 0
+                snapshot = (status, pct, int(done / (1024**2)))
+                if status == "running" and snapshot != last:
+                    last = snapshot
+                    yield _format_sse(
+                        "progress",
+                        {
+                            "model_id": model.id,
+                            "percent": pct,
+                            "mb_done": round(done / (1024**2), 1),
+                            "mb_total": round(total / (1024**2), 1),
+                            "speed_mbps": round(job["speed_bps"] / (1024**2), 2),
+                            "eta_s": job["eta_s"],
+                        },
+                    )
+                if status == "done":
+                    yield _format_sse(
+                        "done",
+                        {"model_id": model.id, "already_downloaded": job.get("already_downloaded", False), "size_mb": job.get("size_mb", 0)},
+                    )
+                    return
+                if status in {"error", "cancelled"}:
+                    msg = job["error"] or "Download cancelled (it will resume where it stopped)."
+                    yield _format_sse("error", {"model_id": model.id, "message": msg, "cancelled": status == "cancelled"})
+                    return
+                if status == "running" and snapshot == last:
+                    yield ": keepalive\n\n" if int(time.time()) % 5 == 0 else ""
+                time.sleep(0.5)
 
-        return StreamingResponse(_gen(), media_type="text/event-stream")
+        return StreamingResponse((c for c in _gen() if c), media_type="text/event-stream")
 
     @app.get("/api/mesh")
     def mesh_status() -> dict:

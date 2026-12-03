@@ -453,18 +453,21 @@ if (downloadAllBtn) {
 
     downloadAllBtn.disabled = true;
     let idx = 0;
+    let failures = 0;
     for (const s of queue) {
       idx += 1;
       downloadAllBtn.textContent = `Downloading ${idx}/${queue.length}...`;
       const liveBtn = document.querySelector(`#specialistList .btn-pull[data-model-id="${CSS.escape(s.model_id)}"]`);
       const liveCard = liveBtn ? liveBtn.closest(".spec-item") : null;
       if (liveBtn && liveCard) {
-        await pullModelInUI(s.model_id, liveBtn, liveCard);
+        const ok = await pullModelInUI(s.model_id, liveBtn, liveCard);
+        if (!ok) failures += 1;
       }
     }
     downloadAllBtn.disabled = false;
+    downloadAllBtn.textContent = "Download All";
     await loadSystemInfo();
-    showToast("All specialists ready!");
+    showToast(failures ? `${failures} download(s) failed or were cancelled — click Retry to resume` : "All specialists ready!");
   });
 }
 
@@ -488,12 +491,44 @@ async function pullModelInUI(modelId, btn, cardEl) {
   barWrap.classList.add("show");
   showToast(`Download started: ${modelId}`);
 
+  // Cancel button (download resumes from where it stopped on the next click)
+  let cancelBtn = cardEl.querySelector(".dl-cancel-btn");
+  if (!cancelBtn) {
+    cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn-ghost dl-cancel-btn";
+    cancelBtn.style.cssText = "padding:2px 8px;font-size:0.72rem;margin-top:4px;";
+    cancelBtn.textContent = "Cancel";
+    barWrap.appendChild(cancelBtn);
+  }
+  cancelBtn.style.display = "";
+  cancelBtn.onclick = async () => {
+    cancelBtn.disabled = true;
+    await apiFetch(`/api/models/downloads/${encodeURIComponent(modelId)}/cancel`, { method: "POST" });
+  };
+  const resetButtons = (label) => {
+    btn.disabled = false;
+    btn.textContent = label;
+    cancelBtn.style.display = "none";
+    cancelBtn.disabled = false;
+    siblingBtns.forEach((b) => {
+      b.disabled = false;
+      b.innerHTML = `${icon("download", 13)} Download`;
+    });
+  };
+  let succeeded = false;
+
   try {
     const resp = await apiFetch("/api/models/pull", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model_id: modelId }),
     });
+    if (!resp.ok || !resp.body) {
+      showToast(`Download error: ${await errorMessage(resp)}`);
+      resetButtons("Retry");
+      return false;
+    }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
@@ -515,31 +550,48 @@ async function pullModelInUI(modelId, btn, cardEl) {
         const p = JSON.parse(dataStr);
         if (ev === "progress") {
           pctEl.textContent = `${p.percent}%`;
-          mbEl.textContent = `${p.mb_done} / ${p.mb_total} MB`;
+          const speed = p.speed_mbps ? ` · ${p.speed_mbps} MB/s` : "";
+          const eta = p.eta_s != null ? ` · ${formatEta(p.eta_s)} left` : "";
+          mbEl.textContent = `${p.mb_done} / ${p.mb_total} MB${speed}${eta}`;
           fillEl.style.width = `${p.percent}%`;
         } else if (ev === "done") {
+          succeeded = true;
+          cancelBtn.style.display = "none";
           showToast(`Model ready: ${modelId} (${p.size_mb} MB)`);
           await loadSystemInfo();
         } else if (ev === "error") {
-          showToast(`Download error: ${p.message}`);
-          btn.disabled = false;
-          btn.textContent = "Retry";
-          siblingBtns.forEach((b) => {
-            b.disabled = false;
-            b.innerHTML = `${icon("download", 13)} Download`;
-          });
+          showToast(p.cancelled ? `Download paused: ${modelId} (click Resume to continue)` : `Download error: ${p.message}`);
+          resetButtons(p.cancelled ? "Resume" : "Retry");
         }
       }
     }
   } catch (err) {
-    showToast(`Network error: ${err}`);
-    btn.disabled = false;
-    btn.textContent = "Retry";
-    siblingBtns.forEach((b) => {
-      b.disabled = false;
-      b.innerHTML = `${icon("download", 13)} Download`;
-    });
+    // The download keeps running on the server: re-attach shows its progress again.
+    showToast(`Connection lost: ${err}. The download continues on the server.`);
+    resetButtons("Show progress");
   }
+  return succeeded;
+}
+
+function formatEta(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+// After a reload (or on another device), re-attach to downloads still running on the server.
+async function resumeRunningDownloads() {
+  try {
+    const res = await apiFetch("/api/models/downloads");
+    if (!res.ok) return;
+    const { downloads = [] } = await res.json();
+    for (const d of downloads.filter((x) => x.status === "running")) {
+      const liveBtn = document.querySelector(`#specialistList .btn-pull[data-model-id="${CSS.escape(d.model_id)}"]`);
+      const liveCard = liveBtn ? liveBtn.closest(".spec-item") : null;
+      if (liveBtn && liveCard && !liveBtn.disabled) pullModelInUI(d.model_id, liveBtn, liveCard);
+    }
+  } catch (_) {}
 }
 
 async function loadSystemInfo() {
@@ -2340,7 +2392,10 @@ initOnDeviceUI();
 hydrateIcons();
 initPreferences();
 renderActiveModeChips();
-loadSystemInfo().then(() => loadMeshInfo());
+loadSystemInfo().then(() => {
+  loadMeshInfo();
+  resumeRunningDownloads();
+});
 loadSessions().then(() => resumePendingRunIfAny());
 loadDiagnostics();
 // Poll telemetry only while the tab is visible (each poll also probes every mesh peer).
