@@ -643,12 +643,109 @@ async function loadDiagnostics() {
 
     let html = "";
     if (d.loaded_models && d.loaded_models.length) {
-      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">Loaded in VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
+      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">Loaded in local VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
     } else {
-      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">No models currently pinned in VRAM (lazy-loads on first prompt).</div>`;
+      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">No models currently pinned in local VRAM (lazy-loads on first prompt).</div>`;
     }
     box.innerHTML = html;
+
+    const meshDiagEl = document.getElementById("meshDiagSection");
+    if (meshDiagEl && Array.isArray(d.mesh_nodes) && d.mesh_nodes.length) {
+      const sum = d.mesh_summary || {};
+      const summaryHtml = `
+        <div style="padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <strong style="font-size:0.82rem;">Entire Mesh Hardware Telemetry</strong>
+            <span style="font-size:0.72rem;color:var(--accent);font-weight:700;">${sum.online_nodes ?? 1}/${sum.total_nodes ?? 1} online · Target: ${escapeHtml(sum.preferred_node || "auto")}</span>
+          </div>
+          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:0.75rem;color:var(--muted);">
+            <span>Combined VRAM: <strong>${sum.used_vram_gb ?? 0} / ${sum.total_vram_gb ?? 0} GB</strong></span>
+            <span>Combined RAM: <strong>${sum.total_ram_gb ?? 0} GB</strong></span>
+          </div>
+        </div>
+      `;
+      const cardsHtml = d.mesh_nodes
+        .map((node) => {
+          const gpuStr =
+            node.gpus && node.gpus.length
+              ? node.gpus
+                  .map(
+                    (g) =>
+                      `${escapeHtml(g.name)} (${g.vram_used_gb}/${g.vram_total_gb} GB${g.temp_c != null ? ` · ${g.temp_c}°C` : ""}${g.util_pct != null ? ` · ${g.util_pct}%` : ""})`
+                  )
+                  .join(", ")
+              : "CPU / Unified Memory";
+          const ramStr =
+            node.ram_total_gb != null ? `${node.ram_used_gb}/${node.ram_total_gb} GB RAM` : "RAM n/a";
+          const cpuStr = node.cpu_pct != null ? `CPU ${node.cpu_pct}%` : "";
+          const modelsStr =
+            node.loaded_models && node.loaded_models.length
+              ? `Loaded: ${escapeHtml(node.loaded_models.join(", "))}`
+              : "Idle (0 loaded)";
+          return `
+            <div class="mesh-row" style="align-items:flex-start;margin-bottom:6px;">
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong>${escapeHtml(node.name)}</strong>
+                  <span style="font-size:0.68rem;color:var(--muted);">${node.is_local ? "[local]" : `[${escapeHtml(node.url)}]`}</span>
+                </div>
+                <div style="font-size:0.73rem;color:var(--text);margin-top:2px;">${gpuStr}</div>
+                <div style="font-size:0.71rem;color:var(--muted);margin-top:2px;">${[cpuStr, ramStr, modelsStr].filter(Boolean).join(" · ")}</div>
+              </div>
+              <span style="color:${node.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.74rem;white-space:nowrap;">
+                ${node.online ? (node.is_local ? "● Local" : `● ${node.latency_ms} ms`) : "○ Offline"}
+              </span>
+            </div>
+          `;
+        })
+        .join("");
+      meshDiagEl.innerHTML = summaryHtml + cardsHtml;
+    }
   } catch (_) {}
+}
+
+const activeTargetPill = document.getElementById("activeTargetPill");
+if (activeTargetPill) {
+  activeTargetPill.addEventListener("click", () => openModalTab("mesh"));
+}
+
+function updateActiveTargetPill(meshData = null) {
+  if (!activeTargetPill) return;
+  const hw = lastSystemData?.hardware;
+  const localGpu = hw?.gpus?.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : hw ? `CPU · T${hw.tier}` : "Local";
+  const localCoder = (lastSystemData?.specialists || []).find((s) => s.role === "coder");
+  const localModel = localCoder ? localCoder.name : "";
+  const pref = meshData?.preferred_node || "auto";
+  const onlinePeers = (meshData?.peers || []).filter((p) => p.online);
+
+  if (pref !== "auto" && pref !== "local") {
+    const forced = onlinePeers.find((p) => p.name.toLowerCase() === pref.toLowerCase());
+    if (forced) {
+      activeTargetPill.innerHTML = `<span style="color:var(--ok);">●</span> <span>Mesh → ${escapeHtml(forced.name)} (${escapeHtml(forced.tier_label || "Remote")})</span>`;
+      activeTargetPill.style.borderColor = "var(--accent)";
+      return;
+    }
+    activeTargetPill.innerHTML = `<span style="color:var(--warn);">●</span> <span>${escapeHtml(pref)} offline → Local (${escapeHtml(localGpu)})</span>`;
+    activeTargetPill.style.borderColor = "";
+    return;
+  }
+
+  if (pref === "auto" && onlinePeers.length) {
+    const localTier = hw?.tier ?? 0;
+    const better = onlinePeers.find(
+      (p) =>
+        (p.tier_level ?? 0) > localTier ||
+        ((p.tier_level ?? 0) === localTier && ((p.vram_free_gb || 0) >= 8 || (p.loaded_roles || []).length > 0))
+    );
+    if (better) {
+      activeTargetPill.innerHTML = `<span style="color:var(--ok);">●</span> <span>Mesh Auto → ${escapeHtml(better.name)}</span>`;
+      activeTargetPill.style.borderColor = "var(--accent)";
+      return;
+    }
+  }
+
+  activeTargetPill.innerHTML = `<span style="color:var(--accent);">●</span> <span>Local · ${escapeHtml(localGpu)}${localModel ? ` · ${escapeHtml(localModel)}` : ""}</span>`;
+  activeTargetPill.style.borderColor = "";
 }
 
 async function loadMeshInfo() {
@@ -657,6 +754,7 @@ async function loadMeshInfo() {
   try {
     const res = await fetch("/api/mesh");
     const data = await res.json();
+    updateActiveTargetPill(data);
     if (topoEl) {
       const hw = lastSystemData?.hardware;
       const localLabel = hw?.gpus?.length
@@ -867,6 +965,7 @@ if (meshTargetSelect) {
       if (res.ok) {
         const lbl = pref === "auto" ? "Auto (Best in Mesh)" : pref === "local" ? "This Device Only" : `Force: ${pref}`;
         showToast(`Execution target saved: ${lbl}`);
+        loadMeshInfo();
       }
     } catch (err) {
       showToast("Could not save target preference: " + err);

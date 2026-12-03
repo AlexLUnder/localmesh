@@ -367,6 +367,13 @@ class MeshCoordinator:
         remote_steps = telemetry.get("steps") or []
         remote_tps = float(remote_steps[0].get("tokens_per_second", 0.0)) if remote_steps else 0.0
         remote_swap = float(telemetry.get("total_swap_time_ms", 0.0))
+        remote_model = (
+            str(remote_steps[0].get("model_id") or "")
+            if remote_steps and isinstance(remote_steps[0], dict)
+            else ""
+        ) or str(data.get("model") or role.value)
+        if remote_model.startswith("role:"):
+            remote_model = role.value
 
         completion_tokens = int(usage.get("completion_tokens", 0))
         if remote_tps == 0.0 and completion_tokens > 0 and total_ms > 0:
@@ -374,7 +381,7 @@ class MeshCoordinator:
 
         return StepResult(
             role=role,
-            model_id=f"{peer.name}/{role.value}",
+            model_id=f"{peer.name}/{remote_model}",
             output=content,
             compressed_summary=HandoffPacket.compress_text(content),
             ttft_ms=round(total_ms * 0.2, 2),
@@ -384,6 +391,60 @@ class MeshCoordinator:
             prompt_tokens=int(usage.get("prompt_tokens", 0)),
             completion_tokens=completion_tokens,
         )
+
+    def probe_peer_diagnostics(self, peer: MeshPeer, *, timeout_s: float = 2.0) -> dict:
+        """Fetch live CPU/RAM/VRAM/loaded-models diagnostics from a remote mesh peer."""
+        t0 = time.perf_counter()
+        headers = peer.auth_headers()
+        if peer.engine == "localmesh":
+            try:
+                resp = httpx.get(f"{peer.base_url}/api/diagnostics", headers=headers, timeout=timeout_s)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    node = data.get("node") or {}
+                    return {
+                        "name": peer.name,
+                        "url": peer.base_url,
+                        "is_local": False,
+                        "online": True,
+                        "engine": "localmesh",
+                        "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+                        "hostname": node.get("hostname") or peer.name,
+                        "cpu_pct": node.get("cpu_pct"),
+                        "ram_used_gb": node.get("ram_used_gb"),
+                        "ram_total_gb": node.get("ram_total_gb"),
+                        "disk_free_gb": node.get("disk_free_gb"),
+                        "gpus": node.get("gpus") or [],
+                        "loaded_models": data.get("loaded_models") or [],
+                    }
+            except Exception:
+                pass
+        health = self.probe_peer(peer)
+        return {
+            "name": peer.name,
+            "url": peer.base_url,
+            "is_local": False,
+            "online": health.online,
+            "engine": peer.engine,
+            "latency_ms": health.latency_ms,
+            "hostname": peer.name,
+            "cpu_pct": None,
+            "ram_used_gb": None,
+            "ram_total_gb": None,
+            "disk_free_gb": None,
+            "gpus": [],
+            "loaded_models": health.loaded_models,
+            "error": health.error,
+        }
+
+    def probe_all_diagnostics(self, *, timeout_s: float = 2.0) -> list[dict]:
+        """Fetch live diagnostics across all configured mesh peers in parallel."""
+        with self._lock:
+            peers_copy = list(self.peers)
+        if not peers_copy:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, len(peers_copy))) as pool:
+            return list(pool.map(lambda p: self.probe_peer_diagnostics(p, timeout_s=timeout_s), peers_copy))
 
     def invoke_parallel(
         self,

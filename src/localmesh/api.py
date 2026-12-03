@@ -1054,11 +1054,50 @@ def create_app(
     def diagnostics() -> dict:
         live = HardwareProfiler.live_telemetry()
         pool_stats = state["pool"].stats()
+        coord: MeshCoordinator = state["mesh"]
+        local_entry = {
+            "name": f"{live.hostname} (This Device)",
+            "url": "local",
+            "is_local": True,
+            "online": True,
+            "engine": backend.__class__.__name__,
+            "latency_ms": 0.0,
+            "hostname": live.hostname,
+            "tier": int(state["profile"].tier),
+            "tier_label": state["profile"].tier.label,
+            "cpu_pct": live.cpu_pct,
+            "ram_used_gb": live.ram_used_gb,
+            "ram_total_gb": live.ram_total_gb,
+            "disk_free_gb": live.disk_free_gb,
+            "gpus": [g.model_dump() for g in live.gpus],
+            "loaded_models": pool_stats.loaded_model_ids,
+        }
+        remote_entries = coord.probe_all_diagnostics(timeout_s=2.0) if coord.peers else []
+        mesh_nodes = [local_entry, *remote_entries]
+        online_nodes = [n for n in mesh_nodes if n.get("online")]
+        total_ram = round(sum(float(n.get("ram_total_gb") or 0.0) for n in online_nodes), 1)
+        total_vram = round(
+            sum(float(g.get("vram_total_gb") or 0.0) for n in online_nodes for g in (n.get("gpus") or [])),
+            1,
+        )
+        used_vram = round(
+            sum(float(g.get("vram_used_gb") or 0.0) for n in online_nodes for g in (n.get("gpus") or [])),
+            1,
+        )
         return {
             "node": live.model_dump(),
             "loaded_models": pool_stats.loaded_model_ids,
             "pool_used_gb": pool_stats.used_memory_gb,
             "pool_budget_gb": pool_stats.memory_budget_gb,
+            "mesh_nodes": mesh_nodes,
+            "mesh_summary": {
+                "online_nodes": len(online_nodes),
+                "total_nodes": len(mesh_nodes),
+                "total_ram_gb": total_ram,
+                "total_vram_gb": total_vram,
+                "used_vram_gb": used_vram,
+                "preferred_node": coord.preferred_node,
+            },
         }
 
     @app.post("/api/pool/unload")
