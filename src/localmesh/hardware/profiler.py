@@ -89,7 +89,8 @@ class LiveNodeTelemetry(BaseModel):
 class HardwareProfiler:
     """Detects local CPU, RAM, and GPU specs and computes safe execution budgets."""
 
-    SAFETY_MARGIN_GPU = 0.82
+    SAFETY_MARGIN_GPU = 0.82  # kept for backwards compatibility (no longer used for free-VRAM budgets)
+    SAFETY_MARGIN_FREE_VRAM = 0.95
     SAFETY_MARGIN_RAM = 0.70
 
     @classmethod
@@ -135,6 +136,16 @@ class HardwareProfiler:
         """Pure classification logic (easy to unit-test across virtual hardware profiles)."""
         detected_gpus = gpus or []
         best_gpu = max(detected_gpus, key=lambda g: g.vram_total_gb) if detected_gpus else None
+        # llama.cpp splits layers across all GPUs of the same backend: treat them as one VRAM pool.
+        if best_gpu is not None:
+            same_vendor = [g for g in detected_gpus if g.vendor == best_gpu.vendor and g.vram_total_gb >= 4.0]
+            if len(same_vendor) > 1:
+                best_gpu = GPUInfo(
+                    name=f"{len(same_vendor)}x {best_gpu.name}",
+                    vendor=best_gpu.vendor,
+                    vram_total_gb=round(sum(g.vram_total_gb for g in same_vendor), 2),
+                    vram_free_gb=round(sum(g.vram_free_gb for g in same_vendor), 2),
+                )
         is_apple_silicon = os_name.lower() == "darwin" and cpu_arch.lower() in {"arm64", "aarch64"}
 
         # Determine GPU usage and tier
@@ -161,9 +172,20 @@ class HardwareProfiler:
 
         # Compute safe memory budget (leaving headroom for OS + KV cache)
         if best_gpu and use_gpu:
-            # Prefer free VRAM if reported, otherwise fallback to total VRAM
-            base_vram = best_gpu.vram_free_gb if best_gpu.vram_free_gb > 1.0 else best_gpu.vram_total_gb
-            budget = round(max(1.5, base_vram * cls.SAFETY_MARGIN_GPU), 2)
+            # Free VRAM already excludes the desktop/other apps, so only a small margin is needed
+            # (model estimates already include KV cache). The old x0.82 kept 8 GB cards off the 9B tier.
+            if best_gpu.vram_free_gb > 1.0:
+                base_vram = best_gpu.vram_free_gb * cls.SAFETY_MARGIN_FREE_VRAM - 0.2
+            else:
+                base_vram = best_gpu.vram_total_gb - (0.8 + 0.04 * best_gpu.vram_total_gb)
+            budget = round(max(1.5, base_vram), 2)
+        elif is_apple_silicon and use_gpu:
+            # Metal may wire ~75% of unified memory on >=36 GB Macs (~66% below); keep 1 GB for macOS,
+            # and never plan far beyond what is currently reclaimable.
+            frac = 0.75 if ram_total_gb >= 36.0 else 0.66
+            metal_cap = ram_total_gb * frac - 1.0
+            reclaimable = ram_available_gb * 0.95 + ram_total_gb * 0.15
+            budget = round(max(1.5, min(metal_cap, reclaimable)), 2)
         else:
             # For CPU / unified memory, bound by both available RAM and total RAM
             effective_ram = min(ram_available_gb, ram_total_gb * 0.85) if ram_available_gb > 0 else ram_total_gb * 0.6
