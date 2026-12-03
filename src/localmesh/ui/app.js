@@ -1,4 +1,5 @@
-import { ARTIFACT_ICONS, CanvasController, escapeHtml, renderMarkdown } from "/assets/canvas.js";
+import { apiFetch, errorMessage, getToken } from "/assets/api.js";
+import { ARTIFACT_ICONS, CanvasController, copyText, escapeHtml, renderMarkdown } from "/assets/canvas.js";
 import { hydrateIcons, icon } from "/assets/icons.js";
 import { ONDEVICE_MODELS, OnDeviceEngine } from "/assets/ondevice.js";
 import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/visuals.js";
@@ -82,6 +83,18 @@ const mNavMesh = document.getElementById("mNavMesh");
 const mNavSystem = document.getElementById("mNavSystem");
 
 let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+// Session id of the run currently streaming (Stop must cancel THIS run even if the user navigated).
+let activeRunSid = null;
+
+function isRunActive() {
+  return sendBtn.classList.contains("stop-mode");
+}
+
+function guardRunActive() {
+  if (!isRunActive()) return false;
+  showToast("An answer is still being generated — press Stop or wait for it to finish first.");
+  return true;
+}
 let attachedFiles = [];
 let allSessions = [];
 let chatTranscript = [];
@@ -172,6 +185,51 @@ function renderActiveModeChips() {
   if (el) el.addEventListener("change", renderActiveModeChips);
 });
 
+// OpenAI-compatible peers (Ollama / LM Studio / vLLM) need a real model name and optional API key.
+function buildPeerPayload(name, url, engine) {
+  const payload = { name, url, engine, tier: 2 };
+  if (engine === "openai") {
+    const model = (document.getElementById("peerModelInput")?.value || "").trim();
+    const apiKey = (document.getElementById("peerApiKeyInput")?.value || "").trim();
+    if (model) payload.model_map = { reasoner: model, coder: model, writer: model, summarizer: model };
+    if (apiKey) payload.api_key = apiKey;
+  }
+  return payload;
+}
+
+// Empty state <-> conversation: also lets CSS compact the welcome banner once messages exist.
+function setEmptyState(display) {
+  if (emptyState) emptyState.style.display = display;
+  appShell.classList.toggle("has-messages", display === "none");
+}
+
+// Welcome / demo banner can be dismissed (remembered per banner text, so new warnings still show).
+const onboardingDismissBtn = document.getElementById("onboardingDismissBtn");
+function bannerKey() {
+  return "lm_banner_dismissed:" + (onboardingText?.textContent || "").slice(0, 80);
+}
+if (onboardingDismissBtn) {
+  onboardingDismissBtn.addEventListener("click", () => {
+    onboardingBanner.classList.remove("show");
+    try {
+      localStorage.setItem(bannerKey(), "1");
+    } catch (_) {}
+  });
+}
+function bannerDismissed() {
+  try {
+    return localStorage.getItem(bannerKey()) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+
+// Coerce untrusted (peer-supplied) telemetry values to numbers before interpolating into HTML.
+function num(v, fallback = "?") {
+  const n = Number(v);
+  return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : fallback;
+}
+
 function showToast(msg) {
   const t = document.createElement("div");
   t.className = "toast";
@@ -254,28 +312,111 @@ nerdToggle.addEventListener("change", () => {
 });
 
 // Sidebar & Mobile Drawer
+// The sidebar is an overlay drawer on phones/foldables (<= 900px) and, while the canvas is open,
+// up to 1199px (Fold 8 / Fold 8 Ultra main screen in landscape); otherwise it collapses in place.
+function sidebarIsDrawer() {
+  return window.innerWidth <= 900 || (window.innerWidth < 1200 && appShell.classList.contains("canvas-open"));
+}
 sidebarToggleBtn.addEventListener("click", () => {
-  if (window.innerWidth <= 900) appShell.classList.toggle("mobile-drawer-open");
+  if (sidebarIsDrawer()) appShell.classList.toggle("mobile-drawer-open");
   else appShell.classList.toggle("sidebar-collapsed");
 });
 mobileBackdrop.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
 advToggleBtn.addEventListener("click", () => advBox.classList.toggle("open"));
 
 // System & Models Modal
+let modalReturnFocus = null;
 function openModal(tabName = "models") {
+  modalReturnFocus = document.activeElement;
   systemModal.classList.add("open");
   switchModalTab(tabName);
+  const closeBtn = document.getElementById("modalCloseBtn");
+  if (closeBtn) setTimeout(() => closeBtn.focus(), 0);
 }
 function closeModal() {
   systemModal.classList.remove("open");
+  if (modalReturnFocus && typeof modalReturnFocus.focus === "function") modalReturnFocus.focus();
+  modalReturnFocus = null;
   if (typeof setMobileNavActive === "function") {
     setMobileNavActive(appShell.classList.contains("canvas-open") ? mNavCanvas : mNavChat);
   }
 }
 function switchModalTab(tabName) {
-  document.querySelectorAll(".modal-tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+  document.querySelectorAll(".modal-tab-btn").forEach((b) => {
+    const active = b.dataset.tab === tabName;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
   document.querySelectorAll(".modal-tab-panel").forEach((p) => {
     p.style.display = p.dataset.panel === tabName ? "block" : "none";
+  });
+  if (tabName === "kb") loadKnowledgeBase();
+}
+
+// ---- Knowledge Base panel ----
+async function loadKnowledgeBase() {
+  const statusEl = document.getElementById("kbStatus");
+  const listEl = document.getElementById("kbSources");
+  if (!statusEl || !listEl) return;
+  try {
+    const res = await apiFetch("/api/kb/status");
+    if (!res.ok) throw new Error(await errorMessage(res));
+    const d = await res.json();
+    statusEl.textContent = d.files
+      ? `${d.files} files · ${d.chunks} searchable chunks${d.files > (d.sources || []).length ? ` (showing the ${d.sources.length} most recent)` : ""}`
+      : "Empty — index a folder to get started.";
+    listEl.innerHTML = (d.sources || [])
+      .map(
+        (src) => `<div class="mesh-row" style="padding:5px 8px;"><span style="font-size:0.75rem;overflow-wrap:anywhere;">${escapeHtml(src.source)}</span><span style="font-size:0.7rem;color:var(--muted);white-space:nowrap;">${num(src.chunk_count, "0")} chunks</span></div>`
+      )
+      .join("");
+  } catch (err) {
+    statusEl.textContent = `Knowledge Base unavailable: ${err.message || err}`;
+  }
+}
+
+const kbIndexForm = document.getElementById("kbIndexForm");
+if (kbIndexForm) {
+  kbIndexForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = document.getElementById("kbPathInput");
+    const btn = document.getElementById("kbIndexBtn");
+    const path = input.value.trim();
+    if (!path) return;
+    btn.disabled = true;
+    btn.textContent = "Indexing…";
+    try {
+      const res = await apiFetch("/api/kb/index", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path }),
+      });
+      if (!res.ok) {
+        showToast(`Indexing failed: ${await errorMessage(res)}`);
+      } else {
+        const d = await res.json();
+        showToast(`Indexed ${d.files_indexed} files (${d.chunks_indexed} chunks)${d.truncated ? " — limit reached, pick a smaller folder for the rest" : ""}`);
+        input.value = "";
+        if (useKbToggle && !useKbToggle.checked) {
+          useKbToggle.checked = true;
+          useKbToggle.dispatchEvent(new Event("change"));
+        }
+      }
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "Index folder";
+      loadKnowledgeBase();
+    }
+  });
+}
+
+const kbClearBtn = document.getElementById("kbClearBtn");
+if (kbClearBtn) {
+  kbClearBtn.addEventListener("click", async () => {
+    if (!window.confirm("Remove every indexed document from the Knowledge Base? Your files are not touched.")) return;
+    const res = await apiFetch("/api/kb/clear", { method: "POST" });
+    showToast(res.ok ? "Knowledge Base cleared" : `Could not clear: ${await errorMessage(res)}`);
+    loadKnowledgeBase();
   });
 }
 statusPillBtn.addEventListener("click", () => openModal("models"));
@@ -308,7 +449,12 @@ function applySystemData(data) {
     onboardingText.textContent = !data.engine_installed
       ? "First run: open 'System & Models' or run `localmesh pull` to download the engine and models."
       : "No models downloaded for this Tier yet: click here for 1-click specialist setup.";
-    onboardingBanner.classList.add("show");
+    onboardingBanner.classList.toggle("show", !bannerDismissed());
+  } else if (data.mode !== "real") {
+    // Simulated backend: make it impossible to mistake canned demo answers for real model output.
+    onboardingText.textContent =
+      "Demo mode: answers are simulated. Restart with `localmesh serve --real` (or `localmesh app`) to use your local models.";
+    onboardingBanner.classList.toggle("show", !bannerDismissed());
   } else {
     onboardingBanner.classList.remove("show");
   }
@@ -372,7 +518,7 @@ if (importLocalBtn) {
     importLocalBtn.disabled = true;
     importLocalBtn.textContent = "Scanning...";
     try {
-      const res = await fetch("/api/models/import-local", { method: "POST" });
+      const res = await apiFetch("/api/models/import-local", { method: "POST" });
       const data = await res.json();
       const rep = data.report || {};
       if (data.system) applySystemData(data.system);
@@ -411,18 +557,21 @@ if (downloadAllBtn) {
 
     downloadAllBtn.disabled = true;
     let idx = 0;
+    let failures = 0;
     for (const s of queue) {
       idx += 1;
       downloadAllBtn.textContent = `Downloading ${idx}/${queue.length}...`;
       const liveBtn = document.querySelector(`#specialistList .btn-pull[data-model-id="${CSS.escape(s.model_id)}"]`);
       const liveCard = liveBtn ? liveBtn.closest(".spec-item") : null;
       if (liveBtn && liveCard) {
-        await pullModelInUI(s.model_id, liveBtn, liveCard);
+        const ok = await pullModelInUI(s.model_id, liveBtn, liveCard);
+        if (!ok) failures += 1;
       }
     }
     downloadAllBtn.disabled = false;
+    downloadAllBtn.textContent = "Download All";
     await loadSystemInfo();
-    showToast("All specialists ready!");
+    showToast(failures ? `${failures} download(s) failed or were cancelled — click Retry to resume` : "All specialists ready!");
   });
 }
 
@@ -446,12 +595,44 @@ async function pullModelInUI(modelId, btn, cardEl) {
   barWrap.classList.add("show");
   showToast(`Download started: ${modelId}`);
 
+  // Cancel button (download resumes from where it stopped on the next click)
+  let cancelBtn = cardEl.querySelector(".dl-cancel-btn");
+  if (!cancelBtn) {
+    cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn-ghost dl-cancel-btn";
+    cancelBtn.style.cssText = "padding:2px 8px;font-size:0.72rem;margin-top:4px;";
+    cancelBtn.textContent = "Cancel";
+    barWrap.appendChild(cancelBtn);
+  }
+  cancelBtn.style.display = "";
+  cancelBtn.onclick = async () => {
+    cancelBtn.disabled = true;
+    await apiFetch(`/api/models/downloads/${encodeURIComponent(modelId)}/cancel`, { method: "POST" });
+  };
+  const resetButtons = (label) => {
+    btn.disabled = false;
+    btn.textContent = label;
+    cancelBtn.style.display = "none";
+    cancelBtn.disabled = false;
+    siblingBtns.forEach((b) => {
+      b.disabled = false;
+      b.innerHTML = `${icon("download", 13)} Download`;
+    });
+  };
+  let succeeded = false;
+
   try {
-    const resp = await fetch("/api/models/pull", {
+    const resp = await apiFetch("/api/models/pull", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ model_id: modelId }),
     });
+    if (!resp.ok || !resp.body) {
+      showToast(`Download error: ${await errorMessage(resp)}`);
+      resetButtons("Retry");
+      return false;
+    }
     const reader = resp.body.getReader();
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
@@ -473,36 +654,91 @@ async function pullModelInUI(modelId, btn, cardEl) {
         const p = JSON.parse(dataStr);
         if (ev === "progress") {
           pctEl.textContent = `${p.percent}%`;
-          mbEl.textContent = `${p.mb_done} / ${p.mb_total} MB`;
+          const speed = p.speed_mbps ? ` · ${p.speed_mbps} MB/s` : "";
+          const eta = p.eta_s != null ? ` · ${formatEta(p.eta_s)} left` : "";
+          mbEl.textContent = `${p.mb_done} / ${p.mb_total} MB${speed}${eta}`;
           fillEl.style.width = `${p.percent}%`;
         } else if (ev === "done") {
+          succeeded = true;
+          cancelBtn.style.display = "none";
           showToast(`Model ready: ${modelId} (${p.size_mb} MB)`);
           await loadSystemInfo();
         } else if (ev === "error") {
-          showToast(`Download error: ${p.message}`);
-          btn.disabled = false;
-          btn.textContent = "Retry";
-          siblingBtns.forEach((b) => {
-            b.disabled = false;
-            b.innerHTML = `${icon("download", 13)} Download`;
-          });
+          showToast(p.cancelled ? `Download paused: ${modelId} (click Resume to continue)` : `Download error: ${p.message}`);
+          resetButtons(p.cancelled ? "Resume" : "Retry");
         }
       }
     }
   } catch (err) {
-    showToast(`Network error: ${err}`);
-    btn.disabled = false;
-    btn.textContent = "Retry";
-    siblingBtns.forEach((b) => {
-      b.disabled = false;
-      b.innerHTML = `${icon("download", 13)} Download`;
-    });
+    // The download keeps running on the server: re-attach shows its progress again.
+    showToast(`Connection lost: ${err}. The download continues on the server.`);
+    resetButtons("Show progress");
   }
+  return succeeded;
+}
+
+// Throttled live Markdown rendering: re-render at most every ~90 ms instead of rebuilding the
+// whole answer as raw text on every token (quadratic, flickery, and showed unformatted Markdown).
+function createStreamRenderer(targetEl) {
+  let pending = null;
+  let timer = null;
+  let lastRender = 0;
+  const flush = () => {
+    timer = null;
+    if (pending == null) return;
+    const text = pending;
+    pending = null;
+    lastRender = performance.now();
+    const frag = renderMarkdown(text, showToast);
+    const cursor = document.createElement("span");
+    cursor.className = "cursor";
+    targetEl.replaceChildren(frag, cursor);
+  };
+  return {
+    schedule(text) {
+      pending = text;
+      if (timer) return;
+      const wait = Math.max(0, 90 - (performance.now() - lastRender));
+      timer = setTimeout(() => requestAnimationFrame(flush), wait);
+    },
+    reset() {
+      pending = null;
+      if (timer) clearTimeout(timer);
+      timer = null;
+      targetEl.replaceChildren();
+    },
+    cancel() {
+      pending = null;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
+function formatEta(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+// After a reload (or on another device), re-attach to downloads still running on the server.
+async function resumeRunningDownloads() {
+  try {
+    const res = await apiFetch("/api/models/downloads");
+    if (!res.ok) return;
+    const { downloads = [] } = await res.json();
+    for (const d of downloads.filter((x) => x.status === "running")) {
+      const liveBtn = document.querySelector(`#specialistList .btn-pull[data-model-id="${CSS.escape(d.model_id)}"]`);
+      const liveCard = liveBtn ? liveBtn.closest(".spec-item") : null;
+      if (liveBtn && liveCard && !liveBtn.disabled) pullModelInUI(d.model_id, liveBtn, liveCard);
+    }
+  } catch (_) {}
 }
 
 async function loadSystemInfo() {
   try {
-    const res = await fetch("/api/system");
+    const res = await apiFetch("/api/system");
     applySystemData(await res.json());
   } catch (_) {}
   loadDiskModels();
@@ -511,7 +747,7 @@ async function loadSystemInfo() {
 async function deleteDiskFile(filename, label = null, skipConfirm = false) {
   if (!skipConfirm && !window.confirm(`Delete ${label || filename} from disk to free space?`)) return false;
   try {
-    const res = await fetch(`/api/models/disk/${encodeURIComponent(filename)}`, { method: "DELETE" });
+    const res = await apiFetch(`/api/models/disk/${encodeURIComponent(filename)}`, { method: "DELETE" });
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
       showToast(err.detail || `Could not delete ${filename}`);
@@ -534,7 +770,7 @@ async function loadDiskModels() {
   const cleanBtn = document.getElementById("cleanUnusedBtn");
   if (!listEl || !totalEl) return;
   try {
-    const res = await fetch("/api/models/disk");
+    const res = await apiFetch("/api/models/disk");
     const data = await res.json();
     const files = data.files || [];
     totalEl.textContent = `${data.total_gb ?? 0} GB used · ${files.length} files`;
@@ -591,7 +827,7 @@ async function loadDiagnostics() {
   const box = document.getElementById("diagLive");
   const gaugesEl = document.getElementById("diagGauges");
   try {
-    const res = await fetch("/api/diagnostics");
+    const res = await apiFetch("/api/diagnostics");
     const d = await res.json();
     const n = d.node;
     const ramPct = n.ram_total_gb ? (n.ram_used_gb / n.ram_total_gb) * 100 : 0;
@@ -656,11 +892,11 @@ async function loadDiagnostics() {
         <div style="padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);margin-bottom:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
             <strong style="font-size:0.82rem;">Entire Mesh Hardware Telemetry</strong>
-            <span style="font-size:0.72rem;color:var(--accent);font-weight:700;">${sum.online_nodes ?? 1}/${sum.total_nodes ?? 1} online · Target: ${escapeHtml(sum.preferred_node || "auto")}</span>
+            <span style="font-size:0.72rem;color:var(--accent);font-weight:700;">${num(sum.online_nodes, "1")}/${num(sum.total_nodes, "1")} online · Target: ${escapeHtml(sum.preferred_node || "auto")}</span>
           </div>
           <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:0.75rem;color:var(--muted);">
-            <span>Combined VRAM: <strong>${sum.used_vram_gb ?? 0} / ${sum.total_vram_gb ?? 0} GB</strong></span>
-            <span>Combined RAM: <strong>${sum.total_ram_gb ?? 0} GB</strong></span>
+            <span>Combined VRAM: <strong>${num(sum.used_vram_gb, "0")} / ${num(sum.total_vram_gb, "0")} GB</strong></span>
+            <span>Combined RAM: <strong>${num(sum.total_ram_gb, "0")} GB</strong></span>
           </div>
         </div>
       `;
@@ -671,13 +907,13 @@ async function loadDiagnostics() {
               ? node.gpus
                   .map(
                     (g) =>
-                      `${escapeHtml(g.name)} (${g.vram_used_gb}/${g.vram_total_gb} GB${g.temp_c != null ? ` · ${g.temp_c}°C` : ""}${g.util_pct != null ? ` · ${g.util_pct}%` : ""})`
+                      `${escapeHtml(g.name)} (${num(g.vram_used_gb)}/${num(g.vram_total_gb)} GB${g.temp_c != null ? ` · ${num(g.temp_c)}°C` : ""}${g.util_pct != null ? ` · ${num(g.util_pct)}%` : ""})`
                   )
                   .join(", ")
               : "CPU / Unified Memory";
           const ramStr =
-            node.ram_total_gb != null ? `${node.ram_used_gb}/${node.ram_total_gb} GB RAM` : "RAM n/a";
-          const cpuStr = node.cpu_pct != null ? `CPU ${node.cpu_pct}%` : "";
+            node.ram_total_gb != null ? `${num(node.ram_used_gb)}/${num(node.ram_total_gb)} GB RAM` : "RAM n/a";
+          const cpuStr = node.cpu_pct != null ? `CPU ${num(node.cpu_pct)}%` : "";
           const modelsStr =
             node.loaded_models && node.loaded_models.length
               ? `Loaded: ${escapeHtml(node.loaded_models.join(", "))}`
@@ -693,7 +929,7 @@ async function loadDiagnostics() {
                 <div style="font-size:0.71rem;color:var(--muted);margin-top:2px;">${[cpuStr, ramStr, modelsStr].filter(Boolean).join(" · ")}</div>
               </div>
               <span style="color:${node.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.74rem;white-space:nowrap;">
-                ${node.online ? (node.is_local ? "● Local" : `● ${node.latency_ms} ms`) : "○ Offline"}
+                ${node.online ? (node.is_local ? "● Local" : `● ${num(node.latency_ms)} ms`) : "○ Offline"}
               </span>
             </div>
           `;
@@ -706,7 +942,7 @@ async function loadDiagnostics() {
 
 const activeTargetPill = document.getElementById("activeTargetPill");
 if (activeTargetPill) {
-  activeTargetPill.addEventListener("click", () => openModalTab("mesh"));
+  activeTargetPill.addEventListener("click", () => openModal("mesh"));
 }
 
 function updateActiveTargetPill(meshData = null) {
@@ -752,7 +988,7 @@ async function loadMeshInfo() {
   const box = document.getElementById("meshList");
   const topoEl = document.getElementById("meshTopology");
   try {
-    const res = await fetch("/api/mesh");
+    const res = await apiFetch("/api/mesh");
     const data = await res.json();
     updateActiveTargetPill(data);
     if (topoEl) {
@@ -785,7 +1021,7 @@ async function loadMeshInfo() {
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span style="font-size:0.68rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.2);color:var(--accent);">${escapeHtml(a.mode_label)}</span>
-            <span style="font-size:0.72rem;color:var(--muted);">Mesh memory: <strong>~${a.combined_memory_gb} GB</strong></span>
+            <span style="font-size:0.72rem;color:var(--muted);">Mesh memory: <strong>~${num(a.combined_memory_gb)} GB</strong></span>
           </div>
           ${applyBtnHtml}
         </div>
@@ -797,7 +1033,7 @@ async function loadMeshInfo() {
       const applyBtn = document.getElementById("applyRecommendedTierBtn");
       if (applyBtn) {
         applyBtn.addEventListener("click", async () => {
-          const r = await fetch("/api/tier", {
+          const r = await apiFetch("/api/tier", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ tier: a.recommended_tier }),
@@ -833,7 +1069,7 @@ async function loadMeshInfo() {
     box.innerHTML = data.peers
       .map((p) => {
         const warm = p.loaded_roles && p.loaded_roles.length ? ` · warm: ${escapeHtml(p.loaded_roles.join(", "))}` : "";
-        const jobs = p.online ? ` · jobs: ${p.active_jobs ?? 0}` : "";
+        const jobs = p.online ? ` · jobs: ${num(p.active_jobs, "0")}` : "";
         return `
       <div class="mesh-row">
         <div>
@@ -842,7 +1078,7 @@ async function loadMeshInfo() {
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
-            ${p.online ? `● ${p.latency_ms} ms` : "○ Offline"}
+            ${p.online ? `● ${num(p.latency_ms)} ms` : "○ Offline"}
           </span>
           <button class="btn-ghost btn-remove-peer" type="button" data-peer-name="${escapeHtml(p.name)}" title="Remove peer" style="padding:2px 7px;font-size:0.74rem;">×</button>
         </div>
@@ -853,7 +1089,7 @@ async function loadMeshInfo() {
       btn.addEventListener("click", async () => {
         const pname = btn.dataset.peerName;
         if (!pname) return;
-        const r = await fetch(`/api/mesh/peers/${encodeURIComponent(pname)}`, { method: "DELETE" });
+        const r = await apiFetch(`/api/mesh/peers/${encodeURIComponent(pname)}`, { method: "DELETE" });
         if (r.ok) {
           showToast(`Removed peer: ${pname}`);
           loadMeshInfo();
@@ -876,7 +1112,7 @@ if (scanLanBtn) {
     scanLanBtn.disabled = true;
     scanLanBtn.textContent = "Scanning...";
     try {
-      const res = await fetch("/api/mesh/discover");
+      const res = await apiFetch("/api/mesh/discover");
       const data = await res.json();
       const items = data.discovered || [];
       if (!items.length) {
@@ -887,13 +1123,13 @@ if (scanLanBtn) {
             (d) => `
           <div class="mesh-row">
             <div><strong>${escapeHtml(d.name)}</strong><div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(d.url)} · ${escapeHtml(d.tier_label || "Tier " + d.tier)}</div></div>
-            <button class="btn-pull lan-connect-btn" type="button" data-name="${escapeHtml(d.name)}" data-url="${escapeHtml(d.url)}" data-tier="${d.tier}">Connect</button>
+            <button class="btn-pull lan-connect-btn" type="button" data-name="${escapeHtml(d.name)}" data-url="${escapeHtml(d.url)}" data-tier="${num(d.tier, "")}">Connect</button>
           </div>`
           )
           .join("");
         lanDiscoveredList.querySelectorAll(".lan-connect-btn").forEach((btn) => {
           btn.addEventListener("click", async () => {
-            await fetch("/api/mesh/peers", {
+            await apiFetch("/api/mesh/peers", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({
@@ -920,14 +1156,28 @@ if (scanLanBtn) {
 if (pairPinBtn) {
   pairPinBtn.addEventListener("click", async () => {
     try {
-      const res = await fetch("/api/mesh/pair/start", { method: "POST" });
+      const res = await apiFetch("/api/mesh/pair/start", { method: "POST" });
       const d = await res.json();
       pairPinBox.style.display = "block";
-      pairPinBox.innerHTML = `Pairing PIN for <strong>${escapeHtml(d.node_name)}</strong>: <code style="font-size:1.05rem;font-weight:800;color:var(--accent);">${escapeHtml(d.pin)}</code> (valid 2 min)`;
+      pairPinBox.innerHTML = `Pairing PIN for <strong>${escapeHtml(d.node_name)}</strong>: <code style="font-size:1.05rem;font-weight:800;color:var(--accent);">${escapeHtml(d.pin)}</code> (valid 2 min, 5 attempts).<br/><span style="color:var(--muted);font-size:0.74rem;">On the other device: Mesh → enter this node's URL + PIN → Add Peer.</span>`;
     } catch (err) {
       showToast("Pairing error: " + err);
     }
   });
+}
+
+const peerModelInput = document.getElementById("peerModelInput");
+const peerApiKeyInput = document.getElementById("peerApiKeyInput");
+const peerPinInputEl = document.getElementById("peerPinInput");
+function syncPeerEngineFields() {
+  const isOpenAI = peerEngineSelect && peerEngineSelect.value === "openai";
+  if (peerModelInput) peerModelInput.style.display = isOpenAI ? "" : "none";
+  if (peerApiKeyInput) peerApiKeyInput.style.display = isOpenAI ? "" : "none";
+  if (peerPinInputEl) peerPinInputEl.style.display = isOpenAI ? "none" : "";
+}
+if (peerEngineSelect) {
+  peerEngineSelect.addEventListener("change", syncPeerEngineFields);
+  syncPeerEngineFields();
 }
 
 if (addPeerForm) {
@@ -936,18 +1186,34 @@ if (addPeerForm) {
     const url = peerUrlInput.value.trim();
     if (!url) return;
     const engine = peerEngineSelect.value;
+    const pinEl = document.getElementById("peerPinInput");
+    const pin = pinEl ? pinEl.value.trim() : "";
     const name = url.replace(/^https?:\/\//, "").split(":")[0] || "mesh-peer";
-    const res = await fetch("/api/mesh/peers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name, url, engine, tier: 2 }),
-    });
+    let res;
+    if (pin && engine === "localmesh") {
+      res = await apiFetch("/api/mesh/pair/join", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url, pin, tier: 2 }),
+      });
+    } else {
+      res = await apiFetch("/api/mesh/peers", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(buildPeerPayload(name, url, engine)),
+      });
+    }
     if (res.ok) {
+      const data = await res.json().catch(() => ({}));
       peerUrlInput.value = "";
-      showToast(`Added peer: ${name}`);
+      if (pinEl) pinEl.value = "";
+      if (peerModelInput) peerModelInput.value = "";
+      if (peerApiKeyInput) peerApiKeyInput.value = "";
+      const shown = data?.peer?.name || name;
+      showToast(pin ? `Paired with ${shown}` : `Added peer: ${shown}`);
       loadMeshInfo();
     } else {
-      showToast("Could not add peer.");
+      showToast("Could not add peer: " + (await errorMessage(res)));
     }
   });
 }
@@ -957,7 +1223,7 @@ if (meshTargetSelect) {
   meshTargetSelect.addEventListener("change", async () => {
     const pref = meshTargetSelect.value || "auto";
     try {
-      const res = await fetch("/api/mesh/preference", {
+      const res = await apiFetch("/api/mesh/preference", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ preferred_node: pref }),
@@ -980,7 +1246,7 @@ const rpcStatusBadge = document.getElementById("rpcStatusBadge");
 async function loadRpcStatus() {
   if (!rpcWorkersInput || !rpcStatusBadge) return;
   try {
-    const res = await fetch("/api/mesh/rpc");
+    const res = await apiFetch("/api/mesh/rpc");
     if (!res.ok) return;
     const d = await res.json();
     const workers = d.workers || [];
@@ -1002,7 +1268,7 @@ if (saveRpcWorkersBtn && rpcWorkersInput) {
       .map((s) => s.trim())
       .filter(Boolean);
     try {
-      const res = await fetch("/api/mesh/rpc", {
+      const res = await apiFetch("/api/mesh/rpc", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workers }),
@@ -1022,7 +1288,7 @@ if (saveRpcWorkersBtn && rpcWorkersInput) {
 tierSelect.addEventListener("change", async () => {
   const val = tierSelect.value;
   const tier = val === "auto" ? null : Number(val);
-  const res = await fetch("/api/tier", {
+  const res = await apiFetch("/api/tier", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ tier }),
@@ -1034,7 +1300,7 @@ tierSelect.addEventListener("change", async () => {
 
 contextPresetSelect.addEventListener("change", async () => {
   const preset = contextPresetSelect.value;
-  const res = await fetch("/api/context", {
+  const res = await apiFetch("/api/context", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ preset }),
@@ -1045,7 +1311,7 @@ contextPresetSelect.addEventListener("change", async () => {
 });
 
 unloadVramBtn.addEventListener("click", async () => {
-  await fetch("/api/pool/unload", { method: "POST" });
+  await apiFetch("/api/pool/unload", { method: "POST" });
   await loadDiagnostics();
   showToast("VRAM / RAM cleared");
 });
@@ -1056,7 +1322,7 @@ let appUpdateState = null;
 async function checkAppUpdateStatus(notifyIfUpToDate = false) {
   if (!updateAppBtn) return null;
   try {
-    const res = await fetch("/api/app/update");
+    const res = await apiFetch("/api/app/update");
     if (!res.ok) return null;
     const d = await res.json();
     appUpdateState = d;
@@ -1084,7 +1350,7 @@ if (updateAppBtn) {
       if (!status || !status.update_available) return;
       updateAppBtn.textContent = "Updating app...";
       showToast("Pulling latest LocalMesh update...");
-      const res = await fetch("/api/app/update", { method: "POST" });
+      const res = await apiFetch("/api/app/update", { method: "POST" });
       const d = await res.json();
       if (res.ok) {
         showToast(d.message || "LocalMesh updated! Restart the server to apply.");
@@ -1107,7 +1373,7 @@ if (updateEngineBtn) {
     updateEngineBtn.textContent = "Updating...";
     showToast("Downloading latest llama.cpp engine...");
     try {
-      const res = await fetch("/api/engine/update", { method: "POST" });
+      const res = await apiFetch("/api/engine/update", { method: "POST" });
       const d = await res.json();
       if (res.ok) {
         showToast(`Engine updated (${d.release_tag || "latest"})`);
@@ -1128,16 +1394,17 @@ function renderConnectSnippets() {
   const box = document.getElementById("connectCards");
   if (!box) return;
   const base = window.location.origin;
+  const key = getToken() || "localmesh";
   const items = [
     {
       title: "Claude Code (Anthropic Messages API)",
-      sub: "Drop-in local backend for Claude Code CLI — zero cloud data sent",
-      code: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="localmesh"\nclaude --model localmesh-auto`,
+      sub: "Local backend for Claude Code: tools, streaming and full history go to your local coder model. Agents send ~20K-token prompts — set Context to Extended (64K) first.",
+      code: `export ANTHROPIC_BASE_URL="${base}"\nexport ANTHROPIC_AUTH_TOKEN="${key}"\nexport ANTHROPIC_MODEL="localmesh-coder"\nexport ANTHROPIC_SMALL_FAST_MODEL="localmesh-coder"\nclaude`,
     },
     {
       title: "Cline / Continue / Cursor (OpenAI API)",
-      sub: "Point any OpenAI-compatible IDE extension or SDK to this node",
-      code: `{\n  "provider": "openai",\n  "apiBase": "${base}/v1",\n  "apiKey": "localmesh",\n  "model": "localmesh-auto"\n}`,
+      sub: "Use localmesh-coder for agents (tools + full history). localmesh-auto runs the multi-specialist pipeline for single questions.",
+      code: `{\n  "provider": "openai",\n  "apiBase": "${base}/v1",\n  "apiKey": "${key}",\n  "model": "localmesh-coder"\n}`,
     },
     {
       title: "MCP Server (Claude Desktop / Agent Tools)",
@@ -1166,8 +1433,7 @@ function renderConnectSnippets() {
   box.querySelectorAll(".connect-copy-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const code = items[Number(btn.dataset.idx)]?.code || "";
-      navigator.clipboard?.writeText(code);
-      showToast("Configuration copied to clipboard");
+      copyText(code).then((ok) => showToast(ok ? "Configuration copied to clipboard" : "Copy failed: clipboard unavailable"));
     });
   });
 }
@@ -1190,10 +1456,21 @@ function renderSessions(filter = "") {
       <span class="session-count">${s.message_count}</span>
       <button class="session-del" type="button" title="Delete chat">${icon("trash", 13)}</button>
     `;
+    row.setAttribute("role", "button");
+    row.tabIndex = 0;
     row.addEventListener("click", () => restoreSession(s.session_id));
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        restoreSession(s.session_id);
+      }
+    });
+    row.querySelector(".session-del").setAttribute("aria-label", `Delete chat: ${s.title}`);
     row.querySelector(".session-del").addEventListener("click", async (e) => {
       e.stopPropagation();
-      await fetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
+      if (s.session_id === sessionId && guardRunActive()) return;
+      if (!window.confirm(`Delete the chat "${s.title}"? This cannot be undone.`)) return;
+      await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
       if (s.session_id === sessionId) startNewChat(false);
       await loadSessions();
       showToast("Chat deleted");
@@ -1206,7 +1483,7 @@ sessionSearchEl.addEventListener("input", () => renderSessions(sessionSearchEl.v
 
 async function loadSessions() {
   try {
-    const res = await fetch("/api/sessions");
+    const res = await apiFetch("/api/sessions");
     const data = await res.json();
     allSessions = data.sessions || [];
     renderSessions(sessionSearchEl.value);
@@ -1214,7 +1491,8 @@ async function loadSessions() {
 }
 
 async function restoreSession(sid) {
-  const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+  if (sid !== sessionId && guardRunActive()) return;
+  const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
   if (!res.ok) return;
   const data = await res.json();
   sessionId = data.session_id;
@@ -1225,13 +1503,13 @@ async function restoreSession(sid) {
 
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
-  if (emptyState) emptyState.style.display = data.messages.length ? "none" : "block";
+  setEmptyState(data.messages.length ? "none" : "block");
 
   data.messages.forEach((m) => {
     const el = document.createElement("div");
     el.className = m.role === "user" ? "msg user" : "msg";
     if (m.role === "user") {
-      el.innerHTML = `<div class="msg-label">You</div><div>${escapeHtml(m.content)}</div>`;
+      el.innerHTML = `<div class="msg-label">You</div><div class="user-text">${escapeHtml(m.content)}</div>`;
     } else {
       el.innerHTML = `<div class="msg-label">LocalMesh</div><div class="answer"></div>`;
       const ans = el.querySelector(".answer");
@@ -1249,6 +1527,7 @@ async function restoreSession(sid) {
 }
 
 async function startNewChat(notify = true) {
+  if (notify && guardRunActive()) return;
   sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
   attachedFiles = [];
   chatTranscript = [];
@@ -1256,7 +1535,7 @@ async function startNewChat(notify = true) {
   canvas.clear();
   ctxPctEl.textContent = "0%";
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
-  if (emptyState) emptyState.style.display = "block";
+  setEmptyState("block");
   appShell.classList.remove("mobile-drawer-open");
   renderSessions(sessionSearchEl.value);
   if (notify) showToast("Started new chat");
@@ -1321,7 +1600,7 @@ async function uploadFileObj(file) {
       // Resize Retina / high-res images to max 1024px so Vision models stay fast and within ctx_size
       const resized = await resizeImageToBase64(file, 1024);
       uploadName = resized.filename;
-      res = await fetch("/api/upload/binary", {
+      res = await apiFetch("/api/upload/binary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, filename: uploadName, content_base64: resized.b64 }),
@@ -1331,13 +1610,13 @@ async function uploadFileObj(file) {
       const bytes = new Uint8Array(buf);
       let binStr = "";
       for (let i = 0; i < bytes.length; i++) binStr += String.fromCharCode(bytes[i]);
-      res = await fetch("/api/upload/binary", {
+      res = await apiFetch("/api/upload/binary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, filename: uploadName, content_base64: btoa(binStr) }),
       });
     } else {
-      res = await fetch("/api/upload", {
+      res = await apiFetch("/api/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, filename: uploadName, content: await file.text() }),
@@ -1380,7 +1659,7 @@ composer.addEventListener("drop", async (e) => {
 
 compactBtn.addEventListener("click", async () => {
   setToolsPopoverOpen(false);
-  const res = await fetch("/api/session/compact", {
+  const res = await apiFetch("/api/session/compact", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ session_id: sessionId }),
@@ -1445,9 +1724,9 @@ function createBotMessageCard(promptText) {
     <div class="msg-label">
       <span>LocalMesh</span>
       <span class="msg-actions">
-        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response">${icon("refresh", 12)} Regenerate</button>
-        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud">${icon("volume", 12)} Speak</button>
-        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response">${icon("copy", 12)} Copy</button>
+        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response" aria-label="Regenerate response">${icon("refresh", 12)}<span class="lbl"> Regenerate</span></button>
+        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud" aria-label="Read response aloud">${icon("volume", 12)}<span class="lbl"> Speak</span></button>
+        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response" aria-label="Copy response">${icon("copy", 12)}<span class="lbl"> Copy</span></button>
       </span>
     </div>
     <div class="status-ribbon">
@@ -1464,8 +1743,7 @@ function createBotMessageCard(promptText) {
   });
   botEl.querySelector(".copy-msg-btn").addEventListener("click", () => {
     if (finalAnswerText) {
-      navigator.clipboard?.writeText(finalAnswerText);
-      showToast("Response copied");
+      copyText(finalAnswerText).then((ok) => showToast(ok ? "Response copied" : "Copy failed: clipboard unavailable"));
     }
   });
   const speakBtn = botEl.querySelector(".speak-msg-btn");
@@ -1477,15 +1755,15 @@ function createBotMessageCard(promptText) {
       }
       if (window.speechSynthesis.speaking) {
         window.speechSynthesis.cancel();
-        speakBtn.innerHTML = `${icon("volume", 12)} Speak`;
+        speakBtn.innerHTML = `${icon("volume", 12)}<span class="lbl"> Speak</span>`;
         return;
       }
       if (!finalAnswerText) return;
       const clean = finalAnswerText.replace(/```[\s\S]*?```/g, " code block ").replace(/[#*_`>|]/g, " ");
       const utt = new SpeechSynthesisUtterance(clean.slice(0, 2000));
-      utt.onend = () => (speakBtn.innerHTML = `${icon("volume", 12)} Speak`);
-      utt.onerror = () => (speakBtn.innerHTML = `${icon("volume", 12)} Speak`);
-      speakBtn.innerHTML = `${icon("mute", 12)} Mute`;
+      utt.onend = () => (speakBtn.innerHTML = `${icon("volume", 12)}<span class="lbl"> Speak</span>`);
+      utt.onerror = () => (speakBtn.innerHTML = `${icon("volume", 12)}<span class="lbl"> Speak</span>`);
+      speakBtn.innerHTML = `${icon("mute", 12)}<span class="lbl"> Mute</span>`;
       window.speechSynthesis.speak(utt);
     });
   }
@@ -1526,14 +1804,14 @@ async function attachToLiveRun(sid, existingEls = null) {
       await waitVisible();
       if (localStorage.getItem("lm_active_run_sid") !== sid && !existingEls) return false;
       try {
-        const res = await fetch(`/api/run/status/${encodeURIComponent(sid)}`);
+        const res = await apiFetch(`/api/run/status/${encodeURIComponent(sid)}`);
         if (res.ok) {
           const d = await res.json();
           if (d.status === "running") {
             if (!els) {
               sessionId = sid;
               await restoreSession(sid).catch(() => {});
-              if (emptyState) emptyState.style.display = "none";
+              setEmptyState("none");
               if (d.prompt && (!chatTranscript.length || chatTranscript[chatTranscript.length - 1].content !== d.prompt)) {
                 const userEl = document.createElement("div");
                 userEl.className = "msg user";
@@ -1595,7 +1873,7 @@ async function attachToLiveRun(sid, existingEls = null) {
             return true;
           } else if (d.status === "idle") {
             localStorage.removeItem("lm_active_run_sid");
-            const sRes = await fetch(`/api/sessions/${encodeURIComponent(sid)}`);
+            const sRes = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
             if (sRes.ok) {
               const sData = await sRes.json();
               const assistants = (sData.messages || []).filter((m) => m.role === "assistant");
@@ -1642,14 +1920,14 @@ async function resumePendingRunIfAny() {
   const pendingSid = localStorage.getItem("lm_active_run_sid");
   if (!pendingSid || currentRunAbort || activeAttachSid) return;
   try {
-    const res = await fetch(`/api/run/status/${encodeURIComponent(pendingSid)}`);
+    const res = await apiFetch(`/api/run/status/${encodeURIComponent(pendingSid)}`);
     if (!res.ok) return;
     const d = await res.json();
     if (d.status === "running" || d.status === "done") {
       await attachToLiveRun(pendingSid, null);
     } else if (d.status === "idle") {
       // Check if saved in SQLite right before eviction
-      const sRes = await fetch(`/api/sessions/${encodeURIComponent(pendingSid)}`);
+      const sRes = await apiFetch(`/api/sessions/${encodeURIComponent(pendingSid)}`);
       localStorage.removeItem("lm_active_run_sid");
       if (sRes.ok) {
         const sData = await sRes.json();
@@ -1669,7 +1947,7 @@ document.addEventListener("visibilitychange", async () => {
   if (currentRunAbort) {
     // If browser froze the SSE stream in background while server already finished/progressed, hand off cleanly
     try {
-      const res = await fetch(`/api/run/status/${encodeURIComponent(sessionId)}`);
+      const res = await apiFetch(`/api/run/status/${encodeURIComponent(sessionId)}`);
       if (res.ok) {
         const d = await res.json();
         if (d.status === "done" || d.status === "error" || d.status === "cancelled") {
@@ -1688,10 +1966,10 @@ async function stopCurrentRun() {
   localStorage.removeItem("lm_active_run_sid");
   if (currentRunAbort) currentRunAbort.abort();
   try {
-    await fetch("/api/run/cancel", {
+    await apiFetch("/api/run/cancel", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ session_id: activeRunSid || sessionId }),
     });
   } catch (_) {}
   showToast("Generation stopped");
@@ -1699,11 +1977,11 @@ async function stopCurrentRun() {
 
 async function sendPrompt(text) {
   if (!text.trim()) return;
-  if (emptyState) emptyState.style.display = "none";
+  setEmptyState("none");
 
   const userEl = document.createElement("div");
   userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">${icon("edit", 12)} Edit</button></span></div><div>${escapeHtml(text)}</div>`;
+  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend" aria-label="Edit and resend">${icon("edit", 12)}<span class="lbl"> Edit</span></button></span></div><div class="user-text">${escapeHtml(text)}</div>`;
   userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
     promptInput.value = text;
     promptInput.focus();
@@ -1714,7 +1992,6 @@ async function sendPrompt(text) {
   const botEls = createBotMessageCard(text);
   const { botEl, ribbonRow, ribbonText, shimmerBar, timeline, answerEl, telemetryEl } = botEls;
   let finalAnswerText = "";
-  botEls.setFinal = (txt) => { finalAnswerText = txt; };
   feedInner.appendChild(botEl);
   scrollFeedToBottom(true);
 
@@ -1722,6 +1999,7 @@ async function sendPrompt(text) {
   if (wantsVisual) canvas.showLoading("Preparing Canvas...");
 
   sseSuperseded = false;
+  activeRunSid = sessionId;
   currentRunAbort = new AbortController();
   setRunningButton(true);
   acquireWakeLock();
@@ -1768,6 +2046,7 @@ async function sendPrompt(text) {
       renderThroughputSpark();
 
       finalAnswerText = res.content;
+      botEls.setFinal(finalAnswerText);
       chatTranscript.push({ role: "assistant", content: finalAnswerText });
       answerEl.innerHTML = "";
       answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
@@ -1808,18 +2087,27 @@ async function sendPrompt(text) {
 
   const chips = {};
   let streamedText = "";
+  const streamRenderer = createStreamRenderer(answerEl);
   let activeChip = null;
   let activeStepLabel = "";
   let liveTokCount = 0;
   let liveWindowStart = 0;
 
   try {
-    const response = await fetch("/api/run/stream", {
+    const response = await apiFetch("/api/run/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: currentRunAbort.signal,
     });
+    if (!response.ok || !response.body) {
+      const msg = await errorMessage(response);
+      localStorage.removeItem("lm_active_run_sid");
+      shimmerBar.style.display = "none";
+      ribbonRow.innerHTML = `${icon("stop", 13)}<span>Request failed</span>`;
+      answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(msg)}</div>`;
+      return;
+    }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -1859,10 +2147,15 @@ async function sendPrompt(text) {
           activeChip = chip;
           liveTokCount = 0;
           liveWindowStart = performance.now();
+          // Each specialist's live text replaces the previous one (only the final answer is kept)
+          if (streamedText) {
+            streamedText = "";
+            streamRenderer.reset();
+          }
         } else if (eventType === "token") {
           streamedText += payload.text;
           answerEl.style.color = "var(--text)";
-          answerEl.innerHTML = escapeHtml(streamedText).replace(/\n/g, "<br/>") + `<span class="cursor"></span>`;
+          streamRenderer.schedule(streamedText);
           liveTokCount += 1;
           const now = performance.now();
           if (!liveWindowStart) liveWindowStart = now;
@@ -1898,6 +2191,7 @@ async function sendPrompt(text) {
             renderThroughputSpark();
           }
         } else if (eventType === "done") {
+          streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           const totalSec = ((payload.total_generation_time_ms + payload.total_swap_time_ms) / 1000).toFixed(1);
@@ -1907,6 +2201,7 @@ async function sendPrompt(text) {
           answerEl.style.color = "var(--text)";
           answerEl.innerHTML = "";
           finalAnswerText = payload.final_answer || "";
+          botEls.setFinal(finalAnswerText);
           chatTranscript.push({ role: "assistant", content: finalAnswerText });
           answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
 
@@ -1948,10 +2243,14 @@ async function sendPrompt(text) {
           loadSessions();
           loadDiagnostics();
         } else if (eventType === "cancelled") {
+          streamRenderer.cancel();
+          // Keep what was generated so far, without the blinking cursor
+          if (streamedText) answerEl.replaceChildren(renderMarkdown(streamedText, showToast));
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
         } else if (eventType === "error") {
+          streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
@@ -1960,7 +2259,9 @@ async function sendPrompt(text) {
       }
     }
   } catch (err) {
+    streamRenderer.cancel();
     if (err.name === "AbortError" && !sseSuperseded) {
+      if (streamedText) answerEl.replaceChildren(renderMarkdown(streamedText, showToast));
       localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
@@ -1996,7 +2297,19 @@ promptInput.addEventListener("input", () => {
   promptInput.style.height = "auto";
   promptInput.style.height = Math.min(promptInput.scrollHeight, 140) + "px";
 });
+// Esc closes the topmost overlay (modal, then mobile drawer)
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (systemModal.classList.contains("open")) {
+    closeModal();
+  } else if (appShell.classList.contains("mobile-drawer-open")) {
+    appShell.classList.remove("mobile-drawer-open");
+  }
+});
+
 promptInput.addEventListener("keydown", (e) => {
+  // Don't submit while an IME composition (accents, CJK) is in progress
+  if (e.isComposing || e.keyCode === 229) return;
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
     if (!sendBtn.classList.contains("stop-mode")) composer.requestSubmit();
@@ -2201,7 +2514,7 @@ window.addEventListener("localmesh:run-blender", async (e) => {
   }
   canvas.showLoading("Running script in Blender (3D GLB)...");
   try {
-    const res = await fetch("/api/tools/blender/run", {
+    const res = await apiFetch("/api/tools/blender/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code, filename: "blender_scene.glb" }),
@@ -2230,11 +2543,45 @@ window.addEventListener("localmesh:run-blender", async (e) => {
   }
 });
 
+// ?debug=viewport — live CSS-pixel size, device pixel ratio, orientation and fold segments, to tune
+// layouts on real hardware (e.g. Galaxy Z Fold 8 cover vs main screen, One UI screen zoom).
+(function viewportDebugOverlay() {
+  let enabled = false;
+  try {
+    enabled = new URLSearchParams(window.location.search).get("debug") === "viewport";
+  } catch (_) {}
+  if (!enabled) return;
+  const box = document.createElement("div");
+  box.style.cssText =
+    "position:fixed;top:calc(env(safe-area-inset-top,0px) + 4px);left:50%;transform:translateX(-50%);z-index:9999;" +
+    "background:rgba(0,0,0,.82);color:#6ee7b7;font:600 12px/1.35 ui-monospace,monospace;padding:6px 10px;" +
+    "border-radius:8px;border:1px solid #10b981;pointer-events:none;text-align:center;white-space:pre";
+  document.body.appendChild(box);
+  const render = () => {
+    const vv = window.visualViewport;
+    const seg = ["horizontal-viewport-segments: 2", "vertical-viewport-segments: 2"].filter((q) => window.matchMedia(`(${q})`).matches);
+    box.textContent =
+      `${window.innerWidth} x ${window.innerHeight} CSS px · dpr ${window.devicePixelRatio}\n` +
+      `screen ${screen.width} x ${screen.height} · ${screen.orientation ? screen.orientation.type : ""}` +
+      (vv ? `\nvisual ${Math.round(vv.width)} x ${Math.round(vv.height)}` : "") +
+      (seg.length ? `\n${seg.join(", ")}` : "");
+  };
+  render();
+  window.addEventListener("resize", render);
+  window.visualViewport && window.visualViewport.addEventListener("resize", render);
+})();
+
 initOnDeviceUI();
 hydrateIcons();
 initPreferences();
 renderActiveModeChips();
-loadSystemInfo().then(() => loadMeshInfo());
+loadSystemInfo().then(() => {
+  loadMeshInfo();
+  resumeRunningDownloads();
+});
 loadSessions().then(() => resumePendingRunIfAny());
 loadDiagnostics();
-setInterval(loadDiagnostics, 10000);
+// Poll telemetry only while the tab is visible (each poll also probes every mesh peer).
+setInterval(() => {
+  if (document.visibilityState === "visible") loadDiagnostics();
+}, 10000);

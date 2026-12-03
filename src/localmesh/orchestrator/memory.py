@@ -40,6 +40,54 @@ class SessionState(BaseModel):
     images: dict[str, str] = Field(default_factory=dict)
     compacted_turns: int = 0
     compacted_summary: str = ""
+    # Full text of the last code block the assistant produced (HTML app, Python, Blender, Mermaid...),
+    # so edit follow-ups like "aggiungi un pulsante pausa" modify it instead of starting from scratch.
+    last_code_lang: str = ""
+    last_code: str = ""
+
+
+_SOCIAL_REPLY_RE = re.compile(
+    r"^\s*(grazie( mille| tante)?|thanks?( you| a lot)?|thx|ty|ok(ay)?|perfetto|perfect|great|ottimo|bene|"
+    r"ciao|hi|hello|salve|buongiorno|buonasera|bravo|brava|wow|cool|nice|top|fantastico|awesome|"
+    r"va bene|d'accordo|capito|got it|👍|🙏)\s*[!.?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+_FENCE_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\r?\n(.*?)```", re.DOTALL)
+_EDIT_FOLLOWUP_RE = re.compile(
+    r"(?<!\w)(aggiungi|modifica|cambia|sistema|correggi|rendi|togli|rimuovi|migliora|aggiorna|sposta|"
+    r"metti|ingrandisci|rimpicciolisci|velocizza|rallenta|colora|traduci|"
+    r"add|change|fix|make it|remove|update|improve|move|replace|rename|tweak|adjust|refactor|translate)",
+    re.IGNORECASE,
+)
+_PRIORITY_LANGS = {"html": 3, "python": 2, "py": 2, "mermaid": 2, "javascript": 1, "js": 1}
+MAX_CARRIED_CODE_CHARS = 8000
+
+
+def extract_primary_code(text: str) -> tuple[str, str]:
+    """Return (lang, code) of the most important fenced block: HTML app > Python/Mermaid > others, then size."""
+    best: tuple[int, int, str, str] = (-1, 0, "", "")
+    for lang, body in _FENCE_RE.findall(text or ""):
+        body = body.strip()
+        if not body:
+            continue
+        key = lang.strip().lower()
+        if not key and ("<!doctype html" in body.lower() or "<html" in body.lower()):
+            key = "html"
+        score = (_PRIORITY_LANGS.get(key, 0), len(body))
+        if score > best[:2]:
+            best = (score[0], score[1], key, body)
+    return best[2], best[3]
+
+
+def is_edit_followup(text: str) -> bool:
+    return bool(_EDIT_FOLLOWUP_RE.search(text or "")) and not _is_social_reply(text)
+
+
+def _is_social_reply(text: str) -> bool:
+    """Thanks/greetings must not inherit the previous task (e.g. re-generating a game after 'grazie!')."""
+    return bool(_SOCIAL_REPLY_RE.match(text or ""))
 
 
 class ConversationMemory:
@@ -180,6 +228,9 @@ class ConversationMemory:
                 assistant_summary=HandoffPacket.compress_text(assistant_answer, max_chars=260),
             )
         )
+        lang, code = extract_primary_code(assistant_answer)
+        if code:
+            state.last_code_lang, state.last_code = lang, code
         if len(state.turns) > self.max_turns:
             self.compact_session(session_id, keep_recent=max(2, self.max_turns // 2))
 
@@ -240,7 +291,10 @@ class ConversationMemory:
         state = self._sessions[session_id]
         if not state.turns:
             return current_prompt
-        if len(current_prompt.strip().split()) <= 6:
+        # Edits of previously generated code keep the original intent (HTML app, Blender, chart...) at any length.
+        if state.last_code and is_edit_followup(current_prompt):
+            return f"{state.turns[-1].user_prompt} | {current_prompt}"
+        if len(current_prompt.strip().split()) <= 6 and not _is_social_reply(current_prompt):
             return f"{state.turns[-1].user_prompt} | {current_prompt}"
         return current_prompt
 
@@ -258,6 +312,18 @@ class ConversationMemory:
             excerpts = self._extract_relevant_excerpts(state.documents, current_prompt)
             if excerpts:
                 sections.append(f"ATTACHED LOCAL DOCUMENTS:\n{excerpts}")
+
+        if state.last_code and is_edit_followup(current_prompt):
+            code = state.last_code
+            if len(code) > MAX_CARRIED_CODE_CHARS:
+                half = MAX_CARRIED_CODE_CHARS // 2
+                code = code[:half] + "\n/* ...[middle trimmed]... */\n" + code[-half:]
+            fence = state.last_code_lang or ""
+            sections.append(
+                "PREVIOUS CODE TO MODIFY (apply the requested change and return the COMPLETE updated file "
+                f"in a single ```{fence or 'code'}``` block, keeping everything that already works):\n"
+                f"```{fence}\n{code}\n```"
+            )
 
         if state.compacted_summary or state.turns:
             parts: list[str] = []

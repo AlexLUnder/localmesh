@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from localmesh.hardware.profiler import HardwareProfile
 from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_html_block, extract_best_python_block
-from localmesh.orchestrator.router import RoutePlan, TaskRouter, detect_3d_intent, detect_diagram_intent
+from localmesh.orchestrator.router import RoutePlan, TaskRouter, detect_3d_intent, detect_diagram_intent, _kw
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.code_exec import execute_python_in_tempdir, validate_html_js
 from localmesh.runtime.pool import ModelPoolManager, PoolStats
@@ -40,6 +40,10 @@ class PipelineRunResult(BaseModel):
 StepStartCallback = Callable[[int, int, SpecialistRole, str], None]
 StepDoneCallback = Callable[[int, int, StepResult], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
+
+
+def _discard_token(_token: str) -> None:
+    """Token sink for intermediate steps that are streamed but not displayed."""
 
 
 class CollaborationPipeline:
@@ -138,9 +142,7 @@ class CollaborationPipeline:
         handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
         total_steps = len(plan.steps)
         mcp_hint = self._mcp_tools_hint()
-        wants_chart = any(
-            k in (routing_prompt or user_request).lower()
-            for k in (
+        wants_chart = _kw((routing_prompt or user_request).lower(), (
                 "grafico",
                 "grafici",
                 "plot",
@@ -158,9 +160,7 @@ class CollaborationPipeline:
         )
         wants_3d_model = detect_3d_intent(routing_prompt or user_request)
         wants_diagram = detect_diagram_intent(routing_prompt or user_request)
-        wants_web_app = not wants_3d_model and not wants_diagram and any(
-            k in (routing_prompt or user_request).lower()
-            for k in (
+        wants_web_app = not wants_3d_model and not wants_diagram and _kw((routing_prompt or user_request).lower(), (
                 "html",
                 "mini-app",
                 "webapp",
@@ -259,18 +259,22 @@ class CollaborationPipeline:
                     if on_step_start:
                         on_step_start(idx + 1, total_steps, role, f"{remote_peer.name}/{role.value}")
                     try:
+                        remote_cb = None
+                        if on_token is not None and idx == total_steps - 1:
+                            remote_cb = lambda tok, _i=idx + 1, _t=total_steps, _r=role: on_token(_i, _t, _r, tok)
                         step_result = self.mesh.invoke_remote(
                             remote_peer,
                             role,
                             prompt,
                             max_tokens=max_tokens,
+                            on_token=remote_cb,
+                            cancel_event=cancel_event,
                         )
-                        if on_token is not None and idx == total_steps - 1 and step_result.output:
-                            on_token(idx + 1, total_steps, role, step_result.output)
                     except Exception as exc:
                         import sys as _sys
 
                         print(f"[LocalMesh Mesh] Remote peer '{remote_peer.name}' failed: {exc}", file=_sys.stderr)
+                        self.mesh.invalidate_health(remote_peer.name)
                         if self.mesh.preferred_node.lower() == remote_peer.name.lower():
                             raise RuntimeError(f"Forced Mesh peer '{remote_peer.name}' failed: {exc}") from exc
                         step_result = None  # Automatic fallback to local model in auto mode
@@ -280,7 +284,9 @@ class CollaborationPipeline:
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
 
-                step_token_cb = None
+                # Every local step streams internally (even when only the last one is shown): the HTTP timeout
+                # then applies between tokens instead of to the whole step, and Stop interrupts it immediately.
+                step_token_cb = _discard_token
                 if on_token is not None and idx == total_steps - 1:
                     step_num = idx + 1
                     step_role = role

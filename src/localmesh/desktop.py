@@ -44,6 +44,8 @@ def launch_desktop_app(
     actual_port = find_open_port(preferred=port, host=host)
     browse_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
     url = f"http://{browse_host}:{actual_port}"
+    if auth_token:
+        url += f"/?token={auth_token}"
 
     if open_browser:
         def _open_when_ready() -> None:

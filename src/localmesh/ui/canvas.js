@@ -17,7 +17,33 @@ export function escapeHtml(text) {
   return String(text)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+/** Copy text to the clipboard; falls back to execCommand on insecure origins (http://LAN-IP). */
+export async function copyText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 export function highlightCodeHtml(code, lang = "") {
@@ -192,9 +218,10 @@ export function renderMarkdown(text, onToast) {
   wrapper.querySelectorAll(".copy-btn:not(.run-blender-btn):not(.open-mermaid-btn)").forEach((btn) => {
     btn.addEventListener("click", () => {
       const code = blocks[Number(btn.dataset.copyIdx)] || "";
-      navigator.clipboard?.writeText(code);
-      btn.textContent = "Copied ✓";
-      if (onToast) onToast("Code copied to clipboard");
+      copyText(code).then((ok) => {
+        btn.textContent = ok ? "Copied ✓" : "Copy failed";
+        if (onToast) onToast(ok ? "Code copied to clipboard" : "Copy failed: clipboard unavailable");
+      });
       setTimeout(() => (btn.textContent = "Copy"), 1600);
     });
   });
@@ -216,6 +243,8 @@ export function renderMarkdown(text, onToast) {
 function buildMermaidViewerHtml(mermaidSrc, title = "Diagram") {
   const safeTitle = escapeHtml(title);
   const safeCodeJson = JSON.stringify(String(mermaidSrc || ""));
+  // Mermaid is bundled with LocalMesh (served from /assets): diagrams render fully offline.
+  const mermaidUrl = `${window.location.origin}/assets/mermaid.min.js`;
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -241,6 +270,7 @@ function buildMermaidViewerHtml(mermaidSrc, title = "Diagram") {
   </div>
 </div>
 <div id="stage"><div id="viewport"></div></div>
+<script src="${mermaidUrl}"></script>
 <script type="module">
 const CODE = ${safeCodeJson};
 const stage = document.getElementById("stage");
@@ -267,8 +297,8 @@ document.getElementById("exportSvgBtn").onclick = () => {
 };
 
 try {
-  const mod = await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs");
-  const mermaid = mod.default;
+  const mermaid = window.mermaid;
+  if (!mermaid) throw new Error("Mermaid library could not be loaded from LocalMesh");
   mermaid.initialize({
     startOnLoad: false,
     theme: "dark",
@@ -520,8 +550,7 @@ export class CanvasController {
     this.els.copyBtn.addEventListener("click", () => {
       const art = this.current();
       if (!art) return;
-      navigator.clipboard?.writeText(art.content);
-      this.onToast(`Copied: ${art.filename}`);
+      copyText(art.content).then((ok) => this.onToast(ok ? `Copied: ${art.filename}` : "Copy failed: clipboard unavailable"));
     });
     this.els.downloadBtn.addEventListener("click", () => {
       const art = this.current();
@@ -544,7 +573,14 @@ export class CanvasController {
     this.els.popoutBtn.addEventListener("click", () => {
       const art = this.current();
       if (!art || art.kind !== "html") return;
-      const blob = new Blob([art.content], { type: "text/html;charset=utf-8" });
+      // A blob: URL inherits the app origin, so model-written scripts must never run in it directly.
+      // Wrap the mini-app in an opaque-origin sandboxed iframe inside an inert host page.
+      const wrapper =
+        '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
+        `<title>${escapeHtml(art.title || art.filename || "Mini-app")}</title>` +
+        '<style>html,body{margin:0;height:100%;background:#0b0f0e}iframe{border:0;width:100%;height:100%;display:block}</style>' +
+        `</head><body><iframe sandbox="allow-scripts allow-forms allow-modals" srcdoc="${escapeHtml(art.content)}"></iframe></body></html>`;
+      const blob = new Blob([wrapper], { type: "text/html;charset=utf-8" });
       window.open(URL.createObjectURL(blob), "_blank", "noopener,noreferrer");
     });
   }
@@ -693,9 +729,14 @@ export class CanvasController {
       });
       this.els.body.appendChild(iframe);
     } else if (art.kind === "svg") {
+      // Render model-generated SVG as an image: scripts and event handlers inside it never execute.
       const div = document.createElement("div");
       div.className = "canvas-svg";
-      div.innerHTML = art.content;
+      const img = document.createElement("img");
+      img.alt = art.title || art.filename || "SVG";
+      img.style.maxWidth = "100%";
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(art.content);
+      div.appendChild(img);
       this.els.body.appendChild(div);
     } else if (art.kind === "document") {
       const doc = document.createElement("div");

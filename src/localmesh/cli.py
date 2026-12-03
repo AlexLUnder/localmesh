@@ -31,6 +31,7 @@ from localmesh.runtime.downloader import (
     install_llama_server,
 )
 from localmesh.runtime.pool import ModelPoolManager
+from localmesh.security import browse_host_for, default_token_path, resolve_access_token
 from localmesh.storage.knowledge import KnowledgeBase
 from localmesh.updater import apply_app_update, check_app_update
 
@@ -42,11 +43,31 @@ app = typer.Typer(
 console = Console()
 
 
+_NO_AUTH_HELP = (
+    "Allow a non-loopback bind (e.g. 0.0.0.0) WITHOUT an access token. Anyone on your network becomes admin; "
+    "use only on a fully trusted network."
+)
+
+
+def _print_access(host: str, port: int, token: Optional[str], explicit: bool) -> None:
+    """Show how to reach the UI from other devices, including the one-tap login link."""
+    if not token:
+        return
+    shown_host = browse_host_for(host)
+    origin = "explicit --token / LOCALMESH_TOKEN" if explicit else f"auto-generated, stored in {default_token_path()}"
+    console.print(
+        f"[bold]Access token[/bold] ({origin}): [cyan]{token}[/cyan]\n"
+        f"Open on phone/other PCs: [cyan]http://<this-machine-ip-or-tailscale-name>:{port}/?token={token}[/cyan]\n"
+        f"Local: [cyan]http://{shown_host}:{port}/?token={token}[/cyan]",
+        soft_wrap=True,  # keep the login links copy-pasteable on narrow terminals
+    )
+
+
 def _parse_tier(tier: Optional[int]) -> Optional[HardwareTier]:
     if tier is None:
         return None
-    if tier not in (0, 1, 2):
-        raise typer.BadParameter("Tier must be 0 (Ultra-Light), 1 (Consumer), or 2 (Prosumer).")
+    if tier not in (0, 1, 2, 3):
+        raise typer.BadParameter("Tier must be 0 (Ultra-Light), 1 (Consumer), 2 (Prosumer), or 3 (Cluster).")
     return HardwareTier(tier)
 
 
@@ -68,7 +89,7 @@ def _build_backend(
 
 @app.command()
 def doctor(
-    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2, 3)."),
     smoke: bool = typer.Option(False, "--smoke", help="Run a live llama-server smoke test on the recommended Coder model."),
 ) -> None:
     """Inspect local hardware and recommend optimal open-weight specialists."""
@@ -158,7 +179,7 @@ def doctor(
 def run(
     prompt: str = typer.Argument(..., help="Prompt to run through the specialized AI pipeline."),
     mock: bool = typer.Option(True, "--mock/--real", help="Use MockBackend (--mock) or real llama-server (--real)."),
-    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2, 3)."),
     roles: Optional[str] = typer.Option(
         None,
         "--roles",
@@ -226,7 +247,7 @@ def run(
 @app.command()
 def bench(
     mock: bool = typer.Option(True, "--mock/--real", help="Use MockBackend (--mock) or real llama-server (--real)."),
-    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2, 3)."),
     out: Path = typer.Option(Path("benchmarks"), "--out", help="Output directory for JSON/Markdown reports."),
     models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
     speculative: bool = typer.Option(False, "--speculative/--no-speculative", help="Enable speculative decoding."),
@@ -317,7 +338,7 @@ def compare(
 
 @app.command()
 def pull(
-    tier: Optional[int] = typer.Option(None, "--tier", help="Target hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Target hardware tier (0, 1, 2, 3)."),
     roles: Optional[str] = typer.Option(
         None,
         "--roles",
@@ -474,7 +495,7 @@ def serve(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address."),
     port: int = typer.Option(8000, "--port", help="HTTP port for the Web UI and OpenAI-compatible API."),
     mock: bool = typer.Option(True, "--mock/--real", help="Use MockBackend (--mock) or real llama-server (--real)."),
-    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2, 3)."),
     models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
     speculative: bool = typer.Option(
         False,
@@ -508,8 +529,11 @@ def serve(
         "--rpc",
         help="Optional llama.cpp RPC worker address(es) (e.g. 192.168.1.50:50052) for wired LAN VRAM pooling.",
     ),
+    no_auth: bool = typer.Option(False, "--no-auth", help=_NO_AUTH_HELP),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
+    explicit_token = bool(token)
+    token = resolve_access_token(host, token, allow_no_token=no_auth)
     mesh: Optional[MeshCoordinator] = None
     if peer:
         mesh = MeshCoordinator.from_peer_urls(peer)
@@ -530,10 +554,16 @@ def serve(
             title="LocalMesh Server",
         )
     )
-    if host == "0.0.0.0" and not token:
+    if mock:
         console.print(
-            "[bold yellow]Security Warning:[/bold yellow] Listening on 0.0.0.0 without --token exposes the API to your local network. "
-            "Use [cyan]--token <secret>[/cyan] or bind [cyan]--host 127.0.0.1[/cyan] with [cyan]tailscale serve --bg 8000[/cyan]."
+            "[bold yellow]Simulated mode:[/bold yellow] answers are canned demo text. "
+            "Add [cyan]--real[/cyan] to run your downloaded GGUF models."
+        )
+    _print_access(host, port, token, explicit_token)
+    if not token and host not in {"127.0.0.1", "localhost", "::1"}:
+        console.print(
+            "[bold red]Security Warning:[/bold red] --no-auth on a network bind: anyone who can reach this port "
+            "can read your chats, delete models and run tools."
         )
     fastapi_app = create_app(
         mock=mock,
@@ -628,11 +658,15 @@ def desktop_app_cmd(
     host: str = typer.Option("127.0.0.1", "--host", help="Bind address (use 0.0.0.0 to share on LAN/Tailscale)."),
     port: int = typer.Option(8000, "--port", help="Preferred HTTP port (falls back to a free port if busy)."),
     mock: bool = typer.Option(False, "--mock/--real", help="Use real GGUF inference (--real) or MockBackend (--mock)."),
-    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2, 3)."),
     peer: Optional[list[str]] = typer.Option(None, "--peer", help="Remote LocalMesh peer URL over Tailscale/LAN."),
     token: Optional[str] = typer.Option(None, "--token", envvar="LOCALMESH_TOKEN", help="Optional Bearer token."),
+    no_auth: bool = typer.Option(False, "--no-auth", help=_NO_AUTH_HELP),
 ) -> None:
     """Launch LocalMesh in 1-click desktop mode (starts server and opens your browser automatically)."""
+    explicit_token = bool(token)
+    token = resolve_access_token(host, token, allow_no_token=no_auth)
+    _print_access(host, port, token, explicit_token)
     mesh = MeshCoordinator.from_peer_urls(peer) if peer else None
     console.print(f"[bold green]Launching LocalMesh Desktop App...[/bold green] (http://{host}:{port})")
     launch_desktop_app(
@@ -649,7 +683,7 @@ def desktop_app_cmd(
 @app.command(name="mcp")
 def mcp_stdio_cmd(
     mock: bool = typer.Option(False, "--mock/--real", help="Use real GGUF inference (--real) or MockBackend (--mock)."),
-    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2)."),
+    tier: Optional[int] = typer.Option(None, "--tier", help="Simulate a hardware tier (0, 1, 2, 3)."),
     models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
     speculative: bool = typer.Option(False, "--speculative/--no-speculative", help="Enable speculative decoding."),
     peer: Optional[list[str]] = typer.Option(None, "--peer", help="Remote LocalMesh peer URL over Tailscale/LAN."),
@@ -716,11 +750,17 @@ def tray(
     port: int = typer.Option(8000, "--port", help="HTTP port."),
     real: bool = typer.Option(True, "--real/--mock", help="Run with real llama-server GGUF backend."),
     speculative: bool = typer.Option(True, "--speculative/--no-speculative", help="Enable speculative decoding."),
-    tier: Optional[int] = typer.Option(None, "--tier", min=0, max=2, help="Override hardware tier."),
+    tier: Optional[int] = typer.Option(None, "--tier", min=0, max=3, help="Override hardware tier (0-3)."),
     no_browser: bool = typer.Option(False, "--no-browser", help="Start in tray without opening a browser window."),
+    token: Optional[str] = typer.Option(None, "--token", envvar="LOCALMESH_TOKEN", help="Optional Bearer token."),
+    no_auth: bool = typer.Option(False, "--no-auth", help=_NO_AUTH_HELP),
 ) -> None:
     """Launch LocalMesh in the desktop System Tray (Windows, macOS, Linux)."""
     from localmesh.tray import run_tray_app
+
+    explicit_token = bool(token)
+    token = resolve_access_token(host, token, allow_no_token=no_auth)
+    _print_access(host, port, token, explicit_token)
 
     try:
         run_tray_app(
@@ -730,6 +770,7 @@ def tray(
             speculative=speculative,
             override_tier=tier,
             open_on_start=not no_browser,
+            auth_token=token,
         )
     except RuntimeError as exc:
         console.print(f"[red]{exc}[/red]")

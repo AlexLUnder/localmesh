@@ -149,7 +149,8 @@ def test_pipeline_handoff_extracts_artifacts_and_passes_context() -> None:
     assert "summarize_csv" in result.handoff.artifacts["coder_code"]
     assert result.handoff.compressed_context
     assert result.final_answer.strip()
-    assert result.pool_stats.swap_count == 3
+    # Reasoner and coder share one GGUF in Tier 1, so only two real loads happen (reasoner/coder, writer)
+    assert result.pool_stats.swap_count == 2
 
 
 def test_heuristic_router_zero_overhead() -> None:

@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import atexit
 import json
+import os
 import shutil
+import socket
 import subprocess
+import sys
+import weakref
 import tempfile
 import threading
 import time
@@ -66,6 +71,19 @@ class InferenceBackend(ABC):
     ) -> GenerationResult:
         """Run inference on an already-loaded model."""
 
+    def weights_key(self, model: ModelSpec) -> str:
+        """Identity of the weights a model needs. Specs with the same key share one loaded instance
+        (e.g. coder / reasoner / vision built on the same GGUF), so switching role costs nothing."""
+        return model.id
+
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        """OpenAI-compatible base URL (".../v1") of the server hosting a loaded model, if any.
+
+        Used by the /v1 endpoints to pass full conversations, tools and streaming straight through.
+        Backends without a real server (MockBackend) return None.
+        """
+        return None
+
     @abstractmethod
     def close(self) -> None:
         """Release all loaded models and background processes."""
@@ -90,6 +108,9 @@ class MockBackend(InferenceBackend):
 
     def is_loaded(self, model_id: str) -> bool:
         return model_id in self._loaded
+
+    def weights_key(self, model: ModelSpec) -> str:
+        return f"{model.filename}|{model.local_mmproj_filename() or ''}"
 
     def generate(
         self,
@@ -194,6 +215,55 @@ class _RunningServer:
         self.ctx_size = ctx_size
 
 
+# Read timeout = max silence between streamed tokens (long CPU prompt processing can take minutes before
+# the first token); a whole long generation is fine as long as tokens keep flowing.
+_GENERATION_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+
+# Every live backend, so llama-server children are terminated on interpreter exit (no orphaned VRAM).
+_LIVE_BACKENDS: "weakref.WeakSet[LlamaServerBackend]" = weakref.WeakSet()
+
+
+@atexit.register
+def _terminate_all_llama_servers() -> None:  # pragma: no cover - exit hook
+    for backend in list(_LIVE_BACKENDS):
+        try:
+            backend.close()
+        except Exception:
+            pass
+
+
+def _load_prctl():
+    """Resolve prctl() in the PARENT: preexec_fn must not import or allocate in a forked multi-threaded child."""
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        import ctypes
+
+        return ctypes.CDLL("libc.so.6", use_errno=True).prctl
+    except Exception:
+        return None
+
+
+_PRCTL = _load_prctl()
+_PR_SET_PDEATHSIG = 1
+_SIGTERM = 15
+
+
+def _die_with_parent() -> None:  # pragma: no cover - runs in the forked child (Linux only)
+    """Ask the kernel to SIGTERM llama-server if LocalMesh itself is killed (even with SIGKILL)."""
+    if _PRCTL is not None:
+        _PRCTL(_PR_SET_PDEATHSIG, _SIGTERM)
+
+
+def _port_is_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
 class LlamaServerBackend(InferenceBackend):
     """Manages local `llama-server` (llama.cpp) processes for real GGUF inference."""
 
@@ -225,6 +295,21 @@ class LlamaServerBackend(InferenceBackend):
         self.context_preset: str = "auto"
         self.last_tuned_config: Optional[TunedLaunchConfig] = None
         self._rpc_supported_cache: Optional[bool] = None
+        self._port_lock = threading.Lock()
+        _LIVE_BACKENDS.add(self)
+
+    def _allocate_port(self) -> int:
+        """Pick a port nobody listens on (another LocalMesh instance or an orphan may own 8081+)."""
+        with self._port_lock:
+            used = {srv.port for srv in self._servers.values()}
+            for _ in range(200):
+                port = self._next_port
+                self._next_port = self.base_port if self._next_port >= self.base_port + 199 else self._next_port + 1
+                if port not in used and _port_is_free(port):
+                    return port
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
 
     @staticmethod
     def normalize_rpc_worker(raw: str) -> str:
@@ -275,6 +360,20 @@ class LlamaServerBackend(InferenceBackend):
             f"or run with --mock to test without local weights."
         )
 
+    def weights_key(self, model: ModelSpec) -> str:
+        # Same GGUF (+ same vision projector) => one llama-server serves every role built on it;
+        # the role's system prompt is sent per request.
+        return f"{model.filename}|{model.local_mmproj_filename() or ''}"
+
+    def _find_sibling_server(self, model: ModelSpec) -> Optional[_RunningServer]:
+        want_mmproj = model.local_mmproj_filename()
+        for srv in self._servers.values():
+            if srv.process.poll() is not None or srv.model.filename != model.filename:
+                continue
+            if (srv.model.local_mmproj_filename() or None) == (want_mmproj or None):
+                return srv
+        return None
+
     def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
         existing = self._servers.get(model.id)
         if existing is not None:
@@ -283,6 +382,12 @@ class LlamaServerBackend(InferenceBackend):
             # Dead/crashed child process (e.g. after OS standby or OOM) -> clean up and reload
             self._servers.pop(model.id, None)
 
+        sibling = self._find_sibling_server(model)
+        if sibling is not None:
+            # Weights already resident for another role: share the server, zero load time.
+            self._servers[model.id] = sibling
+            return 0.0
+
         model_path = self._resolve_model_path(model)
         if not shutil.which(self.server_binary) and not Path(self.server_binary).exists():
             raise FileNotFoundError(
@@ -290,8 +395,7 @@ class LlamaServerBackend(InferenceBackend):
                 "Install llama.cpp prebuilt binaries or pass --mock for simulated execution."
             )
 
-        port = self._next_port
-        self._next_port += 1
+        port = self._allocate_port()
 
         tuned = RuntimeTuner.tune(
             model,
@@ -323,6 +427,8 @@ class LlamaServerBackend(InferenceBackend):
             str(tuned.batch_size),
             "-t",
             str(tuned.threads),
+            # Jinja chat templates are required for OpenAI tool calling (Claude Code / Cline / Cursor agents)
+            "--jinja",
         ]
         if tuned.flash_attn:
             cmd.extend(["-fa", "on"])
@@ -347,15 +453,28 @@ class LlamaServerBackend(InferenceBackend):
 
         t0 = time.perf_counter()
         stderr_file = tempfile.TemporaryFile(mode="w+b")
+        popen_kwargs: dict = {}
+        if _PRCTL is not None:
+            popen_kwargs["preexec_fn"] = _die_with_parent
+        elif os.name == "nt":
+            # Own process group so console Ctrl-C handling stays with LocalMesh, which then terminates it.
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         proc = subprocess.Popen(
             cmd,
             cwd=server_cwd,
             stdout=subprocess.DEVNULL,
             stderr=stderr_file,
+            **popen_kwargs,
         )
 
         health_url = f"http://127.0.0.1:{port}/health"
-        deadline = t0 + self.startup_timeout_s
+        # Big models (17-43 GB) or RPC pools take far longer than 2 minutes to map from a cold disk.
+        try:
+            size_gb = model_path.stat().st_size / 1e9
+        except OSError:
+            size_gb = 0.0
+        startup_budget = max(self.startup_timeout_s, 30.0 + 8.0 * size_gb + (60.0 if self.rpc_workers else 0.0))
+        deadline = t0 + startup_budget
         ready = False
         with httpx.Client(timeout=2.0) as client:
             while time.perf_counter() < deadline:
@@ -374,7 +493,8 @@ class LlamaServerBackend(InferenceBackend):
                     )
                 try:
                     resp = client.get(health_url)
-                    if resp.status_code == 200:
+                    # Only trust /health while OUR child is alive (never a foreign server on a reused port).
+                    if resp.status_code == 200 and proc.poll() is None:
                         ready = True
                         break
                 except httpx.HTTPError:
@@ -385,16 +505,30 @@ class LlamaServerBackend(InferenceBackend):
 
         if not ready:
             proc.terminate()
-            raise TimeoutError(f"Timed out waiting for llama-server to load '{model.id}'.")
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise TimeoutError(
+                f"Timed out after {startup_budget:.0f}s waiting for llama-server to load '{model.id}'."
+            )
 
         load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         self._servers[model.id] = _RunningServer(process=proc, port=port, model=model, ctx_size=tuned.ctx_size)
         return load_ms
 
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        srv = self._servers.get(model_id)
+        if srv is None or srv.process.poll() is not None:
+            return None
+        return f"http://127.0.0.1:{srv.port}/v1"
+
     def unload(self, model_id: str) -> None:
         srv = self._servers.pop(model_id, None)
         if not srv:
             return
+        if any(other is srv for other in self._servers.values()):
+            return  # still serving a sibling role on the same weights
         srv.process.terminate()
         try:
             srv.process.wait(timeout=5)
@@ -535,7 +669,7 @@ class LlamaServerBackend(InferenceBackend):
                 local_finish: Optional[str] = None
                 probe_buf: list[str] = []
                 probe_checked = detect_restart_against is None
-                with httpx.Client(timeout=180.0) as client:
+                with httpx.Client(timeout=_GENERATION_TIMEOUT) as client:
                     with client.stream("POST", url, json=req_payload) as resp:
                         if resp.status_code >= 400:
                             detail = self._extract_http_error(resp, resp.read())
@@ -691,7 +825,7 @@ class LlamaServerBackend(InferenceBackend):
                 tokens_per_second=tps,
             )
 
-        with httpx.Client(timeout=180.0) as client:
+        with httpx.Client(timeout=_GENERATION_TIMEOUT) as client:
             resp = client.post(url, json=payload)
             if resp.status_code >= 400:
                 detail = self._extract_http_error(resp, resp.content)

@@ -109,7 +109,7 @@ export function renderMeshTopology(localTitle, peers) {
       const midX = (lx + 58 + px) / 2;
       linesSvg += `
         <path d="M${lx + 58},${ly} C${midX},${ly} ${midX},${py} ${px},${py}" class="topo-line ${cls}" />
-        ${p.online ? `<text x="${midX}" y="${(ly + py) / 2 - 5}" text-anchor="middle" class="topo-lat">${p.latency_ms} ms</text>` : ""}
+        ${p.online ? `<text x="${midX}" y="${(ly + py) / 2 - 5}" text-anchor="middle" class="topo-lat">${esc(Number(p.latency_ms) || 0)} ms</text>` : ""}
       `;
       const sub = p.online
         ? (p.loaded_roles && p.loaded_roles.length ? `warm: ${p.loaded_roles[0]}` : `jobs: ${p.active_jobs ?? 0}`)

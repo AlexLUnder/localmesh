@@ -20,7 +20,9 @@ _TEXT_EXTS = {
 }
 _BINARY_EXTS = {".pdf", ".xlsx"}
 _IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build"}
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9_]{2,}")
+# Unicode-aware (città, perché, Straße, 日本): FTS5's unicode61 tokenizer folds accents on both sides.
+_TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
+_MAX_SCANNED_ENTRIES = 50_000
 
 
 class KnowledgeHit(BaseModel):
@@ -123,39 +125,56 @@ class KnowledgeBase:
 
     def index_folder(self, folder: Path, *, max_files: int = 500) -> dict[str, int]:
         """Recursively index supported documents inside `folder`."""
-        root = folder.resolve()
+        import os
+
+        root = folder.expanduser().resolve()
         if not root.exists() or not root.is_dir():
             raise FileNotFoundError(f"Folder not found: {folder}")
+        if root == Path(root.anchor) or root == Path.home().resolve():
+            raise ValueError(
+                f"Refusing to index '{root}' as a whole: pick a project or documents folder instead."
+            )
 
         files_indexed = 0
         chunks_indexed = 0
-        for p in sorted(root.rglob("*")):
-            if files_indexed >= max_files:
-                break
-            if any(part in _IGNORE_DIRS or part.startswith(".") for part in p.relative_to(root).parts[:-1]):
-                continue
-            if not p.is_file():
-                continue
-            if p.suffix.lower() not in (_TEXT_EXTS | _BINARY_EXTS):
-                continue
-            try:
-                if p.stat().st_size > 4 * 1024 * 1024:
+        scanned = 0
+        truncated = False
+        wanted = _TEXT_EXTS | _BINARY_EXTS
+        # os.walk with pruning: ignored/hidden directories are never descended into.
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if d not in _IGNORE_DIRS and not d.startswith("."))
+            for name in sorted(filenames):
+                scanned += 1
+                if files_indexed >= max_files or scanned > _MAX_SCANNED_ENTRIES:
+                    truncated = True
+                    break
+                p = Path(dirpath) / name
+                if p.suffix.lower() not in wanted:
                     continue
-                n = self.index_file(p, display_name=str(p.relative_to(root)).replace("\\", "/"))
-                if n > 0:
-                    files_indexed += 1
-                    chunks_indexed += n
-            except Exception:
-                continue
+                try:
+                    if p.stat().st_size > 4 * 1024 * 1024:
+                        continue
+                    # "<folder>/<relative path>": two indexed folders with a README.md no longer overwrite
+                    # each other, and no absolute home path ends up in prompts sent to mesh peers.
+                    rel = p.relative_to(root).as_posix()
+                    n = self.index_file(p, display_name=f"{root.name}/{rel}")
+                    if n > 0:
+                        files_indexed += 1
+                        chunks_indexed += n
+                except Exception:
+                    continue
+            if truncated:
+                break
 
-        return {"files_indexed": files_indexed, "chunks_indexed": chunks_indexed}
+        return {"files_indexed": files_indexed, "chunks_indexed": chunks_indexed, "truncated": int(truncated)}
 
     def search(self, query: str, *, top_k: int = 5) -> list[KnowledgeHit]:
         """Search indexed chunks using SQLite FTS5 BM25 ranking."""
         tokens = _TOKEN_RE.findall(query.lower())
         if not tokens:
             return []
-        fts_query = " OR ".join(dict.fromkeys(tokens[:12]))
+        # Quote every term so FTS5 operators (AND/OR/NEAR, '-', '*') in user text are taken literally.
+        fts_query = " OR ".join('"' + t.replace('"', "") + '"' for t in dict.fromkeys(tokens[:12]))
         with self._connect() as conn:
             rows = conn.execute(
                 """
@@ -179,13 +198,13 @@ class KnowledgeBase:
 
     def status(self) -> dict:
         with self._connect() as conn:
+            totals = conn.execute("SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks FROM kb_sources").fetchone()
             rows = conn.execute(
                 "SELECT source, chunk_count, updated_at FROM kb_sources ORDER BY updated_at DESC LIMIT 50"
             ).fetchall()
-            total_chunks = sum(int(r["chunk_count"]) for r in rows)
         return {
-            "files": len(rows),
-            "chunks": total_chunks,
+            "files": int(totals["files"]),
+            "chunks": int(totals["chunks"]),
             "sources": [dict(r) for r in rows],
         }
 

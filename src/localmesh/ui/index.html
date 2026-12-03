@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#10b981" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -82,10 +82,11 @@
           <div id="onboardingText" style="font-size:0.8rem;color:var(--muted);margin-top:2px;"></div>
         </div>
         <button id="onboardingBtn" class="btn-pull" type="button">1-Click Setup</button>
+        <button id="onboardingDismissBtn" class="onboarding-dismiss" type="button" aria-label="Dismiss" title="Dismiss">×</button>
       </div>
 
       <div id="feed" class="feed">
-        <div id="feedInner" class="feed-inner">
+        <div id="feedInner" class="feed-inner" role="log" aria-live="polite" aria-relevant="additions">
           <div id="emptyState" class="empty">
             <div class="hero-badge">● 100% Local · Total Privacy · Smart Hot-Swap</div>
             <h1>Your local AI, simple and practical</h1>
@@ -136,7 +137,7 @@
               <span class="tool-row-left"><span data-ico="brain" data-ico-size="15"></span> Deep Think</span>
               <span class="switch-pill"><input type="checkbox" id="deepThinkToggle" /><span class="switch-track"></span></span>
             </label>
-            <label class="tool-row pro-only" title="Search your indexed local Knowledge Base folders (localmesh kb-add)">
+            <label class="tool-row pro-only" title="Search your indexed local folders (manage them in System &amp; Models → Knowledge Base)">
               <span class="tool-row-left"><span data-ico="book" data-ico-size="15"></span> Knowledge Base</span>
               <span class="switch-pill"><input type="checkbox" id="useKbToggle" /><span class="switch-track"></span></span>
             </label>
@@ -222,13 +223,14 @@
             <input type="checkbox" id="nerdToggle" />
             Telemetry Details
           </label>
-          <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button"><span data-ico="x" data-ico-size="15"></span></button>
+          <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button" aria-label="Close" title="Close (Esc)"><span data-ico="x" data-ico-size="15"></span></button>
         </div>
       </div>
       <div class="modal-tabs">
         <button class="seg-btn modal-tab-btn active" data-tab="models" type="button">Specialists &amp; Downloads</button>
         <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
+        <button class="seg-btn modal-tab-btn" data-tab="kb" type="button">Knowledge Base</button>
         <button class="seg-btn modal-tab-btn" data-tab="connect" type="button">Connect Apps &amp; IDEs</button>
       </div>
       <div class="modal-body">
@@ -319,11 +321,14 @@
           <div id="meshList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"></div>
           <div id="lanDiscoveredList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;"></div>
           <form id="addPeerForm" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-            <input id="peerUrlInput" class="search-input" style="flex:1;min-width:190px;" type="url" placeholder="Add peer URL (e.g. http://100.x.y.z:8000)" required />
+            <input id="peerUrlInput" class="search-input" style="flex:1;min-width:190px;" type="url" placeholder="Add peer URL (e.g. http://100.x.y.z:8000)" aria-label="Peer URL" required />
+            <input id="peerPinInput" class="search-input" style="width:110px;" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="PIN (opt.)" aria-label="Pairing PIN shown on the remote node" title="6-digit PIN from the remote node's Pair PIN button: pairs securely and stores its access token" />
             <select id="peerEngineSelect">
               <option value="localmesh">LocalMesh</option>
               <option value="openai">OpenAI / Ollama / PAIR</option>
             </select>
+            <input id="peerModelInput" class="search-input" style="display:none;flex:1;min-width:150px;" type="text" placeholder="Model name (e.g. qwen3:8b)" aria-label="Model name served by this OpenAI-compatible peer" />
+            <input id="peerApiKeyInput" class="search-input" style="display:none;width:150px;" type="password" autocomplete="off" placeholder="API key (optional)" aria-label="API key for this peer" />
             <button class="btn-pull" type="submit"><span data-ico="plus" data-ico-size="14"></span> Add Peer</button>
           </form>
           <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
@@ -339,6 +344,20 @@
               <button id="saveRpcWorkersBtn" class="btn-ghost" type="button">Save RPC</button>
             </div>
           </div>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="kb" style="display:none;">
+          <div style="font-size:0.82rem;color:var(--muted);margin-bottom:10px;">
+            Index local folders (Markdown, text, code, CSV, PDF, Excel) into an on-disk search index. Turn on
+            <strong>Knowledge Base</strong> in the composer's <strong>+</strong> menu to let answers cite them. Nothing leaves this machine, and no VRAM is used.
+          </div>
+          <form id="kbIndexForm" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+            <input id="kbPathInput" class="search-input" style="flex:1;min-width:220px;" type="text" placeholder="Folder path on this machine (e.g. ~/Documents/progetti)" aria-label="Folder to index" required />
+            <button id="kbIndexBtn" class="btn-pull" type="submit">Index folder</button>
+          </form>
+          <div id="kbStatus" style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">Loading…</div>
+          <div id="kbSources" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow:auto;margin-bottom:10px;"></div>
+          <button id="kbClearBtn" class="btn-ghost" type="button" style="color:var(--err);">Clear Knowledge Base</button>
         </div>
 
         <div class="modal-tab-panel" data-panel="connect" style="display:none;">
@@ -359,7 +378,7 @@
     <button id="mNavSystem" class="mobile-nav-btn" type="button"><span class="ico" data-ico="cpu" data-ico-size="18"></span><span>System</span></button>
   </nav>
 
-  <div id="toastWrap" class="toast-wrap"></div>
+  <div id="toastWrap" class="toast-wrap" role="status" aria-live="polite"></div>
 
   <script type="module" src="/assets/app.js"></script>
 </body>

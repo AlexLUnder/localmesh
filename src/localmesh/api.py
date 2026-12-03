@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import base64
+import itertools
+import hmac
+import os
 from contextlib import asynccontextmanager
 import ipaddress
 import json
@@ -15,14 +18,29 @@ import uuid
 from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
+from localmesh import __version__
+from localmesh.compat import (
+    AnthropicStreamTranslator,
+    anthropic_error,
+    anthropic_error_type,
+    anthropic_to_openai_messages,
+    anthropic_tool_choice_to_openai,
+    anthropic_tools_to_openai,
+    estimate_tokens,
+    flatten_text,
+    openai_error,
+    openai_to_anthropic_response,
+    sse,
+)
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.advisor import recommend_mesh_setup
-from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
+from localmesh.mesh.coordinator import HOP_HEADER, MeshCoordinator, MeshPeer
 from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
@@ -34,8 +52,8 @@ from localmesh.orchestrator.web_search import format_search_context, search_web_
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
-from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
-from localmesh.runtime.mlx_backend import MLXBackend, is_mlx_available
+from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
+from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
 from localmesh.storage.db import SessionStore
@@ -44,15 +62,26 @@ from localmesh.updater import apply_app_update, check_app_update
 
 
 class ChatMessage(BaseModel):
-    role: Literal["system", "user", "assistant"]
-    content: str
+    """OpenAI chat message: string or multi-part content, tool calls and tool results are preserved."""
+
+    model_config = ConfigDict(extra="allow")
+
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: Optional[Union[str, list[Any]]] = None
 
 
 class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str = "localmesh-auto"
     messages: list[ChatMessage] = Field(min_length=1)
-    max_tokens: int = 1024
-    temperature: float = 0.2
+    max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
+    temperature: Optional[float] = 0.2
+    stream: bool = False
+    tools: Optional[list[dict[str, Any]]] = None
+    tool_choice: Optional[Union[str, dict[str, Any]]] = None
+    stop: Optional[Union[str, list[str]]] = None
 
 
 class StreamRunRequest(BaseModel):
@@ -128,6 +157,13 @@ class PairConfirmRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=12)
 
 
+class PairJoinRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=512)
+    pin: str = Field(min_length=4, max_length=12)
+    name: Optional[str] = Field(default=None, max_length=64)
+    tier: int = Field(default=2, ge=0, le=3)
+
+
 class MCPToolCallRequest(BaseModel):
     server: str = Field(min_length=1)
     tool: str = Field(min_length=1)
@@ -144,12 +180,27 @@ class AnthropicMessage(BaseModel):
 
 
 class AnthropicMessagesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str = "localmesh-auto"
     messages: list[AnthropicMessage] = Field(min_length=1)
     system: Optional[Union[str, list[dict[str, Any]]]] = None
     max_tokens: int = 1024
     temperature: Optional[float] = 0.2
     stream: bool = False
+    tools: Optional[list[dict[str, Any]]] = None
+    tool_choice: Optional[dict[str, Any]] = None
+    stop_sequences: Optional[list[str]] = None
+    thinking: Optional[dict[str, Any]] = None
+
+
+class AnthropicCountTokensRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "localmesh-auto"
+    messages: list[AnthropicMessage] = Field(default_factory=list)
+    system: Optional[Union[str, list[dict[str, Any]]]] = None
+    tools: Optional[list[dict[str, Any]]] = None
 
 
 def _flatten_anthropic_content(content: Union[str, list[dict[str, Any]]]) -> str:
@@ -173,6 +224,9 @@ def _ui_index_path() -> Path:
 _ALLOWED_UI_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "api.js": "application/javascript; charset=utf-8",
+    # Mermaid 11.4.1 UMD build (MIT, https://github.com/mermaid-js/mermaid), bundled for offline diagrams
+    "mermaid.min.js": "application/javascript; charset=utf-8",
     "canvas.js": "application/javascript; charset=utf-8",
     "visuals.js": "application/javascript; charset=utf-8",
     "icons.js": "application/javascript; charset=utf-8",
@@ -435,12 +489,40 @@ def _extract_hostname(host_or_netloc: Optional[str]) -> str:
     return raw.split(":", 1)[0]
 
 
+# Private-use suffixes that public DNS (and therefore a rebinding attacker) cannot serve.
+_LOCAL_HOST_SUFFIXES = (".ts.net", ".local", ".lan", ".home.arpa", ".internal", ".localhost")
+
+
+def _extra_allowed_hosts() -> set[str]:
+    raw = os.environ.get("LOCALMESH_ALLOWED_HOSTS", "")
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+def _extract_port(host_header: Optional[str]) -> Optional[int]:
+    raw = (host_header or "").strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        rest = raw[end + 1 :] if end != -1 else ""
+        port_str = rest[1:] if rest.startswith(":") else ""
+    else:
+        port_str = raw.split(":", 1)[1] if ":" in raw else ""
+    return int(port_str) if port_str.isdigit() else None
+
+
 def is_host_allowed(host_header: Optional[str]) -> bool:
-    """Reject arbitrary external Host headers to mitigate DNS rebinding attacks."""
+    """Reject arbitrary external Host headers to mitigate DNS rebinding attacks.
+
+    Allowed: IP literals, localhost, single-label LAN/MagicDNS names (``gpu-pc``), private-use suffixes,
+    and anything listed in ``LOCALMESH_ALLOWED_HOSTS`` (comma-separated).
+    """
     hostname = _extract_hostname(host_header)
     if not hostname:
         return True
-    if hostname in {"localhost", "testserver"} or hostname.endswith(".ts.net") or hostname.endswith(".local"):
+    if hostname in {"localhost", "testserver"} or hostname.endswith(_LOCAL_HOST_SUFFIXES):
+        return True
+    if "." not in hostname:
+        return True
+    if hostname in _extra_allowed_hosts():
         return True
     try:
         ipaddress.ip_address(hostname)
@@ -461,7 +543,17 @@ def is_origin_allowed(origin_header: Optional[str], host_header: Optional[str]) 
     req_host = _extract_hostname(host_header)
     if not origin_host or not req_host:
         return False
-    return origin_host == req_host
+    if origin_host != req_host:
+        return False
+    # Compare ports too (localhost:3000 must not be able to POST to localhost:8000).
+    req_port = _extract_port(host_header)
+    if req_port is None:
+        return True  # Host without port (e.g. behind a TLS proxy): scheme default unknown server-side.
+    try:
+        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    return origin_port == req_port
 
 
 def is_request_authorized(request: Request, expected_token: Optional[str]) -> bool:
@@ -471,12 +563,28 @@ def is_request_authorized(request: Request, expected_token: Optional[str]) -> bo
     path = request.url.path
     if not (path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp"):
         return True
+    if path in _TOKEN_EXEMPT_PATHS:
+        return True
     auth_header = request.headers.get("authorization", "")
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
     x_tok = request.headers.get("x-localmesh-token", "").strip()
     x_api_key = request.headers.get("x-api-key", "").strip()
     q_tok = request.query_params.get("token", "").strip()
-    return expected_token in {bearer, x_tok, x_api_key, q_tok}
+    expected = expected_token.encode("utf-8")
+    return any(c and hmac.compare_digest(c.encode("utf-8"), expected) for c in (bearer, x_tok, x_api_key, q_tok))
+
+
+# Pairing confirm is how a joining node obtains the token, so it cannot itself require it.
+# It is protected by the short-lived PIN, which burns after a few wrong attempts.
+_TOKEN_EXEMPT_PATHS = {"/api/mesh/pair/confirm"}
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in {"localhost", "testclient", "testserver"}
 
 
 def create_app(
@@ -518,7 +626,13 @@ def create_app(
         MockBackend()
         if mock
         else (
-            MLXBackend()
+            (MLXBackend() if backend_engine == "mlx" else HybridAppleBackend(MLXBackend(), LlamaServerBackend(
+                models_dir=resolved_models_dir,
+                bin_dir=resolved_bin_dir,
+                registry=registry,
+                enable_speculative=speculative,
+                rpc_workers=rpc_workers,
+            )))
             if use_mlx
             else LlamaServerBackend(
                 models_dir=resolved_models_dir,
@@ -598,7 +712,7 @@ def create_app(
                 lan_responder.stop()
             state["pool"].close()
 
-    app = FastAPI(title="LocalMesh API & UI", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
     active_cancels: dict[str, threading.Event] = {}
     active_runs: dict[str, dict[str, Any]] = {}
     active_runs_lock = threading.Lock()
@@ -620,6 +734,23 @@ def create_app(
             if not is_request_authorized(request, auth_token):
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing token."})
             return await call_next(request)
+
+    def _require_admin(request: Request = None) -> None:
+        """Dangerous actions (code exec, deletes, updates, file indexing) need an authenticated or local caller.
+
+        With a token configured, the auth middleware has already authenticated the caller. Without one
+        (only possible on loopback, or with --no-auth), remote network clients are refused.
+        """
+        if request is None or auth_token or _is_loopback_client(request):
+            return  # request is None only for direct in-process calls (tests, embedding)
+        raise HTTPException(
+            status_code=403,
+            detail="This action is only allowed from this machine or with an access token (start the server with --token).",
+        )
+
+    from localmesh.runtime.code_exec import sandbox_status
+
+    _code_isolation = sandbox_status() if allow_code_exec else "disabled"
 
     def _build_system_payload() -> dict:
         cur_profile = state["profile"]
@@ -682,6 +813,7 @@ def create_app(
             "security": {
                 "auth_enabled": bool(auth_token),
                 "code_exec_enabled": allow_code_exec,
+                "code_exec_isolation": _code_isolation,
                 "origin_protection": True,
             },
             "specialists": specialists,
@@ -808,7 +940,8 @@ def create_app(
         }
 
     @app.delete("/api/models/disk/{filename}")
-    def delete_disk_model(filename: str) -> dict:
+    def delete_disk_model(filename: str, request: Request = None) -> dict:
+        _require_admin(request)
         if not filename or Path(filename).name != filename or ".." in filename or "/" in filename or "\\" in filename:
             raise HTTPException(status_code=400, detail="Invalid filename.")
         if not (filename.endswith(".gguf") or filename.endswith(".part")):
@@ -874,61 +1007,128 @@ def create_app(
         )
         return _build_system_payload()
 
+    # ---- Download manager: one job per GGUF file, survives page reloads, resumable, cancellable ----
+    download_jobs: dict[str, dict[str, Any]] = {}
+    download_jobs_lock = threading.Lock()
+
+    def _job_view(job: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in job.items() if k not in {"cancel", "thread", "_samples"}}
+
+    def _start_download_job(model) -> dict[str, Any]:
+        key = model.filename  # roles sharing a GGUF share the job (and the .part file)
+        with download_jobs_lock:
+            job = download_jobs.get(key)
+            if job is not None and job["status"] == "running":
+                job["model_ids"] = sorted(set(job["model_ids"]) | {model.id})
+                return job
+            job = {
+                "key": key,
+                "model_id": model.id,
+                "model_ids": [model.id],
+                "status": "running",
+                "bytes_done": 0,
+                "bytes_total": 0,
+                "speed_bps": 0.0,
+                "eta_s": None,
+                "error": None,
+                "started_at": time.time(),
+                "updated_at": time.time(),
+                "cancel": threading.Event(),
+                "_samples": [],
+            }
+            download_jobs[key] = job
+
+        def _progress(done: int, total: int) -> None:
+            now = time.time()
+            samples = job["_samples"]
+            samples.append((now, done))
+            while samples and now - samples[0][0] > 5.0:  # 5 s sliding window for a stable speed
+                samples.pop(0)
+            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
+                job["speed_bps"] = round((samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]), 1)
+            job["bytes_done"], job["bytes_total"], job["updated_at"] = done, total, now
+            if job["speed_bps"] > 0 and total > done:
+                job["eta_s"] = round((total - done) / job["speed_bps"])
+
+        def _run() -> None:
+            try:
+                dl = download_model(model, models_dir=resolved_models_dir, progress_callback=_progress, cancel_event=job["cancel"])
+                job["status"] = "done"
+                job["already_downloaded"] = dl.already_downloaded
+                job["size_mb"] = round(dl.size_bytes / (1024**2), 1)
+            except DownloadCancelled:
+                job["status"] = "cancelled"
+            except Exception as exc:
+                job["status"] = "error"
+                job["error"] = str(exc)
+            finally:
+                job["updated_at"] = time.time()
+                job["eta_s"] = None
+
+        job["thread"] = threading.Thread(target=_run, daemon=True)
+        job["thread"].start()
+        return job
+
+    @app.get("/api/models/downloads")
+    def list_downloads() -> dict:
+        """Running and recent downloads (the UI re-attaches to these after a reload)."""
+        with download_jobs_lock:
+            return {"downloads": [_job_view(j) for j in download_jobs.values()]}
+
+    @app.post("/api/models/downloads/{model_id}/cancel")
+    def cancel_download(model_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        with download_jobs_lock:
+            jobs = [j for j in download_jobs.values() if model_id in j["model_ids"] and j["status"] == "running"]
+        for j in jobs:
+            j["cancel"].set()
+        return {"status": "ok", "cancelled": len(jobs)}
+
     @app.post("/api/models/pull")
-    def pull_model_stream(req: PullModelRequest) -> StreamingResponse:
+    def pull_model_stream(req: PullModelRequest, request: Request = None) -> StreamingResponse:
+        """Start (or attach to) the download of a model and stream its progress as SSE."""
+        _require_admin(request)
         try:
             model = registry.get(req.model_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=f"Unknown model: {req.model_id}") from exc
-
-        ev_q: queue.Queue[Optional[str]] = queue.Queue()
-
-        def _worker() -> None:
-            last_pct = -1
-            try:
-                def _cb(done: int, total: int) -> None:
-                    nonlocal last_pct
-                    pct = int((done / total) * 100) if total > 0 else 0
-                    if pct != last_pct:
-                        last_pct = pct
-                        ev_q.put(
-                            _format_sse(
-                                "progress",
-                                {
-                                    "model_id": model.id,
-                                    "percent": pct,
-                                    "mb_done": round(done / (1024**2), 1),
-                                    "mb_total": round(total / (1024**2), 1),
-                                },
-                            )
-                        )
-
-                dl = download_model(model, models_dir=resolved_models_dir, progress_callback=_cb)
-                ev_q.put(
-                    _format_sse(
-                        "done",
-                        {
-                            "model_id": model.id,
-                            "already_downloaded": dl.already_downloaded,
-                            "size_mb": round(dl.size_bytes / (1024**2), 1),
-                        },
-                    )
-                )
-            except Exception as exc:
-                ev_q.put(_format_sse("error", {"model_id": model.id, "message": str(exc)}))
-            finally:
-                ev_q.put(None)
-
-        threading.Thread(target=_worker, daemon=True).start()
+        job = _start_download_job(model)
 
         def _gen() -> Iterator[str]:
+            last = None
             while True:
-                item = ev_q.get()
-                if item is None:
-                    break
-                yield item
+                status = job["status"]
+                done, total = job["bytes_done"], job["bytes_total"]
+                pct = int(done * 100 / total) if total else 0
+                snapshot = (status, pct, int(done / (1024**2)))
+                if status == "running" and snapshot != last:
+                    last = snapshot
+                    yield _format_sse(
+                        "progress",
+                        {
+                            "model_id": model.id,
+                            "percent": pct,
+                            "mb_done": round(done / (1024**2), 1),
+                            "mb_total": round(total / (1024**2), 1),
+                            "speed_mbps": round(job["speed_bps"] / (1024**2), 2),
+                            "eta_s": job["eta_s"],
+                        },
+                    )
+                if status == "done":
+                    yield _format_sse(
+                        "done",
+                        {"model_id": model.id, "already_downloaded": job.get("already_downloaded", False), "size_mb": job.get("size_mb", 0)},
+                    )
+                    return
+                if status in {"error", "cancelled"}:
+                    msg = job["error"] or "Download cancelled (it will resume where it stopped)."
+                    yield _format_sse("error", {"model_id": model.id, "message": msg, "cancelled": status == "cancelled"})
+                    return
+                if status == "running" and snapshot == last:
+                    yield ": keepalive\n\n" if int(time.time()) % 5 == 0 else ""
+                time.sleep(0.5)
 
-        return StreamingResponse(_gen(), media_type="text/event-stream")
+        return StreamingResponse((c for c in _gen() if c), media_type="text/event-stream")
 
     @app.get("/api/mesh")
     def mesh_status() -> dict:
@@ -970,7 +1170,8 @@ def create_app(
         return {"discovered": [p.model_dump() for p in found]}
 
     @app.post("/api/mesh/peers")
-    def mesh_add_peer(req: AddMeshPeerRequest) -> dict:
+    def mesh_add_peer(req: AddMeshPeerRequest, request: Request = None) -> dict:
+        _require_admin(request)
         roles = [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
         if req.roles:
             try:
@@ -997,7 +1198,8 @@ def create_app(
         return {"status": "ok", "peer": health_res.model_dump()}
 
     @app.post("/api/mesh/preference")
-    def mesh_set_preference(req: MeshPreferenceRequest) -> dict:
+    def mesh_set_preference(req: MeshPreferenceRequest, request: Request = None) -> dict:
+        _require_admin(request)
         coord: MeshCoordinator = state["mesh"]
         pref = coord.set_preferred_node(req.preferred_node)
         try:
@@ -1021,7 +1223,8 @@ def create_app(
         }
 
     @app.post("/api/mesh/rpc")
-    def mesh_set_rpc_workers(req: RpcWorkersRequest) -> dict:
+    def mesh_set_rpc_workers(req: RpcWorkersRequest, request: Request = None) -> dict:
+        _require_admin(request)
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in req.workers:
@@ -1036,7 +1239,8 @@ def create_app(
         return {"status": "ok", "workers": cleaned, "supported": supported}
 
     @app.delete("/api/mesh/peers/{peer_name}")
-    def mesh_remove_peer(peer_name: str) -> dict:
+    def mesh_remove_peer(peer_name: str, request: Request = None) -> dict:
+        _require_admin(request)
         coord: MeshCoordinator = state["mesh"]
         removed = coord.remove_peer(peer_name)
         if removed:
@@ -1058,8 +1262,43 @@ def create_app(
             raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN.")
         return res
 
+    @app.post("/api/mesh/pair/join")
+    def mesh_pair_join(req: PairJoinRequest, request: Request = None) -> dict:
+        """Joining side of PIN pairing: redeem the PIN shown on the remote node and store its token."""
+        _require_admin(request)
+        import httpx as _httpx
+
+        base = req.url.strip().rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            base = "http://" + base
+        try:
+            r = _httpx.post(f"{base}/api/mesh/pair/confirm", json={"pin": req.pin.strip()}, timeout=6.0)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach {base}: {exc}") from exc
+        if r.status_code != 200:
+            detail = "Wrong or expired PIN." if r.status_code == 401 else f"Remote node answered HTTP {r.status_code}."
+            raise HTTPException(status_code=400, detail=detail)
+        data = r.json()
+        name = (req.name or str(data.get("node_name") or "") or urlparse(base).hostname or "mesh-peer").strip()
+        peer_obj = MeshPeer(
+            name=name,
+            url=base,
+            engine="localmesh",
+            tier=req.tier,
+            api_key=data.get("token") or None,
+            enabled=True,
+        )
+        coord: MeshCoordinator = state["mesh"]
+        coord.add_peer(peer_obj)
+        try:
+            coord.save_state(mesh_state_path)
+        except Exception:
+            pass
+        health_res = coord.probe_peer(peer_obj)
+        return {"status": "ok", "peer": health_res.model_dump(), "authenticated": bool(peer_obj.api_key)}
+
     @app.get("/api/diagnostics")
-    def diagnostics() -> dict:
+    def diagnostics(request: Request = None) -> dict:
         live = HardwareProfiler.live_telemetry()
         pool_stats = state["pool"].stats()
         coord: MeshCoordinator = state["mesh"]
@@ -1080,7 +1319,9 @@ def create_app(
             "gpus": [g.model_dump() for g in live.gpus],
             "loaded_models": pool_stats.loaded_model_ids,
         }
-        remote_entries = coord.probe_all_diagnostics(timeout_s=2.0) if coord.peers else []
+        # A peer asking for our diagnostics must not trigger us to ask our peers (A<->B infinite recursion).
+        is_peer_hop = bool(request is not None and request.headers.get(HOP_HEADER))
+        remote_entries = coord.probe_all_diagnostics(timeout_s=2.0) if coord.peers and not is_peer_hop else []
         mesh_nodes = [local_entry, *remote_entries]
         online_nodes = [n for n in mesh_nodes if n.get("online")]
         total_ram = round(sum(float(n.get("ram_total_gb") or 0.0) for n in online_nodes), 1)
@@ -1118,7 +1359,8 @@ def create_app(
         return check_app_update().model_dump()
 
     @app.post("/api/app/update")
-    def app_update_apply() -> dict:
+    def app_update_apply(request: Request = None) -> dict:
+        _require_admin(request)
         res = apply_app_update()
         if not res.updated and "Could not" in res.message:
             raise HTTPException(status_code=500, detail=res.message)
@@ -1130,26 +1372,49 @@ def create_app(
         return {"installed": b is not None, "path": str(b) if b else None}
 
     @app.post("/api/tools/blender/run")
-    def blender_tool_run(req: BlenderRunRequest) -> dict:
+    def blender_tool_run(req: BlenderRunRequest, request: Request = None) -> dict:
+        # Blender runs arbitrary Python (the AST check is a lint, not a sandbox): local or authenticated callers only.
+        _require_admin(request)
+        is_peer_hop = bool(request is not None and request.headers.get(HOP_HEADER))
         if find_blender_binary() is None:
-            # Automatically proxy to an online LocalMesh peer that has Blender installed (e.g. GPU PC from Mac)
-            coord: MeshCoordinator = state["mesh"]
-            for peer in coord.peers:
-                if peer.engine != "localmesh":
-                    continue
-                try:
-                    import httpx as _httpx
+            if is_peer_hop:
+                raise HTTPException(status_code=404, detail="Blender is not installed on this node.")
+            # Proxy to an online LocalMesh peer that actually has Blender (e.g. GPU PC from a Mac).
+            import httpx as _httpx
 
+            coord: MeshCoordinator = state["mesh"]
+            remote_errors: list[str] = []
+            for peer in coord.peers:
+                if peer.engine != "localmesh" or not peer.enabled:
+                    continue
+                if coord.preferred_node not in ("auto", "", None, peer.name):
+                    continue
+                headers = {**peer.auth_headers(), HOP_HEADER: "1"}
+                try:
+                    st = _httpx.get(f"{peer.base_url}/api/tools/blender", headers=headers, timeout=3.0)
+                    if st.status_code != 200 or not st.json().get("installed"):
+                        continue
                     r = _httpx.post(
                         f"{peer.base_url}/api/tools/blender/run",
-                        headers=peer.auth_headers(),
+                        headers=headers,
                         json=req.model_dump(),
-                        timeout=60.0,
+                        timeout=120.0,
                     )
-                    if r.status_code == 200:
-                        return r.json()
-                except Exception:
+                except Exception as exc:
+                    remote_errors.append(f"{peer.name}: {exc}")
                     continue
+                if r.status_code == 200:
+                    return r.json()
+                try:
+                    detail = r.json().get("detail")
+                except Exception:
+                    detail = r.text[:300]
+                # The peer ran the script and it failed: surface its real error instead of "not installed".
+                raise HTTPException(status_code=r.status_code, detail=f"[{peer.name}] {detail}")
+            msg = "Blender executable not found on this machine or on any reachable mesh peer."
+            if remote_errors:
+                msg += " Peer errors: " + "; ".join(remote_errors)
+            raise HTTPException(status_code=404, detail=msg)
         res = run_blender_script(req.code)
         if res.blocked_reason:
             raise HTTPException(status_code=400, detail=res.blocked_reason)
@@ -1188,7 +1453,8 @@ def create_app(
         }
 
     @app.post("/api/engine/update")
-    def update_engine() -> dict:
+    def update_engine(request: Request = None) -> dict:
+        _require_admin(request)
         if mock:
             return {"status": "ok", "release_tag": "mock", "binary_path": "mock"}
         state["pool"].unload_all()
@@ -1442,139 +1708,528 @@ def create_app(
     def list_models() -> dict:
         now = int(time.time())
         data = [{"id": "localmesh-auto", "object": "model", "created": now, "owned_by": "localmesh"}]
+        # Direct single-model aliases for IDEs / agents (full history, tools, streaming)
+        for alias in ("localmesh-coder", "localmesh-writer", "localmesh-reasoner", "localmesh-vision"):
+            data.append({"id": alias, "object": "model", "created": now, "owned_by": "localmesh"})
         for m in registry.models:
             data.append({"id": m.id, "object": "model", "created": now, "owned_by": m.hf_repo})
         return {"object": "list", "data": data}
 
-    @app.post("/v1/chat/completions")
-    def chat_completions(req: ChatCompletionRequest) -> dict:
-        user_messages = [m.content for m in req.messages if m.role == "user"]
-        if not user_messages:
-            raise HTTPException(status_code=400, detail="At least one user message is required.")
+    # ------------------------------------------------------------------------------------------
+    # OpenAI / Anthropic compatible endpoints
+    #
+    # Two execution modes:
+    #   * pipeline: `localmesh-auto` (or legacy `role:<name>`) with a single user turn and no tools
+    #               -> the multi-specialist pipeline (router, hand-off, canvas artifacts).
+    #   * direct:   anything an IDE/agent sends (tools, multi-turn history, other model names)
+    #               -> the full conversation, tools and streaming go straight to ONE local model
+    #                  (the coder by default) through llama-server's OpenAI endpoint.
+    # ------------------------------------------------------------------------------------------
 
+    import httpx as _httpx
+
+    _direct_role_aliases = {
+        "localmesh-coder": SpecialistRole.CODER,
+        "localmesh-writer": SpecialistRole.WRITER,
+        "localmesh-reasoner": SpecialistRole.REASONER,
+        "localmesh-vision": SpecialistRole.VISION,
+    }
+    _gen_timeout = _httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+
+    class _UpstreamError(Exception):
+        def __init__(self, status: int, message: str) -> None:
+            super().__init__(message)
+            self.status = status
+            self.message = message
+
+    def _explain_upstream(status: int, detail: str) -> str:
+        low = detail.lower()
+        if "context" in low and ("exceed" in low or "too long" in low or "size" in low):
+            return (
+                f"{detail} — the conversation does not fit the loaded context window. In LocalMesh open "
+                "System & Models -> Context and pick Extended (64K); agents like Claude Code need >= 32K."
+            )
+        return detail or f"llama-server HTTP {status}"
+
+    def _wants_pipeline(model_name: str, roles: list[str], has_tools: bool) -> bool:
+        if has_tools:
+            return False
+        if model_name.startswith("role:"):
+            return True  # legacy single-specialist path (used by mesh delegation)
+        if model_name != "localmesh-auto":
+            return False
+        turns = [r for r in roles if r not in {"system", "developer"}]
+        return turns == ["user"]
+
+    def _resolve_direct_model(model_name: str, has_images: bool):
+        cur_profile = state["profile"]
+        spec = None
+        try:
+            spec = registry.get(model_name)
+        except KeyError:
+            spec = None
+        if spec is None:
+            role = _direct_role_aliases.get(model_name)
+            if role is None:
+                role = SpecialistRole.VISION if has_images else SpecialistRole.CODER
+            spec = registry.select_best_model(role, cur_profile)
+        if has_images and not spec.mmproj_filename:
+            spec = registry.select_best_model(SpecialistRole.VISION, cur_profile)
+        return spec
+
+    def _has_images(messages: list[dict[str, Any]]) -> bool:
+        for m in messages:
+            content = m.get("content")
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") in {"image_url", "input_image"} for part in content
+            ):
+                return True
+        return False
+
+    def _build_direct_payload(
+        model_spec,
+        messages: list[dict[str, Any]],
+        *,
+        max_tokens: Optional[int],
+        temperature: Optional[float],
+        tools: Optional[list[dict[str, Any]]],
+        tool_choice: Any,
+        stop: Any,
+        thinking: bool,
+    ) -> dict[str, Any]:
+        msgs: list[dict[str, Any]] = []
+        for m in messages:
+            mm = {k: v for k, v in m.items() if v is not None or k == "content"}
+            if mm.get("role") == "developer":
+                mm["role"] = "system"
+            msgs.append(mm)
+        if not any(m.get("role") == "system" for m in msgs) and model_spec.system_prompt:
+            msgs.insert(0, {"role": "system", "content": model_spec.system_prompt})
+        payload: dict[str, Any] = {
+            "model": model_spec.id,
+            "messages": msgs,
+            "max_tokens": int(max_tokens or 4096),
+            # Qwen-style templates: no hidden <think> phase unless the client asked for reasoning
+            "chat_template_kwargs": {"enable_thinking": bool(thinking)},
+        }
+        if temperature is not None:
+            payload["temperature"] = float(temperature)
+        if tools:
+            payload["tools"] = tools
+            if tool_choice is not None:
+                payload["tool_choice"] = tool_choice
+        if stop:
+            payload["stop"] = stop
+        return payload
+
+    def _mock_direct_text(model_spec, payload: dict[str, Any]) -> tuple[str, int]:
+        msgs = payload["messages"]
+        system = "\n".join(flatten_text(m.get("content")) for m in msgs if m.get("role") == "system")
+        last_user = next((flatten_text(m.get("content")) for m in reversed(msgs) if m.get("role") == "user"), "")
+        gen = state["pool"].backend.generate(
+            model_spec, system, last_user, max_tokens=int(payload.get("max_tokens") or 512)
+        )
+        return gen.content, gen.completion_tokens
+
+    def _direct_completion(model_spec, payload: dict[str, Any]) -> dict[str, Any]:
+        """Non-streaming OpenAI chat completion against the local server hosting `model_spec`."""
+        pool = state["pool"]
+        with active_jobs_lock:
+            state["active_jobs"] += 1
+        try:
+            with pool.lease(model_spec):
+                base = pool.backend.openai_base_url(model_spec.id)
+                if base is None:
+                    text, n_out = _mock_direct_text(model_spec, payload)
+                    n_in = estimate_tokens(json.dumps(payload["messages"]))
+                    return {
+                        "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                        "object": "chat.completion",
+                        "created": int(time.time()),
+                        "model": model_spec.id,
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out},
+                    }
+                body = {**payload, "stream": False}
+                try:
+                    resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                except _httpx.ConnectError:
+                    pool.reload(model_spec)  # server died (sleep/OOM): reload once
+                    base = pool.backend.openai_base_url(model_spec.id)
+                    resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                if resp.status_code >= 400:
+                    raise _UpstreamError(resp.status_code, _explain_upstream(resp.status_code, _upstream_detail(resp.text)))
+                return resp.json()
+        finally:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+
+    def _upstream_detail(text: str) -> str:
+        try:
+            data = json.loads(text)
+            err = data.get("error")
+            if isinstance(err, dict):
+                return str(err.get("message") or err)
+            return str(err or data.get("detail") or text)[:600]
+        except Exception:
+            return (text or "")[:600]
+
+    _OPENED = object()
+
+    def _direct_stream(model_spec, payload: dict[str, Any]) -> Iterator[Any]:
+        """Yield `_OPENED` once the upstream accepted the request, then OpenAI chunk dicts.
+
+        Holds a pool lease for the whole stream; closing the generator (client disconnect) closes the
+        upstream connection, which makes llama-server stop generating.
+        """
+        pool = state["pool"]
+        with active_jobs_lock:
+            state["active_jobs"] += 1
+        try:
+            with pool.lease(model_spec):
+                base = pool.backend.openai_base_url(model_spec.id)
+                if base is None:
+                    yield _OPENED
+                    text, n_out = _mock_direct_text(model_spec, payload)
+                    for i, word in enumerate(text.split(" ")):
+                        yield {"choices": [{"index": 0, "delta": {"content": word if i == 0 else " " + word}}]}
+                    yield {
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": estimate_tokens(json.dumps(payload["messages"])), "completion_tokens": n_out},
+                    }
+                    return
+                body = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+                for attempt in (0, 1):
+                    try:
+                        with _httpx.Client(timeout=_gen_timeout) as client:
+                            with client.stream("POST", f"{base}/chat/completions", json=body) as resp:
+                                if resp.status_code >= 400:
+                                    raw = resp.read().decode("utf-8", errors="replace")
+                                    raise _UpstreamError(resp.status_code, _explain_upstream(resp.status_code, _upstream_detail(raw)))
+                                yield _OPENED
+                                for line in resp.iter_lines():
+                                    if not line.startswith("data:"):
+                                        continue
+                                    data_str = line[5:].strip()
+                                    if data_str == "[DONE]":
+                                        return
+                                    try:
+                                        chunk = json.loads(data_str)
+                                    except json.JSONDecodeError:
+                                        continue
+                                    if isinstance(chunk, dict) and chunk.get("error"):
+                                        err = chunk["error"]
+                                        msg = err.get("message") if isinstance(err, dict) else str(err)
+                                        raise _UpstreamError(500, _explain_upstream(500, str(msg)))
+                                    yield chunk
+                                return
+                    except _httpx.ConnectError:
+                        if attempt:
+                            raise
+                        pool.reload(model_spec)
+                        base = pool.backend.openai_base_url(model_spec.id)
+        finally:
+            with active_jobs_lock:
+                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+
+    def _open_stream(gen: Iterator[Any]) -> Iterator[Any]:
+        """Run the stream up to the upstream's HTTP status so errors become proper HTTP errors."""
+        first = next(gen)
+        if first is not _OPENED:
+            return itertools.chain([first], gen)
+        return gen
+
+    def _pipeline_run(
+        prompt: str,
+        *,
+        routing_prompt: Optional[str],
+        model_name: str,
+        max_tokens: int,
+        on_token=None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         explicit_roles: Optional[list[SpecialistRole]] = None
-        if req.model.startswith("role:"):
-            role_name = req.model.split(":", 1)[1].strip().lower()
+        if model_name.startswith("role:"):
+            role_name = model_name.split(":", 1)[1].strip().lower()
             try:
                 explicit_roles = [SpecialistRole(role_name)]
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
-
         # Single-role remote delegation runs locally on this node (no recursive re-delegation)
-        local_only = explicit_roles is not None and req.model.startswith("role:")
-        cur_profile = state["profile"]
-        cur_pool = state["pool"]
         active_pipeline = (
-            CollaborationPipeline(registry, cur_profile, cur_pool, mesh=None)
-            if local_only
+            CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None)
+            if explicit_roles is not None
             else state["pipeline"]
         )
         with active_jobs_lock:
             state["active_jobs"] += 1
         try:
-            run_res = active_pipeline.run(
-                user_messages[-1],
+            return active_pipeline.run(
+                prompt,
+                routing_prompt=routing_prompt,
                 explicit_roles=explicit_roles,
-                max_tokens=req.max_tokens,
+                max_tokens=max_tokens,
+                on_token=on_token,
+                cancel_event=cancel_event,
+                # Delegated/IDE prompts arrive pre-built: use this node's full hand-off budget instead of
+                # the 600-token default that used to truncate the instructions a peer was sent.
+                token_budget=state["context_budget"].handoff_token_budget,
             )
         finally:
             with active_jobs_lock:
                 state["active_jobs"] = max(0, state["active_jobs"] - 1)
-        prompt_tokens = sum(s.prompt_tokens for s in run_res.steps)
-        completion_tokens = sum(s.completion_tokens for s in run_res.steps)
 
-        return {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
-            "object": "chat.completion",
-            "created": int(time.time()),
-            "model": req.model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": run_res.final_answer},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
-            "localmesh_telemetry": {
-                "tier": cur_profile.tier.label,
-                "steps": [
-                    {
-                        "role": s.role.value,
-                        "model_id": s.model_id,
-                        "swap_time_ms": s.swap_time_ms,
-                        "tokens_per_second": s.tokens_per_second,
-                    }
-                    for s in run_res.steps
+    def _pipeline_stream_chunks(prompt: str, *, routing_prompt: Optional[str], model_name: str, max_tokens: int) -> Iterator[dict[str, Any]]:
+        """Run the multi-specialist pipeline in a worker and stream the final specialist's tokens."""
+        q: "queue.Queue[Any]" = queue.Queue()
+        done = object()
+        streamed: list[str] = []
+        cancel = threading.Event()  # set when the client disconnects (e.g. the delegating peer pressed Stop)
+
+        def on_token(step: int, total: int, role: SpecialistRole, tok: str) -> None:
+            q.put({"choices": [{"index": 0, "delta": {"content": tok}}]})
+
+        def worker() -> None:
+            try:
+                res = _pipeline_run(
+                    prompt,
+                    routing_prompt=routing_prompt,
+                    model_name=model_name,
+                    max_tokens=max_tokens,
+                    on_token=on_token,
+                    cancel_event=cancel,
+                )
+                q.put(res)
+            except Exception as exc:  # surfaced to the client as a stream error
+                q.put(exc)
+            finally:
+                q.put(done)
+
+        threading.Thread(target=worker, daemon=True).start()
+        try:
+            yield from _drain_pipeline_queue(q, done, streamed)
+        finally:
+            cancel.set()  # generator closed early -> stop the local specialists too
+
+    def _drain_pipeline_queue(q: "queue.Queue[Any]", done: object, streamed: list[str]) -> Iterator[dict[str, Any]]:
+        while True:
+            item = q.get()
+            if item is done:
+                return
+            if isinstance(item, Exception):
+                raise _UpstreamError(500, str(item))
+            if isinstance(item, dict):
+                streamed.append(item["choices"][0]["delta"].get("content") or "")
+                yield item
+                continue
+            # PipelineRunResult: emit any final text that was not streamed (e.g. remote peer, appended code)
+            final = item.final_answer or ""
+            already = "".join(streamed)
+            if final and not already:
+                yield {"choices": [{"index": 0, "delta": {"content": final}}]}
+            yield {
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": sum(s.prompt_tokens for s in item.steps),
+                    "completion_tokens": sum(s.completion_tokens for s in item.steps),
+                },
+                # Lets a delegating mesh node report the real remote model / speed / swap time
+                "localmesh_telemetry": {
+                    "steps": [
+                        {"role": s.role.value, "model_id": s.model_id, "tokens_per_second": s.tokens_per_second, "ttft_ms": s.ttft_ms}
+                        for s in item.steps
+                    ],
+                    "total_swap_time_ms": item.total_swap_time_ms,
+                },
+            }
+
+    def _openai_sse(chunks: Iterator[dict[str, Any]], model_name: str) -> Iterator[str]:
+        cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created = int(time.time())
+        try:
+            for chunk in chunks:
+                chunk.setdefault("id", cid)
+                chunk["object"] = "chat.completion.chunk"
+                chunk.setdefault("created", created)
+                chunk["model"] = model_name
+                yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+        except _UpstreamError as exc:
+            yield f"data: {json.dumps(openai_error(exc.message, status=exc.status, err_type='server_error'))}\n\n"
+        except Exception as exc:
+            yield f"data: {json.dumps(openai_error(str(exc), status=500, err_type='server_error'))}\n\n"
+        yield "data: [DONE]\n\n"
+
+    def _anthropic_sse(chunks: Iterator[dict[str, Any]], model_name: str, input_tokens: int) -> Iterator[str]:
+        tr = AnthropicStreamTranslator(model=model_name, input_tokens=input_tokens)
+        yield tr.start()
+        try:
+            for chunk in chunks:
+                out = tr.feed(chunk)
+                if out:
+                    yield out
+        except _UpstreamError as exc:
+            yield sse(anthropic_error(exc.message, err_type=anthropic_error_type(exc.status)), "error")
+            return
+        except Exception as exc:
+            yield sse(anthropic_error(str(exc), err_type="api_error"), "error")
+            return
+        yield tr.finish()
+
+    _sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+    @app.post("/v1/chat/completions")
+    def chat_completions(req: ChatCompletionRequest) -> Any:
+        messages = [m.model_dump(exclude_none=True) for m in req.messages]
+        roles = [m["role"] for m in messages]
+        max_tokens = req.max_completion_tokens or req.max_tokens
+
+        if _wants_pipeline(req.model, roles, bool(req.tools)):
+            user_messages = [flatten_text(m.get("content")) for m in messages if m["role"] == "user"]
+            prompt = user_messages[-1] if user_messages else ""
+            if not prompt.strip():
+                return JSONResponse(status_code=400, content=openai_error("At least one non-empty user message is required."))
+            if req.stream:
+                chunks = _pipeline_stream_chunks(prompt, routing_prompt=None, model_name=req.model, max_tokens=max_tokens or 1024)
+                return StreamingResponse(_openai_sse(chunks, req.model), media_type="text/event-stream", headers=_sse_headers)
+            run_res = _pipeline_run(prompt, routing_prompt=None, model_name=req.model, max_tokens=max_tokens or 1024)
+            prompt_tokens = sum(s.prompt_tokens for s in run_res.steps)
+            completion_tokens = sum(s.completion_tokens for s in run_res.steps)
+            cur_profile = state["profile"]
+            return {
+                "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                "object": "chat.completion",
+                "created": int(time.time()),
+                "model": req.model,
+                "choices": [
+                    {"index": 0, "message": {"role": "assistant", "content": run_res.final_answer}, "finish_reason": "stop"}
                 ],
-                "total_swap_time_ms": run_res.total_swap_time_ms,
-                "peak_memory_gb": run_res.pool_stats.peak_memory_gb,
-            },
-        }
+                "usage": {
+                    "prompt_tokens": prompt_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                },
+                "localmesh_telemetry": {
+                    "tier": cur_profile.tier.label,
+                    "steps": [
+                        {
+                            "role": s.role.value,
+                            "model_id": s.model_id,
+                            "swap_time_ms": s.swap_time_ms,
+                            "tokens_per_second": s.tokens_per_second,
+                        }
+                        for s in run_res.steps
+                    ],
+                    "total_swap_time_ms": run_res.total_swap_time_ms,
+                    "peak_memory_gb": run_res.pool_stats.peak_memory_gb,
+                },
+            }
+
+        model_spec = _resolve_direct_model(req.model, _has_images(messages))
+        payload = _build_direct_payload(
+            model_spec,
+            messages,
+            max_tokens=max_tokens,
+            temperature=req.temperature,
+            tools=req.tools,
+            tool_choice=req.tool_choice,
+            stop=req.stop,
+            thinking=bool((req.model_extra or {}).get("reasoning_effort")),
+        )
+        try:
+            if req.stream:
+                chunks = _open_stream(_direct_stream(model_spec, payload))
+                return StreamingResponse(_openai_sse(chunks, req.model), media_type="text/event-stream", headers=_sse_headers)
+            data = _direct_completion(model_spec, payload)
+        except _UpstreamError as exc:
+            return JSONResponse(status_code=exc.status if exc.status < 500 else 502, content=openai_error(exc.message, status=exc.status))
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
+        data["model"] = req.model
+        return data
 
     @app.post("/v1/messages")
-    def anthropic_messages(req: AnthropicMessagesRequest) -> dict:
-        """Anthropic Messages API-compatible endpoint for drop-in agent/IDE compatibility."""
-        user_texts = [
-            _flatten_anthropic_content(m.content)
-            for m in req.messages
-            if m.role == "user"
-        ]
-        user_texts = [t for t in user_texts if t]
-        if not user_texts:
-            raise HTTPException(status_code=400, detail="At least one non-empty user message is required.")
+    def anthropic_messages(req: AnthropicMessagesRequest) -> Any:
+        """Anthropic Messages API (Claude Code compatible): tools, tool_use/tool_result, images, SSE streaming."""
+        roles = [m.role for m in req.messages]
 
-        sys_text = _flatten_anthropic_content(req.system) if req.system else ""
-        prompt_text = f"{sys_text}\n\n{user_texts[-1]}" if sys_text else user_texts[-1]
+        if _wants_pipeline(req.model, roles, bool(req.tools)):
+            user_text = flatten_text(req.messages[-1].content) if req.messages else ""
+            if not user_text:
+                return JSONResponse(status_code=400, content=anthropic_error("At least one non-empty user message is required."))
+            sys_text = flatten_text(req.system) if req.system else ""
+            prompt_text = f"{sys_text}\n\n{user_text}" if sys_text else user_text
+            if req.stream:
+                chunks = _pipeline_stream_chunks(prompt_text, routing_prompt=user_text, model_name=req.model, max_tokens=req.max_tokens)
+                return StreamingResponse(
+                    _anthropic_sse(chunks, req.model, estimate_tokens(prompt_text)),
+                    media_type="text/event-stream",
+                    headers=_sse_headers,
+                )
+            run_res = _pipeline_run(prompt_text, routing_prompt=user_text, model_name=req.model, max_tokens=req.max_tokens)
+            return {
+                "id": f"msg_{uuid.uuid4().hex[:16]}",
+                "type": "message",
+                "role": "assistant",
+                "model": req.model,
+                "content": [{"type": "text", "text": run_res.final_answer}],
+                "stop_reason": "end_turn",
+                "stop_sequence": None,
+                "usage": {
+                    "input_tokens": sum(s.prompt_tokens for s in run_res.steps),
+                    "output_tokens": sum(s.completion_tokens for s in run_res.steps),
+                },
+            }
 
-        explicit_roles: Optional[list[SpecialistRole]] = None
-        if req.model.startswith("role:"):
-            role_name = req.model.split(":", 1)[1].strip().lower()
-            try:
-                explicit_roles = [SpecialistRole(role_name)]
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
-
-        local_only = explicit_roles is not None and req.model.startswith("role:")
-        cur_profile = state["profile"]
-        cur_pool = state["pool"]
-        active_pipeline = (
-            CollaborationPipeline(registry, cur_profile, cur_pool, mesh=None)
-            if local_only
-            else state["pipeline"]
+        messages = anthropic_to_openai_messages(req.system, req.messages)
+        model_spec = _resolve_direct_model(req.model, _has_images(messages))
+        thinking = bool(req.thinking and req.thinking.get("type") == "enabled")
+        payload = _build_direct_payload(
+            model_spec,
+            messages,
+            max_tokens=req.max_tokens,
+            temperature=req.temperature,
+            tools=anthropic_tools_to_openai(req.tools),
+            tool_choice=anthropic_tool_choice_to_openai(req.tool_choice),
+            stop=req.stop_sequences,
+            thinking=thinking,
         )
-        with active_jobs_lock:
-            state["active_jobs"] += 1
         try:
-            run_res = active_pipeline.run(
-                prompt_text,
-                routing_prompt=user_texts[-1],
-                explicit_roles=explicit_roles,
-                max_tokens=req.max_tokens,
-            )
-        finally:
-            with active_jobs_lock:
-                state["active_jobs"] = max(0, state["active_jobs"] - 1)
+            if req.stream:
+                chunks = _open_stream(_direct_stream(model_spec, payload))
+                return StreamingResponse(
+                    _anthropic_sse(chunks, req.model, estimate_tokens(json.dumps(messages))),
+                    media_type="text/event-stream",
+                    headers=_sse_headers,
+                )
+            data = _direct_completion(model_spec, payload)
+        except _UpstreamError as exc:
+            status = exc.status if exc.status < 500 else 502
+            return JSONResponse(status_code=status, content=anthropic_error(exc.message, err_type=anthropic_error_type(status)))
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content=anthropic_error(str(exc), err_type="overloaded_error"))
+        return openai_to_anthropic_response(data, model=req.model)
 
-        input_tokens = sum(s.prompt_tokens for s in run_res.steps)
-        output_tokens = sum(s.completion_tokens for s in run_res.steps)
-        return {
-            "id": f"msg_{uuid.uuid4().hex[:16]}",
-            "type": "message",
-            "role": "assistant",
-            "model": req.model,
-            "content": [{"type": "text", "text": run_res.final_answer}],
-            "stop_reason": "end_turn",
-            "stop_sequence": None,
-            "usage": {
-                "input_tokens": input_tokens,
-                "output_tokens": output_tokens,
-            },
-        }
+    @app.post("/v1/messages/count_tokens")
+    def anthropic_count_tokens(req: AnthropicCountTokensRequest) -> dict:
+        """Approximate token count (Claude Code calls this to manage its context window)."""
+        messages = anthropic_to_openai_messages(req.system, req.messages)
+        text = json.dumps(messages, ensure_ascii=False) + json.dumps(req.tools or [], ensure_ascii=False)
+        return {"input_tokens": estimate_tokens(text)}
+
+    @app.exception_handler(RequestValidationError)
+    async def _v1_validation_errors(request: Request, exc: RequestValidationError):
+        """Return OpenAI / Anthropic-shaped errors to SDK clients instead of FastAPI's 422 detail list."""
+        path = request.url.path
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(x) for x in first.get("loc", []) if x != "body")
+        msg = f"{loc}: {first.get('msg', 'invalid request')}" if loc else str(first.get("msg", "invalid request"))
+        if path.startswith("/v1/messages"):
+            return JSONResponse(status_code=400, content=anthropic_error(msg))
+        if path.startswith("/v1/"):
+            return JSONResponse(status_code=400, content=openai_error(msg))
+        from fastapi.exception_handlers import request_validation_exception_handler
+
+        return await request_validation_exception_handler(request, exc)
 
     @app.post("/mcp")
     def mcp_http_endpoint(payload: dict[str, Any]) -> Response:
@@ -1599,8 +2254,9 @@ def create_app(
         }
 
     @app.post("/api/mcp/call")
-    def mcp_call_external_tool(req: MCPToolCallRequest) -> dict:
+    def mcp_call_external_tool(req: MCPToolCallRequest, request: Request = None) -> dict:
         """Invoke a tool on a configured external MCP server."""
+        _require_admin(request)
         try:
             res = mcp_mgr.call_tool(req.server, req.tool, req.arguments)
             return {"status": "ok", "result": res}
@@ -1616,7 +2272,8 @@ def create_app(
         return kb.status()
 
     @app.post("/api/kb/index")
-    def kb_index_folder(req: KBIndexRequest) -> dict:
+    def kb_index_folder(req: KBIndexRequest, request: Request = None) -> dict:
+        _require_admin(request)
         if kb is None:
             raise HTTPException(status_code=503, detail="Knowledge Base storage unavailable.")
         try:
@@ -1624,9 +2281,12 @@ def create_app(
             return {"status": "ok", **stats}
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/kb/clear")
-    def kb_clear() -> dict:
+    def kb_clear(request: Request = None) -> dict:
+        _require_admin(request)
         if kb is not None:
             kb.clear()
         return {"status": "ok"}

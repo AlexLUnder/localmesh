@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable, Optional, TextIO
 
+from localmesh import __version__
 from localmesh.hardware.profiler import HardwareProfile
 from localmesh.mesh.coordinator import MeshCoordinator
 from localmesh.orchestrator.pipeline import CollaborationPipeline
@@ -33,7 +34,7 @@ class LocalMeshMCPServer:
         pool: ModelPoolManager,
         mesh: Optional[MeshCoordinator] = None,
         server_name: str = "localmesh",
-        server_version: str = "0.2.0",
+        server_version: str = __version__,
     ) -> None:
         self.pipeline = pipeline
         self.profile = profile

@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import threading
 import time
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import httpx
 import yaml
@@ -15,6 +15,23 @@ from pydantic import BaseModel, Field
 
 from localmesh.orchestrator.handoff import HandoffPacket, StepResult
 from localmesh.registry.catalog import SpecialistRole
+
+# Marks a request that originates from another mesh node, so the receiver never fans out again
+# (prevents A -> B -> A recursion on diagnostics / tool proxying).
+HOP_HEADER = "X-LocalMesh-Hop"
+
+
+def _num(value: object) -> Optional[float]:
+    """Coerce untrusted peer telemetry to a finite float (or None)."""
+    try:
+        f = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+class ForcedPeerUnavailable(RuntimeError):
+    """The user pinned execution to a specific peer, but it is missing or offline."""
 
 
 class MeshPeer(BaseModel):
@@ -93,6 +110,34 @@ class MeshCoordinator:
         self._lock = threading.Lock()
         self._recent_dispatches: dict[str, list[float]] = {}
 
+    #: Re-use a peer's health for this long when choosing where to run a step.
+    health_ttl_online_s: float = 8.0
+    #: An offline peer is not re-probed more often than this (avoids a 3.5s stall per pipeline step).
+    health_ttl_offline_s: float = 30.0
+
+    def cached_health(self, peer: MeshPeer, *, client: Optional[httpx.Client] = None) -> PeerHealth:
+        """Peer health with a short TTL cache, probing in parallel-safe fashion."""
+        cache: dict[str, PeerHealth] = self.__dict__.setdefault("_health_cache", {})
+        key = f"{peer.name}|{peer.base_url}"
+        cached = cache.get(key)
+        if cached is not None:
+            ttl = self.health_ttl_online_s if cached.online else self.health_ttl_offline_s
+            if time.time() - cached.checked_at < ttl:
+                return cached
+        health = self.probe_peer(peer, client=client)
+        if not health.checked_at:
+            health.checked_at = time.time()
+        cache[key] = health
+        return health
+
+    def invalidate_health(self, peer_name: Optional[str] = None) -> None:
+        cache: dict[str, PeerHealth] = self.__dict__.setdefault("_health_cache", {})
+        if peer_name is None:
+            cache.clear()
+        else:
+            for k in [k for k in cache if k.split("|", 1)[0] == peer_name]:
+                cache.pop(k, None)
+
     @classmethod
     def from_file(cls, path: Path) -> MeshCoordinator:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -118,6 +163,7 @@ class MeshCoordinator:
             self.peers = [p for p in self.peers if p.base_url != peer.base_url and p.name != peer.name]
             if peer.enabled:
                 self.peers.append(peer)
+        self.invalidate_health(peer.name)
 
     def remove_peer(self, name_or_url: str) -> bool:
         target = name_or_url.rstrip("/")
@@ -280,7 +326,14 @@ class MeshCoordinator:
         *,
         client: Optional[httpx.Client] = None,
     ) -> Optional[MeshPeer]:
-        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking."""
+        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking.
+
+        Raises ForcedPeerUnavailable when execution is pinned to a peer that is missing or offline,
+        instead of silently running locally.
+        """
+        if role == SpecialistRole.VISION:
+            # Images are not forwarded to peers yet: never answer a vision step blind on a remote node.
+            return None
         with self._lock:
             pref = self.preferred_node
             if pref.lower() == "local":
@@ -288,7 +341,10 @@ class MeshCoordinator:
             if pref.lower() != "auto":
                 forced = [p for p in self.peers if p.name.lower() == pref.lower() and p.enabled]
                 if not forced:
-                    return None
+                    raise ForcedPeerUnavailable(
+                        f"Execution is pinned to mesh peer '{pref}', but it is no longer configured. "
+                        "Pick another target (or Auto/Local) in the Execution Target selector."
+                    )
                 target_peer = forced[0]
             else:
                 target_peer = None
@@ -300,12 +356,26 @@ class MeshCoordinator:
             ]
 
         if target_peer is not None:
-            health = self.probe_peer(target_peer, client=client)
-            return target_peer if health.online else None
+            health = self.cached_health(target_peer, client=client)
+            if not health.online:
+                # The user explicitly chose this peer: re-check now rather than trusting a cached "offline".
+                self.invalidate_health(target_peer.name)
+                health = self.cached_health(target_peer, client=client)
+            if not health.online:
+                raise ForcedPeerUnavailable(
+                    f"Execution is pinned to mesh peer '{target_peer.name}', which is offline "
+                    f"(no response from {target_peer.base_url}). Switch the Execution Target to Auto or Local to run here."
+                )
+            return target_peer
 
         scored: list[tuple[float, MeshPeer]] = []
-        for peer in eligible:
-            health = self.probe_peer(peer, client=client)
+        # Probe the (uncached) eligible peers concurrently, so N offline peers cost one timeout, not N.
+        if len(eligible) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(eligible))) as pool:
+                healths = list(pool.map(lambda pr: self.cached_health(pr, client=client), eligible))
+        else:
+            healths = [self.cached_health(pr, client=client) for pr in eligible]
+        for peer, health in zip(eligible, healths):
             if not health.online:
                 continue
             # Outrank check: allow higher-tier peers, OR equal-tier peers that have a warm model / GPU VRAM headroom
@@ -333,8 +403,15 @@ class MeshCoordinator:
         *,
         max_tokens: int = 1024,
         client: Optional[httpx.Client] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> StepResult:
-        """Delegate a single specialist role to a remote LocalMesh or OpenAI-compatible peer."""
+        """Delegate a single specialist role to a remote LocalMesh or OpenAI-compatible peer.
+
+        Streams from the peer (tokens forwarded to `on_token`, real time-to-first-token); setting
+        `cancel_event` closes the connection, which stops generation on the remote node. Peers that
+        answer with plain JSON (older LocalMesh versions) are still supported.
+        """
         self._record_dispatch(peer.name)
         owns = client is None
         http = client or httpx.Client(timeout=self.inference_timeout_s)
@@ -344,26 +421,71 @@ class MeshCoordinator:
             if peer.engine == "openai"
             else f"role:{role.value}"
         )
+        first_token_ms: Optional[float] = None
         try:
-            resp = http.post(
+            with http.stream(
+                "POST",
                 f"{peer.base_url}/v1/chat/completions",
                 headers=peer.auth_headers(),
                 json={
                     "model": target_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
                 },
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            ) as resp:
+                resp.raise_for_status()
+                if "text/event-stream" in resp.headers.get("content-type", ""):
+                    parts: list[str] = []
+                    usage: dict = {}
+                    telemetry: dict = {}
+                    for line in resp.iter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            break  # leaving the block closes the socket -> the peer cancels its run
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if chunk.get("error"):
+                            err = chunk["error"]
+                            raise RuntimeError(err.get("message") if isinstance(err, dict) else str(err))
+                        if isinstance(chunk.get("usage"), dict):
+                            usage = chunk["usage"]
+                        if isinstance(chunk.get("localmesh_telemetry"), dict):
+                            telemetry = chunk["localmesh_telemetry"]
+                        for choice in chunk.get("choices") or []:
+                            delta = (choice.get("delta") or {}).get("content")
+                            if delta:
+                                if first_token_ms is None:
+                                    first_token_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                parts.append(delta)
+                                if on_token is not None:
+                                    on_token(delta)
+                    data = {
+                        "choices": [{"message": {"content": "".join(parts)}}],
+                        "usage": usage,
+                        "localmesh_telemetry": telemetry,
+                        "model": target_model,
+                    }
+                else:
+                    resp.read()
+                    data = resp.json()
+                    if on_token is not None and data["choices"][0]["message"].get("content"):
+                        on_token(data["choices"][0]["message"]["content"])
         finally:
             if owns:
                 http.close()
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        content = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {})
-        telemetry = data.get("localmesh_telemetry", {})
+        content = data["choices"][0]["message"]["content"] or ""
+        usage = data.get("usage", {}) or {}
+        telemetry = data.get("localmesh_telemetry", {}) or {}
         remote_steps = telemetry.get("steps") or []
         remote_tps = float(remote_steps[0].get("tokens_per_second", 0.0)) if remote_steps else 0.0
         remote_swap = float(telemetry.get("total_swap_time_ms", 0.0))
@@ -384,7 +506,7 @@ class MeshCoordinator:
             model_id=f"{peer.name}/{remote_model}",
             output=content,
             compressed_summary=HandoffPacket.compress_text(content),
-            ttft_ms=round(total_ms * 0.2, 2),
+            ttft_ms=first_token_ms if first_token_ms is not None else total_ms,
             generation_time_ms=total_ms,
             swap_time_ms=remote_swap,
             tokens_per_second=remote_tps,
@@ -395,7 +517,7 @@ class MeshCoordinator:
     def probe_peer_diagnostics(self, peer: MeshPeer, *, timeout_s: float = 2.0) -> dict:
         """Fetch live CPU/RAM/VRAM/loaded-models diagnostics from a remote mesh peer."""
         t0 = time.perf_counter()
-        headers = peer.auth_headers()
+        headers = {**peer.auth_headers(), HOP_HEADER: "1"}
         if peer.engine == "localmesh":
             try:
                 resp = httpx.get(f"{peer.base_url}/api/diagnostics", headers=headers, timeout=timeout_s)
@@ -409,13 +531,24 @@ class MeshCoordinator:
                         "online": True,
                         "engine": "localmesh",
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                        "hostname": node.get("hostname") or peer.name,
-                        "cpu_pct": node.get("cpu_pct"),
-                        "ram_used_gb": node.get("ram_used_gb"),
-                        "ram_total_gb": node.get("ram_total_gb"),
-                        "disk_free_gb": node.get("disk_free_gb"),
-                        "gpus": node.get("gpus") or [],
-                        "loaded_models": data.get("loaded_models") or [],
+                        "hostname": str(node.get("hostname") or peer.name)[:80],
+                        "cpu_pct": _num(node.get("cpu_pct")),
+                        "ram_used_gb": _num(node.get("ram_used_gb")),
+                        "ram_total_gb": _num(node.get("ram_total_gb")),
+                        "disk_free_gb": _num(node.get("disk_free_gb")),
+                        "gpus": [
+                            {
+                                "name": str(g.get("name") or "GPU")[:80],
+                                "vendor": str(g.get("vendor") or "")[:20],
+                                "vram_total_gb": _num(g.get("vram_total_gb")) or 0.0,
+                                "vram_used_gb": _num(g.get("vram_used_gb")) or 0.0,
+                                "temp_c": _num(g.get("temp_c")),
+                                "util_pct": _num(g.get("util_pct")),
+                            }
+                            for g in (node.get("gpus") or [])
+                            if isinstance(g, dict)
+                        ],
+                        "loaded_models": [str(m)[:120] for m in (data.get("loaded_models") or []) if m is not None],
                     }
             except Exception:
                 pass

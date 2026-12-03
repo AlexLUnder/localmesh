@@ -1190,7 +1190,7 @@ textarea:focus { outline: none; }
     position: fixed;
     inset: 0;
     z-index: 45;
-    height: 100vh;
+    height: 100dvh;
   }
 }
 
@@ -1411,26 +1411,27 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
   .ux-pill { padding: 3px 8px; font-size: 0.7rem; }
 }
 
-/* Unfolded Inner Screen (Z Fold square/tablet viewport 660px - 1120px)
-   Side-by-side 50/50 Chat + Live Canvas with drawer sidebar */
-@media (min-width: 660px) and (max-width: 1120px) {
-  .app-shell.canvas-open {
-    grid-template-columns: 1fr 1fr !important;
+/* Wide screens that are still too narrow for sidebar + chat + canvas (≈901-1199 CSS px:
+   Galaxy Z Fold 8 / Fold 8 Ultra main screen in landscape). With the canvas open, chat and canvas
+   share the width 50/50 and the sidebar becomes an overlay drawer (previously the sidebar stayed a
+   grid item and pushed the canvas off-screen). */
+@media (min-width: 901px) and (max-width: 1199px) {
+  /* the sidebar is out of flow here (fixed drawer), so only chat + canvas are grid items */
+  .app-shell.canvas-open,
+  .app-shell.sidebar-collapsed.canvas-open {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   }
-  .app-shell.canvas-open .canvas-pane {
-    position: relative !important;
-    inset: auto !important;
-    width: auto !important;
-    height: 100dvh !important;
-    border-left: 1px solid var(--border-bright);
-    z-index: 5;
+  .app-shell.canvas-open .sidebar {
+    position: fixed;
+    top: 0; bottom: 0; left: 0;
+    width: 280px;
+    z-index: 40;
+    transform: translateX(-100%);
+    transition: transform 0.28s var(--ease);
   }
-  .mobile-nav {
-    display: none !important;
-  }
-  .center-stage {
-    padding-bottom: 0 !important;
-  }
+  .app-shell.canvas-open.mobile-drawer-open .sidebar { transform: translateX(0); }
+  .app-shell.canvas-open.mobile-drawer-open .mobile-backdrop { display: block; }
+  .app-shell.canvas-open .canvas-pane { border-left: 1px solid var(--border-bright); }
 }
 
 /* Hinge-Aware Dual-Screen Spanning (W3C CSS Viewport Segments on Galaxy Z Fold) */
@@ -1528,4 +1529,96 @@ html, body, .app-shell, .center-stage {
   #profileSelect {
     max-width: 108px;
   }
+}
+
+
+/* ---- Accessibility & mobile baseline ---- */
+.user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+textarea:focus-visible, .search-input:focus-visible { outline: none; }
+.session-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* iOS Safari zooms into inputs with font-size < 16px */
+@media (max-width: 900px) {
+  textarea, input, select { font-size: 16px; }
+  /* Touch devices cannot hover: keep the delete button visible and tappable at 44px */
+  .session-del { opacity: 0.7 !important; min-width: 40px; min-height: 40px; }
+  .msg-act-btn, .btn-icon { min-height: 36px; min-width: 36px; }
+}
+@media (hover: none) {
+  .session-del { opacity: 0.7 !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+
+/* =====================================================================
+   Galaxy Z Fold 8 family — layout by actual size, not by device guess
+   Fold 8 cover: 10:16, wide & short (~416-475 x 657-751 CSS px)
+   Fold 8 main: 4:3 (~704-821 x 933-1088 portrait, swapped in landscape)
+   Fold 8 Ultra: cover 21:9 (~412 x 960), main 10:9 (~954 x 859)
+   ===================================================================== */
+
+/* Message actions collapse to icons when the chat column is narrow (cover screen, split view). */
+.feed { container-type: inline-size; }
+@container (max-width: 560px) {
+  .msg-act-btn .lbl { display: none; }
+  .msg-act-btn { padding: 6px 8px; }
+  .msg-label { gap: 6px; }
+}
+
+/* Welcome / onboarding banner: compact, dismissible, never covers the conversation. */
+.onboarding-banner { position: relative; flex-shrink: 0; }
+.onboarding-dismiss {
+  position: absolute; top: 6px; right: 6px;
+  min-width: 32px; min-height: 32px;
+  background: transparent; border: none; color: var(--muted);
+  border-radius: 8px; cursor: pointer; font-size: 1.1rem; line-height: 1;
+}
+.onboarding-dismiss:hover { color: var(--text); background: var(--surface-2); }
+.onboarding-banner > div:first-child { padding-right: 28px; }
+.app-shell.has-messages .onboarding-banner { margin-top: 8px; padding: 8px 12px; }
+.app-shell.has-messages .onboarding-banner strong { font-size: 0.86rem; }
+.app-shell.has-messages #onboardingText { display: none; }
+
+/* Short viewports: Fold 8 cover screen and any screen with the on-screen keyboard open
+   (the viewport meta uses interactive-widget=resizes-content, so the layout shrinks with it). */
+@media (max-height: 760px) and (max-width: 900px) {
+  .onboarding-banner { margin-top: 8px; padding: 9px 12px; }
+  #onboardingText { font-size: 0.74rem !important; }
+  .empty-state h1, .hero-title { font-size: 1.5rem; }
+}
+@media (max-height: 520px) {
+  /* keyboard open: give every pixel to the conversation and the composer */
+  .mobile-nav, .onboarding-banner.show, .empty-state .examples, .example-grid { display: none !important; }
+  .center-stage { padding-bottom: 0 !important; }
+  .topbar { padding-top: 4px; padding-bottom: 4px; }
+  .toast-wrap { bottom: 12px !important; }
+}
+
+/* Touch targets (no hover = finger): at least 36px for every control in the top bar and canvas. */
+@media (hover: none), (max-width: 900px) {
+  .ux-pill { min-height: 32px; padding-left: 12px; padding-right: 12px; }
+  #toggleCanvasBtn, #sidebarToggleBtn, .btn-icon { min-height: 36px; }
+  #onboardingBtn { min-height: 34px; padding: 6px 14px; }
+  .copy-btn { min-height: 32px; padding: 6px 10px; }
+  .canvas-tab, .seg-btn, .modal-tab-btn { min-height: 36px; }
+}
+
+/* Up to 900px (Fold 8 cover, Fold 8 main in portrait, Ultra cover) chat + canvas side by side is too
+   cramped: the canvas opens as a full-height sheet that leaves the bottom navigation visible,
+   so "Chat" is always one tap away. */
+@media (max-width: 900px) {
+  .app-shell.canvas-open .canvas-pane {
+    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
+    height: auto;
+  }
+}
+@media (max-width: 900px) and (max-height: 520px) {
+  .app-shell.canvas-open .canvas-pane { bottom: 0; }
 }

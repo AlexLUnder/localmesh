@@ -52,6 +52,9 @@ class PairingManager:
         self.ttl_s = ttl_s
         self._lock = threading.Lock()
         self._active: Optional[PairingSession] = None
+        self._failed_attempts = 0
+
+    max_attempts: int = 5
 
     def start_pairing(self) -> PairingSession:
         pin = f"{secrets.randbelow(1_000_000):06d}"
@@ -62,6 +65,7 @@ class PairingManager:
         )
         with self._lock:
             self._active = session
+            self._failed_attempts = 0
         return session
 
     def confirm_pin(self, pin: str) -> Optional[dict]:
@@ -72,6 +76,10 @@ class PairingManager:
                 self._active = None
                 return None
             if not secrets.compare_digest(self._active.pin, cleaned):
+                # Burn the PIN after a few wrong guesses so the 10^6 space cannot be brute-forced.
+                self._failed_attempts += 1
+                if self._failed_attempts >= self.max_attempts:
+                    self._active = None
                 return None
             node_name = self._active.node_name
             self._active = None

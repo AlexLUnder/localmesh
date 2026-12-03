@@ -115,6 +115,12 @@ class MLXBackend(InferenceBackend):
         srv = self._servers.get(model_id)
         return srv is not None and srv.process.poll() is None
 
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        srv = self._servers.get(model_id)
+        if srv is None or srv.process.poll() is not None:
+            return None
+        return f"http://127.0.0.1:{srv.port}/v1"
+
     def generate(
         self,
         model: ModelSpec,
@@ -208,3 +214,68 @@ class MLXBackend(InferenceBackend):
     def close(self) -> None:
         for model_id in list(self._servers.keys()):
             self.unload(model_id)
+
+
+class HybridAppleBackend(InferenceBackend):
+    """Apple Silicon `engine=auto`: MLX for models that ship an MLX repo, llama-server for everything else.
+
+    `mlx_lm.server` cannot load GGUF repos and ignores images, so models without `mlx_repo` and any
+    request carrying images always go to llama.cpp (Metal) instead of failing or answering blind.
+    """
+
+    def __init__(self, mlx: InferenceBackend, llama: InferenceBackend) -> None:
+        self.mlx = mlx
+        self.llama = llama
+        self._owner: dict[str, InferenceBackend] = {}
+
+    @property
+    def context_preset(self) -> str:
+        return getattr(self.llama, "context_preset", "auto")
+
+    @context_preset.setter
+    def context_preset(self, value: str) -> None:
+        # The Compact/Auto/Extended presets only affect llama-server launches.
+        if hasattr(self.llama, "context_preset"):
+            self.llama.context_preset = value
+
+    def __getattr__(self, name: str):
+        # Delegate llama-specific attributes (rpc_workers, last_tuned_config, ...) to the llama backend.
+        if name in {"mlx", "llama", "_owner"}:
+            raise AttributeError(name)
+        return getattr(self.llama, name)
+
+    def _pick(self, model: ModelSpec) -> InferenceBackend:
+        if model.mlx_repo and not model.mmproj_filename:
+            return self.mlx
+        return self.llama
+
+    def load(self, model: ModelSpec, profile: HardwareProfile) -> float:
+        backend = self._pick(model)
+        load_ms = backend.load(model, profile)
+        self._owner[model.id] = backend
+        return load_ms
+
+    def unload(self, model_id: str) -> None:
+        backend = self._owner.pop(model_id, None)
+        if backend is not None:
+            backend.unload(model_id)
+
+    def is_loaded(self, model_id: str) -> bool:
+        backend = self._owner.get(model_id)
+        return backend is not None and backend.is_loaded(model_id)
+
+    def weights_key(self, model: ModelSpec) -> str:
+        return self._pick(model).weights_key(model)
+
+    def openai_base_url(self, model_id: str) -> Optional[str]:
+        backend = self._owner.get(model_id)
+        return backend.openai_base_url(model_id) if backend is not None else None
+
+    def generate(self, model: ModelSpec, system_prompt: str, user_prompt: str, **kwargs) -> GenerationResult:
+        backend = self._owner.get(model.id) or self._pick(model)
+        return backend.generate(model, system_prompt, user_prompt, **kwargs)
+
+    def close(self) -> None:
+        self._owner.clear()
+        self.mlx.close()
+        self.llama.close()
