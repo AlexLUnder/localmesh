@@ -243,6 +243,8 @@ export function renderMarkdown(text, onToast) {
 function buildMermaidViewerHtml(mermaidSrc, title = "Diagram") {
   const safeTitle = escapeHtml(title);
   const safeCodeJson = JSON.stringify(String(mermaidSrc || ""));
+  // Mermaid is bundled with LocalMesh (served from /assets): diagrams render fully offline.
+  const mermaidUrl = `${window.location.origin}/assets/mermaid.min.js`;
   return `<!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
@@ -268,6 +270,7 @@ function buildMermaidViewerHtml(mermaidSrc, title = "Diagram") {
   </div>
 </div>
 <div id="stage"><div id="viewport"></div></div>
+<script src="${mermaidUrl}"></script>
 <script type="module">
 const CODE = ${safeCodeJson};
 const stage = document.getElementById("stage");
@@ -294,8 +297,8 @@ document.getElementById("exportSvgBtn").onclick = () => {
 };
 
 try {
-  const mod = await import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs");
-  const mermaid = mod.default;
+  const mermaid = window.mermaid;
+  if (!mermaid) throw new Error("Mermaid library could not be loaded from LocalMesh");
   mermaid.initialize({
     startOnLoad: false,
     theme: "dark",

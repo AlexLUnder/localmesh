@@ -225,6 +225,8 @@ _ALLOWED_UI_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "api.js": "application/javascript; charset=utf-8",
+    # Mermaid 11.4.1 UMD build (MIT, https://github.com/mermaid-js/mermaid), bundled for offline diagrams
+    "mermaid.min.js": "application/javascript; charset=utf-8",
     "canvas.js": "application/javascript; charset=utf-8",
     "visuals.js": "application/javascript; charset=utf-8",
     "icons.js": "application/javascript; charset=utf-8",

@@ -132,3 +132,5 @@ python scripts/ui_smoke.py http://127.0.0.1:8000                 # headless UI s
 ## License
 
 Released under the [MIT License](LICENSE).
+
+Bundled third-party code: [Mermaid](https://github.com/mermaid-js/mermaid) 11.4.1 (`src/localmesh/ui/mermaid.min.js`, MIT License) for offline diagram rendering.
