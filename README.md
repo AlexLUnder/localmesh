@@ -127,6 +127,8 @@ pytest -v
 for f in src/localmesh/ui/*.js; do node --check "$f"; done
 python scripts/security_check.py --url http://127.0.0.1:8000   # against a running server
 python scripts/ui_smoke.py http://127.0.0.1:8000                 # headless UI smoke test (needs playwright)
+python scripts/ui_viewports.py http://127.0.0.1:8000 shots/      # Galaxy Z Fold 8 / Fold 8 Ultra layout audit + screenshots
+# On a real phone open http://<host>:8000/?debug=viewport to read the actual CSS viewport / DPR
 ```
 
 ## License

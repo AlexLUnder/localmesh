@@ -197,6 +197,33 @@ function buildPeerPayload(name, url, engine) {
   return payload;
 }
 
+// Empty state <-> conversation: also lets CSS compact the welcome banner once messages exist.
+function setEmptyState(display) {
+  if (emptyState) emptyState.style.display = display;
+  appShell.classList.toggle("has-messages", display === "none");
+}
+
+// Welcome / demo banner can be dismissed (remembered per banner text, so new warnings still show).
+const onboardingDismissBtn = document.getElementById("onboardingDismissBtn");
+function bannerKey() {
+  return "lm_banner_dismissed:" + (onboardingText?.textContent || "").slice(0, 80);
+}
+if (onboardingDismissBtn) {
+  onboardingDismissBtn.addEventListener("click", () => {
+    onboardingBanner.classList.remove("show");
+    try {
+      localStorage.setItem(bannerKey(), "1");
+    } catch (_) {}
+  });
+}
+function bannerDismissed() {
+  try {
+    return localStorage.getItem(bannerKey()) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+
 // Coerce untrusted (peer-supplied) telemetry values to numbers before interpolating into HTML.
 function num(v, fallback = "?") {
   const n = Number(v);
@@ -285,8 +312,13 @@ nerdToggle.addEventListener("change", () => {
 });
 
 // Sidebar & Mobile Drawer
+// The sidebar is an overlay drawer on phones/foldables (<= 900px) and, while the canvas is open,
+// up to 1199px (Fold 8 / Fold 8 Ultra main screen in landscape); otherwise it collapses in place.
+function sidebarIsDrawer() {
+  return window.innerWidth <= 900 || (window.innerWidth < 1200 && appShell.classList.contains("canvas-open"));
+}
 sidebarToggleBtn.addEventListener("click", () => {
-  if (window.innerWidth <= 900) appShell.classList.toggle("mobile-drawer-open");
+  if (sidebarIsDrawer()) appShell.classList.toggle("mobile-drawer-open");
   else appShell.classList.toggle("sidebar-collapsed");
 });
 mobileBackdrop.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
@@ -417,12 +449,12 @@ function applySystemData(data) {
     onboardingText.textContent = !data.engine_installed
       ? "First run: open 'System & Models' or run `localmesh pull` to download the engine and models."
       : "No models downloaded for this Tier yet: click here for 1-click specialist setup.";
-    onboardingBanner.classList.add("show");
+    onboardingBanner.classList.toggle("show", !bannerDismissed());
   } else if (data.mode !== "real") {
     // Simulated backend: make it impossible to mistake canned demo answers for real model output.
     onboardingText.textContent =
       "Demo mode: answers are simulated. Restart with `localmesh serve --real` (or `localmesh app`) to use your local models.";
-    onboardingBanner.classList.add("show");
+    onboardingBanner.classList.toggle("show", !bannerDismissed());
   } else {
     onboardingBanner.classList.remove("show");
   }
@@ -1471,7 +1503,7 @@ async function restoreSession(sid) {
 
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
-  if (emptyState) emptyState.style.display = data.messages.length ? "none" : "block";
+  setEmptyState(data.messages.length ? "none" : "block");
 
   data.messages.forEach((m) => {
     const el = document.createElement("div");
@@ -1503,7 +1535,7 @@ async function startNewChat(notify = true) {
   canvas.clear();
   ctxPctEl.textContent = "0%";
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
-  if (emptyState) emptyState.style.display = "block";
+  setEmptyState("block");
   appShell.classList.remove("mobile-drawer-open");
   renderSessions(sessionSearchEl.value);
   if (notify) showToast("Started new chat");
@@ -1692,9 +1724,9 @@ function createBotMessageCard(promptText) {
     <div class="msg-label">
       <span>LocalMesh</span>
       <span class="msg-actions">
-        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response">${icon("refresh", 12)} Regenerate</button>
-        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud">${icon("volume", 12)} Speak</button>
-        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response">${icon("copy", 12)} Copy</button>
+        <button class="msg-act-btn regen-msg-btn" type="button" title="Regenerate response" aria-label="Regenerate response">${icon("refresh", 12)}<span class="lbl"> Regenerate</span></button>
+        <button class="msg-act-btn speak-msg-btn" type="button" title="Read response aloud" aria-label="Read response aloud">${icon("volume", 12)}<span class="lbl"> Speak</span></button>
+        <button class="msg-act-btn copy-msg-btn" type="button" title="Copy response" aria-label="Copy response">${icon("copy", 12)}<span class="lbl"> Copy</span></button>
       </span>
     </div>
     <div class="status-ribbon">
@@ -1723,15 +1755,15 @@ function createBotMessageCard(promptText) {
       }
       if (window.speechSynthesis.speaking) {
         window.speechSynthesis.cancel();
-        speakBtn.innerHTML = `${icon("volume", 12)} Speak`;
+        speakBtn.innerHTML = `${icon("volume", 12)}<span class="lbl"> Speak</span>`;
         return;
       }
       if (!finalAnswerText) return;
       const clean = finalAnswerText.replace(/```[\s\S]*?```/g, " code block ").replace(/[#*_`>|]/g, " ");
       const utt = new SpeechSynthesisUtterance(clean.slice(0, 2000));
-      utt.onend = () => (speakBtn.innerHTML = `${icon("volume", 12)} Speak`);
-      utt.onerror = () => (speakBtn.innerHTML = `${icon("volume", 12)} Speak`);
-      speakBtn.innerHTML = `${icon("mute", 12)} Mute`;
+      utt.onend = () => (speakBtn.innerHTML = `${icon("volume", 12)}<span class="lbl"> Speak</span>`);
+      utt.onerror = () => (speakBtn.innerHTML = `${icon("volume", 12)}<span class="lbl"> Speak</span>`);
+      speakBtn.innerHTML = `${icon("mute", 12)}<span class="lbl"> Mute</span>`;
       window.speechSynthesis.speak(utt);
     });
   }
@@ -1779,7 +1811,7 @@ async function attachToLiveRun(sid, existingEls = null) {
             if (!els) {
               sessionId = sid;
               await restoreSession(sid).catch(() => {});
-              if (emptyState) emptyState.style.display = "none";
+              setEmptyState("none");
               if (d.prompt && (!chatTranscript.length || chatTranscript[chatTranscript.length - 1].content !== d.prompt)) {
                 const userEl = document.createElement("div");
                 userEl.className = "msg user";
@@ -1945,11 +1977,11 @@ async function stopCurrentRun() {
 
 async function sendPrompt(text) {
   if (!text.trim()) return;
-  if (emptyState) emptyState.style.display = "none";
+  setEmptyState("none");
 
   const userEl = document.createElement("div");
   userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend">${icon("edit", 12)} Edit</button></span></div><div class="user-text">${escapeHtml(text)}</div>`;
+  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend" aria-label="Edit and resend">${icon("edit", 12)}<span class="lbl"> Edit</span></button></span></div><div class="user-text">${escapeHtml(text)}</div>`;
   userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
     promptInput.value = text;
     promptInput.focus();
@@ -2510,6 +2542,34 @@ window.addEventListener("localmesh:run-blender", async (e) => {
     }
   }
 });
+
+// ?debug=viewport — live CSS-pixel size, device pixel ratio, orientation and fold segments, to tune
+// layouts on real hardware (e.g. Galaxy Z Fold 8 cover vs main screen, One UI screen zoom).
+(function viewportDebugOverlay() {
+  let enabled = false;
+  try {
+    enabled = new URLSearchParams(window.location.search).get("debug") === "viewport";
+  } catch (_) {}
+  if (!enabled) return;
+  const box = document.createElement("div");
+  box.style.cssText =
+    "position:fixed;top:calc(env(safe-area-inset-top,0px) + 4px);left:50%;transform:translateX(-50%);z-index:9999;" +
+    "background:rgba(0,0,0,.82);color:#6ee7b7;font:600 12px/1.35 ui-monospace,monospace;padding:6px 10px;" +
+    "border-radius:8px;border:1px solid #10b981;pointer-events:none;text-align:center;white-space:pre";
+  document.body.appendChild(box);
+  const render = () => {
+    const vv = window.visualViewport;
+    const seg = ["horizontal-viewport-segments: 2", "vertical-viewport-segments: 2"].filter((q) => window.matchMedia(`(${q})`).matches);
+    box.textContent =
+      `${window.innerWidth} x ${window.innerHeight} CSS px · dpr ${window.devicePixelRatio}\n` +
+      `screen ${screen.width} x ${screen.height} · ${screen.orientation ? screen.orientation.type : ""}` +
+      (vv ? `\nvisual ${Math.round(vv.width)} x ${Math.round(vv.height)}` : "") +
+      (seg.length ? `\n${seg.join(", ")}` : "");
+  };
+  render();
+  window.addEventListener("resize", render);
+  window.visualViewport && window.visualViewport.addEventListener("resize", render);
+})();
 
 initOnDeviceUI();
 hydrateIcons();
