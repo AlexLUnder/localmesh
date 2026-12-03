@@ -1702,3 +1702,13 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   .session-del { min-width: 40px; min-height: 40px; opacity: 0.7; }
   .session-item { min-height: 44px; }
 }
+
+/* Long option labels must never push selects off-screen (Fold 8 cover: Control Center) */
+.modal select, .modal input:not([type=checkbox]):not([type=radio]) { max-width: 100%; min-width: 0; }
+#contextPresetSelect, #tierSelect { width: 100%; max-width: 100%; text-overflow: ellipsis; }
+.modal-tab-panel > div[style*="justify-content:space-between"] > div { min-width: 0; max-width: 100%; }
+
+/* Touch screens of any width (Fold 8 main screen in landscape is > 900px): inputs and selects finger-sized */
+@media (hover: none) {
+  .search-input, select, #profileSelect { min-height: 36px; }
+}
