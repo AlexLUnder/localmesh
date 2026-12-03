@@ -2,6 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <script>
+    /* Apply the saved / system theme before first paint (no dark->light flash). */
+    (function () {
+      try {
+        var p = localStorage.getItem("lm_theme") || "dark";
+        var dark = p === "dark" || (p === "system" && !(window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches));
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      } catch (e) {}
+    })();
+  </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
   <meta name="theme-color" content="#10b981" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -145,27 +155,10 @@
               <span class="tool-row-left"><span data-ico="minimize" data-ico-size="15"></span> Compact Context</span>
               <span class="tool-row-hint"><span id="ctxPct">0%</span></span>
             </button>
-            <button id="advToggleBtn" class="tool-row tool-btn pro-only" type="button">
-              <span class="tool-row-left"><span data-ico="sliders" data-ico-size="15"></span> Pipeline Override</span>
-              <span class="tool-row-hint">Pro</span>
+            <button id="openSettingsBtn" class="tool-row tool-btn" type="button">
+              <span class="tool-row-left"><span data-ico="sliders" data-ico-size="15"></span> Settings</span>
+              <span class="tool-row-hint">›</span>
             </button>
-            <div id="advBox" class="adv-box">
-              <label>
-                Pipeline:
-                <select id="presetSelect">
-                  <option value="auto">Follow Mode</option>
-                  <option value="coder,writer">Coder → Writer</option>
-                  <option value="reasoner,writer">Reasoner → Writer</option>
-                  <option value="reasoner,coder,writer">Reasoner → Coder → Writer</option>
-                  <option value="writer">Writer Only</option>
-                  <option value="coder">Coder Only</option>
-                </select>
-              </label>
-              <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;">
-                <input type="checkbox" id="useRouterModel" />
-                AI Router (1.5B)
-              </label>
-            </div>
           </div>
 
           <div id="activeModeChips" class="active-mode-chips"></div>
@@ -219,15 +212,12 @@
       <div class="modal-head">
         <strong>LocalMesh Control Center</strong>
         <div style="display:flex;align-items:center;gap:10px;">
-          <label style="font-size:0.76rem;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
-            <input type="checkbox" id="nerdToggle" />
-            Telemetry Details
-          </label>
           <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button" aria-label="Close" title="Close (Esc)"><span data-ico="x" data-ico-size="15"></span></button>
         </div>
       </div>
       <div class="modal-tabs">
         <button class="seg-btn modal-tab-btn active" data-tab="models" type="button">Specialists &amp; Downloads</button>
+        <button class="seg-btn modal-tab-btn" data-tab="settings" type="button">Settings</button>
         <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
         <button class="seg-btn modal-tab-btn" data-tab="kb" type="button">Knowledge Base</button>
@@ -342,6 +332,57 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
               <input id="rpcWorkersInput" class="search-input" style="flex:1;min-width:190px;" type="text" placeholder="Comma-separated workers (e.g. 192.168.1.50:50052)" />
               <button id="saveRpcWorkersBtn" class="btn-ghost" type="button">Save RPC</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="settings" style="display:none;">
+          <div class="settings-grid">
+            <div class="settings-section">
+              <div class="settings-title">Appearance</div>
+              <label class="settings-row"><span>Language</span>
+                <select id="langSelect" aria-label="Language">
+                  <option value="auto">Automatic (browser)</option>
+                  <option value="en">English</option>
+                  <option value="it">Italiano</option>
+                </select>
+              </label>
+              <label class="settings-row"><span>Theme</span>
+                <select id="themeSelect" aria-label="Theme">
+                  <option value="system">Same as system</option>
+                  <option value="dark">Dark</option>
+                  <option value="light">Light</option>
+                </select>
+              </label>
+              <label class="settings-row"><span>Interface</span>
+                <select id="uxSelect" aria-label="Interface">
+                  <option value="casual">Casual (essentials)</option>
+                  <option value="pro">Pro (advanced)</option>
+                </select>
+              </label>
+              <label class="settings-row"><span>Telemetry details (tok/s, swap, VRAM, hand-off)</span>
+                <span class="switch-pill"><input type="checkbox" id="nerdToggle" /><span class="switch-track"></span></span>
+              </label>
+            </div>
+            <div class="settings-section">
+              <div class="settings-title">How answers are produced</div>
+              <div class="settings-help">Defaults are fine for most people. These choices are remembered.</div>
+              <label class="settings-row"><span>Pipeline</span>
+                <select id="presetSelect" aria-label="Pipeline">
+                  <option value="auto">Automatic</option>
+                  <option value="coder,writer">Coder → Writer</option>
+                  <option value="reasoner,writer">Reasoner → Writer</option>
+                  <option value="reasoner,coder,writer">Reasoner → Coder → Writer</option>
+                  <option value="writer">Writer Only</option>
+                  <option value="coder">Coder Only</option>
+                </select>
+              </label>
+              <label class="settings-row"><span>Use the AI router model (more accurate routing, slower)</span>
+                <span class="switch-pill"><input type="checkbox" id="useRouterModel" /><span class="switch-track"></span></span>
+              </label>
+              <div class="settings-row"><span>Where to run (this device, a mesh node, or automatic)</span>
+                <button id="openMeshTargetBtn" class="btn-ghost" type="button">Execution target ›</button>
+              </div>
             </div>
           </div>
         </div>

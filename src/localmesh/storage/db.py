@@ -125,6 +125,26 @@ class SessionStore:
             )
             conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
 
+    def remove_last_exchange(self, session_id: str) -> int:
+        """Delete the trailing assistant message(s) and the user message before them (for Regenerate).
+
+        Returns the number of rows removed (0 if the session is empty).
+        """
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, role FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 8", (session_id,)
+            ).fetchall()
+            to_delete: list[int] = []
+            idx = 0
+            while idx < len(rows) and rows[idx][1] == "assistant":
+                to_delete.append(rows[idx][0])
+                idx += 1
+            if idx < len(rows) and rows[idx][1] == "user":
+                to_delete.append(rows[idx][0])
+            if to_delete:
+                conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in to_delete])
+            return len(to_delete)
+
     def list_sessions(self, limit: int = 20) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(

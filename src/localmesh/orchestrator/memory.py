@@ -234,6 +234,14 @@ class ConversationMemory:
         if len(state.turns) > self.max_turns:
             self.compact_session(session_id, keep_recent=max(2, self.max_turns // 2))
 
+    def drop_last_turn(self, session_id: str) -> bool:
+        """Forget the most recent exchange (used by Regenerate so the old answer isn't context)."""
+        state = self._sessions.get(session_id)
+        if not state or not state.turns:
+            return False
+        state.turns.pop()
+        return True
+
     def compact_session(self, session_id: str, *, keep_recent: int = 2) -> dict:
         """Compact older turns into a concise running summary while preserving recent turns."""
         state = self.get_or_create(session_id)

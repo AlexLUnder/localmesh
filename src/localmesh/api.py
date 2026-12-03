@@ -225,6 +225,8 @@ _ALLOWED_UI_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
     "api.js": "application/javascript; charset=utf-8",
+    "i18n.js": "application/javascript; charset=utf-8",
+    "onboarding.js": "application/javascript; charset=utf-8",
     # Mermaid 11.4.1 UMD build (MIT, https://github.com/mermaid-js/mermaid), bundled for offline diagrams
     "mermaid.min.js": "application/javascript; charset=utf-8",
     "canvas.js": "application/javascript; charset=utf-8",
@@ -785,10 +787,24 @@ def create_app(
                     "downloaded": downloaded,
                     "filename": model.filename,
                     "has_mmproj": bool(model.mmproj_filename),
+                    # approximate download size (weights + projector) for the first-run wizard
+                    "download_gb": round(float(model.est_ram_gb), 1),
+                    # the specialists needed for everyday use; router/summarizer/vision are optional
+                    "essential": role.value in {"coder", "reasoner", "writer"},
                 }
             )
 
+        try:
+            import shutil as _shutil
+
+            resolved_models_dir.mkdir(parents=True, exist_ok=True)
+            disk_free_gb = round(_shutil.disk_usage(resolved_models_dir).free / (1024**3), 1)
+        except OSError:
+            disk_free_gb = None
+
         return {
+            "disk_free_gb": disk_free_gb,
+            "models_dir": str(resolved_models_dir),
             "mode": "mock" if mock else "real",
             "backend": backend.__class__.__name__,
             "engine_installed": engine is not None,
@@ -1606,6 +1622,22 @@ def create_app(
             "size_bytes": doc.size_bytes,
             "ui_artifact": artifact.model_dump(),
         }
+
+    @app.post("/api/session/rewind")
+    def rewind_session(req: SessionResetRequest) -> dict:
+        """Remove the last user/assistant exchange so Regenerate replaces it instead of appending."""
+        with active_runs_lock:
+            running = active_runs.get(req.session_id, {}).get("status") == "running"
+        if running:
+            raise HTTPException(status_code=409, detail="A response is still being generated for this chat.")
+        memory.drop_last_turn(req.session_id)
+        removed = 0
+        if store is not None:
+            try:
+                removed = store.remove_last_exchange(req.session_id)
+            except Exception:
+                removed = 0
+        return {"status": "ok", "removed_messages": removed}
 
     @app.post("/api/session/reset")
     def reset_session(req: SessionResetRequest) -> dict:

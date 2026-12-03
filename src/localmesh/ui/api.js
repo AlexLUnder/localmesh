@@ -44,9 +44,16 @@ function askForToken() {
   pendingPrompt = new Promise((resolve) => {
     // Defer so the prompt never blocks the module evaluation.
     setTimeout(() => {
+      let saved = "";
+      try {
+        saved = localStorage.getItem("lm_lang") || "";
+      } catch (_) {}
+      const italian = saved ? saved === "it" : (navigator.language || "").toLowerCase().startsWith("it");
       const entered = window.prompt(
-        "This LocalMesh server requires an access token.\n" +
-          "Find it in the terminal where you ran `localmesh serve` (or in ~/.localmesh/token).",
+        italian
+          ? "Questo server LocalMesh richiede un token di accesso.\nLo trovi nel terminale dove hai avviato `localmesh serve` (o in ~/.localmesh/token)."
+          : "This LocalMesh server requires an access token.\n" +
+              "Find it in the terminal where you ran `localmesh serve` (or in ~/.localmesh/token).",
         ""
       );
       const value = (entered || "").trim();
