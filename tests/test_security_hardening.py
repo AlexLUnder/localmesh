@@ -283,7 +283,7 @@ def test_bubblewrap_sandbox_blocks_network_and_hides_home(tmp_path):
 
     if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
         pytest.skip("bubblewrap not available")
-    code_exec._BWRAP_OK = None
+    code_exec._BWRAP_OK.clear()
     probe = (
         "import os, socket\n"
         "try:\n    socket.create_connection(('1.1.1.1', 80), timeout=2); print('NET_OPEN')\n"
@@ -307,3 +307,37 @@ def test_bubblewrap_sandbox_blocks_network_and_hides_home(tmp_path):
     assert "ROOT_READONLY" in out
     res = code_exec.execute_python_in_tempdir("print(6 * 7)")
     assert res.isolation == "bwrap" and "42" in res.stdout
+
+
+def test_blender_runs_inside_bubblewrap_with_install_dir_mounted(tmp_path, monkeypatch):
+    """A fake Blender (python script) proves the sandbox: no network, no outside files, GLB collected."""
+    import shutil
+    import sys
+
+    from localmesh.runtime import blender_exec, code_exec
+
+    if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
+        pytest.skip("bubblewrap not available")
+    code_exec._BWRAP_OK.clear()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("s")
+    install = tmp_path / "blender-4.2-linux"
+    install.mkdir()
+    fake = install / "blender"
+    fake.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, socket, sys\n"
+        "if '--version' in sys.argv:\n    print('Blender 4.2.0'); sys.exit(0)\n"
+        "try:\n    socket.create_connection(('1.1.1.1', 80), timeout=2); print('NET_OPEN')\n"
+        "except OSError:\n    print('NET_BLOCKED')\n"
+        f"print('SECRET_VISIBLE', os.path.exists({str(secret)!r}))\n"
+        "open('scene.glb', 'wb').write(b'glTF' + b'0' * 64)\n"
+    )
+    fake.chmod(0o755)
+    res = blender_exec.run_blender_script("import bpy\nbpy.ops.mesh.primitive_cube_add()", blender_binary=fake)
+    if res.isolation != "bwrap":
+        pytest.skip("bubblewrap present but unusable here")
+    assert res.executed and res.returncode == 0, res.stderr
+    assert "NET_BLOCKED" in res.stdout
+    assert "SECRET_VISIBLE False" in res.stdout
+    assert res.glb_base64 and res.glb_size_bytes > 0

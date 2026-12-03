@@ -18,8 +18,10 @@ import sys
 
 from playwright.sync_api import sync_playwright
 
-BASE = sys.argv[1]
-OUT = sys.argv[2] if len(sys.argv) > 2 else "viewports"
+CHECK = "--check" in sys.argv
+_args = [a for a in sys.argv[1:] if a != "--check"]
+BASE = _args[0]
+OUT = _args[1] if len(_args) > 1 else "viewports"
 os.makedirs(OUT, exist_ok=True)
 
 # CSS-pixel viewports derived from the official Galaxy Z Fold 8 / Fold 8 Ultra panel resolutions
@@ -73,12 +75,12 @@ with sync_playwright() as p:
         ctx = browser.new_context(viewport={"width": w, "height": h}, is_mobile=True, has_touch=True, device_scale_factor=2)
         page = ctx.new_page()
         errors: list[str] = []
-        page.on("pageerror", lambda e: errors.append(str(e)))
+        page.on("pageerror", lambda e, errors=errors: errors.append(str(e)))
         page.goto(BASE + "/", wait_until="networkidle")
         page.wait_for_timeout(800)
         shots = {}
 
-        def snap(state: str) -> None:
+        def snap(state: str, page=page, shots=shots, name=name) -> None:
             path = f"{OUT}/{name}--{state}.png"
             page.screenshot(path=path)
             shots[state] = page.evaluate(AUDIT_JS)
@@ -111,4 +113,25 @@ with sync_playwright() as p:
         ctx.close()
     browser.close()
 
-print(json.dumps(report, indent=1))
+if not CHECK:
+    print(json.dumps(report, indent=1))
+    sys.exit(0)
+
+# --check: fail on JS errors, horizontal overflow, composer/nav overlap or off-screen controls in any state,
+# and on undersized tap targets in the chat states (drawer/modal states can contain collapsed elements).
+problems = []
+for vp, data in report.items():
+    problems += [f"{vp}: JS error {e}" for e in data["errors"]]
+    for state, a in data["states"].items():
+        if a["overflowX"]:
+            problems.append(f"{vp}/{state}: horizontal overflow")
+        if a["overlap"]:
+            problems.append(f"{vp}/{state}: {a['overlap']}")
+        if a["offscreen"]:
+            problems.append(f"{vp}/{state}: off-screen {a['offscreen'][:3]}")
+        if state in {"1-empty", "2-answer", "3-canvas"} and a["smallTargets"]:
+            problems.append(f"{vp}/{state}: small targets {a['smallTargets'][:3]}")
+for line in problems:
+    print("FAIL", line)
+print(f"RESULT: {'OK' if not problems else str(len(problems)) + ' problem(s)'} on {len(report)} viewports")
+sys.exit(1 if problems else 0)

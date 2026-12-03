@@ -86,6 +86,72 @@ class LiveNodeTelemetry(BaseModel):
     gpus: list[LiveGPUTelemetry] = Field(default_factory=list)
 
 
+# Windows display adapters: the driver writes the real 64-bit VRAM size here (Win32_VideoController.AdapterRAM
+# is a uint32 and saturates at 4 GB, so a 24 GB Radeon used to look like a 4 GB card).
+_WIN_DISPLAY_CLASS_KEY = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+
+
+def parse_windows_adapter_vram(entries: list[dict]) -> dict[str, float]:
+    """Map adapter description (lowercase) -> dedicated VRAM in GB from registry values.
+
+    `entries` items: {"DriverDesc": str, "HardwareInformation.qwMemorySize": int | None,
+    "HardwareInformation.MemorySize": int | bytes | None}. Pure function (unit-tested on any OS).
+    """
+    out: dict[str, float] = {}
+    for e in entries:
+        desc = str(e.get("DriverDesc") or "").strip()
+        if not desc:
+            continue
+        size = e.get("HardwareInformation.qwMemorySize")
+        if not isinstance(size, int) or size <= 0:
+            legacy = e.get("HardwareInformation.MemorySize")
+            if isinstance(legacy, (bytes, bytearray)) and legacy:
+                size = int.from_bytes(bytes(legacy[:8]), "little")
+            elif isinstance(legacy, int):
+                size = legacy
+            else:
+                size = 0
+        if size > 0:
+            gb = round(size / (1024**3), 2)
+            key = desc.lower()
+            out[key] = max(out.get(key, 0.0), gb)
+    return out
+
+
+def _read_windows_adapter_registry() -> list[dict]:
+    """Read display-adapter entries from the Windows registry (empty list elsewhere or on error)."""
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return []
+    entries: list[dict] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _WIN_DISPLAY_CLASS_KEY) as cls:
+            idx = 0
+            while True:
+                try:
+                    sub = winreg.EnumKey(cls, idx)
+                except OSError:
+                    break
+                idx += 1
+                if not sub.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(cls, sub) as k:
+                        entry: dict = {}
+                        for name in ("DriverDesc", "HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                            try:
+                                entry[name] = winreg.QueryValueEx(k, name)[0]
+                            except OSError:
+                                pass
+                        entries.append(entry)
+                except OSError:
+                    continue
+    except OSError:
+        return []
+    return entries
+
+
 class HardwareProfiler:
     """Detects local CPU, RAM, and GPU specs and computes safe execution budgets."""
 
@@ -257,6 +323,7 @@ class HardwareProfiler:
         system = os_name.lower()
         gpus: list[GPUInfo] = []
         if system == "windows":
+            registry_vram = parse_windows_adapter_vram(_read_windows_adapter_registry())
             try:
                 proc = subprocess.run(
                     [
@@ -285,8 +352,15 @@ class HardwareProfiler:
                             continue
                         raw_ram = item.get("AdapterRAM") or 0
                         vram_gb = round(float(raw_ram) / (1024**3), 2) if raw_ram else 0.0
-                        # Win32_VideoController.AdapterRAM is uint32-capped (~4 GB) on discrete 8+ GB GPUs
-                        if vram_gb >= 3.9 and any(k in lower for k in ("rx ", "arc ", "pro ", "radeon")):
+                        reg_match = registry_vram.get(lower)
+                        if reg_match is None:
+                            # WMI Name and registry DriverDesc normally match; tolerate small differences
+                            reg_match = next((v for k, v in registry_vram.items() if k in lower or lower in k), None)
+                        if reg_match:
+                            # exact 64-bit value written by the driver
+                            vram_gb = reg_match
+                        elif vram_gb >= 3.9 and any(k in lower for k in ("rx ", "arc ", "pro ", "radeon")):
+                            # last resort: AdapterRAM saturates at 4 GB on discrete 8+ GB GPUs
                             vram_gb = max(vram_gb, 8.0)
                         gpus.append(
                             GPUInfo(

@@ -96,6 +96,7 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 
 - Binding to `127.0.0.1` (default) needs no token: only this machine can connect.
 - Binding to the network (`--host 0.0.0.0`) **always requires an access token**. Pass `--token` / `LOCALMESH_TOKEN`, or LocalMesh generates one in `~/.localmesh/token` (mode `0600`) and prints a one-tap login link `http://<host>:8000/?token=…` — open it once per device (the PWA remembers it). `--no-auth` restores the old open behaviour on fully trusted networks.
+- Generated Python (`--allow-code-exec`) and Blender scripts run inside a `bubblewrap` sandbox on Linux when available (no network, read-only filesystem, hidden `$HOME`); results report `isolation`.
 - Dangerous actions (Blender scripts, model deletion, app/engine update, KB indexing, MCP calls, peer management) are refused for unauthenticated remote callers.
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
 - **Mesh pairing:** on node B open *Mesh → Pair PIN*; on node A enter B's URL + the PIN and click *Add Peer*. A stores B's token and authenticates every delegated call. The PIN expires after 2 minutes or 5 wrong attempts.
