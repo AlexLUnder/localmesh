@@ -65,6 +65,8 @@ class BlenderRunResult(BaseModel):
     stdout: str = ""
     stderr: str = ""
     blocked_reason: Optional[str] = None
+    #: "bwrap" = ran in the bubblewrap sandbox; "none" = only the static guard applied
+    isolation: str = "none"
 
 
 def find_blender_binary() -> Optional[Path]:
@@ -169,9 +171,24 @@ def run_blender_script(
             if safe_key in os.environ:
                 env[safe_key] = os.environ[safe_key]
 
+        argv = [str(blender), "--background", "--factory-startup", "--python", str(script_path)]
+        # Same bubblewrap sandbox as the Python runner (no network, read-only FS, hidden $HOME, only the
+        # work dir writable); the Blender install dir is re-mounted read-only when it lives in $HOME.
+        from localmesh.runtime.code_exec import _bwrap_command
+
+        blender_root = str(Path(os.path.realpath(blender)).parent)
+        sandboxed = _bwrap_command(
+            tmp_path,
+            argv,
+            extra_ro=[blender_root],
+            probe_argv=[str(blender), "--background", "--factory-startup", "--version"],
+        )
+        if sandboxed:
+            env["HOME"] = str(tmp_path)
+        isolation = "bwrap" if sandboxed else "none"
         try:
             proc = subprocess.run(
-                [str(blender), "--background", "--factory-startup", "--python", str(script_path)],
+                sandboxed or argv,
                 cwd=str(tmp_path),
                 env=env,
                 capture_output=True,
@@ -209,6 +226,7 @@ def run_blender_script(
                 break
 
         return BlenderRunResult(
+            isolation=isolation,
             executed=True,
             returncode=proc.returncode,
             elapsed_ms=elapsed_ms,

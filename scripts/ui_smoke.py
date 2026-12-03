@@ -101,6 +101,18 @@ with sync_playwright() as p:
     check(not overflow, "no horizontal overflow on phone width")
     mobile.screenshot(path=f"{SHOTS}/mobile.png")
 
+    # Italian locale: UI translated, model output untouched
+    it_ctx = browser.new_context(locale="it-IT", viewport={"width": 1280, "height": 860})
+    it_page = it_ctx.new_page()
+    it_page.on("pageerror", lambda e: errors.append(f"it pageerror: {e}"))
+    it_page.on("dialog", on_dialog)
+    it_page.goto(BASE + "/", wait_until="networkidle")
+    it_page.wait_for_timeout(1000)
+    check(it_page.evaluate("document.documentElement.lang") == "it", "Italian locale detected")
+    check(it_page.get_attribute("#promptInput", "placeholder") == "Chiedi qualsiasi cosa...", "composer placeholder translated")
+    check(it_page.locator("#newChatBtn").inner_text().strip() == "Nuova chat", "sidebar translated")
+    it_ctx.close()
+
     # 401s before the token is entered are expected network logs, not script errors
     real_errors = [e for e in errors if "favicon" not in e and "cdn.jsdelivr" not in e and "401 (Unauthorized)" not in e]
     check(not real_errors, "no JS errors" + ("" if not real_errors else ": " + " | ".join(real_errors[:6])))

@@ -240,20 +240,28 @@ def _python_install_roots() -> list[str]:
     return sorted(r for r in roots if r and os.path.isdir(r))
 
 
-_BWRAP_OK: Optional[bool] = None
+# probe result per sandboxed executable (python, blender, ...)
+_BWRAP_OK: dict[str, bool] = {}
 
 
-def _bwrap_command(tmp_path: Path, argv: list[str]) -> Optional[list[str]]:
+def _bwrap_command(
+    tmp_path: Path,
+    argv: list[str],
+    *,
+    extra_ro: Optional[list[str]] = None,
+    probe_argv: Optional[list[str]] = None,
+) -> Optional[list[str]]:
     """Wrap `argv` in bubblewrap: no network, read-only filesystem, $HOME and /tmp hidden, only the work dir writable.
 
     Returns None when bubblewrap is unavailable/unusable (non-Linux, not installed, user namespaces
     disabled) or when LOCALMESH_SANDBOX=off.
     """
-    global _BWRAP_OK
     if not sys.platform.startswith("linux") or os.environ.get("LOCALMESH_SANDBOX", "auto").lower() == "off":
         return None
     bwrap = shutil.which("bwrap")
-    if not bwrap or _BWRAP_OK is False:
+    probe = probe_argv or [sys.executable, "-I", "-c", "pass"]
+    probe_key = probe[0]
+    if not bwrap or _BWRAP_OK.get(probe_key) is False:
         return None
     home = os.path.expanduser("~")
     cmd = [
@@ -268,18 +276,18 @@ def _bwrap_command(tmp_path: Path, argv: list[str]) -> Optional[list[str]]:
     ]
     if home and home != "/":
         cmd += ["--tmpfs", home]  # hides ~/.ssh, browser profiles, tokens...
-    for root in _python_install_roots():
-        if root.startswith(("/tmp", home)) and root != home:
+    for root in [*_python_install_roots(), *(extra_ro or [])]:
+        if root and os.path.isdir(root) and root.startswith(("/tmp", home)) and root != home:
             cmd += ["--ro-bind", root, root]
     work = str(tmp_path)
     cmd += ["--bind", work, work, "--chdir", work, "--setenv", "HOME", work, "--setenv", "TMPDIR", work]
-    if _BWRAP_OK is None:
+    if probe_key not in _BWRAP_OK:
         try:
-            probe = subprocess.run(cmd + [sys.executable, "-I", "-c", "pass"], capture_output=True, timeout=10, check=False)
-            _BWRAP_OK = probe.returncode == 0
+            res = subprocess.run(cmd + probe, capture_output=True, timeout=30, check=False)
+            _BWRAP_OK[probe_key] = res.returncode == 0
         except (OSError, subprocess.SubprocessError):
-            _BWRAP_OK = False
-        if not _BWRAP_OK:
+            _BWRAP_OK[probe_key] = False
+        if not _BWRAP_OK[probe_key]:
             return None
     return cmd + argv
 
