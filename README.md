@@ -126,6 +126,7 @@ pip install -e ".[dev,data,tray]"
 pytest -v
 for f in src/localmesh/ui/*.js; do node --check "$f"; done
 python scripts/security_check.py --url http://127.0.0.1:8000   # against a running server
+python scripts/ui_smoke.py http://127.0.0.1:8000                 # headless UI smoke test (needs playwright)
 ```
 
 ## License
