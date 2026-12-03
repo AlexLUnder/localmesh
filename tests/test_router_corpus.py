@@ -81,3 +81,20 @@ def test_long_edit_followup_inherits_routing_intent():
     assert "snake" in ctx.lower()
     steps = [r.value for r in TaskRouter.heuristic_plan(ctx).steps]
     assert CODER in steps
+
+
+def test_rewind_removes_last_exchange_from_store_and_memory(tmp_path):
+    from localmesh.storage.db import SessionStore
+
+    store = SessionStore(db_path=tmp_path / "s.db")
+    store.upsert_session("s9", title="t")
+    for role, text in [("user", "q1"), ("assistant", "a1"), ("user", "q2"), ("assistant", "a2")]:
+        store.append_message("s9", role, text)
+    assert store.remove_last_exchange("s9") == 2
+    assert [m["content"] for m in store.get_session("s9")["messages"]] == ["q1", "a1"]
+
+    mem = ConversationMemory()
+    mem.record_turn("s9", "q1", "a1")
+    mem.record_turn("s9", "q2", "a2")
+    assert mem.drop_last_turn("s9") is True
+    assert "q2" not in mem.build_enriched_prompt("s9", "next")

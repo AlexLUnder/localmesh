@@ -69,6 +69,12 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 
 ---
 
+## First Run, Language & Settings
+
+- **Guided setup:** in real mode, if the engine or the essential models are missing, LocalMesh opens a 3-step wizard (your hardware → install with progress → first prompt). It preselects only the essentials, groups roles that share a GGUF into one download, checks free disk space, and can reuse models already in Ollama / LM Studio. Downloads are server-side jobs: closing the wizard or reloading never loses progress.
+- **Italiano / English:** the UI follows the browser language and can be switched in *System & Models → Settings*. Model answers, your messages and code are never altered.
+- **Settings tab:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router. Everything is remembered, and so are the per-message tools in the composer's **+** menu (web search, Knowledge Base, Deep Think).
+
 ## Use with Claude Code, Cline, Cursor, Continue
 
 `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) run in two modes:

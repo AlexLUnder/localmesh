@@ -1,4 +1,6 @@
 import { apiFetch, errorMessage, getToken } from "/assets/api.js";
+import { SUPPORTED_LANGS, currentLang, setLang, startI18n, t } from "/assets/i18n.js";
+import { createOnboarding } from "/assets/onboarding.js";
 import { ARTIFACT_ICONS, CanvasController, copyText, escapeHtml, renderMarkdown } from "/assets/canvas.js";
 import { hydrateIcons, icon } from "/assets/icons.js";
 import { ONDEVICE_MODELS, OnDeviceEngine } from "/assets/ondevice.js";
@@ -48,8 +50,6 @@ const scrollBottomBtn = document.getElementById("scrollBottomBtn");
 const attachmentsEl = document.getElementById("attachments");
 const compactBtn = document.getElementById("compactBtn");
 const ctxPctEl = document.getElementById("ctxPct");
-const advToggleBtn = document.getElementById("advToggleBtn");
-const advBox = document.getElementById("advBox");
 const composer = document.getElementById("composer");
 
 const sessionListEl = document.getElementById("sessionList");
@@ -278,14 +278,46 @@ function setUxMode(mode, notify = false) {
   nerdToggle.checked = nerd;
   localStorage.setItem("lm_nerd", nerd ? "1" : "0");
   document.body.classList.toggle("nerd-mode", nerd);
-  if (ux === "casual" && advBox) advBox.classList.remove("open");
+  const uxSelect = document.getElementById("uxSelect");
+  if (uxSelect) uxSelect.value = ux;
   if (notify) showToast(ux === "pro" ? "Pro Mode: full telemetry & controls" : "Casual Mode: clean workspace");
 }
 
-function initPreferences() {
-  const theme = localStorage.getItem("lm_theme") || "dark";
+// ---- Preferences (all persisted) ----
+function prefGet(key, fallback = null) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v;
+  } catch (_) {
+    return fallback;
+  }
+}
+function prefSet(key, value) {
+  try {
+    localStorage.setItem(key, value);
+  } catch (_) {}
+}
+
+const systemDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+function resolvedTheme(pref) {
+  if (pref === "light" || pref === "dark") return pref;
+  return systemDark && !systemDark.matches ? "light" : "dark";
+}
+function applyTheme(pref) {
+  const theme = resolvedTheme(pref);
   document.documentElement.setAttribute("data-theme", theme);
   themeToggleBtn.innerHTML = icon(theme === "light" ? "moon" : "sun", 16);
+  const sel = document.getElementById("themeSelect");
+  if (sel) sel.value = pref;
+}
+if (systemDark && systemDark.addEventListener) {
+  systemDark.addEventListener("change", () => {
+    if (prefGet("lm_theme", "dark") === "system") applyTheme("system");
+  });
+}
+
+function initPreferences() {
+  applyTheme(prefGet("lm_theme", "dark"));
 
   const savedUx = localStorage.getItem("lm_ux");
   if (savedUx === "pro" || savedUx === "casual") {
@@ -300,13 +332,53 @@ if (uxProBtn) uxProBtn.addEventListener("click", () => setUxMode("pro", true));
 themeToggleBtn.addEventListener("click", () => {
   const cur = document.documentElement.getAttribute("data-theme") || "dark";
   const next = cur === "dark" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next);
-  localStorage.setItem("lm_theme", next);
-  themeToggleBtn.innerHTML = icon(next === "light" ? "moon" : "sun", 16);
+  prefSet("lm_theme", next);
+  applyTheme(next);
 });
+
+// Settings tab wiring
+const themeSelect = document.getElementById("themeSelect");
+if (themeSelect) {
+  themeSelect.addEventListener("change", () => {
+    prefSet("lm_theme", themeSelect.value);
+    applyTheme(themeSelect.value);
+  });
+}
+const uxSelectEl = document.getElementById("uxSelect");
+if (uxSelectEl) uxSelectEl.addEventListener("change", () => setUxMode(uxSelectEl.value, true));
+const langSelect = document.getElementById("langSelect");
+if (langSelect) {
+  langSelect.value = prefGet("lm_lang", "auto") || "auto";
+  langSelect.addEventListener("change", () => setLang(langSelect.value));
+}
+// Pipeline + router: remembered across sessions
+if (presetSelect) {
+  presetSelect.value = prefGet("lm_preset", "auto");
+  if (!presetSelect.value) presetSelect.value = "auto";
+  presetSelect.addEventListener("change", () => prefSet("lm_preset", presetSelect.value));
+}
+if (useRouterModel) {
+  useRouterModel.checked = prefGet("lm_router", "0") === "1";
+  useRouterModel.addEventListener("change", () => prefSet("lm_router", useRouterModel.checked ? "1" : "0"));
+}
+// Per-message tools in the "+" menu are remembered too
+[webSearchToggle, deepThinkToggle, useKbToggle].forEach((el) => {
+  if (!el) return;
+  el.checked = prefGet(`lm_tool_${el.id}`, "0") === "1";
+  el.addEventListener("change", () => prefSet(`lm_tool_${el.id}`, el.checked ? "1" : "0"));
+});
+const openSettingsBtn = document.getElementById("openSettingsBtn");
+if (openSettingsBtn) {
+  openSettingsBtn.addEventListener("click", () => {
+    setToolsPopoverOpen(false);
+    openModal("settings");
+  });
+}
+const openMeshTargetBtn = document.getElementById("openMeshTargetBtn");
+if (openMeshTargetBtn) openMeshTargetBtn.addEventListener("click", () => switchModalTab("mesh"));
 nerdToggle.addEventListener("change", () => {
   const on = nerdToggle.checked;
-  localStorage.setItem("lm_nerd", on ? "1" : "0");
+  prefSet("lm_nerd", on ? "1" : "0");
   document.body.classList.toggle("nerd-mode", on);
   showToast(on ? "Telemetry details ON (tok/s, swap, VRAM, handoff)" : "Telemetry details OFF");
 });
@@ -322,7 +394,6 @@ sidebarToggleBtn.addEventListener("click", () => {
   else appShell.classList.toggle("sidebar-collapsed");
 });
 mobileBackdrop.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
-advToggleBtn.addEventListener("click", () => advBox.classList.toggle("open"));
 
 // System & Models Modal
 let modalReturnFocus = null;
@@ -413,7 +484,7 @@ if (kbIndexForm) {
 const kbClearBtn = document.getElementById("kbClearBtn");
 if (kbClearBtn) {
   kbClearBtn.addEventListener("click", async () => {
-    if (!window.confirm("Remove every indexed document from the Knowledge Base? Your files are not touched.")) return;
+    if (!window.confirm(t("Remove every indexed document from the Knowledge Base? Your files are not touched."))) return;
     const res = await apiFetch("/api/kb/clear", { method: "POST" });
     showToast(res.ok ? "Knowledge Base cleared" : `Could not clear: ${await errorMessage(res)}`);
     loadKnowledgeBase();
@@ -575,7 +646,17 @@ if (downloadAllBtn) {
   });
 }
 
-onboardingBtn.addEventListener("click", () => openModal("models"));
+const onboarding = createOnboarding({
+  getSystemData: () => lastSystemData,
+  reloadSystem: () => loadSystemInfo(),
+  onSendExample: (text) => sendPrompt(text),
+  toast: (msg) => showToast(msg),
+});
+// Real mode: the banner opens the guided setup; demo mode: the model list (downloads are real files).
+onboardingBtn.addEventListener("click", () => {
+  if (lastSystemData && lastSystemData.mode === "real") onboarding.open();
+  else openModal("models");
+});
 
 async function pullModelInUI(modelId, btn, cardEl) {
   const filename = btn.dataset.filename || "";
@@ -745,7 +826,7 @@ async function loadSystemInfo() {
 }
 
 async function deleteDiskFile(filename, label = null, skipConfirm = false) {
-  if (!skipConfirm && !window.confirm(`Delete ${label || filename} from disk to free space?`)) return false;
+  if (!skipConfirm && !window.confirm(t(`Delete ${label || filename} from disk to free space?`))) return false;
   try {
     const res = await apiFetch(`/api/models/disk/${encodeURIComponent(filename)}`, { method: "DELETE" });
     if (!res.ok) {
@@ -781,7 +862,7 @@ async function loadDiskModels() {
       const unusedGb = unused.reduce((acc, f) => acc + (f.size_gb || 0), 0).toFixed(2);
       cleanBtn.innerHTML = `${icon("trash", 13)} Clean Unused (${unusedGb} GB)`;
       cleanBtn.onclick = async () => {
-        if (!window.confirm(`Delete ${unused.length} unused/legacy GGUF files (${unusedGb} GB)?`)) return;
+        if (!window.confirm(t(`Delete ${unused.length} unused/legacy GGUF files (${unusedGb} GB)?`))) return;
         for (const f of unused) {
           await deleteDiskFile(f.filename, f.filename, true);
         }
@@ -1469,7 +1550,7 @@ function renderSessions(filter = "") {
     row.querySelector(".session-del").addEventListener("click", async (e) => {
       e.stopPropagation();
       if (s.session_id === sessionId && guardRunActive()) return;
-      if (!window.confirm(`Delete the chat "${s.title}"? This cannot be undone.`)) return;
+      if (!window.confirm(t(`Delete the chat "${s.title}"? This cannot be undone.`))) return;
       await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
       if (s.session_id === sessionId) startNewChat(false);
       await loadSessions();
@@ -1738,8 +1819,33 @@ function createBotMessageCard(promptText) {
     <div class="telemetry"></div>
   `;
   let finalAnswerText = "";
-  botEl.querySelector(".regen-msg-btn").addEventListener("click", () => {
-    if (!sendBtn.classList.contains("stop-mode") && promptText) sendPrompt(promptText);
+  botEl.querySelector(".regen-msg-btn").addEventListener("click", async () => {
+    if (sendBtn.classList.contains("stop-mode") || !promptText) return;
+    const isLast = !botEl.nextElementSibling || !botEl.nextElementSibling.classList.contains("msg");
+    if (!isLast) {
+      // Older answers: re-ask the same question as a new turn (history after it is kept).
+      sendPrompt(promptText);
+      return;
+    }
+    // Last answer: replace it instead of appending a duplicate turn.
+    try {
+      const res = await apiFetch("/api/session/rewind", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId }),
+      });
+      if (!res.ok) {
+        showToast(await errorMessage(res));
+        return;
+      }
+    } catch (_) {}
+    const userEl = botEl.previousElementSibling;
+    if (userEl && userEl.classList.contains("user")) userEl.remove();
+    botEl.remove();
+    // keep the client-side transcript (used for export) in sync
+    if (chatTranscript.length && chatTranscript[chatTranscript.length - 1].role === "assistant") chatTranscript.pop();
+    if (chatTranscript.length && chatTranscript[chatTranscript.length - 1].role === "user") chatTranscript.pop();
+    sendPrompt(promptText);
   });
   botEl.querySelector(".copy-msg-btn").addEventListener("click", () => {
     if (finalAnswerText) {
@@ -2348,7 +2454,8 @@ if (exportChatBtn) {
   });
 }
 document.querySelectorAll(".example-btn").forEach((btn) => {
-  btn.addEventListener("click", () => sendPrompt(btn.dataset.prompt));
+  // example prompts are sent in the UI language so the answer comes back in it too
+  btn.addEventListener("click", () => sendPrompt(t(btn.dataset.prompt)));
 });
 
 if (micBtn) {
@@ -2573,11 +2680,13 @@ window.addEventListener("localmesh:run-blender", async (e) => {
 
 initOnDeviceUI();
 hydrateIcons();
+startI18n();
 initPreferences();
 renderActiveModeChips();
 loadSystemInfo().then(() => {
   loadMeshInfo();
   resumeRunningDownloads();
+  onboarding.maybeAutoOpen(lastSystemData);
 });
 loadSessions().then(() => resumePendingRunIfAny());
 loadDiagnostics();

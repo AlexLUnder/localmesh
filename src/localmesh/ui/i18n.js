@@ -1,0 +1,623 @@
+// Lightweight UI localisation (gettext-style: the English text is the key).
+//
+// * Static HTML, attributes (placeholder / title / aria-label) and every node added later
+//   (toasts, panels, cards) are translated automatically by a MutationObserver.
+// * Model output, user text, code and chat titles are never touched (see SKIP_SELECTOR).
+// * Language: saved preference ("it" | "en"), otherwise the browser language.
+//
+// To add a string: put the English text as key in IT (exact match after trimming whitespace)
+// or add a [RegExp, replacement] pair to IT_PATTERNS for text with runtime values.
+
+const STORAGE_KEY = "lm_lang";
+
+export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
+
+const IT = {
+  // ---- Shell, sidebar, top bar
+  "LocalMesh — Local AI Workspace": "LocalMesh — Spazio AI locale",
+  "New chat": "Nuova chat",
+  "Search conversations...": "Cerca nelle conversazioni...",
+  "Conversation History": "Cronologia conversazioni",
+  "Conversations": "Conversazioni",
+  "No conversations yet.": "Nessuna conversazione.",
+  "Toggle sidebar": "Mostra/nascondi barra laterale",
+  "Toggle Light/Dark theme": "Tema chiaro/scuro",
+  "Open System, Models, Diagnostics & Mesh": "Apri Sistema, Modelli, Diagnostica e Mesh",
+  "Detecting...": "Rilevamento...",
+  "● Detecting...": "● Rilevamento...",
+  "Active execution device & model — click to switch node": "Dispositivo e modello in uso: tocca per cambiare nodo",
+  "Experience Mode": "Modalità",
+  "Clean everyday experience": "Esperienza semplice di tutti i giorni",
+  "Power-user telemetry, Mesh topology, Deep Think, KB & overrides": "Telemetria avanzata, topologia Mesh, Deep Think, KB e override",
+  "Canvas": "Canvas",
+  "Export": "Esporta",
+  "Export conversation as Markdown": "Esporta la conversazione in Markdown",
+  "Mobile Navigation": "Navigazione",
+  "Chat": "Chat",
+  "Mesh": "Mesh",
+  "System": "Sistema",
+  "Jump to bottom": "Vai in fondo",
+
+  // ---- Welcome / empty state
+  "Welcome to LocalMesh!": "Benvenuto in LocalMesh!",
+  "1-Click Setup": "Configura in 1 clic",
+  "Dismiss": "Chiudi",
+  "● 100% Local · Total Privacy · Smart Hot-Swap": "● 100% locale · Privacy totale · Cambio modello intelligente",
+  "Your local AI, simple and practical": "La tua AI locale, semplice e pratica",
+  "Ask anything or drop a": "Chiedi qualsiasi cosa o trascina un file",
+  "CSV, Excel, PDF, or code": "CSV, Excel, PDF o di codice",
+  "file. LocalMesh routes to the right specialist for your hardware, runs calculations and charts locally, and opens results in the Canvas on the right.":
+    ". LocalMesh sceglie lo specialista giusto per il tuo hardware, esegue calcoli e grafici in locale e apre i risultati nel Canvas a destra.",
+  "HTML Mini-App": "Mini-app HTML",
+  "Live interactive preview in the right Canvas": "Anteprima interattiva nel Canvas a destra",
+  "Code + Explanation": "Codice + spiegazione",
+  "Clean, verified Python script": "Script Python pulito e verificato",
+  "AI Concepts": "Concetti di AI",
+  "Accessible, well-structured overview": "Panoramica chiara e ben strutturata",
+  "Demo mode: answers are simulated. Restart with `localmesh serve --real` (or `localmesh app`) to use your local models.":
+    "Modalità demo: le risposte sono simulate. Riavvia con `localmesh serve --real` (o `localmesh app`) per usare i tuoi modelli locali.",
+  "First run: open 'System & Models' or run `localmesh pull` to download the engine and models.":
+    "Primo avvio: apri «Sistema e modelli» o esegui `localmesh pull` per scaricare motore e modelli.",
+  "No models downloaded for this Tier yet: click here for 1-click specialist setup.":
+    "Nessun modello scaricato per questo tier: tocca qui per configurarli in 1 clic.",
+
+  // ---- Composer & tools
+  "Ask anything...": "Chiedi qualsiasi cosa...",
+  "Send": "Invia",
+  "Attach file or image": "Allega file o immagine",
+  "CSV, PDF, Image": "CSV, PDF, immagine",
+  "Voice dictation": "Dettatura vocale",
+  "Tools and modes": "Strumenti e modalità",
+  "Tools, files & modes": "Strumenti, file e modalità",
+  "Web Search": "Ricerca web",
+  "Opt-in live web search (off by default for 100% offline privacy)": "Ricerca web su richiesta (disattivata di default per restare 100% offline)",
+  "Deep Think": "Ragionamento profondo",
+  "Deep Think allows longer reasoning chains (off = Fast mode)": "Permette ragionamenti più lunghi (spento = modalità veloce)",
+  "Knowledge Base": "Knowledge Base",
+  "Search your indexed local folders (manage them in System & Models → Knowledge Base)": "Cerca nelle cartelle locali indicizzate (gestiscile in Sistema e modelli → Knowledge Base)",
+  "On-Device (WebGPU)": "Sul dispositivo (WebGPU)",
+  "Run a compact AI model directly on this device via WebGPU (offline)": "Esegui un modello compatto direttamente su questo dispositivo con WebGPU (offline)",
+  "Work mode": "Profilo di lavoro",
+  "Developer": "Sviluppatore",
+  "Writer": "Scrittore",
+  "Data Analyst (Charts)": "Analista dati (grafici)",
+  "Pipeline:": "Pipeline:",
+  "Pipeline Override": "Forza pipeline",
+  "Auto": "Auto",
+  "Auto-Detect": "Rilevamento automatico",
+  "Coder Only": "Solo coder",
+  "Writer Only": "Solo scrittore",
+  "Coder → Writer": "Coder → Scrittore",
+  "Reasoner → Writer": "Ragionatore → Scrittore",
+  "Reasoner → Coder → Writer": "Ragionatore → Coder → Scrittore",
+  "AI Router (1.5B)": "Router AI (1,5B)",
+  "Compact Context": "Compatta contesto",
+  "Compact earlier turns": "Riassumi i turni precedenti",
+  "Follow Mode": "Segui la risposta",
+
+  // ---- Messages
+  "You": "Tu",
+  "Edit": "Modifica",
+  " Edit": " Modifica",
+  "Edit and resend": "Modifica e reinvia",
+  "Delete chat": "Elimina chat",
+  "Regenerate": "Rigenera",
+  "Regenerate response": "Rigenera la risposta",
+  "Speak": "Leggi",
+  "Mute": "Silenzia",
+  "Read response aloud": "Leggi ad alta voce",
+  "Copy": "Copia",
+  "Copy response": "Copia la risposta",
+  "Copied ✓": "Copiato ✓",
+  "Copy failed": "Copia non riuscita",
+  "Starting local AI team...": "Avvio del team AI locale...",
+  "Selecting specialists...": "Scelta degli specialisti...",
+  "Analyzing request...": "Analisi della richiesta...",
+  "Writing and executing code...": "Scrittura ed esecuzione del codice...",
+  "Drafting response...": "Stesura della risposta...",
+  "Compacting context...": "Compattazione del contesto...",
+  "Inspecting image...": "Analisi dell'immagine...",
+  "Cancelled by user": "Annullato dall'utente",
+  "Stopped": "Interrotto",
+  "Request failed": "Richiesta non riuscita",
+  "Completed (reconnected)": "Completato (riconnesso)",
+  "Recovered from server": "Recuperato dal server",
+  "Thought process": "Ragionamento",
+  "Context Handoff between specialists": "Passaggio di contesto tra specialisti",
+  "Stop": "Stop",
+
+  // ---- Canvas
+  "Artifacts Canvas": "Canvas degli artefatti",
+  "Preview": "Anteprima",
+  "Source": "Sorgente",
+  "Close": "Chiudi",
+  "Close (Esc)": "Chiudi (Esc)",
+  "Open in new tab": "Apri in una nuova scheda",
+  "Open Diagram": "Apri diagramma",
+  "▶ Open Diagram": "▶ Apri diagramma",
+  "▶ Run in Blender (3D)": "▶ Esegui in Blender (3D)",
+  "Rendering in Blender...": "Rendering in Blender...",
+  "Interactive Diagram (Mermaid)": "Diagramma interattivo (Mermaid)",
+  "Interactive · Drag & Zoom": "Interattivo · Trascina e zooma",
+  "Rendering...": "Rendering...",
+  "Reset": "Reimposta",
+  "Export SVG": "Esporta SVG",
+  "Fallback (syntax or offline)": "Testo semplice (errore di sintassi)",
+  "Blender finished without 3D output": "Blender ha terminato senza output 3D",
+
+  // ---- Control Center
+  "System & Models": "Sistema e modelli",
+  "System and Models": "Sistema e modelli",
+  "LocalMesh Control Center": "Centro di controllo LocalMesh",
+  "Telemetry Details": "Dettagli telemetria",
+  "Specialists & Downloads": "Specialisti e download",
+  "Live Diagnostics & VRAM": "Diagnostica e VRAM",
+  "Mesh Network (Tailscale)": "Rete Mesh (Tailscale)",
+  "Connect Apps & IDEs": "Collega app e IDE",
+  "Settings": "Impostazioni",
+  "Hardware Tier:": "Tier hardware:",
+  "Context Window:": "Finestra di contesto:",
+  "Tier 0 · Ultra-Light (4 GB)": "Tier 0 · Ultraleggero (4 GB)",
+  "Tier 1 · Consumer (8 GB)": "Tier 1 · Consumer (8 GB)",
+  "Tier 2 · Prosumer (18 GB+)": "Tier 2 · Prosumer (18 GB+)",
+  "Tier 3 · Cluster / 70B+ (48 GB+)": "Tier 3 · Cluster / 70B+ (48 GB+)",
+  "Compact (8K · faster, less VRAM)": "Compatto (8K · più veloce, meno VRAM)",
+  "Auto by Tier (16K · balanced)": "Automatico per tier (16K · bilanciato)",
+  "Extended (64K on Tier 2 · long docs & chats)": "Esteso (64K su Tier 2 · documenti e chat lunghe)",
+  "Import Local": "Importa locali",
+  "Link existing GGUFs from Ollama, LM Studio & HuggingFace cache (0 GB extra)": "Collega i GGUF già presenti in Ollama, LM Studio e cache HuggingFace (0 GB in più)",
+  "Setup All": "Configura tutto",
+  "Download All": "Scarica tutto",
+  "Download all missing specialists for this tier": "Scarica tutti gli specialisti mancanti per questo tier",
+  "Download": "Scarica",
+  "Downloading...": "Download in corso...",
+  "Shared download...": "Download condiviso...",
+  "Retry": "Riprova",
+  "Resume": "Riprendi",
+  "Show progress": "Mostra avanzamento",
+  "Cancel": "Annulla",
+  "Ready": "Pronto",
+  "Not loaded": "Non caricato",
+  "Local Disk Storage": "Spazio su disco",
+  "0 GB used": "0 GB usati",
+  "Clean Unused": "Pulisci inutilizzati",
+  "No GGUF models downloaded on disk yet.": "Nessun modello GGUF scaricato su disco.",
+  "Update Engine": "Aggiorna motore",
+  "Download latest prebuilt llama.cpp runtime": "Scarica l'ultima versione precompilata di llama.cpp",
+  "Check Updates": "Cerca aggiornamenti",
+  "Check and install LocalMesh updates from GitHub": "Cerca e installa aggiornamenti di LocalMesh da GitHub",
+  "Free VRAM": "Libera VRAM",
+  "Detected Specs & Live Telemetry": "Specifiche rilevate e telemetria",
+  "On-Device WebGPU (Phone Offline Mode)": "WebGPU sul dispositivo (modalità offline del telefono)",
+  "Run directly on your phone GPU (Adreno / Apple / Desktop WebGPU) even without Tailscale or internet.":
+    "Esegui direttamente sulla GPU del telefono (Adreno / Apple / WebGPU desktop) anche senza Tailscale o internet.",
+  "Load to Device": "Carica sul dispositivo",
+  "Loading...": "Caricamento...",
+  "Loading…": "Caricamento…",
+  "Load failed": "Caricamento non riuscito",
+  "Off": "Spento",
+
+  // ---- Settings tab
+  "Appearance": "Aspetto",
+  "Language": "Lingua",
+  "Automatic (browser)": "Automatica (browser)",
+  "Theme": "Tema",
+  "Same as system": "Come il sistema",
+  "Dark": "Scuro",
+  "Light": "Chiaro",
+  "Interface": "Interfaccia",
+  "Casual (essentials)": "Casual (essenziale)",
+  "Pro (advanced)": "Pro (avanzata)",
+  "Automatic": "Automatica",
+  "Telemetry details (tok/s, swap, VRAM, hand-off)": "Dettagli di telemetria (tok/s, swap, VRAM, hand-off)",
+  "How answers are produced": "Come vengono prodotte le risposte",
+  "Defaults are fine for most people. These choices are remembered.": "Le impostazioni predefinite vanno bene per quasi tutti. Queste scelte vengono ricordate.",
+  "Pipeline": "Pipeline",
+  "Use the AI router model (more accurate routing, slower)": "Usa il modello router AI (instradamento più preciso, più lento)",
+  "Where to run (this device, a mesh node, or automatic)": "Dove eseguire (questo dispositivo, un nodo mesh o automatico)",
+  "Execution target ›": "Destinazione di esecuzione ›",
+  "Pro Mode: full telemetry & controls": "Modalità Pro: telemetria e controlli completi",
+  "Casual Mode: clean workspace": "Modalità Casual: area di lavoro pulita",
+  "Telemetry details ON (tok/s, swap, VRAM, handoff)": "Dettagli di telemetria ATTIVI (tok/s, swap, VRAM, hand-off)",
+  "Telemetry details OFF": "Dettagli di telemetria DISATTIVATI",
+
+  // ---- Example prompts (sent in the UI language)
+  "Create an interactive Pomodoro timer with a sleek dark UI in a single compact HTML/CSS/JS file (under 180 lines)":
+    "Crea un timer Pomodoro interattivo con un'interfaccia scura ed elegante in un unico file HTML/CSS/JS compatto (meno di 180 righe)",
+  "Write a Python function that reads a CSV file and computes per-column averages, then explain it clearly":
+    "Scrivi una funzione Python che legge un file CSV e calcola la media di ogni colonna, poi spiegala in modo chiaro",
+  "Explain clearly how LLM quantization works and why it lets open-weight models run on consumer PCs":
+    "Spiega in modo chiaro come funziona la quantizzazione degli LLM e perché permette di usare modelli open-weight sui PC di casa",
+
+  // ---- First-run wizard
+  "Set up LocalMesh": "Configura LocalMesh",
+  "Your hardware": "Il tuo hardware",
+  "Install": "Installa",
+  "LocalMesh picked the best models for this machine. Everything runs on your hardware; nothing is sent to the cloud.":
+    "LocalMesh ha scelto i modelli migliori per questa macchina. Tutto gira sul tuo hardware: nulla viene inviato al cloud.",
+  "No dedicated GPU (CPU / unified memory)": "Nessuna GPU dedicata (CPU / memoria unificata)",
+  "Graphics": "Grafica",
+  "Memory": "Memoria",
+  "Profile": "Profilo",
+  "Engine": "Motore",
+  "Installed": "Installato",
+  "To install (~50-200 MB)": "Da installare (~50-200 MB)",
+  "Already installed": "Già installato",
+  "optional": "facoltativo",
+  "coder": "programmazione",
+  "reasoner": "ragionamento",
+  "writer": "scrittura",
+  "vision": "immagini",
+  "summarizer": "riassunti",
+  "router": "instradamento",
+  "To download": "Da scaricare",
+  "free disk": "spazio libero",
+  "Not enough disk space": "Spazio su disco insufficiente",
+  "Nothing to install": "Niente da installare",
+  "I already have models in Ollama / LM Studio: use them (0 GB)": "Ho già modelli in Ollama / LM Studio: usa quelli (0 GB)",
+  "Looking for local models...": "Ricerca dei modelli locali...",
+  "Not now": "Non ora",
+  "Inference engine (llama.cpp)": "Motore di inferenza (llama.cpp)",
+  "Downloading. You can close this window: downloads continue in the background and resume if interrupted.":
+    "Download in corso. Puoi chiudere questa finestra: i download continuano in background e riprendono se interrotti.",
+  "Waiting": "In attesa",
+  "Pause": "Pausa",
+  "Continue": "Continua",
+  "Installing...": "Installazione...",
+  "Starting...": "Avvio...",
+  "Error": "Errore",
+  "left": "rimanenti",
+  "Paused — resumes from where it stopped": "In pausa: riprende da dove si è fermato",
+  "Downloads continue in the background — see System & Models.": "I download continuano in background: vedi Sistema e modelli.",
+  "LocalMesh is ready": "LocalMesh è pronto",
+  "Try one of these, or just type your question.": "Prova uno di questi esempi, o scrivi semplicemente la tua domanda.",
+  "Create a snake game in HTML": "Crea un gioco snake in HTML",
+  "Explain how photosynthesis works, simply": "Spiegami in modo semplice come funziona la fotosintesi",
+  "Write a Python script that reads a CSV and makes a chart": "Scrivi uno script Python che legge un CSV e crea un grafico",
+  "Start chatting": "Inizia a chattare",
+
+  // ---- Mesh
+  "Execution Target:": "Dove eseguire:",
+  "Choose whether to auto-route to the best mesh node, stay local, or force a specific peer":
+    "Scegli se usare automaticamente il nodo migliore, restare in locale o forzare un peer specifico",
+  "Auto (Best in Mesh)": "Automatico (il migliore della mesh)",
+  "This Device Only (Local)": "Solo questo dispositivo (locale)",
+  "Scan LAN / Tailscale": "Cerca in LAN / Tailscale",
+  "Scan LAN": "Cerca in LAN",
+  "Scanning...": "Ricerca in corso...",
+  "Pair PIN": "PIN di abbinamento",
+  "Add peer URL (e.g. http://100.x.y.z:8000)": "URL del peer (es. http://100.x.y.z:8000)",
+  "Peer URL": "URL del peer",
+  "PIN (opt.)": "PIN (facolt.)",
+  "Pairing PIN shown on the remote node": "PIN mostrato sul nodo remoto",
+  "6-digit PIN from the remote node's Pair PIN button: pairs securely and stores its access token":
+    "PIN a 6 cifre dal pulsante «PIN di abbinamento» del nodo remoto: abbina in modo sicuro e salva il suo token",
+  "Model name (e.g. qwen3:8b)": "Nome del modello (es. qwen3:8b)",
+  "Model name served by this OpenAI-compatible peer": "Nome del modello servito da questo peer OpenAI-compatibile",
+  "API key (optional)": "Chiave API (facoltativa)",
+  "API key for this peer": "Chiave API per questo peer",
+  "Add Peer": "Aggiungi peer",
+  "Connect": "Collega",
+  "OpenAI / Ollama / PAIR": "OpenAI / Ollama / PAIR",
+  "LAN VRAM Pooling (llama.cpp RPC · Optional)": "Unione VRAM in LAN (llama.cpp RPC · facoltativo)",
+  "Pool VRAM across wired LAN PCs running": "Unisci la VRAM di più PC in LAN cablata che eseguono",
+  "to load larger single models (70B+). Trusted Ethernet LAN only.": "per caricare modelli più grandi (70B+). Solo su LAN Ethernet fidata.",
+  "Comma-separated workers (e.g. 192.168.1.50:50052)": "Worker separati da virgola (es. 192.168.1.50:50052)",
+  "Save RPC": "Salva RPC",
+  "Single-node mode active.": "Modalità a nodo singolo attiva.",
+  "No Peer Linked": "Nessun peer collegato",
+  "Scan LAN or Add URL": "Cerca in LAN o aggiungi URL",
+  "This Device": "Questo dispositivo",
+  "Idle (0 loaded)": "Inattivo (0 caricati)",
+  "○ Offline": "○ Offline",
+  "● Local": "● Locale",
+  "Entire Mesh Hardware Telemetry": "Telemetria hardware di tutta la mesh",
+  "CPU / Unified Memory": "CPU / memoria unificata",
+  "Unified / Host": "Unificata / host",
+  "Active GPU": "GPU attiva",
+  "CPU Load": "Carico CPU",
+  "System RAM": "RAM di sistema",
+  "GPU VRAM": "VRAM GPU",
+  "GPU Compute": "Calcolo GPU",
+  "No models currently pinned in local VRAM (lazy-loads on first prompt).": "Nessun modello in VRAM locale (viene caricato al primo messaggio).",
+
+  // ---- Knowledge Base
+  "Index folder": "Indicizza cartella",
+  "Indexing…": "Indicizzazione…",
+  "Folder path on this machine (e.g. ~/Documents/progetti)": "Percorso di una cartella su questa macchina (es. ~/Documenti/progetti)",
+  "Folder to index": "Cartella da indicizzare",
+  "Clear Knowledge Base": "Svuota Knowledge Base",
+  "Empty — index a folder to get started.": "Vuota: indicizza una cartella per iniziare.",
+  "Index local folders (Markdown, text, code, CSV, PDF, Excel) into an on-disk search index. Turn on":
+    "Indicizza cartelle locali (Markdown, testo, codice, CSV, PDF, Excel) in un indice di ricerca su disco. Attiva",
+  "in the composer's": "nel menu",
+  "menu to let answers cite them. Nothing leaves this machine, and no VRAM is used.":
+    "del composer per farle citare nelle risposte. Nulla lascia questa macchina e non si usa VRAM.",
+
+  // ---- Connect apps
+  "Use this LocalMesh node from": "Usa questo nodo LocalMesh da",
+  ", or your phone — 100% private.": "o dal telefono: 100% privato.",
+  "Claude Code (Anthropic Messages API)": "Claude Code (API Anthropic Messages)",
+  "Cline / Continue / Cursor (OpenAI API)": "Cline / Continue / Cursor (API OpenAI)",
+  "MCP Server (Claude Desktop / Agent Tools)": "Server MCP (Claude Desktop / strumenti per agenti)",
+  "Mobile App (True HTTPS PWA via Tailscale Serve)": "App mobile (PWA HTTPS tramite Tailscale Serve)",
+  "Local backend for Claude Code: tools, streaming and full history go to your local coder model. Agents send ~20K-token prompts — set Context to Extended (64K) first.":
+    "Backend locale per Claude Code: strumenti, streaming e cronologia completa vanno al tuo modello coder locale. Gli agenti inviano prompt da ~20K token: imposta prima il Contesto su Esteso (64K).",
+  "Use localmesh-coder for agents (tools + full history). localmesh-auto runs the multi-specialist pipeline for single questions.":
+    "Usa localmesh-coder per gli agenti (strumenti + cronologia). localmesh-auto usa la pipeline multi-specialista per domande singole.",
+  "Expose LocalMesh specialists and local Knowledge Base as MCP tools": "Espone gli specialisti di LocalMesh e la Knowledge Base locale come strumenti MCP",
+  "Android Chrome & iOS Safari require HTTPS for Install App (PWA). Run once on your PC, then open the https://...ts.net URL on your phone:":
+    "Chrome su Android e Safari su iOS richiedono HTTPS per installare l'app (PWA). Eseguilo una volta sul PC, poi apri l'URL https://...ts.net sul telefono:",
+  "Configuration copied to clipboard": "Configurazione copiata",
+
+  // ---- Toasts & dialogs
+  "Response copied": "Risposta copiata",
+  "Code copied to clipboard": "Codice copiato",
+  "Copy failed: clipboard unavailable": "Copia non riuscita: appunti non disponibili",
+  "Generation stopped": "Generazione interrotta",
+  "Started new chat": "Nuova chat avviata",
+  "Chat deleted": "Chat eliminata",
+  "Chat restored (files included)": "Chat ripristinata (file inclusi)",
+  "Restored completed chat": "Chat completata ripristinata",
+  "Response completed!": "Risposta completata!",
+  "Background response completed!": "Risposta completata in background!",
+  "An answer is still being generated — press Stop or wait for it to finish first.":
+    "C'è ancora una risposta in corso: premi Stop o attendi che finisca.",
+  "All specialists for this tier are already ready": "Tutti gli specialisti di questo tier sono già pronti",
+  "All specialists ready!": "Tutti gli specialisti sono pronti!",
+  "VRAM / RAM cleared": "VRAM / RAM liberate",
+  "No messages to export yet": "Nessun messaggio da esportare",
+  "Conversation exported as Markdown": "Conversazione esportata in Markdown",
+  "Knowledge Base cleared": "Knowledge Base svuotata",
+  "Remove every indexed document from the Knowledge Base? Your files are not touched.":
+    "Rimuovere tutti i documenti indicizzati dalla Knowledge Base? I tuoi file non vengono toccati.",
+  "Speech synthesis not supported in this browser": "Sintesi vocale non supportata da questo browser",
+  "Voice dictation is not supported in this browser": "La dettatura vocale non è supportata da questo browser",
+  "Voice dictation interrupted": "Dettatura vocale interrotta",
+  "WebGPU not supported in this browser": "WebGPU non è supportato da questo browser",
+  "Loading WebGPU model on this device...": "Caricamento del modello WebGPU sul dispositivo...",
+  "Running 100% On-Device (WebGPU)...": "Esecuzione 100% sul dispositivo (WebGPU)...",
+  "Downloading to device cache...": "Download nella cache del dispositivo...",
+  "● Ready On-Device (Cached)": "● Pronto sul dispositivo (in cache)",
+  "Downloading latest llama.cpp engine...": "Download dell'ultimo motore llama.cpp...",
+  "Pulling latest LocalMesh update...": "Download dell'ultimo aggiornamento di LocalMesh...",
+  "Updating app...": "Aggiornamento app...",
+  "Updating...": "Aggiornamento...",
+  "No new matching models found in Ollama / LM Studio / HF cache.": "Nessun nuovo modello compatibile trovato in Ollama / LM Studio / cache HF.",
+  "Could not update RPC workers": "Impossibile aggiornare i worker RPC",
+  "Unauthorized: missing or wrong access token.": "Non autorizzato: token di accesso mancante o errato.",
+};
+
+const IT_PATTERNS = [
+  [/^Download started: (.+)$/, "Download avviato: $1"],
+  [/^Model ready: (.+) \((.+) MB\)$/, "Modello pronto: $1 ($2 MB)"],
+  [/^Download error: (.+)$/s, "Errore di download: $1"],
+  [/^Download paused: (.+) \(click Resume to continue\)$/, "Download in pausa: $1 (tocca Riprendi per continuare)"],
+  [/^Connection lost: (.+)\. The download continues on the server\.$/s, "Connessione persa: $1. Il download continua sul server."],
+  [/^(\d+) download\(s\) failed or were cancelled — click Retry to resume$/, "$1 download non riusciti o annullati: tocca Riprova per riprendere"],
+  [/^Downloading (\d+)\/(\d+)\.\.\.$/, "Download $1/$2..."],
+  [/^(.+) left$/, "$1 rimanenti"],
+  [/^(\d+)\/(\d+) models ready · (.+) GB$/, "$1/$2 modelli pronti · $3 GB"],
+  [/^Completed in (.+)s$/, "Completato in $1 s"],
+  [/^Canvas \((\d+)\)$/, "Canvas ($1)"],
+  [/^Error: (.+)$/s, "Errore: $1"],
+  [/^Connection interrupted: (.+)\. Reopen the chat from History to check if it finished\.$/s, "Connessione interrotta: $1. Riapri la chat dalla cronologia per vedere se è terminata."],
+  [/^Delete the chat "(.+)"\? This cannot be undone\.$/s, "Eliminare la chat «$1»? L'operazione non si può annullare."],
+  [/^Delete chat: (.+)$/s, "Elimina chat: $1"],
+  [/^Delete (.+) from disk to free space\?$/s, "Eliminare $1 dal disco per liberare spazio?"],
+  [/^Deleted (.+) \((.+) GB freed\)$/, "Eliminato $1 ($2 GB liberati)"],
+  [/^Delete (\d+) unused\/legacy GGUF files \((.+) GB\)\?$/, "Eliminare $1 file GGUF inutilizzati/obsoleti ($2 GB)?"],
+  [/^Context window updated: (.+)$/, "Finestra di contesto aggiornata: $1"],
+  [/^Context compacted \((\d+) turns summarized\)$/, "Contesto compattato ($1 turni riassunti)"],
+  [/^Switched to (.+)$/, "Passato a $1"],
+  [/^Execution target saved: (.+)$/, "Destinazione salvata: $1"],
+  [/^Connected peer: (.+)$/, "Peer collegato: $1"],
+  [/^Removed peer: (.+)$/, "Peer rimosso: $1"],
+  [/^Paired with (.+)$/, "Abbinato a $1"],
+  [/^Added peer: (.+)$/, "Peer aggiunto: $1"],
+  [/^Could not add peer: (.+)$/s, "Impossibile aggiungere il peer: $1"],
+  [/^Indexed (\d+) files \((\d+) chunks\)(.*)$/s, "Indicizzati $1 file ($2 blocchi)$3"],
+  [/^ — limit reached, pick a smaller folder for the rest$/, " — limite raggiunto, scegli una cartella più piccola per il resto"],
+  [/^Indexing failed: (.+)$/s, "Indicizzazione non riuscita: $1"],
+  [/^Knowledge Base unavailable: (.+)$/s, "Knowledge Base non disponibile: $1"],
+  [/^Could not clear: (.+)$/s, "Impossibile svuotare: $1"],
+  [/^(\d+) files · (\d+) searchable chunks(.*)$/, "$1 file · $2 blocchi ricercabili$3"],
+  [/^ \(showing the (\d+) most recent\)$/, " (mostrati i $1 più recenti)"],
+  [/^(\d+) chunks$/, "$1 blocchi"],
+  [/^Linked (\d+) local model\(s\) \((.+) GB saved, 0 copy!\)$/, "Collegati $1 modelli locali ($2 GB risparmiati, nessuna copia!)"],
+  [/^Engine updated \((.+)\)$/, "Motore aggiornato ($1)"],
+  [/^Attached locally: (.+)$/, "Allegato in locale: $1"],
+  [/^On-Device WebGPU ready: (.+)$/, "WebGPU sul dispositivo pronto: $1"],
+  [/^Loaded (.+) in browser WebGPU cache \(works offline\)\.$/, "$1 caricato nella cache WebGPU del browser (funziona offline)."],
+  [/^Active profile: (.+)$/, "Profilo attivo: $1"],
+  [/^Pairing PIN for (.+)$/, "PIN di abbinamento per $1"],
+  [/^(.+) GB used · (\d+) files$/, "$1 GB usati · $2 file"],
+  [/^Blender 3D ready (.+)$/, "Blender 3D pronto $1"],
+  [/^(Blender error|Blender request error|Viewer error|App update error|Engine update error|Import error|LAN scan error|Pairing error|RPC update error|On-Device load error|Error reading file|Delete error|Could not save target preference): (.*)$/s,
+    (m, a, b) => `${IT_ERRORS[a] || a}: ${b}`],
+];
+
+const IT_ERRORS = {
+  "Blender error": "Errore Blender",
+  "Blender request error": "Errore nella richiesta a Blender",
+  "Viewer error": "Errore del visualizzatore",
+  "App update error": "Errore di aggiornamento app",
+  "Engine update error": "Errore di aggiornamento motore",
+  "Import error": "Errore di importazione",
+  "LAN scan error": "Errore di ricerca LAN",
+  "Pairing error": "Errore di abbinamento",
+  "RPC update error": "Errore di aggiornamento RPC",
+  "On-Device load error": "Errore di caricamento sul dispositivo",
+  "Error reading file": "Errore di lettura del file",
+  "Delete error": "Errore di eliminazione",
+  "Could not save target preference": "Impossibile salvare la destinazione",
+};
+
+const DICTS = { it: { exact: IT, patterns: IT_PATTERNS } };
+
+// Never translate model output, user text, code, chat titles or file names.
+const SKIP_SELECTOR =
+  ".answer, .user-text, pre, code, textarea, .session-title, .canvas-body, .think-body, .timeline, .md-table-wrap, [data-no-i18n], script, style";
+
+function storedLang() {
+  try {
+    return localStorage.getItem(STORAGE_KEY) || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+export function detectLang() {
+  const saved = storedLang();
+  if (saved && SUPPORTED_LANGS[saved]) return saved;
+  const nav = (navigator.languages && navigator.languages[0]) || navigator.language || "en";
+  return nav.toLowerCase().startsWith("it") ? "it" : "en";
+}
+
+let LANG = detectLang();
+
+export function currentLang() {
+  return LANG;
+}
+
+/** Translate one string (exact key, then patterns). Unknown strings are returned unchanged. */
+export function t(text) {
+  const dict = DICTS[LANG];
+  if (!dict || text == null) return text;
+  const raw = String(text);
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  let out = dict.exact[trimmed];
+  if (out === undefined) {
+    for (const [re, rep] of dict.patterns) {
+      if (re.test(trimmed)) {
+        out = trimmed.replace(re, rep);
+        break;
+      }
+    }
+  }
+  if (out === undefined) return raw;
+  // keep surrounding whitespace (icons + labels rely on it)
+  const lead = raw.match(/^\s*/)[0];
+  const trail = raw.match(/\s*$/)[0];
+  return lead + out + trail;
+}
+
+const ATTRS = ["placeholder", "title", "aria-label"];
+const ORIGINAL = new WeakMap(); // node -> original English text (to switch language back at runtime)
+
+function skip(el) {
+  return !el || (el.closest && el.closest(SKIP_SELECTOR));
+}
+
+// Attributes (placeholder/title/aria-label) are UI, even on a textarea or a code block's button.
+const SKIP_ATTR_SELECTOR = ".answer, .user-text, .canvas-body, .think-body, [data-no-i18n]";
+function skipAttrs(el) {
+  return !el || (el.closest && el.closest(SKIP_ATTR_SELECTOR));
+}
+
+function translateTextNode(node) {
+  const parent = node.parentElement;
+  if (skip(parent)) return;
+  const original = ORIGINAL.has(node) ? ORIGINAL.get(node) : node.nodeValue;
+  const next = LANG === "en" ? original : t(original);
+  if (next !== node.nodeValue) {
+    ORIGINAL.set(node, original);
+    node.nodeValue = next;
+  }
+}
+
+function translateAttrs(el) {
+  if (skipAttrs(el)) return;
+  for (const name of ATTRS) {
+    if (!el.hasAttribute(name)) continue;
+    const key = `data-i18n-orig-${name}`;
+    const original = el.getAttribute(key) ?? el.getAttribute(name);
+    const next = LANG === "en" ? original : t(original);
+    if (next !== el.getAttribute(name)) {
+      if (!el.hasAttribute(key)) el.setAttribute(key, original);
+      el.setAttribute(name, next);
+    }
+  }
+}
+
+export function translateTree(root) {
+  if (!root) return;
+  if (root.nodeType === Node.TEXT_NODE) {
+    translateTextNode(root);
+    return;
+  }
+  if (root.nodeType !== Node.ELEMENT_NODE && root.nodeType !== Node.DOCUMENT_NODE) return;
+  if (root.nodeType === Node.ELEMENT_NODE) {
+    translateAttrs(root);
+    if (skip(root)) return;
+  }
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+    acceptNode(n) {
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        return n.matches(SKIP_SELECTOR) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let n = walker.nextNode();
+  while (n) {
+    if (n.nodeType === Node.TEXT_NODE) translateTextNode(n);
+    else translateAttrs(n);
+    n = walker.nextNode();
+  }
+  // Elements whose text is skipped (textarea, code buttons) still get their attributes translated
+  if (root.querySelectorAll) {
+    root.querySelectorAll("textarea, [placeholder], [aria-label], [title]").forEach((el) => {
+      if (el.closest(SKIP_SELECTOR)) translateAttrs(el);
+    });
+  }
+}
+
+let observer = null;
+
+export function startI18n() {
+  document.documentElement.lang = LANG;
+  if (document.title) document.title = LANG === "en" ? "LocalMesh — Local AI Workspace" : t("LocalMesh — Local AI Workspace");
+  translateTree(document.body);
+  if (observer) return;
+  observer = new MutationObserver((records) => {
+    if (LANG === "en") return;
+    for (const r of records) {
+      if (r.type === "childList") {
+        r.addedNodes.forEach((n) => translateTree(n));
+      } else if (r.type === "characterData") {
+        const node = r.target;
+        // Ignore the mutation caused by our own translation; otherwise the app rewrote the text.
+        if (ORIGINAL.has(node) && t(ORIGINAL.get(node)) === node.nodeValue) continue;
+        ORIGINAL.delete(node);
+        translateTextNode(node);
+      } else if (r.type === "attributes" && ATTRS.includes(r.attributeName)) {
+        const el = r.target;
+        const key = `data-i18n-orig-${r.attributeName}`;
+        const orig = el.getAttribute(key);
+        if (orig !== null && t(orig) === el.getAttribute(r.attributeName)) continue;
+        el.removeAttribute(key);
+        translateAttrs(el);
+      }
+    }
+  });
+  observer.observe(document.body, {
+    subtree: true,
+    childList: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ATTRS,
+  });
+}
+
+/** Switch language at runtime (persisted). */
+export function setLang(lang) {
+  try {
+    if (lang === "auto") localStorage.removeItem(STORAGE_KEY);
+    else if (SUPPORTED_LANGS[lang]) localStorage.setItem(STORAGE_KEY, lang);
+    else return;
+  } catch (_) {}
+  LANG = detectLang();
+  startI18n();
+}
