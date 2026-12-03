@@ -61,6 +61,7 @@ class MCPClientManager:
     @classmethod
     def load_default(cls) -> MCPClientManager:
         candidates = [
+            Path.home() / ".localmesh" / "mcp.yaml",
             Path.cwd() / "config" / "mcp.yaml",
             Path(__file__).resolve().parents[3] / "config" / "mcp.yaml",
         ]

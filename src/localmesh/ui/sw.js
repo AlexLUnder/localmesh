@@ -1,6 +1,6 @@
 // Lightweight PWA Service Worker for instant mobile shell loading
-const CACHE = "localmesh-shell-v24";
-const ASSETS = ["/", "/manifest.json", "/assets/styles.css", "/assets/app.js", "/assets/canvas.js", "/assets/visuals.js", "/assets/icons.js", "/assets/ondevice.js", "/assets/icon.svg", "/assets/icon-192.png", "/assets/icon-512.png"];
+const CACHE = "localmesh-shell-v25";
+const ASSETS = ["/", "/manifest.json", "/assets/styles.css", "/assets/app.js", "/assets/api.js", "/assets/canvas.js", "/assets/visuals.js", "/assets/icons.js", "/assets/ondevice.js", "/assets/icon.svg", "/assets/icon-192.png", "/assets/icon-512.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(caches.open(CACHE).then((c) => c.addAll(ASSETS)).catch(() => {}));
@@ -17,6 +17,8 @@ self.addEventListener("activate", (event) => {
 self.addEventListener("fetch", (event) => {
   const url = new URL(event.request.url);
   // Never cache API, SSE streams, or inference calls
+  // Only cache our own same-origin GET shell assets (never CDN model shards or other origins)
+  if (url.origin !== self.location.origin || event.request.method !== "GET") return;
   if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/") || url.pathname === "/mcp" || url.pathname === "/health") {
     return;
   }

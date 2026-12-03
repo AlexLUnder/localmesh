@@ -32,5 +32,4 @@ jobs:
 
       - name: Syntax-check Web UI JavaScript
         run: |
-          node --check src/localmesh/ui/canvas.js
-          node --check src/localmesh/ui/app.js
+          for f in src/localmesh/ui/*.js; do node --check "$f"; done

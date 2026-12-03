@@ -16,6 +16,23 @@ from pydantic import BaseModel, Field
 from localmesh.orchestrator.handoff import HandoffPacket, StepResult
 from localmesh.registry.catalog import SpecialistRole
 
+# Marks a request that originates from another mesh node, so the receiver never fans out again
+# (prevents A -> B -> A recursion on diagnostics / tool proxying).
+HOP_HEADER = "X-LocalMesh-Hop"
+
+
+def _num(value: object) -> Optional[float]:
+    """Coerce untrusted peer telemetry to a finite float (or None)."""
+    try:
+        f = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return f if f == f and f not in (float("inf"), float("-inf")) else None
+
+
+class ForcedPeerUnavailable(RuntimeError):
+    """The user pinned execution to a specific peer, but it is missing or offline."""
+
 
 class MeshPeer(BaseModel):
     """Remote inference node reachable over Tailscale or LAN (LocalMesh or OpenAI-compatible engine)."""
@@ -280,7 +297,14 @@ class MeshCoordinator:
         *,
         client: Optional[httpx.Client] = None,
     ) -> Optional[MeshPeer]:
-        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking."""
+        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking.
+
+        Raises ForcedPeerUnavailable when execution is pinned to a peer that is missing or offline,
+        instead of silently running locally.
+        """
+        if role == SpecialistRole.VISION:
+            # Images are not forwarded to peers yet: never answer a vision step blind on a remote node.
+            return None
         with self._lock:
             pref = self.preferred_node
             if pref.lower() == "local":
@@ -288,7 +312,10 @@ class MeshCoordinator:
             if pref.lower() != "auto":
                 forced = [p for p in self.peers if p.name.lower() == pref.lower() and p.enabled]
                 if not forced:
-                    return None
+                    raise ForcedPeerUnavailable(
+                        f"Execution is pinned to mesh peer '{pref}', but it is no longer configured. "
+                        "Pick another target (or Auto/Local) in the Execution Target selector."
+                    )
                 target_peer = forced[0]
             else:
                 target_peer = None
@@ -301,7 +328,12 @@ class MeshCoordinator:
 
         if target_peer is not None:
             health = self.probe_peer(target_peer, client=client)
-            return target_peer if health.online else None
+            if not health.online:
+                raise ForcedPeerUnavailable(
+                    f"Execution is pinned to mesh peer '{target_peer.name}', which is offline "
+                    f"(no response from {target_peer.base_url}). Switch the Execution Target to Auto or Local to run here."
+                )
+            return target_peer
 
         scored: list[tuple[float, MeshPeer]] = []
         for peer in eligible:
@@ -395,7 +427,7 @@ class MeshCoordinator:
     def probe_peer_diagnostics(self, peer: MeshPeer, *, timeout_s: float = 2.0) -> dict:
         """Fetch live CPU/RAM/VRAM/loaded-models diagnostics from a remote mesh peer."""
         t0 = time.perf_counter()
-        headers = peer.auth_headers()
+        headers = {**peer.auth_headers(), HOP_HEADER: "1"}
         if peer.engine == "localmesh":
             try:
                 resp = httpx.get(f"{peer.base_url}/api/diagnostics", headers=headers, timeout=timeout_s)
@@ -409,13 +441,24 @@ class MeshCoordinator:
                         "online": True,
                         "engine": "localmesh",
                         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 1),
-                        "hostname": node.get("hostname") or peer.name,
-                        "cpu_pct": node.get("cpu_pct"),
-                        "ram_used_gb": node.get("ram_used_gb"),
-                        "ram_total_gb": node.get("ram_total_gb"),
-                        "disk_free_gb": node.get("disk_free_gb"),
-                        "gpus": node.get("gpus") or [],
-                        "loaded_models": data.get("loaded_models") or [],
+                        "hostname": str(node.get("hostname") or peer.name)[:80],
+                        "cpu_pct": _num(node.get("cpu_pct")),
+                        "ram_used_gb": _num(node.get("ram_used_gb")),
+                        "ram_total_gb": _num(node.get("ram_total_gb")),
+                        "disk_free_gb": _num(node.get("disk_free_gb")),
+                        "gpus": [
+                            {
+                                "name": str(g.get("name") or "GPU")[:80],
+                                "vendor": str(g.get("vendor") or "")[:20],
+                                "vram_total_gb": _num(g.get("vram_total_gb")) or 0.0,
+                                "vram_used_gb": _num(g.get("vram_used_gb")) or 0.0,
+                                "temp_c": _num(g.get("temp_c")),
+                                "util_pct": _num(g.get("util_pct")),
+                            }
+                            for g in (node.get("gpus") or [])
+                            if isinstance(g, dict)
+                        ],
+                        "loaded_models": [str(m)[:120] for m in (data.get("loaded_models") or []) if m is not None],
                     }
             except Exception:
                 pass

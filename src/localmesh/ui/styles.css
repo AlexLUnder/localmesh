@@ -1529,3 +1529,28 @@ html, body, .app-shell, .center-stage {
     max-width: 108px;
   }
 }
+
+
+/* ---- Accessibility & mobile baseline ---- */
+.user-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+textarea:focus-visible, .search-input:focus-visible { outline: none; }
+.session-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+/* iOS Safari zooms into inputs with font-size < 16px */
+@media (max-width: 900px) {
+  textarea, input, select { font-size: 16px; }
+  /* Touch devices cannot hover: keep the delete button visible and tappable at 44px */
+  .session-del { opacity: 0.7 !important; min-width: 40px; min-height: 40px; }
+  .msg-act-btn, .btn-icon { min-height: 36px; min-width: 36px; }
+}
+@media (hover: none) {
+  .session-del { opacity: 0.7 !important; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

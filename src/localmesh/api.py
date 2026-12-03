@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import hmac
+import os
 from contextlib import asynccontextmanager
 import ipaddress
 import json
@@ -18,11 +20,12 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from localmesh import __version__
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.advisor import recommend_mesh_setup
-from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
+from localmesh.mesh.coordinator import HOP_HEADER, MeshCoordinator, MeshPeer
 from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
@@ -35,7 +38,7 @@ from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
 from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
-from localmesh.runtime.mlx_backend import MLXBackend, is_mlx_available
+from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
 from localmesh.storage.db import SessionStore
@@ -128,6 +131,13 @@ class PairConfirmRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=12)
 
 
+class PairJoinRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=512)
+    pin: str = Field(min_length=4, max_length=12)
+    name: Optional[str] = Field(default=None, max_length=64)
+    tier: int = Field(default=2, ge=0, le=3)
+
+
 class MCPToolCallRequest(BaseModel):
     server: str = Field(min_length=1)
     tool: str = Field(min_length=1)
@@ -173,6 +183,7 @@ def _ui_index_path() -> Path:
 _ALLOWED_UI_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "api.js": "application/javascript; charset=utf-8",
     "canvas.js": "application/javascript; charset=utf-8",
     "visuals.js": "application/javascript; charset=utf-8",
     "icons.js": "application/javascript; charset=utf-8",
@@ -435,12 +446,40 @@ def _extract_hostname(host_or_netloc: Optional[str]) -> str:
     return raw.split(":", 1)[0]
 
 
+# Private-use suffixes that public DNS (and therefore a rebinding attacker) cannot serve.
+_LOCAL_HOST_SUFFIXES = (".ts.net", ".local", ".lan", ".home.arpa", ".internal", ".localhost")
+
+
+def _extra_allowed_hosts() -> set[str]:
+    raw = os.environ.get("LOCALMESH_ALLOWED_HOSTS", "")
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
+
+
+def _extract_port(host_header: Optional[str]) -> Optional[int]:
+    raw = (host_header or "").strip()
+    if raw.startswith("["):
+        end = raw.find("]")
+        rest = raw[end + 1 :] if end != -1 else ""
+        port_str = rest[1:] if rest.startswith(":") else ""
+    else:
+        port_str = raw.split(":", 1)[1] if ":" in raw else ""
+    return int(port_str) if port_str.isdigit() else None
+
+
 def is_host_allowed(host_header: Optional[str]) -> bool:
-    """Reject arbitrary external Host headers to mitigate DNS rebinding attacks."""
+    """Reject arbitrary external Host headers to mitigate DNS rebinding attacks.
+
+    Allowed: IP literals, localhost, single-label LAN/MagicDNS names (``gpu-pc``), private-use suffixes,
+    and anything listed in ``LOCALMESH_ALLOWED_HOSTS`` (comma-separated).
+    """
     hostname = _extract_hostname(host_header)
     if not hostname:
         return True
-    if hostname in {"localhost", "testserver"} or hostname.endswith(".ts.net") or hostname.endswith(".local"):
+    if hostname in {"localhost", "testserver"} or hostname.endswith(_LOCAL_HOST_SUFFIXES):
+        return True
+    if "." not in hostname:
+        return True
+    if hostname in _extra_allowed_hosts():
         return True
     try:
         ipaddress.ip_address(hostname)
@@ -461,7 +500,17 @@ def is_origin_allowed(origin_header: Optional[str], host_header: Optional[str]) 
     req_host = _extract_hostname(host_header)
     if not origin_host or not req_host:
         return False
-    return origin_host == req_host
+    if origin_host != req_host:
+        return False
+    # Compare ports too (localhost:3000 must not be able to POST to localhost:8000).
+    req_port = _extract_port(host_header)
+    if req_port is None:
+        return True  # Host without port (e.g. behind a TLS proxy): scheme default unknown server-side.
+    try:
+        origin_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    return origin_port == req_port
 
 
 def is_request_authorized(request: Request, expected_token: Optional[str]) -> bool:
@@ -471,12 +520,28 @@ def is_request_authorized(request: Request, expected_token: Optional[str]) -> bo
     path = request.url.path
     if not (path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp"):
         return True
+    if path in _TOKEN_EXEMPT_PATHS:
+        return True
     auth_header = request.headers.get("authorization", "")
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
     x_tok = request.headers.get("x-localmesh-token", "").strip()
     x_api_key = request.headers.get("x-api-key", "").strip()
     q_tok = request.query_params.get("token", "").strip()
-    return expected_token in {bearer, x_tok, x_api_key, q_tok}
+    expected = expected_token.encode("utf-8")
+    return any(c and hmac.compare_digest(c.encode("utf-8"), expected) for c in (bearer, x_tok, x_api_key, q_tok))
+
+
+# Pairing confirm is how a joining node obtains the token, so it cannot itself require it.
+# It is protected by the short-lived PIN, which burns after a few wrong attempts.
+_TOKEN_EXEMPT_PATHS = {"/api/mesh/pair/confirm"}
+
+
+def _is_loopback_client(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host in {"localhost", "testclient", "testserver"}
 
 
 def create_app(
@@ -518,7 +583,13 @@ def create_app(
         MockBackend()
         if mock
         else (
-            MLXBackend()
+            (MLXBackend() if backend_engine == "mlx" else HybridAppleBackend(MLXBackend(), LlamaServerBackend(
+                models_dir=resolved_models_dir,
+                bin_dir=resolved_bin_dir,
+                registry=registry,
+                enable_speculative=speculative,
+                rpc_workers=rpc_workers,
+            )))
             if use_mlx
             else LlamaServerBackend(
                 models_dir=resolved_models_dir,
@@ -598,7 +669,7 @@ def create_app(
                 lan_responder.stop()
             state["pool"].close()
 
-    app = FastAPI(title="LocalMesh API & UI", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
     active_cancels: dict[str, threading.Event] = {}
     active_runs: dict[str, dict[str, Any]] = {}
     active_runs_lock = threading.Lock()
@@ -620,6 +691,19 @@ def create_app(
             if not is_request_authorized(request, auth_token):
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing token."})
             return await call_next(request)
+
+    def _require_admin(request: Request = None) -> None:
+        """Dangerous actions (code exec, deletes, updates, file indexing) need an authenticated or local caller.
+
+        With a token configured, the auth middleware has already authenticated the caller. Without one
+        (only possible on loopback, or with --no-auth), remote network clients are refused.
+        """
+        if request is None or auth_token or _is_loopback_client(request):
+            return  # request is None only for direct in-process calls (tests, embedding)
+        raise HTTPException(
+            status_code=403,
+            detail="This action is only allowed from this machine or with an access token (start the server with --token).",
+        )
 
     def _build_system_payload() -> dict:
         cur_profile = state["profile"]
@@ -808,7 +892,8 @@ def create_app(
         }
 
     @app.delete("/api/models/disk/{filename}")
-    def delete_disk_model(filename: str) -> dict:
+    def delete_disk_model(filename: str, request: Request = None) -> dict:
+        _require_admin(request)
         if not filename or Path(filename).name != filename or ".." in filename or "/" in filename or "\\" in filename:
             raise HTTPException(status_code=400, detail="Invalid filename.")
         if not (filename.endswith(".gguf") or filename.endswith(".part")):
@@ -970,7 +1055,8 @@ def create_app(
         return {"discovered": [p.model_dump() for p in found]}
 
     @app.post("/api/mesh/peers")
-    def mesh_add_peer(req: AddMeshPeerRequest) -> dict:
+    def mesh_add_peer(req: AddMeshPeerRequest, request: Request = None) -> dict:
+        _require_admin(request)
         roles = [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
         if req.roles:
             try:
@@ -997,7 +1083,8 @@ def create_app(
         return {"status": "ok", "peer": health_res.model_dump()}
 
     @app.post("/api/mesh/preference")
-    def mesh_set_preference(req: MeshPreferenceRequest) -> dict:
+    def mesh_set_preference(req: MeshPreferenceRequest, request: Request = None) -> dict:
+        _require_admin(request)
         coord: MeshCoordinator = state["mesh"]
         pref = coord.set_preferred_node(req.preferred_node)
         try:
@@ -1021,7 +1108,8 @@ def create_app(
         }
 
     @app.post("/api/mesh/rpc")
-    def mesh_set_rpc_workers(req: RpcWorkersRequest) -> dict:
+    def mesh_set_rpc_workers(req: RpcWorkersRequest, request: Request = None) -> dict:
+        _require_admin(request)
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in req.workers:
@@ -1036,7 +1124,8 @@ def create_app(
         return {"status": "ok", "workers": cleaned, "supported": supported}
 
     @app.delete("/api/mesh/peers/{peer_name}")
-    def mesh_remove_peer(peer_name: str) -> dict:
+    def mesh_remove_peer(peer_name: str, request: Request = None) -> dict:
+        _require_admin(request)
         coord: MeshCoordinator = state["mesh"]
         removed = coord.remove_peer(peer_name)
         if removed:
@@ -1058,8 +1147,43 @@ def create_app(
             raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN.")
         return res
 
+    @app.post("/api/mesh/pair/join")
+    def mesh_pair_join(req: PairJoinRequest, request: Request = None) -> dict:
+        """Joining side of PIN pairing: redeem the PIN shown on the remote node and store its token."""
+        _require_admin(request)
+        import httpx as _httpx
+
+        base = req.url.strip().rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            base = "http://" + base
+        try:
+            r = _httpx.post(f"{base}/api/mesh/pair/confirm", json={"pin": req.pin.strip()}, timeout=6.0)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach {base}: {exc}") from exc
+        if r.status_code != 200:
+            detail = "Wrong or expired PIN." if r.status_code == 401 else f"Remote node answered HTTP {r.status_code}."
+            raise HTTPException(status_code=400, detail=detail)
+        data = r.json()
+        name = (req.name or str(data.get("node_name") or "") or urlparse(base).hostname or "mesh-peer").strip()
+        peer_obj = MeshPeer(
+            name=name,
+            url=base,
+            engine="localmesh",
+            tier=req.tier,
+            api_key=data.get("token") or None,
+            enabled=True,
+        )
+        coord: MeshCoordinator = state["mesh"]
+        coord.add_peer(peer_obj)
+        try:
+            coord.save_state(mesh_state_path)
+        except Exception:
+            pass
+        health_res = coord.probe_peer(peer_obj)
+        return {"status": "ok", "peer": health_res.model_dump(), "authenticated": bool(peer_obj.api_key)}
+
     @app.get("/api/diagnostics")
-    def diagnostics() -> dict:
+    def diagnostics(request: Request = None) -> dict:
         live = HardwareProfiler.live_telemetry()
         pool_stats = state["pool"].stats()
         coord: MeshCoordinator = state["mesh"]
@@ -1080,7 +1204,9 @@ def create_app(
             "gpus": [g.model_dump() for g in live.gpus],
             "loaded_models": pool_stats.loaded_model_ids,
         }
-        remote_entries = coord.probe_all_diagnostics(timeout_s=2.0) if coord.peers else []
+        # A peer asking for our diagnostics must not trigger us to ask our peers (A<->B infinite recursion).
+        is_peer_hop = bool(request is not None and request.headers.get(HOP_HEADER))
+        remote_entries = coord.probe_all_diagnostics(timeout_s=2.0) if coord.peers and not is_peer_hop else []
         mesh_nodes = [local_entry, *remote_entries]
         online_nodes = [n for n in mesh_nodes if n.get("online")]
         total_ram = round(sum(float(n.get("ram_total_gb") or 0.0) for n in online_nodes), 1)
@@ -1118,7 +1244,8 @@ def create_app(
         return check_app_update().model_dump()
 
     @app.post("/api/app/update")
-    def app_update_apply() -> dict:
+    def app_update_apply(request: Request = None) -> dict:
+        _require_admin(request)
         res = apply_app_update()
         if not res.updated and "Could not" in res.message:
             raise HTTPException(status_code=500, detail=res.message)
@@ -1130,26 +1257,49 @@ def create_app(
         return {"installed": b is not None, "path": str(b) if b else None}
 
     @app.post("/api/tools/blender/run")
-    def blender_tool_run(req: BlenderRunRequest) -> dict:
+    def blender_tool_run(req: BlenderRunRequest, request: Request = None) -> dict:
+        # Blender runs arbitrary Python (the AST check is a lint, not a sandbox): local or authenticated callers only.
+        _require_admin(request)
+        is_peer_hop = bool(request is not None and request.headers.get(HOP_HEADER))
         if find_blender_binary() is None:
-            # Automatically proxy to an online LocalMesh peer that has Blender installed (e.g. GPU PC from Mac)
-            coord: MeshCoordinator = state["mesh"]
-            for peer in coord.peers:
-                if peer.engine != "localmesh":
-                    continue
-                try:
-                    import httpx as _httpx
+            if is_peer_hop:
+                raise HTTPException(status_code=404, detail="Blender is not installed on this node.")
+            # Proxy to an online LocalMesh peer that actually has Blender (e.g. GPU PC from a Mac).
+            import httpx as _httpx
 
+            coord: MeshCoordinator = state["mesh"]
+            remote_errors: list[str] = []
+            for peer in coord.peers:
+                if peer.engine != "localmesh" or not peer.enabled:
+                    continue
+                if coord.preferred_node not in ("auto", "", None, peer.name):
+                    continue
+                headers = {**peer.auth_headers(), HOP_HEADER: "1"}
+                try:
+                    st = _httpx.get(f"{peer.base_url}/api/tools/blender", headers=headers, timeout=3.0)
+                    if st.status_code != 200 or not st.json().get("installed"):
+                        continue
                     r = _httpx.post(
                         f"{peer.base_url}/api/tools/blender/run",
-                        headers=peer.auth_headers(),
+                        headers=headers,
                         json=req.model_dump(),
-                        timeout=60.0,
+                        timeout=120.0,
                     )
-                    if r.status_code == 200:
-                        return r.json()
-                except Exception:
+                except Exception as exc:
+                    remote_errors.append(f"{peer.name}: {exc}")
                     continue
+                if r.status_code == 200:
+                    return r.json()
+                try:
+                    detail = r.json().get("detail")
+                except Exception:
+                    detail = r.text[:300]
+                # The peer ran the script and it failed: surface its real error instead of "not installed".
+                raise HTTPException(status_code=r.status_code, detail=f"[{peer.name}] {detail}")
+            msg = "Blender executable not found on this machine or on any reachable mesh peer."
+            if remote_errors:
+                msg += " Peer errors: " + "; ".join(remote_errors)
+            raise HTTPException(status_code=404, detail=msg)
         res = run_blender_script(req.code)
         if res.blocked_reason:
             raise HTTPException(status_code=400, detail=res.blocked_reason)
@@ -1188,7 +1338,8 @@ def create_app(
         }
 
     @app.post("/api/engine/update")
-    def update_engine() -> dict:
+    def update_engine(request: Request = None) -> dict:
+        _require_admin(request)
         if mock:
             return {"status": "ok", "release_tag": "mock", "binary_path": "mock"}
         state["pool"].unload_all()
@@ -1599,8 +1750,9 @@ def create_app(
         }
 
     @app.post("/api/mcp/call")
-    def mcp_call_external_tool(req: MCPToolCallRequest) -> dict:
+    def mcp_call_external_tool(req: MCPToolCallRequest, request: Request = None) -> dict:
         """Invoke a tool on a configured external MCP server."""
+        _require_admin(request)
         try:
             res = mcp_mgr.call_tool(req.server, req.tool, req.arguments)
             return {"status": "ok", "result": res}
@@ -1616,7 +1768,8 @@ def create_app(
         return kb.status()
 
     @app.post("/api/kb/index")
-    def kb_index_folder(req: KBIndexRequest) -> dict:
+    def kb_index_folder(req: KBIndexRequest, request: Request = None) -> dict:
+        _require_admin(request)
         if kb is None:
             raise HTTPException(status_code=503, detail="Knowledge Base storage unavailable.")
         try:
@@ -1626,7 +1779,8 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/kb/clear")
-    def kb_clear() -> dict:
+    def kb_clear(request: Request = None) -> dict:
+        _require_admin(request)
         if kb is not None:
             kb.clear()
         return {"status": "ok"}

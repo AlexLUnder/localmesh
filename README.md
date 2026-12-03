@@ -18,7 +18,7 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 - **Disk Storage Manager & 1-Click Engine Updater**: View disk usage, delete individual models, **Clean Unused** legacy GGUFs in 1 click, and update `llama.cpp` directly from the Control Center.
 - **1-Click Connect Apps & IDEs**: Built-in copyable configs for **Claude Code** (`/v1/messages`), **Cline / Continue / Cursor** (`/v1/chat/completions`), **MCP Server** (`localmesh mcp` & `POST /mcp`), and **Mobile PWA**.
 - **Desktop System Tray (`localmesh tray`)**: Run quietly in the Windows/macOS/Linux system tray with instant open and VRAM unload controls.
-- **Smart Mesh v2 + Deterministic Sandbox + Folder RAG**: Warm-model affinity (`0s` swap), UDP LAN discovery + 6-digit PIN pairing, heterogeneous Ollama/LM Studio/NVIDIA PAIR peers, Python AST/matplotlib sandbox, interactive HTML5 Canvas, Vision auto-resize, opt-in Web Search, and SQLite FTS5 Knowledge Base.
+- **Smart Mesh v2 + Code Runner + Folder RAG**: Warm-model affinity (`0s` swap), UDP LAN discovery + 6-digit PIN pairing (token exchange), heterogeneous Ollama/LM Studio/NVIDIA PAIR peers, opt-in Python/matplotlib runner (`--allow-code-exec`: static AST check + resource limits in a temp dir, **not** a security sandbox — enable only for trusted prompts), interactive HTML5 Canvas, Vision auto-resize, opt-in Web Search, and SQLite FTS5 Knowledge Base.
 
 ---
 
@@ -57,7 +57,7 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 | :--- | :--- |
 | `localmesh app [--real] [--peer URL]` | 1-click desktop launcher (binds free port & opens Web UI) |
 | `localmesh tray [--real] [--host 0.0.0.0]` | Launch in Windows/macOS/Linux System Tray (`pip install -e ".[tray]"`) |
-| `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET]` | Start Web UI, Mobile PWA, OpenAI, Anthropic `/v1/messages`, and `/mcp` |
+| `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET] [--no-auth]` | Start Web UI, Mobile PWA, OpenAI, Anthropic `/v1/messages`, and `/mcp` |
 | `localmesh import-local` | Zero-copy link existing GGUFs from Ollama, LM Studio, and HF cache |
 | `localmesh doctor [--tier 0\|1\|2]` | Inspect CPU/RAM/GPU (NVIDIA, Apple, AMD/Intel Vulkan) and recommended models |
 | `localmesh pull [--tier 0\|1\|2] [--roles coder,writer,vision]` | Install `llama-server` and download GGUF + `mmproj` weights |
@@ -68,6 +68,15 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 | `localmesh bench [--real]` / `localmesh compare a.json b.json` | Run reproducible benchmarks and compare models/tiers |
 
 ---
+
+## Security & Access Tokens
+
+- Binding to `127.0.0.1` (default) needs no token: only this machine can connect.
+- Binding to the network (`--host 0.0.0.0`) **always requires an access token**. Pass `--token` / `LOCALMESH_TOKEN`, or LocalMesh generates one in `~/.localmesh/token` (mode `0600`) and prints a one-tap login link `http://<host>:8000/?token=…` — open it once per device (the PWA remembers it). `--no-auth` restores the old open behaviour on fully trusted networks.
+- Dangerous actions (Blender scripts, model deletion, app/engine update, KB indexing, MCP calls, peer management) are refused for unauthenticated remote callers.
+- LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
+- **Mesh pairing:** on node B open *Mesh → Pair PIN*; on node A enter B's URL + the PIN and click *Add Peer*. A stores B's token and authenticates every delegated call. The PIN expires after 2 minutes or 5 wrong attempts.
+- The model catalog ships inside the package; override it with `~/.localmesh/models.yaml` or `LOCALMESH_MODELS_YAML`. External MCP servers can be configured in `~/.localmesh/mcp.yaml`.
 
 ## Multi-Node Mesh, Always-On Linux (`systemd`), and Docker
 
@@ -98,7 +107,8 @@ docker compose up -d --build
 ```bash
 pip install -e ".[dev,data,tray]"
 pytest -v
-node --check src/localmesh/ui/icons.js && node --check src/localmesh/ui/visuals.js && node --check src/localmesh/ui/canvas.js && node --check src/localmesh/ui/app.js
+for f in src/localmesh/ui/*.js; do node --check "$f"; done
+python scripts/security_check.py --url http://127.0.0.1:8000   # against a running server
 ```
 
 ## License

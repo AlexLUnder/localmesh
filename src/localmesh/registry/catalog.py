@@ -75,16 +75,27 @@ class ModelRegistry:
 
     @classmethod
     def default_config_path(cls) -> Path:
-        """Locate config/models.yaml relative to project root or current directory."""
-        candidates = [
+        """Locate the model catalog.
+
+        Order: $LOCALMESH_MODELS_YAML, ~/.localmesh/models.yaml (user override), ./config/models.yaml
+        (legacy checkout layout), then the copy bundled inside the package (always present after pip install).
+        """
+        import os
+
+        candidates = []
+        env_path = os.environ.get("LOCALMESH_MODELS_YAML")
+        if env_path:
+            candidates.append(Path(env_path).expanduser())
+        candidates += [
+            Path.home() / ".localmesh" / "models.yaml",
             Path.cwd() / "config" / "models.yaml",
-            Path(__file__).resolve().parents[3] / "config" / "models.yaml",
+            Path(__file__).resolve().parents[1] / "data" / "models.yaml",
         ]
         for candidate in candidates:
             if candidate.exists():
                 return candidate
         raise FileNotFoundError(
-            "Could not find config/models.yaml. Pass an explicit path to ModelRegistry.load_from_file()."
+            "Could not find models.yaml (bundled copy missing?). Pass an explicit path to ModelRegistry.load_from_file()."
         )
 
     @classmethod

@@ -200,6 +200,30 @@ except Exception:
 """
 
 
+_CODE_SUFFIXES = {".py", ".pyc", ".pyw", ".pth", ".so", ".pyd", ".dll", ".dylib"}
+
+
+try:  # imported in the parent: preexec_fn must not import inside a forked multi-threaded child
+    import resource as _resource
+except ImportError:  # Windows
+    _resource = None  # type: ignore[assignment]
+
+
+def _limit_child_resources() -> None:  # pragma: no cover - runs in the forked child (POSIX only)
+    """Best-effort OS limits for generated scripts: memory, CPU time, file size, no core dumps."""
+    resource = _resource
+    if resource is None:
+        return
+    try:
+        mem = 2 * 1024 * 1024 * 1024  # 2 GB address space (matplotlib/pandas need headroom)
+        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+        resource.setrlimit(resource.RLIMIT_CPU, (30, 30))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 * 1024 * 1024, 64 * 1024 * 1024))
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except Exception:
+        pass
+
+
 def execute_python_in_tempdir(
     code: str,
     *,
@@ -216,6 +240,9 @@ def execute_python_in_tempdir(
         tmp_path = Path(tmp)
         for fname, content in (files or {}).items():
             safe_name = Path(fname).name
+            # Attached data files must never become importable code that bypasses the static check.
+            if not safe_name or safe_name.startswith(".") or Path(safe_name).suffix.lower() in _CODE_SUFFIXES:
+                continue
             (tmp_path / safe_name).write_text(content, encoding="utf-8")
 
         uses_mpl = "matplotlib" in code or "pyplot" in code or "plt." in code
@@ -237,9 +264,11 @@ def execute_python_in_tempdir(
 
         try:
             proc = subprocess.run(
-                [sys.executable, str(script_path)],
+                # -I: isolated mode (ignore PYTHON* env vars and user site-packages)
+                [sys.executable, "-I", str(script_path)],
                 cwd=str(tmp_path),
                 env=env,
+                preexec_fn=_limit_child_resources if _resource is not None else None,
                 capture_output=True,
                 text=True,
                 timeout=timeout_s,

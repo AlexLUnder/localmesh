@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from localmesh.hardware.profiler import HardwareProfile
 from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_html_block, extract_best_python_block
-from localmesh.orchestrator.router import RoutePlan, TaskRouter, detect_3d_intent, detect_diagram_intent
+from localmesh.orchestrator.router import RoutePlan, TaskRouter, detect_3d_intent, detect_diagram_intent, _kw
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.code_exec import execute_python_in_tempdir, validate_html_js
 from localmesh.runtime.pool import ModelPoolManager, PoolStats
@@ -138,9 +138,7 @@ class CollaborationPipeline:
         handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
         total_steps = len(plan.steps)
         mcp_hint = self._mcp_tools_hint()
-        wants_chart = any(
-            k in (routing_prompt or user_request).lower()
-            for k in (
+        wants_chart = _kw((routing_prompt or user_request).lower(), (
                 "grafico",
                 "grafici",
                 "plot",
@@ -158,9 +156,7 @@ class CollaborationPipeline:
         )
         wants_3d_model = detect_3d_intent(routing_prompt or user_request)
         wants_diagram = detect_diagram_intent(routing_prompt or user_request)
-        wants_web_app = not wants_3d_model and not wants_diagram and any(
-            k in (routing_prompt or user_request).lower()
-            for k in (
+        wants_web_app = not wants_3d_model and not wants_diagram and _kw((routing_prompt or user_request).lower(), (
                 "html",
                 "mini-app",
                 "webapp",

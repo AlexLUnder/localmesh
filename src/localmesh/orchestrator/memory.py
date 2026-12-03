@@ -42,6 +42,19 @@ class SessionState(BaseModel):
     compacted_summary: str = ""
 
 
+_SOCIAL_REPLY_RE = re.compile(
+    r"^\s*(grazie( mille| tante)?|thanks?( you| a lot)?|thx|ty|ok(ay)?|perfetto|perfect|great|ottimo|bene|"
+    r"ciao|hi|hello|salve|buongiorno|buonasera|bravo|brava|wow|cool|nice|top|fantastico|awesome|"
+    r"va bene|d'accordo|capito|got it|👍|🙏)\s*[!.?]*\s*$",
+    re.IGNORECASE,
+)
+
+
+def _is_social_reply(text: str) -> bool:
+    """Thanks/greetings must not inherit the previous task (e.g. re-generating a game after 'grazie!')."""
+    return bool(_SOCIAL_REPLY_RE.match(text or ""))
+
+
 class ConversationMemory:
     """Keeps multi-turn context and attached local files compact for small consumer models."""
 
@@ -240,7 +253,7 @@ class ConversationMemory:
         state = self._sessions[session_id]
         if not state.turns:
             return current_prompt
-        if len(current_prompt.strip().split()) <= 6:
+        if len(current_prompt.strip().split()) <= 6 and not _is_social_reply(current_prompt):
             return f"{state.turns[-1].user_prompt} | {current_prompt}"
         return current_prompt
 

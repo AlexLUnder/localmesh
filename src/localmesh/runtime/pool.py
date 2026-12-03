@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import threading
+import time
 from typing import Optional
 
 import httpx
@@ -42,7 +43,15 @@ class _PoolEntry:
 
 
 class ModelPoolManager:
-    """Keeps specialist models within the device's safe RAM/VRAM budget via LRU hot-swapping."""
+    """Keeps specialist models within the device's safe RAM/VRAM budget via LRU hot-swapping.
+
+    Thread-safe: API handlers, MCP calls and mesh peers may generate concurrently. A model that is
+    serving a request (``in_use`` > 0) is never evicted; a request that needs its memory waits until it
+    is released. ``unload_all`` unloads idle models immediately and busy ones as soon as they finish.
+    """
+
+    #: Max seconds a request waits for busy models to free memory before giving up.
+    wait_timeout_s: float = 900.0
 
     def __init__(
         self,
@@ -60,37 +69,69 @@ class ModelPoolManager:
         self._used_memory_gb: float = 0.0
         self._peak_memory_gb: float = 0.0
         self._swap_events: list[SwapEvent] = []
+        self._cond = threading.Condition(threading.RLock())
+        self._in_use: dict[str, int] = {}
+        self._pending_unload: set[str] = set()
 
     def _evict_stale(self, model_id: str) -> None:
         """Drop a stale/crashed model entry from pool accounting and unload backend state."""
-        stale = self._loaded.pop(model_id, None)
-        if stale is not None:
-            self._used_memory_gb = round(max(0.0, self._used_memory_gb - stale.memory_gb), 3)
-        self.backend.unload(model_id)
+        with self._cond:
+            stale = self._loaded.pop(model_id, None)
+            if stale is not None:
+                self._used_memory_gb = round(max(0.0, self._used_memory_gb - stale.memory_gb), 3)
+            self.backend.unload(model_id)
+            self._cond.notify_all()
 
-    def acquire(self, model: ModelSpec) -> tuple[bool, float]:
-        """Ensure `model` is loaded, evicting older models if needed.
+    def _needs_room(self, needed_gb: float) -> bool:
+        return bool(self._loaded) and (
+            len(self._loaded) >= self.max_concurrent_models
+            or (self._used_memory_gb + needed_gb) > self.memory_budget_gb
+        )
 
-        Returns:
-            (was_loaded_now, load_time_ms)
-        """
+    def _evict_one_idle(self) -> Optional[str]:
+        for model_id, entry in self._loaded.items():  # oldest first (LRU)
+            if self._in_use.get(model_id, 0) == 0:
+                del self._loaded[model_id]
+                self.backend.unload(model_id)
+                self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+                self._pending_unload.discard(model_id)
+                return model_id
+        return None
+
+    def _acquire_locked(self, model: ModelSpec) -> tuple[bool, float]:
         if model.id in self._loaded:
             if self.backend.is_loaded(model.id):
                 self._loaded.move_to_end(model.id)
+                self._pending_unload.discard(model.id)
                 return False, 0.0
-            self._evict_stale(model.id)
+            if self._in_use.get(model.id, 0) == 0:
+                self._evict_stale(model.id)
+            else:
+                # Another request is using a server that just died: drop the entry, we reload below.
+                dead = self._loaded.pop(model.id, None)
+                if dead is not None:
+                    self._used_memory_gb = round(max(0.0, self._used_memory_gb - dead.memory_gb), 3)
 
         needed_gb = model.estimated_memory_gb(self.profile.use_gpu)
         evicted: list[str] = []
+        deadline = time.monotonic() + self.wait_timeout_s
 
-        while self._loaded and (
-            len(self._loaded) >= self.max_concurrent_models
-            or (self._used_memory_gb + needed_gb) > self.memory_budget_gb
-        ):
-            oldest_id, oldest_entry = self._loaded.popitem(last=False)
-            self.backend.unload(oldest_id)
-            self._used_memory_gb = round(max(0.0, self._used_memory_gb - oldest_entry.memory_gb), 3)
-            evicted.append(oldest_id)
+        while self._needs_room(needed_gb):
+            victim = self._evict_one_idle()
+            if victim is not None:
+                evicted.append(victim)
+                continue
+            # Everything loaded is serving another request: wait for a release instead of killing it.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for busy models to free memory for '{model.id}' "
+                    f"(in use: {', '.join(k for k, v in self._in_use.items() if v)})."
+                )
+            self._cond.wait(timeout=min(remaining, 5.0))
+            if model.id in self._loaded and self.backend.is_loaded(model.id):
+                self._loaded.move_to_end(model.id)
+                return False, 0.0
 
         load_ms = self.backend.load(model, self.profile)
         self._loaded[model.id] = _PoolEntry(model=model, memory_gb=needed_gb)
@@ -107,6 +148,36 @@ class ModelPoolManager:
         )
         return True, load_ms
 
+    def acquire(self, model: ModelSpec) -> tuple[bool, float]:
+        """Ensure `model` is loaded, evicting idle older models if needed.
+
+        Returns:
+            (was_loaded_now, load_time_ms)
+        """
+        with self._cond:
+            return self._acquire_locked(model)
+
+    def _checkout(self, model: ModelSpec) -> float:
+        with self._cond:
+            _, load_ms = self._acquire_locked(model)
+            self._in_use[model.id] = self._in_use.get(model.id, 0) + 1
+            return load_ms
+
+    def _release(self, model_id: str) -> None:
+        with self._cond:
+            left = max(0, self._in_use.get(model_id, 0) - 1)
+            if left:
+                self._in_use[model_id] = left
+            else:
+                self._in_use.pop(model_id, None)
+                if model_id in self._pending_unload:
+                    self._pending_unload.discard(model_id)
+                    entry = self._loaded.pop(model_id, None)
+                    if entry is not None:
+                        self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+                    self.backend.unload(model_id)
+            self._cond.notify_all()
+
     def generate(
         self,
         model: ModelSpec,
@@ -120,7 +191,7 @@ class ModelPoolManager:
         images: Optional[list[str]] = None,
     ) -> tuple[GenerationResult, float]:
         """Acquire the model (hot-swapping if necessary) and run inference."""
-        _, load_ms = self.acquire(model)
+        load_ms = self._checkout(model)
         kwargs: dict = {
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -130,27 +201,39 @@ class ModelPoolManager:
         if images:
             kwargs["images"] = images
         try:
-            result = self.backend.generate(
-                model,
-                system_prompt,
-                user_prompt,
-                **kwargs,
-            )
-        except (httpx.ConnectError, httpx.RemoteProtocolError, ConnectionRefusedError):
-            if cancel_event is not None and cancel_event.is_set():
-                raise
-            self._evict_stale(model.id)
-            _, retry_load_ms = self.acquire(model)
-            load_ms = round(load_ms + retry_load_ms, 2)
-            result = self.backend.generate(
-                model,
-                system_prompt,
-                user_prompt,
-                **kwargs,
-            )
+            try:
+                result = self.backend.generate(
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    **kwargs,
+                )
+            except (httpx.ConnectError, httpx.RemoteProtocolError, ConnectionRefusedError):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise
+                # The server died (sleep/crash): drop it and reload once, still holding our checkout.
+                with self._cond:
+                    entry = self._loaded.pop(model.id, None)
+                    if entry is not None:
+                        self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+                    self.backend.unload(model.id)
+                    _, retry_load_ms = self._acquire_locked(model)
+                load_ms = round(load_ms + retry_load_ms, 2)
+                result = self.backend.generate(
+                    model,
+                    system_prompt,
+                    user_prompt,
+                    **kwargs,
+                )
+        finally:
+            self._release(model.id)
         return result, load_ms
 
     def stats(self) -> PoolStats:
+        with self._cond:
+            return self._stats_locked()
+
+    def _stats_locked(self) -> PoolStats:
         return PoolStats(
             loaded_model_ids=list(self._loaded.keys()),
             used_memory_gb=round(self._used_memory_gb, 2),
@@ -162,10 +245,23 @@ class ModelPoolManager:
         )
 
     def unload_all(self) -> None:
-        for model_id in list(self._loaded.keys()):
-            self.backend.unload(model_id)
-        self._loaded.clear()
-        self._used_memory_gb = 0.0
+        """Unload idle models now; models serving a request are unloaded as soon as they are released."""
+        with self._cond:
+            for model_id in list(self._loaded.keys()):
+                if self._in_use.get(model_id, 0):
+                    self._pending_unload.add(model_id)
+                    continue
+                entry = self._loaded.pop(model_id)
+                self.backend.unload(model_id)
+                self._used_memory_gb = round(max(0.0, self._used_memory_gb - entry.memory_gb), 3)
+            if not self._loaded:
+                self._used_memory_gb = 0.0
+            self._cond.notify_all()
+
+    @property
+    def active_requests(self) -> int:
+        with self._cond:
+            return sum(self._in_use.values())
 
     def close(self) -> None:
         self.unload_all()

@@ -38,6 +38,7 @@ def run_tray_app(
     speculative: bool = True,
     override_tier: Optional[int] = None,
     open_on_start: bool = True,
+    auth_token: Optional[str] = None,
 ) -> None:
     """Start LocalMesh server in a background thread and show a native System Tray icon."""
     try:
@@ -56,7 +57,10 @@ def run_tray_app(
     app = create_app(
         mock=not real,
         override_tier=tier_enum,
-        enable_speculative=speculative,
+        speculative=speculative,
+        auth_token=auth_token,
+        enable_lan_discovery=(host == "0.0.0.0"),
+        advertise_port=port,
     )
 
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
@@ -67,13 +71,15 @@ def run_tray_app(
 
     browse_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
     url = f"http://{browse_host}:{port}"
+    open_url = f"{url}/?token={auth_token}" if auth_token else url
+    auth_headers = {"X-LocalMesh-Token": auth_token} if auth_token else {}
 
     if open_on_start:
         def _open_when_ready() -> None:
             for _ in range(40):
                 try:
                     if httpx.get(f"{url}/health", timeout=0.5).status_code == 200:
-                        webbrowser.open(url)
+                        webbrowser.open(open_url)
                         return
                 except Exception:
                     time.sleep(0.25)
@@ -81,17 +87,19 @@ def run_tray_app(
         threading.Thread(target=_open_when_ready, daemon=True).start()
 
     def on_open(icon_obj, item) -> None:
-        webbrowser.open(url)
+        webbrowser.open(open_url)
 
     def on_unload(icon_obj, item) -> None:
         try:
-            httpx.post(f"{url}/api/pool/unload", timeout=2.0)
+            httpx.post(f"{url}/api/pool/unload", headers=auth_headers, timeout=2.0)
         except Exception:
             pass
 
     def on_quit(icon_obj, item) -> None:
         server.should_exit = True
         icon_obj.stop()
+        # Wait for uvicorn's lifespan shutdown so llama-server children are terminated, not orphaned.
+        server_thread.join(timeout=15.0)
 
     menu = pystray.Menu(
         pystray.MenuItem("Open LocalMesh", on_open, default=True),

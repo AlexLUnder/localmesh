@@ -58,6 +58,28 @@ def extract_best_html_block(text: str) -> Optional[str]:
     return html_blocks[0]
 
 
+_DATA_URI_RE = re.compile(r"data:[\w/+.-]+;base64,[A-Za-z0-9+/=\s]{64,}")
+
+
+def _textual_artifact(content: str) -> str:
+    """Replace inline base64 payloads (charts, images) with a short placeholder."""
+    return _DATA_URI_RE.sub("[binary image omitted - shown in Canvas]", content or "")
+
+
+def _clip_middle(text: str, limit: int) -> str:
+    """Trim `text` to `limit` chars keeping its beginning and end (where instructions usually live)."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    marker = "\n...[trimmed]...\n"
+    if limit <= len(marker) + 20:
+        return text[:limit]
+    head = (limit - len(marker)) * 2 // 3
+    tail = limit - len(marker) - head
+    return text[:head] + marker + text[-tail:]
+
+
 class StepResult(BaseModel):
     """Execution output and telemetry for a single specialist step."""
 
@@ -87,24 +109,46 @@ class HandoffPacket(BaseModel):
     token_budget: int = Field(default=600, ge=128)
 
     def render_for_specialist(self, role: SpecialistRole) -> str:
-        """Render a concise, budget-aware prompt for the next specialist."""
-        sections = [f"USER GOAL:\n{self.original_goal}"]
+        """Render a concise, budget-aware prompt for the next specialist.
 
-        if self.compressed_context:
-            sections.append(f"CONTEXT FROM PREVIOUS STEPS:\n{self.compressed_context}")
-
-        if self.artifacts:
-            artifact_lines = [f"[{name}]\n{content}" for name, content in self.artifacts.items()]
-            sections.append("PRODUCED ARTIFACTS:\n" + "\n\n".join(artifact_lines))
-
-        instruction = self.next_instruction or self._default_instruction(role)
-        sections.append(f"YOUR TASK ({role.value.upper()}):\n{instruction}")
-
-        rendered = "\n\n".join(sections)
+        The task instruction is always kept intact; the goal, prior context and artifacts share the
+        remaining budget, and binary payloads (base64 images) are never inlined.
+        """
         max_chars = self.token_budget * 4
-        if len(rendered) > max_chars:
-            rendered = rendered[: max_chars - 24] + "\n...[compressed context]"
-        return rendered
+        instruction = self.next_instruction or self._default_instruction(role)
+        task = f"YOUR TASK ({role.value.upper()}):\n{instruction}"
+        # The task survives; only on very small budgets is its (long, generic) wording trimmed.
+        task = _clip_middle(task, min(len(task), int(max_chars * 0.6)))
+        remaining = max(0, max_chars - len(task) - 8)
+
+        goal_budget = int(remaining * 0.45)
+        goal = _clip_middle(self.original_goal, goal_budget)
+        remaining -= len(goal) + len("USER GOAL:\n") + 2
+
+        sections = [f"USER GOAL:\n{goal}"]
+
+        artifact_lines = [
+            f"[{name}]\n{_textual_artifact(content)}" for name, content in self.artifacts.items()
+        ]
+        artifacts_text = "\n\n".join(artifact_lines)
+        context_text = self.compressed_context
+
+        if artifacts_text and context_text:
+            ctx_budget = min(len(context_text), max(160, remaining // 3))
+            art_budget = max(0, remaining - ctx_budget - 60)
+        else:
+            ctx_budget = art_budget = max(0, remaining - 40)
+
+        if context_text and ctx_budget > 0:
+            # Most recent steps matter most: keep the tail of the context.
+            ctx = context_text if len(context_text) <= ctx_budget else "..." + context_text[-(ctx_budget - 3):]
+            sections.append(f"CONTEXT FROM PREVIOUS STEPS:\n{ctx}")
+        if artifacts_text and art_budget > 0:
+            sections.append("PRODUCED ARTIFACTS:\n" + _clip_middle(artifacts_text, art_budget))
+
+        body = "\n\n".join(sections)
+        body = _clip_middle(body, max(0, max_chars - len(task) - 2))
+        return f"{body}\n\n{task}" if body else task
 
     def record_step(
         self,

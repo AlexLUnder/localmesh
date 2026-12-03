@@ -15,6 +15,39 @@ from localmesh.runtime.pool import ModelPoolManager
 
 _JSON_OBJ_RE = re.compile(r"\{.*\}", re.DOTALL)
 
+_KW_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def _kw_pattern(keyword: str) -> re.Pattern[str]:
+    pat = _KW_CACHE.get(keyword)
+    if pat is None:
+        k = keyword.strip().lower()
+        # Always anchor at a word start ("api" must not match "capire", "plan" not "explanation").
+        # Short keywords must be whole words; longer ones act as stems ("interattiv" -> "interattivo").
+        body = re.escape(k)
+        tail = r"(?!\w)" if len(k) <= 4 or keyword.endswith(" ") else ""
+        pat = re.compile(r"(?<!\w)" + body + tail)
+        _KW_CACHE[keyword] = pat
+    return pat
+
+
+def _kw(text: str, keywords) -> bool:
+    """True if any keyword occurs in `text` on a word boundary (Unicode-aware, IT/EN)."""
+    return any(_kw_pattern(k).search(text) for k in keywords)
+
+
+# Ranking/aggregation verbs only imply code when there is data to compute on
+# ("migliori ristoranti a Roma" is a writing question; "top 5 righe del csv" is a data task).
+_DATA_OPS = (
+    "worst", "best", "peggiori", "migliori", "ranking", "classifica", "top ",
+    "calculate", "calcola", "sort", "ordina", "filter", "filtra",
+)
+_DATA_HINTS = (
+    "csv", "excel", "xlsx", "xls", "dataset", "dati", "data", "tabella", "table", "colonna", "column",
+    "righe", "rows", "file", "foglio", "spreadsheet", "allegat", "attached", "json", "sql",
+)
+_3D_PRINT_HINTS = ("stampa 3d", "stampante 3d", "stampare in 3d", "3d print", "3d printer", "3d printing")
+
 _VALID_EXECUTION_ROLES = {
     SpecialistRole.REASONER,
     SpecialistRole.CODER,
@@ -77,17 +110,17 @@ _WEB_GAME_EXCLUSIONS = (
 def detect_3d_intent(text: str) -> bool:
     """Detect natural Italian/English requests to generate a 3D model for Blender."""
     t = (text or "").lower()
-    if any(k in t for k in ("blender", "bpy")):
+    has_creation = _kw(t, _CREATION_VERBS)
+    if _kw(t, ("bpy",)):
         return True
-    if any(k in t for k in _WEB_GAME_EXCLUSIONS):
+    if _kw(t, ("blender",)) and (has_creation or _kw(t, ("3d", "scena", "scene", "script", "modello", "mesh"))):
+        return True
+    if _kw(t, _WEB_GAME_EXCLUSIONS) or _kw(t, _3D_PRINT_HINTS):
         return False
-    has_creation = any(v in t for v in _CREATION_VERBS)
-    is_explain_only = any(e in t for e in _EXPLAIN_ONLY_HINTS) and not has_creation
+    is_explain_only = _kw(t, _EXPLAIN_ONLY_HINTS) and not has_creation
     if is_explain_only:
         return False
-    explicit_3d = any(
-        k in t
-        for k in (
+    explicit_3d = _kw(t, (
             "modello 3d",
             "oggetto 3d",
             "scena 3d",
@@ -100,20 +133,18 @@ def detect_3d_intent(text: str) -> bool:
             "low poly",
         )
     )
-    has_3d_token = "3d" in t
+    has_3d_token = _kw(t, ("3d",))
     return explicit_3d or (has_3d_token and has_creation)
 
 
 def detect_diagram_intent(text: str) -> bool:
     """Detect natural Italian/English requests to draw a Mermaid flowchart/diagram/mindmap."""
     t = (text or "").lower()
-    has_creation = any(v in t for v in _CREATION_VERBS)
-    is_explain_only = any(e in t for e in _EXPLAIN_ONLY_HINTS) and not has_creation
+    has_creation = _kw(t, _CREATION_VERBS)
+    is_explain_only = _kw(t, _EXPLAIN_ONLY_HINTS) and not has_creation
     if is_explain_only:
         return False
-    if any(
-        k in t
-        for k in (
+    if _kw(t, (
             "mermaid",
             "flowchart",
             "sequence diagram",
@@ -125,10 +156,16 @@ def detect_diagram_intent(text: str) -> bool:
         )
     ):
         return True
-    if any(k in t for k in ("diagramma", "diagram")):
+    if _kw(t, ("diagramma", "diagram")):
         return True
-    has_arch_word = any(k in t for k in ("schema", "flusso", "architettura", "architecture"))
-    return has_arch_word and has_creation
+    has_arch_word = _kw(t, ("schema", "flusso", "architettura", "architecture"))
+    # "scrivi una mail sul flusso di cassa" is prose, not a diagram: require a visual verb.
+    has_visual_verb = _kw(
+        t,
+        ("disegna", "crea", "genera", "fammi", "mostra", "rappresenta", "visualizza",
+         "draw", "create", "generate", "show", "make", "render", "visualize", "sketch"),
+    )
+    return has_arch_word and has_visual_verb
 
 
 class RoutePlan(BaseModel):
@@ -191,9 +228,7 @@ class TaskRouter:
         text = user_request.lower()
         steps: list[SpecialistRole] = []
 
-        needs_reasoning = any(
-            k in text
-            for k in (
+        needs_reasoning = _kw(text, (
                 "analyze",
                 "analizza",
                 "confronta",
@@ -209,9 +244,7 @@ class TaskRouter:
                 "design",
             )
         )
-        needs_code = any(
-            k in text
-            for k in (
+        needs_code = _kw(text, (
                 "codice",
                 "script",
                 "python",
@@ -242,19 +275,6 @@ class TaskRouter:
                 "bar chart",
                 "histogram",
                 "istogramma",
-                "worst",
-                "best",
-                "peggiori",
-                "migliori",
-                "ranking",
-                "classifica",
-                "top ",
-                "calculate",
-                "calcola",
-                "sort",
-                "ordina",
-                "filter",
-                "filtra",
                 "develop",
                 "svilupp",
                 "implement",
@@ -281,10 +301,14 @@ class TaskRouter:
                 "css",
             )
         )
-        needs_summary = any(k in text for k in ("riassumi", "sintetizza", "estrai", "summarize", "summary", "extract", "tldr"))
-        needs_writing = any(
-            k in text
-            for k in (
+        if not needs_code and _kw(text, _DATA_OPS) and _kw(text, _DATA_HINTS):
+            needs_code = True
+        # Pure "what is / explain" questions ("Cos'è il codice fiscale?") are prose unless real code is pasted.
+        explain_only = _kw(text, _EXPLAIN_ONLY_HINTS) and not _kw(text, _CREATION_VERBS)
+        if needs_code and explain_only and "```" not in user_request:
+            needs_code = False  # an empty plan falls back to the writer below
+        needs_summary = _kw(text, ("riassumi", "sintetizza", "estrai", "summarize", "summary", "extract", "tldr"))
+        needs_writing = _kw(text, (
                 "spiega",
                 "scrivi",
                 "dimmi",
@@ -310,9 +334,7 @@ class TaskRouter:
         is_self_contained_app = (
             wants_3d
             or wants_diagram
-            or any(
-                k in text
-                for k in (
+            or _kw(text, (
                     "html",
                     "mini-app",
                     "single-file",
