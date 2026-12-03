@@ -37,7 +37,8 @@ jobs:
 
   ui:
     name: UI (headless Chromium) + security self-test
-    runs-on: ubuntu-latest
+    # pinned: Playwright 1.58 cannot install browsers on ubuntu-latest (26.04) yet
+    runs-on: ubuntu-24.04
     needs: test
     steps:
       - uses: actions/checkout@v4
