@@ -259,14 +259,17 @@ class CollaborationPipeline:
                     if on_step_start:
                         on_step_start(idx + 1, total_steps, role, f"{remote_peer.name}/{role.value}")
                     try:
+                        remote_cb = None
+                        if on_token is not None and idx == total_steps - 1:
+                            remote_cb = lambda tok, _i=idx + 1, _t=total_steps, _r=role: on_token(_i, _t, _r, tok)
                         step_result = self.mesh.invoke_remote(
                             remote_peer,
                             role,
                             prompt,
                             max_tokens=max_tokens,
+                            on_token=remote_cb,
+                            cancel_event=cancel_event,
                         )
-                        if on_token is not None and idx == total_steps - 1 and step_result.output:
-                            on_token(idx + 1, total_steps, role, step_result.output)
                     except Exception as exc:
                         import sys as _sys
 

@@ -1870,7 +1870,15 @@ def create_app(
             return itertools.chain([first], gen)
         return gen
 
-    def _pipeline_run(prompt: str, *, routing_prompt: Optional[str], model_name: str, max_tokens: int, on_token=None):
+    def _pipeline_run(
+        prompt: str,
+        *,
+        routing_prompt: Optional[str],
+        model_name: str,
+        max_tokens: int,
+        on_token=None,
+        cancel_event: Optional[threading.Event] = None,
+    ):
         explicit_roles: Optional[list[SpecialistRole]] = None
         if model_name.startswith("role:"):
             role_name = model_name.split(":", 1)[1].strip().lower()
@@ -1893,6 +1901,10 @@ def create_app(
                 explicit_roles=explicit_roles,
                 max_tokens=max_tokens,
                 on_token=on_token,
+                cancel_event=cancel_event,
+                # Delegated/IDE prompts arrive pre-built: use this node's full hand-off budget instead of
+                # the 600-token default that used to truncate the instructions a peer was sent.
+                token_budget=state["context_budget"].handoff_token_budget,
             )
         finally:
             with active_jobs_lock:
@@ -1903,13 +1915,21 @@ def create_app(
         q: "queue.Queue[Any]" = queue.Queue()
         done = object()
         streamed: list[str] = []
+        cancel = threading.Event()  # set when the client disconnects (e.g. the delegating peer pressed Stop)
 
         def on_token(step: int, total: int, role: SpecialistRole, tok: str) -> None:
             q.put({"choices": [{"index": 0, "delta": {"content": tok}}]})
 
         def worker() -> None:
             try:
-                res = _pipeline_run(prompt, routing_prompt=routing_prompt, model_name=model_name, max_tokens=max_tokens, on_token=on_token)
+                res = _pipeline_run(
+                    prompt,
+                    routing_prompt=routing_prompt,
+                    model_name=model_name,
+                    max_tokens=max_tokens,
+                    on_token=on_token,
+                    cancel_event=cancel,
+                )
                 q.put(res)
             except Exception as exc:  # surfaced to the client as a stream error
                 q.put(exc)
@@ -1917,6 +1937,12 @@ def create_app(
                 q.put(done)
 
         threading.Thread(target=worker, daemon=True).start()
+        try:
+            yield from _drain_pipeline_queue(q, done, streamed)
+        finally:
+            cancel.set()  # generator closed early -> stop the local specialists too
+
+    def _drain_pipeline_queue(q: "queue.Queue[Any]", done: object, streamed: list[str]) -> Iterator[dict[str, Any]]:
         while True:
             item = q.get()
             if item is done:
@@ -1937,6 +1963,14 @@ def create_app(
                 "usage": {
                     "prompt_tokens": sum(s.prompt_tokens for s in item.steps),
                     "completion_tokens": sum(s.completion_tokens for s in item.steps),
+                },
+                # Lets a delegating mesh node report the real remote model / speed / swap time
+                "localmesh_telemetry": {
+                    "steps": [
+                        {"role": s.role.value, "model_id": s.model_id, "tokens_per_second": s.tokens_per_second, "ttft_ms": s.ttft_ms}
+                        for s in item.steps
+                    ],
+                    "total_swap_time_ms": item.total_swap_time_ms,
                 },
             }
 

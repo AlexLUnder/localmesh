@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import threading
 import time
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import httpx
 import yaml
@@ -403,8 +403,15 @@ class MeshCoordinator:
         *,
         max_tokens: int = 1024,
         client: Optional[httpx.Client] = None,
+        on_token: Optional[Callable[[str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
     ) -> StepResult:
-        """Delegate a single specialist role to a remote LocalMesh or OpenAI-compatible peer."""
+        """Delegate a single specialist role to a remote LocalMesh or OpenAI-compatible peer.
+
+        Streams from the peer (tokens forwarded to `on_token`, real time-to-first-token); setting
+        `cancel_event` closes the connection, which stops generation on the remote node. Peers that
+        answer with plain JSON (older LocalMesh versions) are still supported.
+        """
         self._record_dispatch(peer.name)
         owns = client is None
         http = client or httpx.Client(timeout=self.inference_timeout_s)
@@ -414,26 +421,71 @@ class MeshCoordinator:
             if peer.engine == "openai"
             else f"role:{role.value}"
         )
+        first_token_ms: Optional[float] = None
         try:
-            resp = http.post(
+            with http.stream(
+                "POST",
                 f"{peer.base_url}/v1/chat/completions",
                 headers=peer.auth_headers(),
                 json={
                     "model": target_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": max_tokens,
+                    "stream": True,
+                    "stream_options": {"include_usage": True},
                 },
-            )
-            resp.raise_for_status()
-            data = resp.json()
+            ) as resp:
+                resp.raise_for_status()
+                if "text/event-stream" in resp.headers.get("content-type", ""):
+                    parts: list[str] = []
+                    usage: dict = {}
+                    telemetry: dict = {}
+                    for line in resp.iter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            break  # leaving the block closes the socket -> the peer cancels its run
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(raw)
+                        except json.JSONDecodeError:
+                            continue
+                        if chunk.get("error"):
+                            err = chunk["error"]
+                            raise RuntimeError(err.get("message") if isinstance(err, dict) else str(err))
+                        if isinstance(chunk.get("usage"), dict):
+                            usage = chunk["usage"]
+                        if isinstance(chunk.get("localmesh_telemetry"), dict):
+                            telemetry = chunk["localmesh_telemetry"]
+                        for choice in chunk.get("choices") or []:
+                            delta = (choice.get("delta") or {}).get("content")
+                            if delta:
+                                if first_token_ms is None:
+                                    first_token_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+                                parts.append(delta)
+                                if on_token is not None:
+                                    on_token(delta)
+                    data = {
+                        "choices": [{"message": {"content": "".join(parts)}}],
+                        "usage": usage,
+                        "localmesh_telemetry": telemetry,
+                        "model": target_model,
+                    }
+                else:
+                    resp.read()
+                    data = resp.json()
+                    if on_token is not None and data["choices"][0]["message"].get("content"):
+                        on_token(data["choices"][0]["message"]["content"])
         finally:
             if owns:
                 http.close()
 
         total_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        content = data["choices"][0]["message"]["content"]
-        usage = data.get("usage", {})
-        telemetry = data.get("localmesh_telemetry", {})
+        content = data["choices"][0]["message"]["content"] or ""
+        usage = data.get("usage", {}) or {}
+        telemetry = data.get("localmesh_telemetry", {}) or {}
         remote_steps = telemetry.get("steps") or []
         remote_tps = float(remote_steps[0].get("tokens_per_second", 0.0)) if remote_steps else 0.0
         remote_swap = float(telemetry.get("total_swap_time_ms", 0.0))
@@ -454,7 +506,7 @@ class MeshCoordinator:
             model_id=f"{peer.name}/{remote_model}",
             output=content,
             compressed_summary=HandoffPacket.compress_text(content),
-            ttft_ms=round(total_ms * 0.2, 2),
+            ttft_ms=first_token_ms if first_token_ms is not None else total_ms,
             generation_time_ms=total_ms,
             swap_time_ms=remote_swap,
             tokens_per_second=remote_tps,
