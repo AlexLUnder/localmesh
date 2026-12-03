@@ -98,3 +98,37 @@ def test_rewind_removes_last_exchange_from_store_and_memory(tmp_path):
     mem.record_turn("s9", "q2", "a2")
     assert mem.drop_last_turn("s9") is True
     assert "q2" not in mem.build_enriched_prompt("s9", "next")
+
+
+def _coder_prompt_for(request: str) -> str:
+    from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
+    from localmesh.orchestrator.pipeline import CollaborationPipeline
+    from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+    from localmesh.runtime.backend import MockBackend
+    from localmesh.runtime.pool import ModelPoolManager
+
+    prompts: dict[str, str] = {}
+
+    class Spy(MockBackend):
+        def generate(self, model, system_prompt, user_prompt, **kw):
+            prompts[model.role.value] = user_prompt
+            return super().generate(model, system_prompt, user_prompt, **kw)
+
+    profile = HardwareProfiler.detect(override_tier=HardwareTier.TIER_1_CONSUMER)
+    with ModelPoolManager(Spy(), profile) as pool:
+        CollaborationPipeline(ModelRegistry.load_default(), profile, pool).run(
+            request, explicit_roles=[SpecialistRole.CODER], use_router_model=False
+        )
+    return prompts["coder"]
+
+
+def test_3d_blender_request_with_draw_verb_gets_only_the_blender_instruction():
+    """Regression: "Disegna un modello 3d in blender di un albero" got bpy AND matplotlib instructions."""
+    prompt = _coder_prompt_for("Disegna un modello 3d in blender di un albero")
+    assert "Blender Python (`bpy`)" in prompt
+    assert "matplotlib" not in prompt
+
+
+def test_real_chart_request_still_gets_the_matplotlib_instruction():
+    prompt = _coder_prompt_for("Disegna un grafico a barre delle vendite mensili")
+    assert "matplotlib.pyplot" in prompt

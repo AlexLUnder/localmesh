@@ -389,6 +389,8 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^This is not a Blender script \(it never imports bpy\)\. Press Regenerate to get a Blender 3D script\.$/, "Non è uno script Blender (non importa bpy). Premi Rigenera per ottenere uno script 3D per Blender."],
+  [/^The script imports (.+), which is not available inside Blender\. Press Regenerate to get a pure Blender \(bpy\) script\.$/, "Lo script importa $1, che non è disponibile in Blender. Premi Rigenera per ottenere uno script Blender (bpy) puro."],
   [/^Download started: (.+)$/, "Download avviato: $1"],
   [/^Model ready: (.+) \((.+) MB\)$/, "Modello pronto: $1 ($2 MB)"],
   [/^Download error: (.+)$/s, "Errore di download: $1"],
@@ -434,7 +436,7 @@ const IT_PATTERNS = [
   [/^(.+) GB used · (\d+) files$/, "$1 GB usati · $2 file"],
   [/^Blender 3D ready (.+)$/, "Blender 3D pronto $1"],
   [/^(Blender error|Blender request error|Viewer error|App update error|Engine update error|Import error|LAN scan error|Pairing error|RPC update error|On-Device load error|Error reading file|Delete error|Could not save target preference): (.*)$/s,
-    (m, a, b) => `${IT_ERRORS[a] || a}: ${b}`],
+    (m, a, b) => `${IT_ERRORS[a] || a}: ${t(b)}`],
 ];
 
 const IT_ERRORS = {

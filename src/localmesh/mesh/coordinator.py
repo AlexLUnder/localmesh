@@ -190,7 +190,16 @@ class MeshCoordinator:
             }
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        # Peer api_keys (tokens obtained via PIN pairing) live in this file: owner-only permissions.
+        import os
+
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2))
+        try:
+            os.chmod(tmp, 0o600)  # O_CREAT mode is ignored if the .tmp already existed
+        except OSError:
+            pass
         tmp.replace(path)
 
     def load_state(self, path: Path) -> bool:
