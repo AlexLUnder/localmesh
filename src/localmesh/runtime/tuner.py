@@ -63,6 +63,13 @@ class RuntimeTuner:
             max_output_tokens=6144,
             max_turns=16,
         ),
+        HardwareTier.TIER_3_CLUSTER: dict(
+            handoff_token_budget=6000,
+            max_history_chars=20000,
+            max_doc_chars=18000,
+            max_output_tokens=8192,
+            max_turns=20,
+        ),
     }
 
     @classmethod
@@ -126,19 +133,20 @@ class RuntimeTuner:
         norm_preset = context_preset if context_preset in {"compact", "auto", "extended"} else "auto"
 
         if norm_preset == "compact":
-            ctx_size = min(ctx_size, 8192 if profile.tier == HardwareTier.TIER_2_PROSUMER else 4096)
+            ctx_size = min(ctx_size, 8192 if profile.tier >= HardwareTier.TIER_2_PROSUMER else 4096)
             notes.append(f"Compact context preset: ctx_size={ctx_size}.")
         elif norm_preset == "extended" and not is_vision:
             ext_target = {
                 HardwareTier.TIER_0_ULTRALIGHT: 8192,
                 HardwareTier.TIER_1_CONSUMER: 24576,
                 HardwareTier.TIER_2_PROSUMER: 65536,
+                HardwareTier.TIER_3_CLUSTER: 65536,
             }[profile.tier]
             ctx_size = max(ctx_size, ext_target)
             kv_quant = "q4_0"
             notes.append(f"Extended context preset: ctx_size={ctx_size} with q4_0 KV cache.")
         elif headroom_gb < 0.8:
-            if profile.tier in {HardwareTier.TIER_1_CONSUMER, HardwareTier.TIER_2_PROSUMER} and est_mem <= profile.safe_memory_budget_gb:
+            if profile.tier >= HardwareTier.TIER_1_CONSUMER and est_mem <= profile.safe_memory_budget_gb:
                 ctx_size = min(ctx_size, 8192)
             else:
                 ctx_size = min(ctx_size, 4096)
@@ -165,6 +173,7 @@ class RuntimeTuner:
             HardwareTier.TIER_0_ULTRALIGHT: 512,
             HardwareTier.TIER_1_CONSUMER: 1024,
             HardwareTier.TIER_2_PROSUMER: 2048,
+            HardwareTier.TIER_3_CLUSTER: 2048,
         }[profile.tier]
 
         # 5. Optional speculative decoding: find a smaller same-family draft model on disk

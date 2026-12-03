@@ -376,3 +376,80 @@ def test_rpc_workers_normalization_and_api_endpoints(tmp_path: Path) -> None:
 
     updated = post_rpc(RpcWorkersRequest(workers=["192.168.1.51", "192.168.1.52:50053"]))
     assert updated["workers"] == ["192.168.1.51:50052", "192.168.1.52:50053"]
+
+
+def test_tier3_cluster_and_mesh_hardware_advisor(tmp_path: Path) -> None:
+    from localmesh.hardware.profiler import GPUInfo
+    from localmesh.mesh.advisor import recommend_mesh_setup
+    from localmesh.mesh.coordinator import PeerHealth
+
+    registry = ModelRegistry.load_default()
+
+    # 1. Single-node 24 GB GPU -> Tier 2 single_node
+    rtx4090 = HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=24,
+        ram_total_gb=32.0,
+        ram_available_gb=20.0,
+        gpus=[GPUInfo(name="RTX 4090", vendor="nvidia", vram_total_gb=24.0, vram_free_gb=22.0)],
+    )
+    adv_single = recommend_mesh_setup(rtx4090, [], registry=registry)
+    assert adv_single.mode == "single_node"
+    assert adv_single.recommended_tier == 2
+
+    # 2. High-latency Tailscale peer (28 ms) -> Smart Mesh (NOT slow RPC)
+    ts_peer = PeerHealth(
+        name="home-gpu",
+        url="http://100.64.0.10:8000",
+        online=True,
+        latency_ms=28.0,
+        tier_level=2,
+        vram_free_gb=22.0,
+    )
+    adv_ts = recommend_mesh_setup(rtx4090, [ts_peer], registry=registry)
+    assert adv_ts.mode == "smart_mesh"
+    assert adv_ts.combined_memory_gb >= 44.0
+
+    # 3. Fast wired LAN peer (1.2 ms, 24 GB + 24 GB = 48 GB) -> LAN RPC Pool unlocking Tier 3 (70B+)
+    lan_peer = PeerHealth(
+        name="gpu-node-2",
+        url="http://192.168.1.50:8000",
+        online=True,
+        latency_ms=1.2,
+        tier_level=2,
+        vram_free_gb=24.0,
+    )
+    adv_lan = recommend_mesh_setup(rtx4090, [lan_peer], registry=registry)
+    assert adv_lan.mode == "lan_rpc_pool"
+    assert adv_lan.recommended_tier == 3
+    assert adv_lan.suggested_command and "localmesh rpc-worker" in adv_lan.suggested_command
+    assert any("72B" in m or "70B" in m for m in adv_lan.recommended_models)
+
+    # 4. 64 GB Apple Silicon Mac -> Tier 3 natively
+    mac_studio = HardwareProfiler.classify(
+        os_name="Darwin",
+        cpu_arch="arm64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=16,
+        ram_total_gb=64.0,
+        ram_available_gb=54.0,
+        gpus=[],
+    )
+    assert mac_studio.tier == HardwareTier.TIER_3_CLUSTER
+
+    # 5. /api/mesh/advice endpoint works cleanly
+    app = create_app(
+        mock=True,
+        override_tier=HardwareTier.TIER_2_PROSUMER,
+        models_dir=tmp_path,
+        bin_dir=tmp_path,
+        db_path=tmp_path / "sessions.db",
+    )
+    advice_ep = next(
+        route.endpoint for route in app.routes if getattr(route, "path", None) == "/api/mesh/advice"
+    )
+    payload = advice_ep()
+    assert payload["mode"] == "single_node"
+    assert payload["recommended_tier"] == 2

@@ -18,14 +18,16 @@ class HardwareTier(IntEnum):
 
     TIER_0_ULTRALIGHT = 0  # <= 8-10 GB RAM, CPU-only or tiny GPU
     TIER_1_CONSUMER = 1    # 16 GB RAM or 6-11 GB dedicated VRAM
-    TIER_2_PROSUMER = 2    # >= 12 GB VRAM or >= 24 GB unified memory
+    TIER_2_PROSUMER = 2    # 12-40 GB VRAM or 24-48 GB unified memory
+    TIER_3_CLUSTER = 3     # >= 44 GB VRAM (multi-GPU / LAN RPC pool) or >= 64 GB unified memory
 
     @property
     def label(self) -> str:
         labels = {
-            HardwareTier.TIER_0_ULTRALIGHT: "Tier 0 — Ultra-Light (0.5B–3B)",
-            HardwareTier.TIER_1_CONSUMER: "Tier 1 — Consumer Standard (3B–8B)",
-            HardwareTier.TIER_2_PROSUMER: "Tier 2 — Prosumer (8B–14B+)",
+            HardwareTier.TIER_0_ULTRALIGHT: "Tier 0 — Ultra-Light (0.5B–4B)",
+            HardwareTier.TIER_1_CONSUMER: "Tier 1 — Consumer Standard (4B–9B)",
+            HardwareTier.TIER_2_PROSUMER: "Tier 2 — Prosumer (26B–27B)",
+            HardwareTier.TIER_3_CLUSTER: "Tier 3 — Cluster / Workstation (70B+)",
         }
         return labels[self]
 
@@ -144,6 +146,10 @@ class HardwareProfiler:
 
         if override_tier is not None:
             tier = override_tier
+        elif best_gpu and best_gpu.vram_total_gb >= 44.0:
+            tier = HardwareTier.TIER_3_CLUSTER
+        elif is_apple_silicon and ram_total_gb >= 64.0:
+            tier = HardwareTier.TIER_3_CLUSTER
         elif best_gpu and best_gpu.vram_total_gb >= 12.0:
             tier = HardwareTier.TIER_2_PROSUMER
         elif is_apple_silicon and ram_total_gb >= 24.0:

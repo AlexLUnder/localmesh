@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
+from localmesh.mesh.advisor import recommend_mesh_setup
 from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
 from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
@@ -81,7 +82,7 @@ class SessionResetRequest(BaseModel):
 
 
 class TierSwitchRequest(BaseModel):
-    tier: Optional[int] = Field(default=None, ge=0, le=2)
+    tier: Optional[int] = Field(default=None, ge=0, le=3)
 
 
 class ContextConfigRequest(BaseModel):
@@ -96,7 +97,7 @@ class AddMeshPeerRequest(BaseModel):
     name: str = Field(min_length=1)
     url: str = Field(min_length=1)
     engine: Literal["localmesh", "openai"] = "localmesh"
-    tier: int = Field(default=2, ge=0, le=2)
+    tier: int = Field(default=2, ge=0, le=3)
     roles: Optional[list[str]] = None
     model_map: dict[str, str] = Field(default_factory=dict)
     api_key: Optional[str] = None
@@ -911,9 +912,35 @@ def create_app(
     @app.get("/api/mesh")
     def mesh_status() -> dict:
         coord: MeshCoordinator = state["mesh"]
-        if not coord.peers:
-            return {"enabled": False, "peers": []}
-        return {"enabled": True, "peers": [p.model_dump() for p in coord.probe_all()]}
+        probed = coord.probe_all() if coord.peers else []
+        rpc_workers_cur = list(getattr(backend, "rpc_workers", []))
+        rpc_sup = bool(backend.supports_rpc()) if hasattr(backend, "supports_rpc") else False
+        advice = recommend_mesh_setup(
+            state["profile"],
+            probed,
+            rpc_workers=rpc_workers_cur,
+            rpc_supported=rpc_sup,
+            registry=registry,
+        )
+        return {
+            "enabled": bool(coord.peers),
+            "peers": [p.model_dump() for p in probed],
+            "advice": advice.model_dump(),
+        }
+
+    @app.get("/api/mesh/advice")
+    def mesh_advice() -> dict:
+        coord: MeshCoordinator = state["mesh"]
+        probed = coord.probe_all() if coord.peers else []
+        rpc_workers_cur = list(getattr(backend, "rpc_workers", []))
+        rpc_sup = bool(backend.supports_rpc()) if hasattr(backend, "supports_rpc") else False
+        return recommend_mesh_setup(
+            state["profile"],
+            probed,
+            rpc_workers=rpc_workers_cur,
+            rpc_supported=rpc_sup,
+            registry=registry,
+        ).model_dump()
 
     @app.get("/api/mesh/discover")
     def mesh_discover() -> dict:

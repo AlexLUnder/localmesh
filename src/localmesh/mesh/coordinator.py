@@ -21,7 +21,7 @@ class MeshPeer(BaseModel):
 
     name: str
     url: str
-    tier: int = Field(default=1, ge=0, le=2)
+    tier: int = Field(default=1, ge=0, le=3)
     roles: list[SpecialistRole] = Field(
         default_factory=lambda: [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
     )

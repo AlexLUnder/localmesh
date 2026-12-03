@@ -100,6 +100,24 @@ models:
       keep code clean and concise (under ~240 lines) so it always finishes completely with closing
       </html> and ``` fences.
 
+  - id: "qwen2.5-72b-coder"
+    name: "Qwen 2.5 72B Instruct (Cluster Coder)"
+    role: "coder"
+    family: "qwen2.5"
+    hf_repo: "bartowski/Qwen2.5-72B-Instruct-GGUF"
+    filename: "Qwen2.5-72B-Instruct-Q4_K_M.gguf"
+    quantization: "Q4_K_M"
+    params_b: 72.0
+    est_ram_gb: 45.0
+    est_vram_gb: 43.0
+    min_tier: 3
+    ctx_size: 32768
+    gpu_layers: -1
+    kv_quant: "q4_0"
+    system_prompt: >
+      You are a principal systems and software architect. Write complete, production-grade code
+      and interactive applications cleanly within a single response.
+
   # --- REASONER ---
   - id: "qwen3.5-4b-reasoner"
     name: "Qwen 3.5 4B (Reasoner)"
@@ -154,6 +172,24 @@ models:
     system_prompt: >
       You are a deep reasoning specialist. Evaluate trade-offs, edge cases, and produce rigorous plans.
 
+  - id: "qwen2.5-72b-reasoner"
+    name: "Qwen 2.5 72B Instruct (Cluster Reasoner)"
+    role: "reasoner"
+    family: "qwen2.5"
+    hf_repo: "bartowski/Qwen2.5-72B-Instruct-GGUF"
+    filename: "Qwen2.5-72B-Instruct-Q4_K_M.gguf"
+    quantization: "Q4_K_M"
+    params_b: 72.0
+    est_ram_gb: 45.0
+    est_vram_gb: 43.0
+    min_tier: 3
+    ctx_size: 32768
+    gpu_layers: -1
+    kv_quant: "q4_0"
+    system_prompt: >
+      You are a frontier-scale analytical reasoning specialist. Evaluate complex trade-offs,
+      edge cases, and system designs rigorously.
+
   # --- WRITER / COMMUNICATION ---
   - id: "gemma-4-e2b-writer"
     name: "Gemma 4 E2B Instruct"
@@ -206,6 +242,24 @@ models:
     kv_quant: "q8_0"
     system_prompt: >
       You are a senior editor. Produce accurate, clear, well-structured answers in the user's language.
+
+  - id: "llama-3.3-70b-writer"
+    name: "Llama 3.3 70B Instruct (Cluster Writer)"
+    role: "writer"
+    family: "llama3.3"
+    hf_repo: "bartowski/Llama-3.3-70B-Instruct-GGUF"
+    filename: "Llama-3.3-70B-Instruct-Q4_K_M.gguf"
+    quantization: "Q4_K_M"
+    params_b: 70.0
+    est_ram_gb: 44.0
+    est_vram_gb: 42.5
+    min_tier: 3
+    ctx_size: 32768
+    gpu_layers: -1
+    kv_quant: "q4_0"
+    system_prompt: >
+      You are a senior technical writer and editor. Produce crystal-clear, thorough, well-structured
+      answers in the user's language.
 
   # --- SUMMARIZER / CONTEXT COMPRESSOR ---
   - id: "llama-3.2-1b-summarizer"

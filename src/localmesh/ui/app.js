@@ -665,6 +665,53 @@ async function loadMeshInfo() {
           : "Local Node";
       topoEl.innerHTML = renderMeshTopology(localLabel, data.peers || []);
     }
+    const advisorEl = document.getElementById("meshAdvisorCard");
+    if (advisorEl && data.advice) {
+      const a = data.advice;
+      const curTier = lastSystemData?.hardware?.tier;
+      const showApplyTier = typeof curTier === "number" && a.recommended_tier !== curTier;
+      const modelsHtml = (a.recommended_models || []).length
+        ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">${a.recommended_models
+            .map((m) => `<span style="font-size:0.7rem;padding:2px 7px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);">${escapeHtml(m)}</span>`)
+            .join("")}</div>`
+        : "";
+      const cmdHtml = a.suggested_command
+        ? `<div style="margin-top:7px;padding:6px 8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border);font-family:monospace;font-size:0.72rem;word-break:break-all;">${escapeHtml(a.suggested_command)}</div>`
+        : "";
+      const applyBtnHtml = showApplyTier
+        ? `<button id="applyRecommendedTierBtn" class="btn-pull" type="button" style="padding:4px 10px;font-size:0.74rem;">Apply Tier ${a.recommended_tier}</button>`
+        : "";
+      advisorEl.style.display = "block";
+      advisorEl.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:0.68rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.2);color:var(--accent);">${escapeHtml(a.mode_label)}</span>
+            <span style="font-size:0.72rem;color:var(--muted);">Mesh memory: <strong>~${a.combined_memory_gb} GB</strong></span>
+          </div>
+          ${applyBtnHtml}
+        </div>
+        <div style="font-weight:700;color:var(--text);margin-bottom:3px;">${escapeHtml(a.headline)}</div>
+        <div style="font-size:0.75rem;color:var(--muted);line-height:1.45;">${escapeHtml(a.rationale)}</div>
+        ${modelsHtml}
+        ${cmdHtml}
+      `;
+      const applyBtn = document.getElementById("applyRecommendedTierBtn");
+      if (applyBtn) {
+        applyBtn.addEventListener("click", async () => {
+          const r = await fetch("/api/tier", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ tier: a.recommended_tier }),
+          });
+          if (r.ok) {
+            const sysData = await r.json();
+            applySystemData(sysData);
+            showToast(`Switched to ${sysData.hardware.tier_label}`);
+            loadMeshInfo();
+          }
+        });
+      }
+    }
     loadRpcStatus();
     if (!data.enabled || !data.peers.length) {
       box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN / Tailscale</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
@@ -813,7 +860,7 @@ if (saveRpcWorkersBtn && rpcWorkersInput) {
         body: JSON.stringify({ workers }),
       });
       if (res.ok) {
-        await loadRpcStatus();
+        await loadMeshInfo();
         showToast(workers.length ? `LAN RPC pool updated (${workers.length} worker)` : "LAN RPC pool disabled");
       } else {
         showToast("Could not update RPC workers");

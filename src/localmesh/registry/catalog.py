@@ -38,7 +38,7 @@ class ModelSpec(BaseModel):
     params_b: float = Field(gt=0.0)
     est_ram_gb: float = Field(gt=0.0)
     est_vram_gb: float = Field(gt=0.0)
-    min_tier: int = Field(ge=0, le=2)
+    min_tier: int = Field(ge=0, le=3)
     ctx_size: int = Field(default=4096, ge=512)
     gpu_layers: int = -1
     kv_quant: str = "q8_0"
