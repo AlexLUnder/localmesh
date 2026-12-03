@@ -746,6 +746,10 @@ def create_app(
             detail="This action is only allowed from this machine or with an access token (start the server with --token).",
         )
 
+    from localmesh.runtime.code_exec import sandbox_status
+
+    _code_isolation = sandbox_status() if allow_code_exec else "disabled"
+
     def _build_system_payload() -> dict:
         cur_profile = state["profile"]
         lineup = registry.recommend_for_profile(cur_profile)
@@ -807,6 +811,7 @@ def create_app(
             "security": {
                 "auth_enabled": bool(auth_token),
                 "code_exec_enabled": allow_code_exec,
+                "code_exec_isolation": _code_isolation,
                 "origin_protection": True,
             },
             "specialists": specialists,

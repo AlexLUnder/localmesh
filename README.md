@@ -18,7 +18,7 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 - **Disk Storage Manager & 1-Click Engine Updater**: View disk usage, delete individual models, **Clean Unused** legacy GGUFs in 1 click, and update `llama.cpp` directly from the Control Center.
 - **1-Click Connect Apps & IDEs**: Built-in copyable configs for **Claude Code** (`/v1/messages`), **Cline / Continue / Cursor** (`/v1/chat/completions`), **MCP Server** (`localmesh mcp` & `POST /mcp`), and **Mobile PWA**.
 - **Desktop System Tray (`localmesh tray`)**: Run quietly in the Windows/macOS/Linux system tray with instant open and VRAM unload controls.
-- **Smart Mesh v2 + Code Runner + Folder RAG**: Warm-model affinity (`0s` swap), UDP LAN discovery + 6-digit PIN pairing (token exchange), heterogeneous Ollama/LM Studio/NVIDIA PAIR peers, opt-in Python/matplotlib runner (`--allow-code-exec`: static AST check + resource limits in a temp dir, **not** a security sandbox — enable only for trusted prompts), interactive HTML5 Canvas, Vision auto-resize, opt-in Web Search, and SQLite FTS5 Knowledge Base.
+- **Smart Mesh v2 + Code Runner + Folder RAG**: Warm-model affinity (`0s` swap), UDP LAN discovery + 6-digit PIN pairing (token exchange), heterogeneous Ollama/LM Studio/NVIDIA PAIR peers, opt-in Python/matplotlib runner (`--allow-code-exec`: on Linux with `bubblewrap` installed scripts run with no network, a read-only filesystem and a hidden `$HOME`; elsewhere only a static check + resource limits apply — `/api/system` reports `code_exec_isolation`), interactive HTML5 Canvas, Vision auto-resize, opt-in Web Search, and SQLite FTS5 Knowledge Base.
 
 ---
 

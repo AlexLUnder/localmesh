@@ -272,3 +272,38 @@ def test_offline_peers_are_cached_and_probed_concurrently(monkeypatch):
     assert time.perf_counter() - t0 < 0.8  # concurrent, not 3 x 0.3s
     assert coord.select_remote_peer(SpecialistRole.CODER, 1) is None
     assert sorted(probes) == ["p1", "p2", "p3"]  # second step served from cache
+
+
+def test_bubblewrap_sandbox_blocks_network_and_hides_home(tmp_path):
+    import shutil
+    import subprocess
+    import sys
+
+    from localmesh.runtime import code_exec
+
+    if not sys.platform.startswith("linux") or not shutil.which("bwrap"):
+        pytest.skip("bubblewrap not available")
+    code_exec._BWRAP_OK = None
+    probe = (
+        "import os, socket\n"
+        "try:\n    socket.create_connection(('1.1.1.1', 80), timeout=2); print('NET_OPEN')\n"
+        "except OSError:\n    print('NET_BLOCKED')\n"
+        f"print('HOME_SECRET_VISIBLE', os.path.exists({str(tmp_path / 'secret')!r}))\n"
+        "open('w.txt', 'w').write('x'); print('WRITE_OK')\n"
+        "try:\n    open('/etc/localmesh_probe', 'w'); print('ROOT_WRITABLE')\n"
+        "except OSError:\n    print('ROOT_READONLY')\n"
+    )
+    (tmp_path / "secret").write_text("s")
+    work = tmp_path / "work"
+    work.mkdir()
+    cmd = code_exec._bwrap_command(work, [sys.executable, "-I", "-c", probe])
+    if cmd is None:
+        pytest.skip("bubblewrap present but unusable here (user namespaces disabled)")
+    # tmp_path lives under /tmp, which the sandbox replaces with an empty tmpfs (except the work dir)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
+    assert "NET_BLOCKED" in out
+    assert "HOME_SECRET_VISIBLE False" in out
+    assert "WRITE_OK" in out
+    assert "ROOT_READONLY" in out
+    res = code_exec.execute_python_in_tempdir("print(6 * 7)")
+    assert res.isolation == "bwrap" and "42" in res.stdout
