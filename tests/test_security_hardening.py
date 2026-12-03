@@ -341,3 +341,16 @@ def test_blender_runs_inside_bubblewrap_with_install_dir_mounted(tmp_path, monke
     assert "NET_BLOCKED" in res.stdout
     assert "SECRET_VISIBLE False" in res.stdout
     assert res.glb_base64 and res.glb_size_bytes > 0
+
+
+def test_mesh_state_with_peer_tokens_is_owner_only(tmp_path):
+    import os
+    import stat
+
+    coord = MeshCoordinator(peers=[MeshPeer(name="omen", url="http://100.96.72.125:8000", api_key="secret-token")])
+    path = tmp_path / "mesh_state.json"
+    coord.save_state(path)
+    if os.name == "posix":
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    restored = MeshCoordinator()
+    assert restored.load_state(path) and restored.peers[0].api_key == "secret-token"
