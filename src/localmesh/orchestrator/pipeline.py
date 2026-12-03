@@ -271,6 +271,7 @@ class CollaborationPipeline:
                         import sys as _sys
 
                         print(f"[LocalMesh Mesh] Remote peer '{remote_peer.name}' failed: {exc}", file=_sys.stderr)
+                        self.mesh.invalidate_health(remote_peer.name)
                         if self.mesh.preferred_node.lower() == remote_peer.name.lower():
                             raise RuntimeError(f"Forced Mesh peer '{remote_peer.name}' failed: {exc}") from exc
                         step_result = None  # Automatic fallback to local model in auto mode

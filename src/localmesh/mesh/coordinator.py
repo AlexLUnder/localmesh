@@ -110,6 +110,34 @@ class MeshCoordinator:
         self._lock = threading.Lock()
         self._recent_dispatches: dict[str, list[float]] = {}
 
+    #: Re-use a peer's health for this long when choosing where to run a step.
+    health_ttl_online_s: float = 8.0
+    #: An offline peer is not re-probed more often than this (avoids a 3.5s stall per pipeline step).
+    health_ttl_offline_s: float = 30.0
+
+    def cached_health(self, peer: MeshPeer, *, client: Optional[httpx.Client] = None) -> PeerHealth:
+        """Peer health with a short TTL cache, probing in parallel-safe fashion."""
+        cache: dict[str, PeerHealth] = self.__dict__.setdefault("_health_cache", {})
+        key = f"{peer.name}|{peer.base_url}"
+        cached = cache.get(key)
+        if cached is not None:
+            ttl = self.health_ttl_online_s if cached.online else self.health_ttl_offline_s
+            if time.time() - cached.checked_at < ttl:
+                return cached
+        health = self.probe_peer(peer, client=client)
+        if not health.checked_at:
+            health.checked_at = time.time()
+        cache[key] = health
+        return health
+
+    def invalidate_health(self, peer_name: Optional[str] = None) -> None:
+        cache: dict[str, PeerHealth] = self.__dict__.setdefault("_health_cache", {})
+        if peer_name is None:
+            cache.clear()
+        else:
+            for k in [k for k in cache if k.split("|", 1)[0] == peer_name]:
+                cache.pop(k, None)
+
     @classmethod
     def from_file(cls, path: Path) -> MeshCoordinator:
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -135,6 +163,7 @@ class MeshCoordinator:
             self.peers = [p for p in self.peers if p.base_url != peer.base_url and p.name != peer.name]
             if peer.enabled:
                 self.peers.append(peer)
+        self.invalidate_health(peer.name)
 
     def remove_peer(self, name_or_url: str) -> bool:
         target = name_or_url.rstrip("/")
@@ -327,7 +356,11 @@ class MeshCoordinator:
             ]
 
         if target_peer is not None:
-            health = self.probe_peer(target_peer, client=client)
+            health = self.cached_health(target_peer, client=client)
+            if not health.online:
+                # The user explicitly chose this peer: re-check now rather than trusting a cached "offline".
+                self.invalidate_health(target_peer.name)
+                health = self.cached_health(target_peer, client=client)
             if not health.online:
                 raise ForcedPeerUnavailable(
                     f"Execution is pinned to mesh peer '{target_peer.name}', which is offline "
@@ -336,8 +369,13 @@ class MeshCoordinator:
             return target_peer
 
         scored: list[tuple[float, MeshPeer]] = []
-        for peer in eligible:
-            health = self.probe_peer(peer, client=client)
+        # Probe the (uncached) eligible peers concurrently, so N offline peers cost one timeout, not N.
+        if len(eligible) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(eligible))) as pool:
+                healths = list(pool.map(lambda pr: self.cached_health(pr, client=client), eligible))
+        else:
+            healths = [self.cached_health(pr, client=client) for pr in eligible]
+        for peer, health in zip(eligible, healths):
             if not health.online:
                 continue
             # Outrank check: allow higher-tier peers, OR equal-tier peers that have a warm model / GPU VRAM headroom

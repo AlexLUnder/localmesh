@@ -250,3 +250,25 @@ def test_forced_offline_peer_raises_instead_of_silent_local_fallback():
         coord.select_remote_peer(SpecialistRole.CODER, 1)
     coord.preferred_node = "auto"
     assert coord.select_remote_peer(SpecialistRole.CODER, 1) is None
+
+
+def test_offline_peers_are_cached_and_probed_concurrently(monkeypatch):
+    from localmesh.mesh.coordinator import PeerHealth
+    from localmesh.registry.catalog import SpecialistRole
+
+    probes: list[str] = []
+
+    def fake_probe(self, peer, *, client=None):
+        probes.append(peer.name)
+        time.sleep(0.3)
+        return PeerHealth(name=peer.name, url=peer.base_url, online=False, checked_at=time.time())
+
+    monkeypatch.setattr(MeshCoordinator, "probe_peer", fake_probe)
+    coord = MeshCoordinator(
+        peers=[MeshPeer(name=f"p{i}", url=f"http://10.0.0.{i}:8000", engine="localmesh", tier=3) for i in range(1, 4)]
+    )
+    t0 = time.perf_counter()
+    assert coord.select_remote_peer(SpecialistRole.CODER, 1) is None
+    assert time.perf_counter() - t0 < 0.8  # concurrent, not 3 x 0.3s
+    assert coord.select_remote_peer(SpecialistRole.CODER, 1) is None
+    assert sorted(probes) == ["p1", "p2", "p3"]  # second step served from cache

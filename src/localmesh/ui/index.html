@@ -325,6 +325,8 @@
               <option value="localmesh">LocalMesh</option>
               <option value="openai">OpenAI / Ollama / PAIR</option>
             </select>
+            <input id="peerModelInput" class="search-input" style="display:none;flex:1;min-width:150px;" type="text" placeholder="Model name (e.g. qwen3:8b)" aria-label="Model name served by this OpenAI-compatible peer" />
+            <input id="peerApiKeyInput" class="search-input" style="display:none;width:150px;" type="password" autocomplete="off" placeholder="API key (optional)" aria-label="API key for this peer" />
             <button class="btn-pull" type="submit"><span data-ico="plus" data-ico-size="14"></span> Add Peer</button>
           </form>
           <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">

@@ -185,6 +185,18 @@ function renderActiveModeChips() {
   if (el) el.addEventListener("change", renderActiveModeChips);
 });
 
+// OpenAI-compatible peers (Ollama / LM Studio / vLLM) need a real model name and optional API key.
+function buildPeerPayload(name, url, engine) {
+  const payload = { name, url, engine, tier: 2 };
+  if (engine === "openai") {
+    const model = (document.getElementById("peerModelInput")?.value || "").trim();
+    const apiKey = (document.getElementById("peerApiKeyInput")?.value || "").trim();
+    if (model) payload.model_map = { reasoner: model, coder: model, writer: model, summarizer: model };
+    if (apiKey) payload.api_key = apiKey;
+  }
+  return payload;
+}
+
 // Coerce untrusted (peer-supplied) telemetry values to numbers before interpolating into HTML.
 function num(v, fallback = "?") {
   const n = Number(v);
@@ -960,6 +972,20 @@ if (pairPinBtn) {
   });
 }
 
+const peerModelInput = document.getElementById("peerModelInput");
+const peerApiKeyInput = document.getElementById("peerApiKeyInput");
+const peerPinInputEl = document.getElementById("peerPinInput");
+function syncPeerEngineFields() {
+  const isOpenAI = peerEngineSelect && peerEngineSelect.value === "openai";
+  if (peerModelInput) peerModelInput.style.display = isOpenAI ? "" : "none";
+  if (peerApiKeyInput) peerApiKeyInput.style.display = isOpenAI ? "" : "none";
+  if (peerPinInputEl) peerPinInputEl.style.display = isOpenAI ? "none" : "";
+}
+if (peerEngineSelect) {
+  peerEngineSelect.addEventListener("change", syncPeerEngineFields);
+  syncPeerEngineFields();
+}
+
 if (addPeerForm) {
   addPeerForm.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -980,13 +1006,15 @@ if (addPeerForm) {
       res = await apiFetch("/api/mesh/peers", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, url, engine, tier: 2 }),
+        body: JSON.stringify(buildPeerPayload(name, url, engine)),
       });
     }
     if (res.ok) {
       const data = await res.json().catch(() => ({}));
       peerUrlInput.value = "";
       if (pinEl) pinEl.value = "";
+      if (peerModelInput) peerModelInput.value = "";
+      if (peerApiKeyInput) peerApiKeyInput.value = "";
       const shown = data?.peer?.name || name;
       showToast(pin ? `Paired with ${shown}` : `Added peer: ${shown}`);
       loadMeshInfo();
