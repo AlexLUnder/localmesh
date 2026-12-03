@@ -1131,6 +1131,25 @@ def create_app(
 
     @app.post("/api/tools/blender/run")
     def blender_tool_run(req: BlenderRunRequest) -> dict:
+        if find_blender_binary() is None:
+            # Automatically proxy to an online LocalMesh peer that has Blender installed (e.g. GPU PC from Mac)
+            coord: MeshCoordinator = state["mesh"]
+            for peer in coord.peers:
+                if peer.engine != "localmesh":
+                    continue
+                try:
+                    import httpx as _httpx
+
+                    r = _httpx.post(
+                        f"{peer.base_url}/api/tools/blender/run",
+                        headers=peer.auth_headers(),
+                        json=req.model_dump(),
+                        timeout=60.0,
+                    )
+                    if r.status_code == 200:
+                        return r.json()
+                except Exception:
+                    continue
         res = run_blender_script(req.code)
         if res.blocked_reason:
             raise HTTPException(status_code=400, detail=res.blocked_reason)

@@ -36,17 +36,19 @@ _BLENDER_BLOCKED_MODULES = {
     "pickle",
     "marshal",
 }
-_BLENDER_BLOCKED_CALLS = {
+_BLENDER_BLOCKED_BARE_CALLS = {
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+}
+_BLENDER_BLOCKED_OS_CALLS = {
     "system",
     "popen",
     "remove",
     "unlink",
     "rmdir",
     "rmtree",
-    "exec",
-    "eval",
-    "compile",
-    "__import__",
 }
 
 
@@ -107,10 +109,13 @@ def check_blender_script_safety(code: str) -> Optional[str]:
             if root in _BLENDER_BLOCKED_MODULES:
                 return f"Blocked import in Blender sandbox: '{root}'"
         elif isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _BLENDER_BLOCKED_CALLS:
+            if isinstance(node.func, ast.Name) and node.func.id in _BLENDER_BLOCKED_BARE_CALLS:
                 return f"Blocked call in Blender sandbox: '{node.func.id}'"
-            if isinstance(node.func, ast.Attribute) and node.func.attr in _BLENDER_BLOCKED_CALLS:
-                return f"Blocked call in Blender sandbox: '{node.func.attr}'"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _BLENDER_BLOCKED_OS_CALLS:
+                # Allow benign list.remove() / bpy.data.*.remove(); block os/shutil/pathlib filesystem/process calls
+                owner = node.func.value.id if isinstance(node.func.value, ast.Name) else ""
+                if node.func.attr in {"system", "popen", "rmtree", "unlink", "rmdir"} or owner in {"os", "shutil", "pathlib"}:
+                    return f"Blocked call in Blender sandbox: '{owner}.{node.func.attr}'".lstrip(".")
     return None
 
 
