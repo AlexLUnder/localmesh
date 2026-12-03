@@ -33,7 +33,7 @@ from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
 from localmesh.orchestrator.web_search import format_search_context, search_web_local
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
-from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server
+from localmesh.runtime.downloader import default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
 from localmesh.runtime.mlx_backend import MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
