@@ -32,6 +32,7 @@ from localmesh.runtime.downloader import (
 )
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.storage.knowledge import KnowledgeBase
+from localmesh.updater import apply_app_update, check_app_update
 
 app = typer.Typer(
     name="localmesh",
@@ -548,6 +549,38 @@ def serve(
         rpc_workers=rpc,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
+
+
+@app.command(name="update")
+def update_cmd(
+    check: bool = typer.Option(False, "--check", help="Only check for updates without modifying files."),
+) -> None:
+    """Check for LocalMesh updates on GitHub and apply fast-forward updates in 1 command."""
+    status = check_app_update()
+    if check:
+        if status.update_available:
+            console.print(f"[bold yellow]{status.message}[/bold yellow]\nRun [cyan]localmesh update[/cyan] to install.")
+        else:
+            console.print(f"[green]{status.message}[/green]")
+        return
+
+    if not status.can_self_update:
+        console.print(f"[yellow]{status.message}[/yellow]")
+        raise typer.Exit(code=1)
+
+    if not status.update_available and status.latest_commit:
+        console.print(f"[green]{status.message}[/green]")
+        return
+
+    console.print(f"[cyan]Updating LocalMesh ({status.installed_commit} -> {status.latest_commit or 'latest'})...[/cyan]")
+    res = apply_app_update()
+    if res.updated:
+        console.print(f"[bold green]{res.message}[/bold green]")
+    elif "Could not" in res.message:
+        console.print(f"[bold red]{res.message}[/bold red]")
+        raise typer.Exit(code=1)
+    else:
+        console.print(f"[green]{res.message}[/green]")
 
 
 @app.command(name="rpc-worker")

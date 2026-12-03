@@ -39,6 +39,7 @@ from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
 from localmesh.storage.db import SessionStore
 from localmesh.storage.knowledge import KnowledgeBase
+from localmesh.updater import apply_app_update, check_app_update
 
 
 class ChatMessage(BaseModel):
@@ -1032,6 +1033,17 @@ def create_app(
     def unload_pool() -> dict:
         state["pool"].unload_all()
         return {"status": "ok", "loaded_models": [], "used_memory_gb": 0.0}
+
+    @app.get("/api/app/update")
+    def app_update_check() -> dict:
+        return check_app_update().model_dump()
+
+    @app.post("/api/app/update")
+    def app_update_apply() -> dict:
+        res = apply_app_update()
+        if not res.updated and "Could not" in res.message:
+            raise HTTPException(status_code=500, detail=res.message)
+        return res.model_dump()
 
     @app.post("/api/engine/update")
     def update_engine() -> dict:

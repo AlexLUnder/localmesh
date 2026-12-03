@@ -587,6 +587,7 @@ function renderThroughputSpark() {
 }
 
 async function loadDiagnostics() {
+  if (!appUpdateState) checkAppUpdateStatus(false);
   const box = document.getElementById("diagLive");
   const gaugesEl = document.getElementById("diagGauges");
   try {
@@ -901,6 +902,57 @@ unloadVramBtn.addEventListener("click", async () => {
   await loadDiagnostics();
   showToast("VRAM / RAM cleared");
 });
+
+const updateAppBtn = document.getElementById("updateAppBtn");
+let appUpdateState = null;
+
+async function checkAppUpdateStatus(notifyIfUpToDate = false) {
+  if (!updateAppBtn) return null;
+  try {
+    const res = await fetch("/api/app/update");
+    if (!res.ok) return null;
+    const d = await res.json();
+    appUpdateState = d;
+    if (d.update_available) {
+      updateAppBtn.innerHTML = `${icon("download", 14)} Update App (${escapeHtml(d.latest_commit || "new")})`;
+      updateAppBtn.style.borderColor = "var(--accent)";
+      updateAppBtn.style.color = "var(--accent)";
+    } else {
+      updateAppBtn.innerHTML = `${icon("check", 14)} Up to date (${escapeHtml(d.installed_commit || "ok")})`;
+      updateAppBtn.style.borderColor = "";
+      updateAppBtn.style.color = "";
+      if (notifyIfUpToDate) showToast(d.message || "LocalMesh is up to date");
+    }
+    return d;
+  } catch (_) {
+    return null;
+  }
+}
+
+if (updateAppBtn) {
+  updateAppBtn.addEventListener("click", async () => {
+    updateAppBtn.disabled = true;
+    try {
+      const status = appUpdateState?.update_available ? appUpdateState : await checkAppUpdateStatus(true);
+      if (!status || !status.update_available) return;
+      updateAppBtn.textContent = "Updating app...";
+      showToast("Pulling latest LocalMesh update...");
+      const res = await fetch("/api/app/update", { method: "POST" });
+      const d = await res.json();
+      if (res.ok) {
+        showToast(d.message || "LocalMesh updated! Restart the server to apply.");
+        appUpdateState = { ...status, update_available: false, installed_commit: d.current_commit || status.latest_commit };
+        updateAppBtn.innerHTML = `${icon("check", 14)} Restart to apply (${escapeHtml(d.current_commit || "new")})`;
+      } else {
+        showToast(d.detail || "App update failed");
+      }
+    } catch (err) {
+      showToast("App update error: " + err);
+    } finally {
+      updateAppBtn.disabled = false;
+    }
+  });
+}
 
 if (updateEngineBtn) {
   updateEngineBtn.addEventListener("click", async () => {

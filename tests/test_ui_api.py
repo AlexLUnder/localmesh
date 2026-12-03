@@ -453,3 +453,29 @@ def test_tier3_cluster_and_mesh_hardware_advisor(tmp_path: Path) -> None:
     payload = advice_ep()
     assert payload["mode"] == "single_node"
     assert payload["recommended_tier"] == 2
+
+
+def test_app_update_checker_detects_new_commit(tmp_path: Path, monkeypatch) -> None:
+    from localmesh import updater
+
+    (tmp_path / ".git").mkdir()
+
+    class _FakeProc:
+        def __init__(self, stdout: str, rc: int = 0) -> None:
+            self.stdout = stdout
+            self.stderr = ""
+            self.returncode = rc
+
+    def _fake_git(repo_dir, args, timeout_s=8.0):
+        if args[:2] == ["rev-parse", "HEAD"]:
+            return _FakeProc("1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n")
+        if args[:2] == ["ls-remote", "origin"]:
+            return _FakeProc("2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tHEAD\n")
+        return _FakeProc("", rc=1)
+
+    monkeypatch.setattr(updater, "_run_git", _fake_git)
+    st = updater.check_app_update(repo_dir=tmp_path)
+    assert st.can_self_update is True
+    assert st.installed_commit == "1111111"
+    assert st.latest_commit == "2222222"
+    assert st.update_available is True
