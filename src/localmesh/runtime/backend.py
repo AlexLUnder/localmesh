@@ -199,6 +199,10 @@ class _RunningServer:
         self.ctx_size = ctx_size
 
 
+# Read timeout = max silence between streamed tokens (long CPU prompt processing can take minutes before
+# the first token); a whole long generation is fine as long as tokens keep flowing.
+_GENERATION_TIMEOUT = httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+
 # Every live backend, so llama-server children are terminated on interpreter exit (no orphaned VRAM).
 _LIVE_BACKENDS: "weakref.WeakSet[LlamaServerBackend]" = weakref.WeakSet()
 
@@ -619,7 +623,7 @@ class LlamaServerBackend(InferenceBackend):
                 local_finish: Optional[str] = None
                 probe_buf: list[str] = []
                 probe_checked = detect_restart_against is None
-                with httpx.Client(timeout=180.0) as client:
+                with httpx.Client(timeout=_GENERATION_TIMEOUT) as client:
                     with client.stream("POST", url, json=req_payload) as resp:
                         if resp.status_code >= 400:
                             detail = self._extract_http_error(resp, resp.read())
@@ -775,7 +779,7 @@ class LlamaServerBackend(InferenceBackend):
                 tokens_per_second=tps,
             )
 
-        with httpx.Client(timeout=180.0) as client:
+        with httpx.Client(timeout=_GENERATION_TIMEOUT) as client:
             resp = client.post(url, json=payload)
             if resp.status_code >= 400:
                 detail = self._extract_http_error(resp, resp.content)

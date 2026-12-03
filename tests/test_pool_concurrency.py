@@ -88,3 +88,26 @@ def test_unload_all_defers_busy_models_until_released():
     t.join(5)
     assert not backend.is_loaded(a.id)  # unloaded right after release
     assert pool.stats().loaded_model_ids == []
+
+
+def test_intermediate_pipeline_steps_stream_and_honour_cancel():
+    """Non-final steps must use the streaming path (inter-token timeout, immediate Stop)."""
+    from localmesh.orchestrator.pipeline import CollaborationPipeline
+
+    calls: list[bool] = []
+
+    class SpyBackend(MockBackend):
+        def generate(self, model, system_prompt, user_prompt, **kw):
+            calls.append(kw.get("on_token") is not None)
+            return super().generate(model, system_prompt, user_prompt, **kw)
+
+    registry = ModelRegistry.load_default()
+    profile = HardwareProfiler.detect(override_tier=HardwareTier.TIER_1_CONSUMER)
+    with ModelPoolManager(SpyBackend(), profile) as pool:
+        pipeline = CollaborationPipeline(registry, profile, pool)
+        pipeline.run(
+            "Analizza e poi scrivi un riassunto",
+            explicit_roles=[SpecialistRole.REASONER, SpecialistRole.WRITER],
+            use_router_model=False,
+        )
+    assert calls and all(calls), calls

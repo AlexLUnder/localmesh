@@ -60,3 +60,24 @@ def test_social_replies_do_not_inherit_previous_task(reply):
 def test_action_followups_still_inherit():
     assert not _is_social_reply("aggiungi un pulsante pausa")
     assert isinstance(ConversationMemory, type)
+
+
+def test_edit_followup_carries_previous_code():
+    mem = ConversationMemory()
+    game = "<!DOCTYPE html><html><body><canvas id='c'></canvas><script>let snake=[];</script></body></html>"
+    mem.record_turn("s1", "Crea un gioco snake in HTML", f"Ecco il gioco:\n```html\n{game}\n```\nBuon divertimento")
+    enriched = mem.build_enriched_prompt("s1", "aggiungi un pulsante pausa")
+    assert "PREVIOUS CODE TO MODIFY" in enriched
+    assert "let snake=[]" in enriched
+    # Non-edit questions don't drag the code along
+    assert "PREVIOUS CODE" not in mem.build_enriched_prompt("s1", "grazie!")
+    assert "PREVIOUS CODE" not in mem.build_enriched_prompt("s1", "Quali sono i migliori ristoranti a Roma?")
+
+
+def test_long_edit_followup_inherits_routing_intent():
+    mem = ConversationMemory()
+    mem.record_turn("s2", "Crea un gioco snake in HTML", "```html\n<html><body>snake</body></html>\n```")
+    ctx = mem.build_routing_context("s2", "aggiungi un pulsante pausa e un contatore dei punti in alto a destra")
+    assert "snake" in ctx.lower()
+    steps = [r.value for r in TaskRouter.heuristic_plan(ctx).steps]
+    assert CODER in steps

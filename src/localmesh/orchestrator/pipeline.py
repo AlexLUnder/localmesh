@@ -42,6 +42,10 @@ StepDoneCallback = Callable[[int, int, StepResult], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
 
 
+def _discard_token(_token: str) -> None:
+    """Token sink for intermediate steps that are streamed but not displayed."""
+
+
 class CollaborationPipeline:
     """Executes an ordered chain of specialized local models passing compact HandoffPackets."""
 
@@ -276,7 +280,9 @@ class CollaborationPipeline:
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
 
-                step_token_cb = None
+                # Every local step streams internally (even when only the last one is shown): the HTTP timeout
+                # then applies between tokens instead of to the whole step, and Stop interrupts it immediately.
+                step_token_cb = _discard_token
                 if on_token is not None and idx == total_steps - 1:
                     step_num = idx + 1
                     step_role = role
