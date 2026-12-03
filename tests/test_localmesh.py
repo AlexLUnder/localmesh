@@ -164,6 +164,16 @@ def test_heuristic_router_zero_overhead() -> None:
     it_dev_plan = TaskRouter.heuristic_plan("Perfetto, sviluppalo")
     assert it_dev_plan.steps == [SpecialistRole.CODER, SpecialistRole.WRITER]
 
+    # Natural Italian/English 3D & Diagram prompts route straight to CODER
+    assert TaskRouter.heuristic_plan("Crea un razzo 3D").steps == [SpecialistRole.CODER]
+    assert TaskRouter.heuristic_plan("Fammi un oggetto 3D di una sedia").steps == [SpecialistRole.CODER]
+    assert TaskRouter.heuristic_plan("Write a short Blender Python (bpy) script for a Rubik cube").steps == [SpecialistRole.CODER]
+    assert TaskRouter.heuristic_plan("Disegna il diagramma dell'architettura a microservizi").steps == [SpecialistRole.CODER]
+    assert TaskRouter.heuristic_plan("Draw a Mermaid flowchart of checkout").steps == [SpecialistRole.CODER]
+    # Pure explanation queries about 3D/diagrams still go to WRITER
+    assert TaskRouter.heuristic_plan("Cos'è la stampa 3D?").steps == [SpecialistRole.WRITER]
+    assert TaskRouter.heuristic_plan("Spiegami cos'è un diagramma di flusso").steps == [SpecialistRole.WRITER]
+
 
 def test_handoff_packet_respects_token_budget() -> None:
     packet = HandoffPacket(

@@ -1477,22 +1477,55 @@ html, body, .app-shell, .center-stage {
   box-sizing: border-box;
 }
 
-/* Topbar Layout Stability (prevent Canvas button deformation on Casual <-> Pro switch) */
-.topbar-left, .topbar-right {
+/* Topbar Layout Stability (prevent overlap between Mesh pill, Casual/Pro switch & Canvas button) */
+.topbar-left {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  flex-wrap: nowrap;
+}
+.topbar-right {
+  flex: 0 0 auto;
+  flex-shrink: 0;
   min-width: 0;
   flex-wrap: nowrap;
 }
-.topbar .btn-ghost, .topbar .ux-switch, .topbar .ux-pill, #toggleCanvasBtn, #exportChatBtn {
+.topbar .ux-switch, .topbar .ux-pill, #toggleCanvasBtn, #exportChatBtn, #sidebarToggleBtn {
   white-space: nowrap;
   flex-shrink: 0;
 }
-@media (max-width: 640px) {
+#profileSelect {
+  flex: 0 1 auto;
+  min-width: 68px;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#activeTargetPill.target-pill {
+  display: block;
+  flex: 0 1 220px;
+  min-width: 0;
+  max-width: 220px;
+  font-size: 0.74rem;
+  padding: 5px 9px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+}
+@media (max-width: 1180px) {
+  .app-shell.canvas-open #activeTargetPill.target-pill {
+    max-width: 120px;
+  }
+}
+@media (max-width: 720px) {
+  #activeTargetPill.target-pill {
+    display: none !important;
+  }
   #exportChatBtn {
     display: none !important;
   }
   #profileSelect {
     max-width: 108px;
-    overflow: hidden;
-    text-overflow: ellipsis;
   }
 }

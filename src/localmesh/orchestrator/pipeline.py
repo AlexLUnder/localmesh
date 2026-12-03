@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from localmesh.hardware.profiler import HardwareProfile
 from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_html_block, extract_best_python_block
-from localmesh.orchestrator.router import RoutePlan, TaskRouter
+from localmesh.orchestrator.router import RoutePlan, TaskRouter, detect_3d_intent, detect_diagram_intent
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.code_exec import execute_python_in_tempdir, validate_html_js
 from localmesh.runtime.pool import ModelPoolManager, PoolStats
@@ -156,7 +156,9 @@ class CollaborationPipeline:
                 "visualize",
             )
         )
-        wants_web_app = any(
+        wants_3d_model = detect_3d_intent(routing_prompt or user_request)
+        wants_diagram = detect_diagram_intent(routing_prompt or user_request)
+        wants_web_app = not wants_3d_model and not wants_diagram and any(
             k in (routing_prompt or user_request).lower()
             for k in (
                 "html",
@@ -218,6 +220,19 @@ class CollaborationPipeline:
                     "Use ONLY the Python standard library (`csv`, `json`, `statistics`, `math`) and `matplotlib.pyplot` (DO NOT import pandas or seaborn). "
                     "Handle empty cells or non-numeric strings cleanly using try/except float. "
                     "Write ONE complete, immediately runnable ```python ... ``` block that prints exact computed results using print()."
+                )
+            elif role == SpecialistRole.CODER and wants_3d_model:
+                prompt += (
+                    "\n\nREQUIRED: write ONE complete, immediately runnable Blender Python (`bpy`) script inside a single ```python ... ``` code block "
+                    "that starts with `import bpy`, clears the scene (`bpy.ops.wm.read_factory_settings(use_empty=True)`), and creates the requested 3D model "
+                    "using clean primitive/mesh geometry and colored Principled BSDF materials. "
+                    "Do NOT save or export files in the script (LocalMesh automatically runs Blender headless, exports `.glb`, and renders the interactive 3D Canvas preview)."
+                )
+            elif role == SpecialistRole.CODER and wants_diagram:
+                prompt += (
+                    "\n\nREQUIRED: output ONE clean, valid Mermaid diagram inside a single ```mermaid ... ``` code block "
+                    "(e.g. `flowchart TD`, `sequenceDiagram`, `erDiagram`, `mindmap`, or `classDiagram`). "
+                    "Use simple ASCII node IDs and double-quoted labels for any text containing parentheses, brackets, or punctuation."
                 )
             elif role == SpecialistRole.CODER and wants_web_app:
                 prompt += (

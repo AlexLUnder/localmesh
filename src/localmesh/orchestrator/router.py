@@ -22,6 +22,114 @@ _VALID_EXECUTION_ROLES = {
     SpecialistRole.SUMMARIZER,
 }
 
+_CREATION_VERBS = (
+    "crea",
+    "fammi",
+    "genera",
+    "costruisci",
+    "disegna",
+    "modella",
+    "fai",
+    "scrivi",
+    "mostra",
+    "realizza",
+    "progetta",
+    "create",
+    "make",
+    "build",
+    "generate",
+    "model",
+    "draw",
+    "render",
+    "design",
+    "write",
+    "show",
+    "craft",
+)
+_EXPLAIN_ONLY_HINTS = (
+    "cos'è",
+    "cos'e",
+    "cosa è",
+    "cosa e",
+    "what is",
+    "come funziona",
+    "how does",
+    "differenza tra",
+    "difference between",
+    "spiega",
+    "explain",
+)
+_WEB_GAME_EXCLUSIONS = (
+    "html",
+    "three.js",
+    "threejs",
+    "webgl",
+    "gioco",
+    "game",
+    "playable",
+    "giocabile",
+    "webapp",
+    "web app",
+    "browser",
+)
+
+
+def detect_3d_intent(text: str) -> bool:
+    """Detect natural Italian/English requests to generate a 3D model for Blender."""
+    t = (text or "").lower()
+    if any(k in t for k in ("blender", "bpy")):
+        return True
+    if any(k in t for k in _WEB_GAME_EXCLUSIONS):
+        return False
+    has_creation = any(v in t for v in _CREATION_VERBS)
+    is_explain_only = any(e in t for e in _EXPLAIN_ONLY_HINTS) and not has_creation
+    if is_explain_only:
+        return False
+    explicit_3d = any(
+        k in t
+        for k in (
+            "modello 3d",
+            "oggetto 3d",
+            "scena 3d",
+            "mesh 3d",
+            "3d model",
+            "3d object",
+            "3d scene",
+            "3d mesh",
+            "low-poly",
+            "low poly",
+        )
+    )
+    has_3d_token = "3d" in t
+    return explicit_3d or (has_3d_token and has_creation)
+
+
+def detect_diagram_intent(text: str) -> bool:
+    """Detect natural Italian/English requests to draw a Mermaid flowchart/diagram/mindmap."""
+    t = (text or "").lower()
+    has_creation = any(v in t for v in _CREATION_VERBS)
+    is_explain_only = any(e in t for e in _EXPLAIN_ONLY_HINTS) and not has_creation
+    if is_explain_only:
+        return False
+    if any(
+        k in t
+        for k in (
+            "mermaid",
+            "flowchart",
+            "sequence diagram",
+            "er diagram",
+            "mindmap",
+            "mappa mentale",
+            "organigramma",
+            "gantt",
+        )
+    ):
+        return True
+    if any(k in t for k in ("diagramma", "diagram")):
+        return True
+    has_arch_word = any(k in t for k in ("schema", "flusso", "architettura", "architecture"))
+    return has_arch_word and has_creation
+
 
 class RoutePlan(BaseModel):
     """Ordered list of specialist roles selected for a user request."""
@@ -197,37 +305,47 @@ class TaskRouter:
             )
         )
 
-        is_self_contained_app = any(
-            k in text
-            for k in (
-                "html",
-                "mini-app",
-                "single-file",
-                "single complete",
-                "pomodoro",
-                "playable",
-                "giocabile",
-                "game",
-                "gioco",
-                "widget",
-                "dashboard",
-                "webapp",
-                "web app",
-                "snake",
-                "tetris",
-                "pong",
-                "flappy",
-                "breakout",
+        wants_3d = detect_3d_intent(text)
+        wants_diagram = detect_diagram_intent(text)
+        is_self_contained_app = (
+            wants_3d
+            or wants_diagram
+            or any(
+                k in text
+                for k in (
+                    "html",
+                    "mini-app",
+                    "single-file",
+                    "single complete",
+                    "pomodoro",
+                    "playable",
+                    "giocabile",
+                    "game",
+                    "gioco",
+                    "widget",
+                    "dashboard",
+                    "webapp",
+                    "web app",
+                    "snake",
+                    "tetris",
+                    "pong",
+                    "flappy",
+                    "breakout",
+                )
             )
         )
 
         if needs_reasoning and not is_self_contained_app:
             steps.append(SpecialistRole.REASONER)
-        if needs_code:
+        if needs_code or wants_3d or wants_diagram:
             steps.append(SpecialistRole.CODER)
-        if needs_summary:
+        if needs_summary and not is_self_contained_app:
             steps.append(SpecialistRole.SUMMARIZER)
-        if needs_writing or (not steps) or (SpecialistRole.CODER in steps and not is_self_contained_app and SpecialistRole.WRITER not in steps):
+        if (
+            (needs_writing and not is_self_contained_app)
+            or (not steps)
+            or (SpecialistRole.CODER in steps and not is_self_contained_app and SpecialistRole.WRITER not in steps)
+        ):
             steps.append(SpecialistRole.WRITER)
 
         return RoutePlan(
