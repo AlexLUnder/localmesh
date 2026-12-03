@@ -340,21 +340,39 @@ def _extract_archive_flat(archive_bytes: bytes, target_dir: Path, *, filename: s
     )
 
     if is_tar:
+        symlinks: list[tuple[str, str]] = []
         with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
             for member in tf.getmembers():
-                if not member.isfile():
-                    continue
                 member_name = Path(member.name).name
                 suffix = Path(member_name).suffix.lower()
-                if suffix in keep_exts or member_name in keep_names or ".so." in member_name:
-                    src = tf.extractfile(member)
-                    if src is None:
-                        continue
-                    dest = target_dir / member_name
-                    with src, dest.open("wb") as out:
-                        shutil.copyfileobj(src, out)
-                    if member_name in keep_names and platform.system().lower() != "windows":
-                        os.chmod(dest, 0o755)
+                wanted = suffix in keep_exts or member_name in keep_names or ".so." in member_name or ".dylib" in member_name
+                if not wanted:
+                    continue
+                if member.issym():
+                    symlinks.append((member_name, Path(member.linkname).name))
+                    continue
+                if not member.isfile():
+                    continue
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                dest = target_dir / member_name
+                if dest.is_symlink():
+                    dest.unlink()
+                with src, dest.open("wb") as out:
+                    shutil.copyfileobj(src, out)
+                if member_name in keep_names and platform.system().lower() != "windows":
+                    os.chmod(dest, 0o755)
+        for link_name, link_target in symlinks:
+            link_dest = target_dir / link_name
+            if link_dest.exists() or link_dest.is_symlink():
+                link_dest.unlink()
+            try:
+                os.symlink(link_target, link_dest)
+            except OSError:
+                target_file = target_dir / link_target
+                if target_file.exists():
+                    shutil.copy2(target_file, link_dest)
         return
 
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:

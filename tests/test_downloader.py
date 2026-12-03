@@ -142,5 +142,16 @@ def test_select_and_extract_macos_arm64_tar_gz(tmp_path: Path) -> None:
         info = tarfile.TarInfo(name="build/bin/llama-server")
         info.size = len(data)
         tf.addfile(info, io.BytesIO(data))
+
+        dylib = b"FAKE_DYLIB_BYTES"
+        dinfo = tarfile.TarInfo(name="build/bin/libllama-common.1.0.9000.dylib")
+        dinfo.size = len(dylib)
+        tf.addfile(dinfo, io.BytesIO(dylib))
+
+        sinfo = tarfile.TarInfo(name="build/bin/libllama-common.1.dylib")
+        sinfo.type = tarfile.SYMTYPE
+        sinfo.linkname = "libllama-common.1.0.9000.dylib"
+        tf.addfile(sinfo)
     _extract_archive_flat(buf.getvalue(), tmp_path, filename="llama-b9000-bin-macos-arm64.tar.gz")
     assert (tmp_path / "llama-server").read_bytes() == b"FAKE_LLAMA_SERVER_MAC_BINARY"
+    assert (tmp_path / "libllama-common.1.dylib").read_bytes() == b"FAKE_DYLIB_BYTES"
