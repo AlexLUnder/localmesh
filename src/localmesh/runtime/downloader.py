@@ -6,6 +6,7 @@ import io
 import os
 import platform
 import shutil
+import tarfile
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional
@@ -102,10 +103,14 @@ def select_release_assets(
     machine = (arch or platform.machine()).lower()
     is_arm = machine in {"arm64", "aarch64"}
 
-    zip_assets = [a for a in assets if str(a.get("name", "")).endswith(".zip")]
+    archive_assets = [
+        a
+        for a in assets
+        if str(a.get("name", "")).lower().endswith((".zip", ".tar.gz", ".tgz"))
+    ]
 
     def _find_matching(substrings: list[str], *, exclude: tuple[str, ...] = ("cudart",)) -> Optional[dict]:
-        for asset in zip_assets:
+        for asset in archive_assets:
             name = str(asset.get("name", "")).lower()
             if any(ex in name for ex in exclude):
                 continue
@@ -206,7 +211,7 @@ def install_llama_server(
     for asset in assets:
         download_url = asset["browser_download_url"]
         raw_bytes = _download_to_memory(download_url, progress_callback=progress_callback)
-        _extract_archive_flat(raw_bytes, target_dir)
+        _extract_archive_flat(raw_bytes, target_dir, filename=str(asset.get("name", "")))
 
     binary = target_dir / binary_filename()
     if not binary.exists():
@@ -324,10 +329,34 @@ def _download_to_memory(url: str, *, progress_callback: Optional[ProgressCallbac
     return buf.getvalue()
 
 
-def _extract_archive_flat(archive_bytes: bytes, target_dir: Path) -> None:
-    """Extract executables and shared libraries flat into target_dir."""
+def _extract_archive_flat(archive_bytes: bytes, target_dir: Path, *, filename: str = "") -> None:
+    """Extract executables and shared libraries flat into target_dir (supports .zip and .tar.gz)."""
     keep_exts = {".exe", ".dll", ".so", ".dylib", ".metal"}
-    keep_names = {"llama-server", "llama-cli"}
+    keep_names = {"llama-server", "llama-cli", "rpc-server"}
+
+    lower_name = filename.lower()
+    is_tar = lower_name.endswith((".tar.gz", ".tgz")) or (
+        not lower_name.endswith(".zip") and not archive_bytes.startswith(b"PK")
+    )
+
+    if is_tar:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:*") as tf:
+            for member in tf.getmembers():
+                if not member.isfile():
+                    continue
+                member_name = Path(member.name).name
+                suffix = Path(member_name).suffix.lower()
+                if suffix in keep_exts or member_name in keep_names or ".so." in member_name:
+                    src = tf.extractfile(member)
+                    if src is None:
+                        continue
+                    dest = target_dir / member_name
+                    with src, dest.open("wb") as out:
+                        shutil.copyfileobj(src, out)
+                    if member_name in keep_names and platform.system().lower() != "windows":
+                        os.chmod(dest, 0o755)
+        return
+
     with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
         for info in zf.infolist():
             if info.is_dir():
@@ -338,3 +367,5 @@ def _extract_archive_flat(archive_bytes: bytes, target_dir: Path) -> None:
                 dest = target_dir / member_name
                 with zf.open(info) as src, dest.open("wb") as out:
                     shutil.copyfileobj(src, out)
+                if member_name in keep_names and platform.system().lower() != "windows":
+                    os.chmod(dest, 0o755)

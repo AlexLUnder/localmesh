@@ -121,3 +121,26 @@ def test_download_vision_model_fetches_mmproj_even_if_base_gguf_exists(tmp_path:
         res2 = download_model(vision, models_dir=tmp_path, client=client)
         assert res2.already_downloaded is True
         assert len(fetched_urls) == 1
+
+
+def test_select_and_extract_macos_arm64_tar_gz(tmp_path: Path) -> None:
+    import io
+    import tarfile
+    from localmesh.runtime.downloader import _extract_archive_flat
+
+    assets = [
+        {"name": "llama-b9000-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.test/mac.tar.gz"},
+        {"name": "llama-b9000-bin-macos-x64.tar.gz", "browser_download_url": "https://example.test/mac-x64.tar.gz"},
+    ]
+    picked = select_release_assets(assets, os_name="Darwin", arch="arm64")
+    assert len(picked) == 1
+    assert picked[0]["name"] == "llama-b9000-bin-macos-arm64.tar.gz"
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        data = b"FAKE_LLAMA_SERVER_MAC_BINARY"
+        info = tarfile.TarInfo(name="build/bin/llama-server")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    _extract_archive_flat(buf.getvalue(), tmp_path, filename="llama-b9000-bin-macos-arm64.tar.gz")
+    assert (tmp_path / "llama-server").read_bytes() == b"FAKE_LLAMA_SERVER_MAC_BINARY"

@@ -83,7 +83,7 @@ class MeshCoordinator:
         peers: Optional[list[MeshPeer]] = None,
         *,
         preferred_node: str = "auto",
-        health_timeout_s: float = 1.5,
+        health_timeout_s: float = 3.5,
         inference_timeout_s: float = 180.0,
     ) -> None:
         self.peers = [p for p in (peers or []) if p.enabled]
@@ -296,7 +296,7 @@ class MeshCoordinator:
                 p
                 for p in self.peers
                 if role in p.roles
-                and (p.tier > local_tier or (p.engine == "openai" and role.value in p.model_map))
+                and (p.tier >= local_tier or (p.engine == "openai" and role.value in p.model_map))
             ]
 
         if target_peer is not None:
@@ -308,10 +308,14 @@ class MeshCoordinator:
             health = self.probe_peer(peer, client=client)
             if not health.online:
                 continue
-            # Also verify runtime tier_level if LocalMesh peer reported it
-            if peer.engine == "localmesh" and health.tier_level is not None and health.tier_level <= local_tier:
-                # Allow if peer explicitly configured with higher tier or warm model? Keep strict outrank check
-                if peer.tier <= local_tier:
+            # Outrank check: allow higher-tier peers, OR equal-tier peers that have a warm model / GPU VRAM headroom
+            if peer.engine == "localmesh":
+                effective_tier = health.tier_level if health.tier_level is not None else peer.tier
+                has_warm = role.value in health.loaded_roles
+                has_gpu_vram = (health.vram_free_gb or 0.0) >= 8.0
+                if effective_tier < local_tier:
+                    continue
+                if effective_tier == local_tier and not (has_warm or has_gpu_vram):
                     continue
             score = self._score_candidate(peer, health, role)
             scored.append((score, peer))
