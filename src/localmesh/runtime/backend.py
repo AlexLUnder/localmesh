@@ -255,6 +255,129 @@ def _die_with_parent() -> None:  # pragma: no cover - runs in the forked child (
         _PRCTL(_PR_SET_PDEATHSIG, _SIGTERM)
 
 
+class _WindowsKillOnCloseJob:
+    """Windows Job Object with KILL_ON_JOB_CLOSE: when LocalMesh exits for ANY reason (Stop-Process, crash,
+    task end), Windows terminates every llama-server assigned to the job, so no orphan keeps holding VRAM."""
+
+    def __init__(self) -> None:
+        self.handle = None
+        if os.name != "nt":
+            return
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+            class IO_COUNTERS(ctypes.Structure):
+                _fields_ = [(n, ctypes.c_ulonglong) for n in (
+                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount")]
+
+            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                return
+            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            JobObjectExtendedLimitInformation = 9
+            ok = kernel32.SetInformationJobObject(
+                job, JobObjectExtendedLimitInformation, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if ok:
+                self.handle = job
+                self._kernel32 = kernel32
+        except Exception:
+            self.handle = None
+
+    def assign(self, proc: "subprocess.Popen[bytes]") -> bool:
+        if self.handle is None:
+            return False
+        try:
+            from ctypes import wintypes
+
+            PROCESS_SET_QUOTA, PROCESS_TERMINATE = 0x0100, 0x0001
+            self._kernel32.OpenProcess.restype = wintypes.HANDLE
+            h = self._kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, proc.pid)
+            if not h:
+                return False
+            try:
+                return bool(self._kernel32.AssignProcessToJobObject(self.handle, h))
+            finally:
+                self._kernel32.CloseHandle(h)
+        except Exception:
+            return False
+
+
+_WIN_JOB: Optional[_WindowsKillOnCloseJob] = None
+
+
+def _windows_job() -> _WindowsKillOnCloseJob:
+    global _WIN_JOB
+    if _WIN_JOB is None:
+        _WIN_JOB = _WindowsKillOnCloseJob()
+    return _WIN_JOB
+
+
+def terminate_orphan_servers(bin_dir: Path, *, names: tuple[str, ...] = ("llama-server", "rpc-server")) -> list[int]:
+    """Kill llama-server processes started from LocalMesh's bin dir whose parent is gone.
+
+    A previous LocalMesh that was killed hard (Stop-Process, crash, power loss of the parent only) can leave
+    a llama-server holding many GB of VRAM; the next start would then size every model to the leftover memory.
+    Only processes whose executable lives in `bin_dir` and whose parent no longer exists are touched.
+    """
+    killed: list[int] = []
+    try:
+        import psutil
+    except ImportError:
+        return killed
+    try:
+        root = str(Path(bin_dir).resolve()).lower()
+    except OSError:
+        return killed
+    for proc in psutil.process_iter(["pid", "name", "exe", "ppid"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if not any(name.startswith(n) for n in names):
+                continue
+            exe = (proc.info.get("exe") or "").lower()
+            if not exe.startswith(root):
+                continue
+            ppid = proc.info.get("ppid") or 0
+            parent_alive = ppid not in (0, 1) and psutil.pid_exists(ppid)
+            if parent_alive and psutil.Process(ppid).name().lower() not in {"systemd", "init", "launchd"}:
+                continue  # owned by a live process (this or another LocalMesh) -> leave it alone
+            proc.kill()
+            killed.append(proc.pid)
+        except Exception:
+            continue
+    return killed
+
+
 def _port_is_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
@@ -297,6 +420,8 @@ class LlamaServerBackend(InferenceBackend):
         self._rpc_supported_cache: Optional[bool] = None
         self._port_lock = threading.Lock()
         _LIVE_BACKENDS.add(self)
+        # Free VRAM held by llama-servers orphaned by a previous LocalMesh that was killed hard.
+        self.orphans_killed = terminate_orphan_servers(self.bin_dir)
 
     def _allocate_port(self) -> int:
         """Pick a port nobody listens on (another LocalMesh instance or an orphan may own 8081+)."""
@@ -466,6 +591,9 @@ class LlamaServerBackend(InferenceBackend):
             stderr=stderr_file,
             **popen_kwargs,
         )
+        if os.name == "nt":
+            # Windows has no parent-death signal: tie llama-server's lifetime to LocalMesh via a Job Object.
+            _windows_job().assign(proc)
 
         health_url = f"http://127.0.0.1:{port}/health"
         # Big models (17-43 GB) or RPC pools take far longer than 2 minutes to map from a cold disk.

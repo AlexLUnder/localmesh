@@ -194,7 +194,7 @@ class TaskRouter:
         """Return an ordered specialist plan for `user_request`."""
         if use_model and self.pool is not None:
             try:
-                router_model = self.registry.select_best_model(SpecialistRole.ROUTER, self.profile)
+                router_model = self.registry.select_best_model(SpecialistRole.ROUTER, self.profile, prefer_available=True)
                 prompt = (
                     "Return ONLY a JSON object formatted as "
                     '{"steps": ["reasoner", "coder", "writer"], "rationale": "..."} '

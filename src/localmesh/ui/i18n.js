@@ -389,6 +389,7 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^That address is this LocalMesh node itself, not another machine\.$/, "Quell'indirizzo è questo stesso nodo LocalMesh, non un'altra macchina."],
   [/^This is not a Blender script \(it never imports bpy\)\. Press Regenerate to get a Blender 3D script\.$/, "Non è uno script Blender (non importa bpy). Premi Rigenera per ottenere uno script 3D per Blender."],
   [/^The script imports (.+), which is not available inside Blender\. Press Regenerate to get a pure Blender \(bpy\) script\.$/, "Lo script importa $1, che non è disponibile in Blender. Premi Rigenera per ottenere uno script Blender (bpy) puro."],
   [/^Download started: (.+)$/, "Download avviato: $1"],

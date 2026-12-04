@@ -40,7 +40,7 @@ from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.advisor import recommend_mesh_setup
-from localmesh.mesh.coordinator import HOP_HEADER, MeshCoordinator, MeshPeer
+from localmesh.mesh.coordinator import HOP_HEADER, MeshCoordinator, MeshPeer, is_self_url, local_addresses
 from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers, discover_lan_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
@@ -607,9 +607,28 @@ def create_app(
     rpc_workers: Optional[list[str]] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
+    if not mock:
+        # Kill llama-servers orphaned by a previous LocalMesh killed hard: they would hold VRAM and make the
+        # hardware probe below size every model to the leftover memory (seen on Windows after Stop-Process).
+        from localmesh.runtime.backend import terminate_orphan_servers
+
+        orphans = terminate_orphan_servers(bin_dir or default_bin_dir())
+        if orphans:
+            time.sleep(1.5)  # let the driver release the VRAM before measuring it
     profile = HardwareProfiler.detect(override_tier=override_tier)
     registry = ModelRegistry.load_default()
     resolved_models_dir = models_dir or default_models_dir()
+    if not mock:
+        from localmesh.runtime.local_import import resolve_model_file as _resolve_model_file
+
+        def _model_on_disk(m) -> bool:
+            f = _resolve_model_file(resolved_models_dir, m.filename)
+            if not (f.exists() and f.stat().st_size > 0):
+                return False
+            mmproj = m.local_mmproj_filename()
+            return not mmproj or (resolved_models_dir / mmproj).exists()
+
+        registry.availability = _model_on_disk
     resolved_bin_dir = bin_dir or default_bin_dir()
 
     use_mlx = (
@@ -655,6 +674,16 @@ def create_app(
     if mesh is None:
         try:
             mesh_coord.load_state(mesh_state_path)
+        except Exception:
+            pass
+    # Drop peers that are actually this node (saved by older versions after a LAN scan).
+    _mine = local_addresses()
+    _self_peers = [p.name for p in mesh_coord.peers if is_self_url(p.base_url, advertise_port, addresses=_mine)]
+    for _name in _self_peers:
+        mesh_coord.remove_peer(_name)
+    if _self_peers and mesh is None:
+        try:
+            mesh_coord.save_state(mesh_state_path)
         except Exception:
             pass
     mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
@@ -1183,11 +1212,16 @@ def create_app(
     @app.get("/api/mesh/discover")
     def mesh_discover() -> dict:
         found = discover_all_peers(timeout_s=1.2)
+        mine = local_addresses()
+        # never offer this very node as a peer (LAN scan also hears our own announcement)
+        found = [p for p in found if not is_self_url(f"http://{p.host}:{p.port}", advertise_port, addresses=mine)]
         return {"discovered": [p.model_dump() for p in found]}
 
     @app.post("/api/mesh/peers")
     def mesh_add_peer(req: AddMeshPeerRequest, request: Request = None) -> dict:
         _require_admin(request)
+        if is_self_url(req.url.strip(), advertise_port):
+            raise HTTPException(status_code=400, detail="That address is this LocalMesh node itself, not another machine.")
         roles = [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
         if req.roles:
             try:
@@ -1287,6 +1321,8 @@ def create_app(
         base = req.url.strip().rstrip("/")
         if not base.startswith(("http://", "https://")):
             base = "http://" + base
+        if is_self_url(base, advertise_port):
+            raise HTTPException(status_code=400, detail="That address is this LocalMesh node itself, not another machine.")
         try:
             r = _httpx.post(f"{base}/api/mesh/pair/confirm", json={"pin": req.pin.strip()}, timeout=6.0)
         except Exception as exc:
@@ -1804,9 +1840,9 @@ def create_app(
             role = _direct_role_aliases.get(model_name)
             if role is None:
                 role = SpecialistRole.VISION if has_images else SpecialistRole.CODER
-            spec = registry.select_best_model(role, cur_profile)
+            spec = registry.select_best_model(role, cur_profile, prefer_available=True)
         if has_images and not spec.mmproj_filename:
-            spec = registry.select_best_model(SpecialistRole.VISION, cur_profile)
+            spec = registry.select_best_model(SpecialistRole.VISION, cur_profile, prefer_available=True)
         return spec
 
     def _has_images(messages: list[dict[str, Any]]) -> bool:

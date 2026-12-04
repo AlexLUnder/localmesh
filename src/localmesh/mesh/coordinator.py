@@ -30,6 +30,51 @@ def _num(value: object) -> Optional[float]:
     return f if f == f and f not in (float("inf"), float("-inf")) else None
 
 
+def local_addresses() -> set[str]:
+    """All IP addresses of this machine (LAN, Tailscale, loopback)."""
+    addrs = {"127.0.0.1", "::1", "localhost"}
+    try:
+        import psutil
+
+        for entries in psutil.net_if_addrs().values():
+            for a in entries:
+                if a.address:
+                    addrs.add(a.address.split("%", 1)[0].lower())
+    except Exception:
+        pass
+    return addrs
+
+
+def is_self_url(url: str, local_port: int, *, addresses: Optional[set[str]] = None) -> bool:
+    """True if `url` points at this LocalMesh node (same machine and same port).
+
+    Prevents a node from adding itself as a peer (e.g. via LAN scan returning its own LAN IP), which
+    made it call its own API without a token and delegate work to itself.
+    """
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url if "://" in url else f"http://{url}")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    mine = addresses if addresses is not None else local_addresses()
+    candidates = {host}
+    if host not in mine:
+        try:
+            candidates |= {info[4][0].lower() for info in socket.getaddrinfo(host, None)}
+        except OSError:
+            pass
+    if not candidates & mine:
+        return False
+    # Same machine: it is "self" when it is our port, or HTTPS on 443 (tailscale serve in front of us).
+    return port == local_port or (parsed.scheme == "https" and port == 443)
+
+
 class ForcedPeerUnavailable(RuntimeError):
     """The user pinned execution to a specific peer, but it is missing or offline."""
 

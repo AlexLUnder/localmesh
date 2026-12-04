@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import yaml
 from pydantic import BaseModel, Field
@@ -72,6 +72,8 @@ class ModelRegistry:
     def __init__(self, models: list[ModelSpec]) -> None:
         self._models = models
         self._by_id = {m.id: m for m in models}
+        #: optional "is this model's file on disk?" checker, set by the server (see select_best_model)
+        self.availability: Optional[Callable[[ModelSpec], bool]] = None
 
     @classmethod
     def default_config_path(cls) -> Path:
@@ -126,8 +128,16 @@ class ModelRegistry:
         profile: HardwareProfile,
         *,
         allow_fallback: bool = True,
+        prefer_available: bool = False,
     ) -> ModelSpec:
-        """Choose the most capable model for `role` that fits `profile`."""
+        """Choose the most capable model for `role` that fits `profile`.
+
+        With `prefer_available=True` (used when actually running a request) and an `availability` checker
+        set on the registry, a model that is already on disk wins over an ideal one that is not downloaded:
+        first the best downloaded model that fits the budget, then the smallest downloaded model allowed
+        for the tier (llama.cpp offloads the rest to RAM). The recommended lineup (prefer_available=False)
+        still shows the ideal model so the UI keeps suggesting the download.
+        """
         candidates = self.by_role(role)
         if not candidates:
             raise ValueError(f"No models registered for role '{role.value}'.")
@@ -138,6 +148,22 @@ class ModelRegistry:
             if m.min_tier <= int(profile.tier)
             and m.estimated_memory_gb(profile.use_gpu) <= profile.safe_memory_budget_gb
         ]
+
+        if prefer_available and self.availability is not None:
+            def _avail(m: ModelSpec) -> bool:
+                try:
+                    return bool(self.availability(m))
+                except Exception:
+                    return False
+
+            fitting_avail = [m for m in fitting if _avail(m)]
+            if fitting_avail:
+                return max(fitting_avail, key=lambda m: (m.params_b, m.ctx_size))
+            ideal = max(fitting, key=lambda m: (m.params_b, m.ctx_size)) if fitting else None
+            if ideal is None or not _avail(ideal):
+                tier_avail = [m for m in candidates if m.min_tier <= int(profile.tier) and _avail(m)]
+                if tier_avail:
+                    return min(tier_avail, key=lambda m: m.estimated_memory_gb(profile.use_gpu))
 
         if fitting:
             return max(fitting, key=lambda m: (m.params_b, m.ctx_size))
