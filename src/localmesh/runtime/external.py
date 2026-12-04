@@ -193,3 +193,23 @@ def paused_server_for_role(role, registry: ModelRegistry, servers: dict[str, Ext
         if srv is not None and srv.paused():
             return srv, model
     return None
+
+
+def local_reservation_gb(servers: dict[str, ExternalServer], registry: ModelRegistry, local_hosts: set[str]) -> float:
+    """GPU memory to leave to external servers that run on THIS machine and are up or paused.
+
+    A snapshot of the free VRAM is not enough: a llama-server with lazy/mmap loading holds little right after
+    a restart and grows to its full size as it is used. Seen on omen: after a restart of the external Qwen4,
+    LocalMesh measured 22 GB "free", then loaded a 26B model beside it and both slowed down."""
+    total = 0.0
+    seen: set[int] = set()
+    for filename, srv in servers.items():
+        if id(srv) in seen:
+            continue
+        seen.add(id(srv))
+        host = (urlparse(srv.base_url).hostname or "").lower()
+        if host not in local_hosts or not (srv.healthy() or srv.paused()):
+            continue
+        names = {f for f, s in servers.items() if s is srv}
+        total += max((m.est_vram_gb for m in registry.models if m.filename in names), default=0.0)
+    return round(total, 2)

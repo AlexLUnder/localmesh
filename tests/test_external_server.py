@@ -187,3 +187,60 @@ def test_coder_prompt_and_sampling_do_not_force_short_code() -> None:
         assert "240 lines" not in reg.get(mid).system_prompt
     assert reg.get("qwen4-35b-a3b-coder").sampling["presence_penalty"] == 0.0
     assert reg.get("qwen4-35b-a3b-writer").sampling["presence_penalty"] == 1.5
+
+
+def _free_4090(cls=None, override_tier=None):
+    # right after the external server restarted: it has not paged its weights into VRAM yet
+    return HardwareProfiler.classify(
+        os_name="Windows", cpu_arch="AMD64", cpu_cores_physical=16, cpu_cores_logical=32, ram_total_gb=32.0,
+        ram_available_gb=12.0,
+        gpus=[GPUInfo(name="NVIDIA GeForce RTX 4090", vendor="nvidia", vram_total_gb=23.99, vram_free_gb=22.4)],
+    )
+
+
+def test_vram_of_a_local_external_server_is_reserved_even_when_it_looks_free(tmp_path: Path, monkeypatch, fake_server) -> None:
+    """omen 2026-12-04: Qwen4 (lazy loading) had just restarted, LocalMesh saw 22 GB free and loaded a 26B beside it."""
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(_free_4090))
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    common = dict(mock=False, models_dir=tmp_path / "models", bin_dir=tmp_path / "bin")
+    app = api_mod.create_app(db_path=tmp_path / "a.sqlite", external_servers=[f"qwen4-35b-a3b={fake_server}"], **common)
+    data = TestClient(app).get("/api/system").json()
+    assert data["hardware"]["safe_memory_budget_gb"] == pytest.approx(23.99 - 20.5 - 1.5, abs=0.01)
+    vision = next(s for s in data["specialists"] if s["role"] == "vision")
+    assert vision["params_b"] < 20  # not the 27B that shares the card with the external model
+
+    plain = api_mod.create_app(db_path=tmp_path / "b.sqlite", **common)
+    assert TestClient(plain).get("/api/system").json()["hardware"]["safe_memory_budget_gb"] > 15  # no external: unchanged
+
+
+def test_budget_shrinks_when_the_external_server_comes_back(tmp_path: Path, monkeypatch, fake_server) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+    from localmesh.runtime.external import ExternalServer
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(_free_4090))
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    up = {"v": False}
+    monkeypatch.setattr(ExternalServer, "healthy", lambda self, **kw: up["v"])
+    app = api_mod.create_app(mock=False, db_path=tmp_path / "a.sqlite", models_dir=tmp_path / "models", bin_dir=tmp_path / "bin",
+                             external_servers=[f"qwen4-35b-a3b={fake_server}"])
+    client = TestClient(app)
+    assert client.get("/api/system").json()["hardware"]["safe_memory_budget_gb"] > 15  # server down: LocalMesh may use the card
+    up["v"] = True
+    assert client.get("/api/system").json()["hardware"]["safe_memory_budget_gb"] < 2.5  # back: its VRAM is reserved again
+
+
+def test_a_remote_external_server_reserves_nothing_here() -> None:
+    from localmesh.runtime.external import ExternalServer, local_reservation_gb
+
+    reg = ModelRegistry.load_default()
+    srv = ExternalServer("http://10.9.8.7:11450")
+    srv.healthy = lambda **kw: True  # type: ignore[method-assign]
+    servers = {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": srv}
+    assert local_reservation_gb(servers, reg, {"127.0.0.1", "localhost"}) == 0.0
+    assert local_reservation_gb(servers, reg, {"10.9.8.7"}) == 20.5
