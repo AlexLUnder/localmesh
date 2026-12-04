@@ -1250,9 +1250,10 @@ def create_app(
             out.append({"path": f["path"], "size_gb": round(size_gb, 2), "parts": f["parts"], "est_memory_gb": est,
                         "fits": est <= cur.safe_memory_budget_gb, "selected": path is not None and f["path"] == path})
         fitting = [f for f in out if f["fits"]]
-        if out and not any(f["selected"] for f in out):
-            # suggest the usual balance: Q4_K_M when it fits, else the largest file that fits, else the smallest
-            pick = next((f for f in fitting if "q4_k_m" in f["path"].lower()), None) or (fitting[-1] if fitting else out[0])
+        if fitting and not any(f["selected"] for f in out):
+            # suggest the usual balance: Q4_K_M when it fits, else the largest file that fits. When nothing fits
+            # nothing is suggested: the smallest file of a repository is often a helper, not a model.
+            pick = next((f for f in fitting if "q4_k_m" in f["path"].lower()), None) or fitting[-1]
             pick["selected"] = True
         return {"repo": repo, "files": out, "budget_gb": cur.safe_memory_budget_gb}
 
