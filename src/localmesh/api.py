@@ -666,6 +666,24 @@ def create_app(
         registry.availability = _available
     resolved_bin_dir = bin_dir or default_bin_dir()
 
+    #: GPU memory kept free on top of the external server's model (driver, desktop, fragmentation)
+    _EXTERNAL_MARGIN_GB = 1.5
+
+    def _reserve_for_external(p):
+        """Cap the model budget so LocalMesh never loads its own models into the VRAM that an external
+        server on this machine needs, even while that server has not (re)loaded its weights yet."""
+        if mock or not external_map or not p.use_gpu or p.primary_gpu is None:
+            return p
+        from localmesh.runtime.external import local_reservation_gb
+
+        reserve = local_reservation_gb(external_map, registry, local_addresses())
+        if reserve <= 0:
+            return p
+        cap = max(1.5, round(p.primary_gpu.vram_total_gb - reserve - _EXTERNAL_MARGIN_GB, 2))
+        return p if p.safe_memory_budget_gb <= cap else p.model_copy(update={"safe_memory_budget_gb": cap})
+
+    profile = _reserve_for_external(profile)
+
     def _context_budget_for(profile, preset: str):
         """Prompt/output budgets. Local VRAM only limits models LocalMesh loads itself: when an external
         llama-server (--external) answers, its model is not squeezed into the VRAM left next to it."""
@@ -958,6 +976,7 @@ def create_app(
     def bench_run(req: BenchRunRequest, request: Request = None) -> dict:
         """Measure the usable text models (or the ones named) in the background, queued with normal requests."""
         _require_admin(request)
+        _ensure_external_reservation()
         models = bench_candidates(registry, _bench_available, model_ids=req.model_ids, fits=_bench_fits)
         if not models:
             raise HTTPException(
@@ -981,6 +1000,7 @@ def create_app(
         return _bench_payload()
 
     def _build_system_payload() -> dict:
+        _ensure_external_reservation()
         cur_profile = state["profile"]
         lineup = registry.recommend_for_profile(cur_profile)
         try:
@@ -1231,7 +1251,10 @@ def create_app(
         state["pool"].unload_all()
         if not mock:
             time.sleep(1.0)
-        new_profile = HardwareProfiler.detect(override_tier=new_tier)
+        _install_profile(_reserve_for_external(HardwareProfiler.detect(override_tier=new_tier)))
+        return _build_system_payload()
+
+    def _install_profile(new_profile) -> None:
         state["profile"] = new_profile
         state["pool"] = _new_pool(new_profile)
         state["pipeline"] = CollaborationPipeline(
@@ -1252,7 +1275,19 @@ def create_app(
             max_history_chars=new_budget.max_history_chars,
             max_doc_chars=new_budget.max_doc_chars,
         )
-        return _build_system_payload()
+
+    def _ensure_external_reservation() -> None:
+        """The external server came (back) up after the budget was measured: shrink the budget and unload our
+        own models, which would otherwise share its VRAM. Skipped while a request is running."""
+        cur = state["profile"]
+        fixed = _reserve_for_external(cur)
+        if fixed is cur:
+            return
+        with active_jobs_lock:
+            if state["active_jobs"] > 0:
+                return
+        state["pool"].unload_all()
+        _install_profile(fixed)
 
     @app.post("/api/context")
     def switch_context_preset(req: ContextConfigRequest) -> dict:
@@ -1927,6 +1962,7 @@ def create_app(
 
     @app.post("/api/run/stream")
     def stream_run(req: StreamRunRequest) -> StreamingResponse:
+        _ensure_external_reservation()
         cancel_ev = threading.Event()
         run_entry: Optional[dict[str, Any]] = None
         if req.session_id:
@@ -2291,6 +2327,7 @@ def create_app(
         on_token=None,
         cancel_event: Optional[threading.Event] = None,
     ):
+        _ensure_external_reservation()
         explicit_roles: Optional[list[SpecialistRole]] = None
         if model_name.startswith("role:"):
             role_name = model_name.split(":", 1)[1].strip().lower()
