@@ -59,7 +59,11 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
   long prompt with a fact to find, load time. One run per weights file, stored per machine in
   `~/.localmesh/model_bench.json`, shown next to each model (`GET /api/bench`, `bench` in `/api/system`).
   The old `localmesh bench` (pipeline run with keyword checks, mock by default) is unchanged.
-- [ ] Model selection uses the measured results, and the `opt_in` flag goes away.
+- [x] **Selection uses the measurements.** Among the downloaded models that fit, the largest is used unless the
+  benchmark of this machine shows a smaller one passed at least 2 more code tasks (coder and reasoner only),
+  or the largest writes under 3 tok/s and a 3x faster one is about as good (any role). The system panel says
+  when and why. The `opt_in` flag stays: it only keeps unproven models out of the download suggestions, which
+  a per-machine measurement cannot decide for a model that is not downloaded yet.
 - [ ] Add any Hugging Face GGUF from the UI (today: hand-edited `models.yaml`).
 - [ ] Sweep MTP draft size, cache quantisation and context per model.
 

@@ -800,6 +800,8 @@ def create_app(
     from localmesh.benchmark.model_bench import BenchStore, bench_candidates, bench_model
 
     bench_store = BenchStore((db_path.parent / "model_bench.json") if db_path is not None else None)
+    if not mock:
+        registry.measured = bench_store.get  # model selection prefers what was measured to be better here
     bench_job: dict[str, Any] = {"running": False, "progress": "", "done": 0, "total": 0, "error": "", "cancel": None}
     bench_lock = threading.Lock()
 
@@ -1017,6 +1019,11 @@ def create_app(
             served_by = ext.base_url if ext is not None and ext.healthy() else None
             downloaded = bool(served_by) or model_files_present(resolved_models_dir, model)
             version_status = model_version_status(resolved_models_dir, model) if downloaded and not served_by else None
+            # the model a request really uses now: the best downloaded one, or the one measured to be better here
+            try:
+                in_use, in_use_reason = registry._select_with_reason(role, cur_profile, prefer_available=True)
+            except (RuntimeError, ValueError):
+                in_use, in_use_reason = model, None
             specialists.append(
                 {
                     "role": role.value,
@@ -1040,6 +1047,9 @@ def create_app(
                     "essential": role.value in {"coder", "reasoner", "writer"},
                     # measured on this machine by the model benchmark (None until it has run)
                     "bench": _bench_summary(bench_results.get(model.filename)),
+                    "in_use_model_id": in_use.id,
+                    "in_use_name": in_use.name,
+                    "in_use_reason": in_use_reason,
                 }
             )
 
