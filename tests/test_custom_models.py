@@ -121,7 +121,13 @@ def test_api_inspect_add_list_remove(tmp_path: Path, monkeypatch) -> None:
     assert client.get("/api/models/custom").json()["models"] == []
     data = client.post("/api/models/custom/inspect", json={"source": "owner/Model-12B-GGUF"}).json()
     assert data["repo"] == "owner/Model-12B-GGUF" and len(data["files"]) == 3
-    assert [f["path"] for f in data["files"] if f["selected"]] == ["Model-12B-Q4_K_M.gguf"]
+    # the suggestion depends on this machine's memory: Q4_K_M when it fits, else the largest that fits, else the smallest
+    fitting = [f for f in data["files"] if f["fits"]]
+    q4 = next((f for f in fitting if "q4_k_m" in f["path"].lower()), None)
+    expected = q4 or (fitting[-1] if fitting else data["files"][0])
+    assert [f["path"] for f in data["files"] if f["selected"]] == [expected["path"]]
+    linked = client.post("/api/models/custom/inspect", json={"source": "https://huggingface.co/owner/Model-12B-GGUF/blob/main/Model-12B-Q8_0.gguf"}).json()
+    assert [f["path"] for f in linked["files"] if f["selected"]] == ["Model-12B-Q8_0.gguf"]  # a file link picks that file
     assert client.post("/api/models/custom/inspect", json={"source": "https://evil.example/a/b"}).status_code == 400
 
     r = client.post("/api/models/custom", json={"source": "owner/Model-12B-GGUF", "path": "Model-12B-Q4_K_M.gguf", "roles": ["coder", "writer"]})
