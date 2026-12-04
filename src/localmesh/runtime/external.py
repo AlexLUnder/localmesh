@@ -81,6 +81,15 @@ class ExternalServer:
         except OSError:
             return False
 
+    def paused_for_s(self) -> Optional[int]:
+        """Seconds since the pause marker was written (the start of the other job's GPU turn), if known."""
+        try:
+            if self.pause_file and self.pause_file.exists():
+                return max(0, int(time.time() - self.pause_file.stat().st_mtime))
+        except OSError:
+            pass
+        return None
+
     def wait_until_ready(self, max_wait_s: float, cancel_event: Optional[threading.Event] = None,
                          poll_s: float = 3.0) -> bool:
         """Block while the server is paused. True once it is healthy; False on timeout, cancel, or when it stays

@@ -618,6 +618,7 @@ def create_app(
     external_servers: Optional[list[str]] = None,
     external_pause_file: Optional[Path] = None,
     external_wait_s: float = 1200.0,
+    gpu_neighbors: Optional[list[str]] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -683,6 +684,13 @@ def create_app(
     # generated web apps get a short real run in headless Chromium (optional: playwright + its chromium)
     _html_smoke = smoke_test_html if (not mock and html_smoke_available()) else None
 
+    from localmesh.runtime.gpu_status import gpu_status as _gpu_status, parse_gpu_neighbors
+
+    gpu_neighbor_list = parse_gpu_neighbors(gpu_neighbors) if not mock else []
+
+    def _gpu_status_payload() -> Optional[dict]:
+        return _gpu_status(external_map.values(), gpu_neighbor_list)
+
     def _wait_for_external(role, cancel_event, notify) -> None:
         """Hold a step while the external server for its role is paused (e.g. Qwen4 stopped for a FLUX turn)."""
         if not external_map:
@@ -693,7 +701,12 @@ def create_app(
         if found is None:
             return
         srv, model = found
-        notify(f"{model.id} · waiting for the GPU to be free")
+        who = ""
+        status = _gpu_status_payload() or {}
+        if status.get("holder_kind") == "neighbor" and status.get("holder"):
+            mins = (status.get("since_s") or 0) // 60
+            who = f" ({status['holder']} is using it" + (f", {mins} min so far)" if mins else ")")
+        notify(f"{model.id} · waiting for the GPU to be free{who}")
         srv.wait_until_ready(external_wait_s, cancel_event)
 
     use_mlx = (
@@ -867,6 +880,11 @@ def create_app(
         """Other apps held a large share of the GPU when the model budget was measured (see /api/tier)."""
         if mock:
             return None
+        # The card is held by a service LocalMesh itself uses (--external) or by a known neighbour's turn:
+        # that is the normal setup, not "smaller models because other apps took the GPU".
+        status = _gpu_status_payload()
+        if status and status.get("holder_kind") in {"llm", "neighbor"}:
+            return None
         info = HardwareProfiler.gpu_contention(cur_profile)
         if info is None:
             return None
@@ -945,6 +963,7 @@ def create_app(
                 "max_concurrent_models": cur_profile.recommended_max_concurrent_models,
             },
             "gpu_busy": _gpu_busy_payload(cur_profile),
+            "gpu_status": None if mock else _gpu_status_payload(),
             "context_preset": state["context_preset"],
             "context_budget": state["context_budget"].model_dump(),
             "rpc_workers": list(getattr(backend, "rpc_workers", [])),

@@ -544,6 +544,13 @@ def serve(
         help="Marker file another job creates while it stops the --external server on purpose (e.g. a FLUX GPU turn). "
         "While it exists, requests wait for the server instead of falling back to small local models.",
     ),
+    gpu_neighbor: Optional[list[str]] = typer.Option(
+        None,
+        "--gpu-neighbor",
+        envvar="LOCALMESH_GPU_NEIGHBORS",
+        help="NAME=HEALTH_URL of another service that shares the GPU (e.g. an image worker). Read-only: LocalMesh "
+        "shows who holds the card and why a request waits. Repeatable.",
+    ),
     external_wait: float = typer.Option(
         1200.0, "--external-wait", help="Longest wait (seconds) for a paused --external server before falling back.",
     ),
@@ -601,6 +608,7 @@ def serve(
         external_servers=external,
         external_pause_file=external_pause,
         external_wait_s=external_wait,
+        gpu_neighbors=gpu_neighbor,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

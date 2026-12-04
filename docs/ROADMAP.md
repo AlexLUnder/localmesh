@@ -31,17 +31,25 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 Done: turn 5 of a chat starts within 0.7 s (turn 1: 0.14 s), and two devices are served in order with the
 position shown. Generating truly in parallel on omen needs more slots on the external Qwen4 service.
 
-## Phase 2: GPU broker
+## Phase 2: sharing the GPU
 
-- [ ] One service that knows who holds the GPU, with leases and priorities.
-- [ ] External services (Qwen4, FLUX, Ollama) register a health URL and start/stop commands, replacing the
-  marker file.
-- [ ] A GPU turn that starts mid-reply lets the reply finish or resume on the same model.
-- [ ] The UI shows the holder and the queue.
+Finding (2026-12-04): the GPU already has an arbiter. The image worker (FLUX, Living Table project) waits
+for the LLM server to finish its current request, stops it, renders, restarts it, and guarantees each side
+a share of the time (`turns.py`: 10 min per side by default). A second controller in LocalMesh that starts
+and stops services would fight that one, so it is not built. LocalMesh is a participant, not the arbiter.
 
-Done when: a FLUX turn during a reply never produces a small-model answer.
-
-Open decision: may the broker start and stop the user's own services?
+- [x] **GPU status.** `serve --gpu-neighbor NAME=HEALTH_URL` (read-only). `/api/system` reports `gpu_status`:
+  who holds the card (the external LLM service, or a neighbour during its turn) and for how long. The system
+  panel shows it, and a waiting step says who it waits for. The "GPU busy with other apps, using smaller
+  models" warning no longer appears when the holder is the service LocalMesh itself uses.
+- [x] **A reply in progress is not cut by a turn.** Already guaranteed by the image worker (it polls the LLM
+  server's `/slots`).
+- [ ] **Turn between two steps of one run.** Between steps the LLM slot is idle, so a turn can start mid-run;
+  the run then waits for the turn to end (up to about 13 min) and continues. Fixing it means the image worker
+  asking LocalMesh "is a run in progress?", which is a change in that project.
+- [ ] **Chat priority (optional policy).** When a chat request waits and FLUX is warm but not rendering,
+  LocalMesh could ask the worker to unload (`POST /unload`). Costs the image batch its warm model and starts
+  the worker's 10-minute cooldown. Owner's choice.
 
 ## Phase 3: auto-benchmark and model management
 
