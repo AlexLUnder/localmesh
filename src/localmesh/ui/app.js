@@ -591,7 +591,9 @@ function applySystemData(data) {
     const sharedBadge = sharedWith.length
       ? `<div style="font-size:0.68rem;color:var(--accent-2);margin-top:2px;">Shared GGUF with ${escapeHtml(sharedWith.join(", "))}${s.has_mmproj ? " + Vision projector" : ""}</div>`
       : "";
-    const action = s.downloaded
+    const action = s.served_by
+      ? `<span class="badge-ok">● Ready</span>`
+      : s.downloaded
       ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="badge-ok">● Ready</span><button class="btn-ghost btn-del-model" type="button" style="padding:2px 6px;" title="Delete GGUF to free disk space" data-filename="${escapeHtml(s.filename || "")}" data-model-name="${escapeHtml(s.name)}">${icon("trash", 12)}</button></span>`
       : `<button class="btn-pull" type="button" data-model-id="${s.model_id}" data-filename="${escapeHtml(s.filename || "")}" data-has-mmproj="${s.has_mmproj ? "1" : "0"}">${icon("download", 13)} Download</button>`;
     const outdatedBadge =
@@ -604,6 +606,7 @@ function applySystemData(data) {
       <div class="spec-meta"><span>${s.params_b}B · ${s.quantization}</span><span>~${s.est_memory_gb} GB</span></div>
       ${sharedBadge}
       ${outdatedBadge}
+      ${s.served_by ? `<div class="spec-external">Served by the external llama-server at ${escapeHtml(s.served_by)}</div>` : ""}
       <div class="dl-bar-wrap">
         <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
         <div class="meter"><div class="meter-fill dl-fill"></div></div>

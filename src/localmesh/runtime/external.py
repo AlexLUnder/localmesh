@@ -1,0 +1,127 @@
+"""External llama-server endpoints: use a model another service already keeps in VRAM.
+
+Example: the user's own "Qwen4 llama-server" service on :11450 holds Qwen4 35B-A3B. Loading a second copy
+would not fit next to it on a 24 GB card, so LocalMesh sends those roles to the running server instead:
+    localmesh serve --real --external qwen4-35b-a3b=http://127.0.0.1:11450
+While the endpoint answers /health, the catalog models built on that GGUF cost no local memory and are
+never started or stopped by LocalMesh; when it is down, LocalMesh falls back to its own llama-server.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+from typing import Iterable, Optional
+from urllib.parse import urlparse
+
+import httpx
+
+from localmesh.registry.catalog import ModelRegistry, ModelSpec
+
+_ROLE_SUFFIX = re.compile(r"-(coder|reasoner|writer|vision|router|summarizer)$")
+_HEALTH_TTL_S = 5.0
+
+
+class ExternalServer:
+    """One OpenAI-compatible llama-server endpoint that LocalMesh does not own."""
+
+    def __init__(self, base_url: str, *, label: str = "") -> None:
+        parsed = urlparse(base_url.strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError(f"External server URL must be http(s)://host:port, got '{base_url}'")
+        path = parsed.path.rstrip("/")
+        if path.endswith("/v1"):
+            path = path[: -len("/v1")]
+        self.base_url = f"{parsed.scheme}://{parsed.netloc}{path}"
+        self.label = label or self.base_url
+        self._lock = threading.Lock()
+        self._health: tuple[float, bool] = (0.0, False)
+        self._ctx: Optional[int] = None
+
+    def healthy(self) -> bool:
+        """GET /health, cached a few seconds (selection asks on every request)."""
+        now = time.monotonic()
+        with self._lock:
+            checked_at, ok = self._health
+            if now - checked_at < _HEALTH_TTL_S:
+                return ok
+        try:
+            ok = httpx.get(f"{self.base_url}/health", timeout=1.5).status_code == 200
+        except httpx.HTTPError:
+            ok = False
+        with self._lock:
+            self._health = (time.monotonic(), ok)
+            if not ok:
+                self._ctx = None
+        return ok
+
+    def ctx_size(self, default: int = 8192) -> int:
+        """Context window of the running server (/props), so prompts are fitted to it."""
+        if self._ctx is not None:
+            return self._ctx
+        try:
+            props = httpx.get(f"{self.base_url}/props", timeout=3.0).json()
+            n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
+            self._ctx = int(n_ctx) if n_ctx else default
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            return default
+        return self._ctx
+
+
+class _ExternalProcess:
+    """Stands in for a Popen: 'alive' while the endpoint is healthy; LocalMesh never kills it."""
+
+    pid = -1
+
+    def __init__(self, server: ExternalServer) -> None:
+        self.server = server
+
+    def poll(self) -> Optional[int]:
+        return None if self.server.healthy() else 1
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        return 0
+
+
+def _base_id(model_id: str) -> str:
+    return _ROLE_SUFFIX.sub("", model_id.lower())
+
+
+def parse_external_specs(values: Iterable[str], registry: ModelRegistry) -> dict[str, ExternalServer]:
+    """'MODEL=URL' entries -> {GGUF filename: server}. MODEL is a catalog id (with or without the
+    role suffix, e.g. 'qwen4-35b-a3b') or a GGUF filename; every role built on that file is served."""
+    out: dict[str, ExternalServer] = {}
+    for raw in values:
+        for item in (p.strip() for p in raw.split(",")):
+            if not item:
+                continue
+            key, sep, url = item.partition("=")
+            if not sep:
+                raise ValueError(f"--external expects MODEL=URL, got '{item}'")
+            key = key.strip()
+            filenames = {
+                m.filename
+                for m in registry.models
+                if key.lower() in {m.id.lower(), _base_id(m.id), m.filename.lower()}
+            }
+            if not filenames:
+                raise ValueError(f"--external: '{key}' is not a model id or GGUF filename in the catalog")
+            server = ExternalServer(url, label=key)
+            for fname in filenames:
+                out[fname] = server
+    return out
+
+
+def external_for(model: ModelSpec, servers: dict[str, ExternalServer]) -> Optional[ExternalServer]:
+    """The healthy external server for this model's GGUF (vision projector models are never external)."""
+    if model.mmproj_filename:
+        return None
+    srv = servers.get(model.filename)
+    return srv if srv is not None and srv.healthy() else None

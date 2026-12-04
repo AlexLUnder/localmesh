@@ -1,0 +1,150 @@
+"""--external: use a llama-server another service keeps loaded (e.g. the user's Qwen4 service on :11450)."""
+
+from __future__ import annotations
+
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from localmesh.hardware.profiler import GPUInfo, HardwareProfiler
+from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.runtime import backend as backend_mod
+from localmesh.runtime.backend import LlamaServerBackend
+from localmesh.runtime.external import parse_external_specs
+from localmesh.runtime.pool import ModelPoolManager
+
+
+class _FakeLlama(BaseHTTPRequestHandler):
+    requests: list[dict] = []
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _json(self, obj: dict, code: int = 200) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/health":
+            self._json({"status": "ok"})
+        elif self.path == "/props":
+            self._json({"default_generation_settings": {"n_ctx": 65536}})
+        else:
+            self._json({}, 404)
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        _FakeLlama.requests.append(payload)
+        self._json(
+            {
+                "choices": [{"message": {"role": "assistant", "content": "hello from the external server"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 6},
+            }
+        )
+
+
+@pytest.fixture()
+def fake_server():
+    _FakeLlama.requests = []
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _FakeLlama)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{srv.server_address[1]}"
+    srv.shutdown()
+    srv.server_close()
+
+
+def _busy_4090():
+    # the external service holds most of the card: only ~6 GB left for LocalMesh
+    return HardwareProfiler.classify(
+        os_name="Windows",
+        cpu_arch="AMD64",
+        cpu_cores_physical=16,
+        cpu_cores_logical=32,
+        ram_total_gb=32.0,
+        ram_available_gb=12.0,
+        gpus=[GPUInfo(name="NVIDIA GeForce RTX 4090", vendor="nvidia", vram_total_gb=23.99, vram_free_gb=6.0)],
+    )
+
+
+def test_parse_external_specs_maps_every_role_of_the_gguf(fake_server) -> None:
+    reg = ModelRegistry.load_default()
+    m = parse_external_specs([f"qwen4-35b-a3b={fake_server}/v1/"], reg)
+    assert list(m) == ["Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"]
+    assert m["Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"].base_url == fake_server
+    with pytest.raises(ValueError):
+        parse_external_specs(["nope=http://127.0.0.1:1"], reg)
+    with pytest.raises(ValueError):
+        parse_external_specs(["qwen4-35b-a3b"], reg)
+    with pytest.raises(ValueError):
+        parse_external_specs(["qwen4-35b-a3b=file:///etc/passwd"], reg)
+
+
+def test_selection_prefers_the_external_model_even_without_vram(fake_server) -> None:
+    reg = ModelRegistry.load_default()
+    ext = parse_external_specs([f"qwen4-35b-a3b={fake_server}"], reg)
+    be = LlamaServerBackend.__new__(LlamaServerBackend)  # only serves_externally is needed here
+    be.external_servers = ext
+    reg.served_externally = be.serves_externally
+    prof = _busy_4090()
+    for role in (SpecialistRole.CODER, SpecialistRole.REASONER, SpecialistRole.WRITER):
+        assert reg.select_best_model(role, prof, prefer_available=True).family == "qwen4"
+    assert reg.select_best_model(SpecialistRole.ROUTER, prof).family != "qwen4"
+
+
+def test_backend_and_pool_use_the_external_server_without_a_process(tmp_path: Path, monkeypatch, fake_server) -> None:
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    reg = ModelRegistry.load_default()
+    ext = parse_external_specs([f"qwen4-35b-a3b={fake_server}"], reg)
+    be = LlamaServerBackend(models_dir=tmp_path, bin_dir=tmp_path, server_binary="/nonexistent/llama-server",
+                            registry=reg, external_servers=ext)
+    pool = ModelPoolManager(be, _busy_4090())
+    spec = reg.get("qwen4-35b-a3b-coder")
+    res, load_ms = pool.generate(spec, "sys", "hi", max_tokens=32)
+    assert load_ms == 0.0
+    assert res.content == "hello from the external server"
+    assert _FakeLlama.requests and _FakeLlama.requests[0]["messages"][1]["content"] == "hi"
+    assert be._servers[spec.id].ctx_size == 65536  # fitted to the external server's context
+    assert pool.stats().used_memory_gb == 0.0
+    assert be.openai_base_url(spec.id) == f"{fake_server}/v1"
+    # the reasoner role shares it; unloading never touches the external service
+    pool.generate(reg.get("qwen4-35b-a3b-reasoner"), "sys", "again", max_tokens=8)
+    pool.unload_all()
+    assert len(_FakeLlama.requests) == 2
+
+
+def test_falls_back_to_local_when_the_external_server_is_down(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    reg = ModelRegistry.load_default()
+    ext = parse_external_specs(["qwen4-35b-a3b=http://127.0.0.1:9"], reg)  # nothing listens on port 9
+    be = LlamaServerBackend(models_dir=tmp_path, bin_dir=tmp_path, registry=reg, external_servers=ext)
+    assert not be.serves_externally(reg.get("qwen4-35b-a3b-coder"))
+    with pytest.raises(FileNotFoundError):  # tries its own copy of the GGUF (absent here)
+        be.load(reg.get("qwen4-35b-a3b-coder"), _busy_4090())
+
+
+def test_api_system_marks_externally_served_specialists(tmp_path: Path, monkeypatch, fake_server) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(lambda cls, override_tier=None: _busy_4090()))
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    app = api_mod.create_app(
+        mock=False, db_path=tmp_path / "db.sqlite", models_dir=tmp_path / "models", bin_dir=tmp_path / "bin",
+        external_servers=[f"qwen4-35b-a3b={fake_server}"],
+    )
+    data = TestClient(app).get("/api/system").json()
+    by_role = {s["role"]: s for s in data["specialists"]}
+    for role in ("coder", "reasoner", "writer"):
+        assert by_role[role]["model_id"].startswith("qwen4-35b-a3b")
+        assert by_role[role]["served_by"] == fake_server
+        assert by_role[role]["downloaded"] is True
+    assert by_role["router"]["served_by"] is None

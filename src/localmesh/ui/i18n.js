@@ -393,6 +393,7 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^Served by the external llama-server at (.+)$/s, "Servito dal llama-server esterno su $1"],
   [/^Other apps were using ([\d.]+) GB of ([\d.]+) GB(.*?) when LocalMesh measured the GPU, so it is using smaller models \(budget ([\d.]+) GB\)\. Free the GPU, then detect it again\.$/s, "Altre app usavano $1 GB su $2 GB$3 quando LocalMesh ha misurato la GPU, quindi usa modelli più piccoli (budget $4 GB). Libera la GPU e poi rilevala di nuovo."],
   [/^GPU free: budget ([\d.]+) GB$/, "GPU libera: budget $1 GB"],
   [/^Could not detect the GPU again: (.*)$/s, "Impossibile rilevare di nuovo la GPU: $1"],

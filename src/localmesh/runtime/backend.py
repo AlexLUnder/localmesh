@@ -208,11 +208,23 @@ class MockBackend(InferenceBackend):
 
 
 class _RunningServer:
-    def __init__(self, process: subprocess.Popen[bytes], port: int, model: ModelSpec, ctx_size: int) -> None:
+    def __init__(
+        self,
+        process: subprocess.Popen[bytes],
+        port: int,
+        model: ModelSpec,
+        ctx_size: int,
+        *,
+        base_url: Optional[str] = None,
+        external: bool = False,
+    ) -> None:
         self.process = process
         self.port = port
         self.model = model
         self.ctx_size = ctx_size
+        self.base_url = base_url or f"http://127.0.0.1:{port}"
+        #: owned by another service (see runtime/external.py): never started or stopped by LocalMesh
+        self.external = external
 
 
 # Read timeout = max silence between streamed tokens (long CPU prompt processing can take minutes before
@@ -414,6 +426,7 @@ class LlamaServerBackend(InferenceBackend):
         rpc_workers: Optional[list[str]] = None,
         base_port: int = 8081,
         startup_timeout_s: float = 120.0,
+        external_servers: Optional[dict] = None,
     ) -> None:
         self.models_dir = models_dir or default_models_dir()
         self.bin_dir = bin_dir or default_bin_dir()
@@ -427,6 +440,8 @@ class LlamaServerBackend(InferenceBackend):
         self.base_port = base_port
         self.startup_timeout_s = startup_timeout_s
         self._servers: dict[str, _RunningServer] = {}
+        #: GGUF filename -> ExternalServer (models another service already keeps loaded)
+        self.external_servers: dict = dict(external_servers or {})
         self._next_port = base_port
         self.context_preset: str = "auto"
         self.last_tuned_config: Optional[TunedLaunchConfig] = None
@@ -508,6 +523,12 @@ class LlamaServerBackend(InferenceBackend):
             f"or run with --mock to test without local weights."
         )
 
+    def serves_externally(self, model: ModelSpec) -> bool:
+        """True when a healthy external server (not LocalMesh) provides this model."""
+        from localmesh.runtime.external import external_for
+
+        return external_for(model, self.external_servers) is not None
+
     def weights_key(self, model: ModelSpec) -> str:
         # Same GGUF (+ same vision projector) => one llama-server serves every role built on it;
         # the role's system prompt is sent per request.
@@ -529,6 +550,21 @@ class LlamaServerBackend(InferenceBackend):
                 return 0.0
             # Dead/crashed child process (e.g. after OS standby or OOM) -> clean up and reload
             self._servers.pop(model.id, None)
+
+        from localmesh.runtime.external import _ExternalProcess, external_for
+
+        ext = external_for(model, self.external_servers)
+        if ext is not None:
+            # Served by a llama-server another service keeps in VRAM: no process, no memory, no load time.
+            self._servers[model.id] = _RunningServer(
+                process=_ExternalProcess(ext),  # type: ignore[arg-type]
+                port=0,
+                model=model,
+                ctx_size=ext.ctx_size(default=model.ctx_size),
+                base_url=ext.base_url,
+                external=True,
+            )
+            return 0.0
 
         sibling = self._find_sibling_server(model)
         if sibling is not None:
@@ -715,7 +751,7 @@ class LlamaServerBackend(InferenceBackend):
         srv = self._servers.get(model_id)
         if srv is None or srv.process.poll() is not None:
             return None
-        return f"http://127.0.0.1:{srv.port}/v1"
+        return f"{srv.base_url}/v1"
 
     def unload(self, model_id: str) -> None:
         srv = self._servers.pop(model_id, None)
@@ -723,6 +759,8 @@ class LlamaServerBackend(InferenceBackend):
             return
         if any(other is srv for other in self._servers.values()):
             return  # still serving a sibling role on the same weights
+        if srv.external:
+            return  # another service owns it
         srv.process.terminate()
         try:
             srv.process.wait(timeout=5)
@@ -815,7 +853,7 @@ class LlamaServerBackend(InferenceBackend):
                 *[{"type": "image_url", "image_url": {"url": img}} for img in images],
             ]
 
-        url = f"http://127.0.0.1:{srv.port}/v1/chat/completions"
+        url = f"{srv.base_url}/v1/chat/completions"
         is_hybrid_thinking = model.family in {"qwen3.5", "qwen3.8", "qwen4"}
         wants_deep = "think step-by-step" in system_prompt.lower() or "deep" in system_prompt.lower()
         payload: dict[str, object] = {
