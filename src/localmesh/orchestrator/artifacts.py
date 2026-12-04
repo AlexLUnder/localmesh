@@ -10,6 +10,17 @@ from pydantic import BaseModel
 
 
 _FENCED_BLOCK_RE = re.compile(r"```([a-zA-Z0-9_+-]*)\n(.*?)```", re.DOTALL)
+# A whole HTML document, also when the model never closed its ```html fence (seen with Qwen4 games)
+_HTML_DOC_RE = re.compile(r"(<!doctype html|<html[\s>])(.*?)</html\s*>", re.IGNORECASE | re.DOTALL)
+
+
+def _whole_html_document(text: str) -> str:
+    """The HTML document inside `text`, from <!doctype>/<html> to its closing </html>; '' when there is none.
+
+    Anything after </html> is dropped: a continuation pass once appended "The game is complete — the file
+    above ends with `</html>`…" there, which itself contains </html>, so the FIRST closing tag is used."""
+    m = _HTML_DOC_RE.search(text)
+    return m.group(0).strip() if m else ""
 
 _LANG_EXT = {
     "python": "py",
@@ -100,7 +111,7 @@ def extract_artifacts_from_run(
                     title="HTML Mini-App (Live Preview)",
                     kind="html",
                     language="html",
-                    content=body,
+                    content=_whole_html_document(body) or body,
                     filename=f"app_{code_idx}.html",
                 )
             elif lang == "svg" or lower_body.startswith("<svg"):
@@ -130,6 +141,20 @@ def extract_artifacts_from_run(
                     filename=f"snippet_{code_idx}.{ext}",
                 )
             code_idx += 1
+
+    # 1b. A complete HTML document outside any closed fence (unclosed ```html, or raw HTML answer)
+    if not any(a.kind == "html" for a in results):
+        for text in all_texts:
+            doc = _whole_html_document(text)
+            if len(doc) >= 40:
+                _add(
+                    title="HTML Mini-App (Live Preview)",
+                    kind="html",
+                    language="html",
+                    content=doc,
+                    filename="app_1.html",
+                )
+                break
 
     # 2. Include Python sandbox execution output if available
     exec_out = handoff_artifacts.get("coder_execution_output", "").strip()

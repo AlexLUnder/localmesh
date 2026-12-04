@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -388,6 +389,11 @@ def terminate_orphan_servers(bin_dir: Path, *, names: tuple[str, ...] = ("llama-
         except Exception:
             continue
     return killed
+
+
+def _only_fence_missing(text: str) -> bool:
+    """An odd number of ``` fences while the text already ends with a finished HTML document."""
+    return text.count("```") % 2 == 1 and re.search(r"</html\s*>\s*$", text, re.IGNORECASE) is not None
 
 
 class _EarlyExit(Exception):
@@ -1009,6 +1015,13 @@ class LlamaServerBackend(InferenceBackend):
 
             finish_reason = _stream_once(payload)
             content = "".join(chunks)
+            if finish_reason != "length" and _only_fence_missing(content):
+                # The document is complete and only the closing ``` is missing: close it here. Asking the
+                # model to "continue" made it append chatter after </html> (and still no fence).
+                chunks.append("\n```")
+                if on_token is not None:
+                    on_token("\n```")
+                content = "".join(chunks)
 
             # Auto-continuation (up to 3 passes) if generation hits max_tokens or leaves an unclosed code fence
             cont_passes = 0
