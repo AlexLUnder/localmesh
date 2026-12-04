@@ -163,7 +163,26 @@ class ModelRegistry:
 
     @classmethod
     def load_default(cls) -> ModelRegistry:
-        return cls.load_from_file(cls.default_config_path())
+        registry = cls.load_from_file(cls.default_config_path())
+        from localmesh.registry.custom import merge_custom_into
+
+        merge_custom_into(registry)  # models the user added from Hugging Face (~/.localmesh/custom_models.yaml)
+        return registry
+
+    def add_model(self, spec: ModelSpec) -> bool:
+        """Add a model at runtime; False when the id is already taken."""
+        if spec.id in self._by_id:
+            return False
+        self._models.append(spec)
+        self._by_id[spec.id] = spec
+        return True
+
+    def remove_model(self, model_id: str) -> bool:
+        spec = self._by_id.pop(model_id, None)
+        if spec is None:
+            return False
+        self._models.remove(spec)
+        return True
 
     @classmethod
     def load_from_file(cls, path: Path) -> ModelRegistry:

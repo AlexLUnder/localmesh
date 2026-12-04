@@ -133,6 +133,18 @@ class ContextConfigRequest(BaseModel):
     preset: Literal["compact", "auto", "extended"] = "auto"
 
 
+class CustomModelInspectRequest(BaseModel):
+    #: "owner/repo" or a https://huggingface.co link (repository or .gguf file)
+    source: str = Field(min_length=3, max_length=400)
+
+
+class CustomModelAddRequest(BaseModel):
+    source: str = Field(min_length=3, max_length=400)
+    #: path of the .gguf inside the repository (first part for split files); optional when `source` is a file link
+    path: Optional[str] = Field(default=None, max_length=300)
+    roles: list[str] = Field(min_length=1, max_length=3)
+
+
 class PullModelRequest(BaseModel):
     model_id: str = Field(min_length=1)
 
@@ -1187,6 +1199,97 @@ def create_app(
             "report": report,
             "system": _build_system_payload(),
         }
+
+    # ---- Custom models: any public GGUF from Hugging Face, added next to the bundled catalog ----
+    from localmesh.registry import custom as custom_mod
+
+    def _custom_payload() -> dict:
+        from localmesh.runtime.local_import import model_files_present
+
+        results = bench_store.all()
+        cur = state["profile"]
+        items = []
+        for m in registry.models:
+            if m.family != custom_mod.CUSTOM_FAMILY:
+                continue
+            items.append(
+                {
+                    "model_id": m.id, "name": m.name, "role": m.role.value, "hf_repo": m.hf_repo, "filename": m.filename,
+                    "parts": len(m.part_filenames()), "quantization": m.quantization, "params_b": m.params_b,
+                    "est_memory_gb": m.estimated_memory_gb(cur.use_gpu),
+                    "fits": m.estimated_memory_gb(cur.use_gpu) <= cur.safe_memory_budget_gb,
+                    "downloaded": (not mock) and model_files_present(resolved_models_dir, m),
+                    "bench": _bench_summary(results.get(m.filename)),
+                }
+            )
+        return {"models": items, "roles": list(custom_mod.CUSTOM_ROLES)}
+
+    def _hf_files(source: str) -> tuple[str, Optional[str], list[dict]]:
+        try:
+            repo, path = custom_mod.parse_hf_source(source)
+            return repo, path, custom_mod.list_repo_ggufs(repo)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except _httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"Could not reach Hugging Face: {exc}") from exc
+
+    @app.get("/api/models/custom")
+    def custom_models_list() -> dict:
+        return _custom_payload()
+
+    @app.post("/api/models/custom/inspect")
+    def custom_models_inspect(req: CustomModelInspectRequest, request: Request = None) -> dict:
+        """List the GGUF files of a Hugging Face repository with size and whether each fits this machine."""
+        _require_admin(request)
+        repo, path, files = _hf_files(req.source)
+        cur = state["profile"]
+        out = []
+        for f in files:
+            size_gb = f["size_bytes"] / (1024**3)
+            est = round(size_gb * 1.05 + 1.5, 1)
+            out.append({"path": f["path"], "size_gb": round(size_gb, 2), "parts": f["parts"], "est_memory_gb": est,
+                        "fits": est <= cur.safe_memory_budget_gb, "selected": path is not None and f["path"] == path})
+        fitting = [f for f in out if f["fits"]]
+        if out and not any(f["selected"] for f in out):
+            # suggest the usual balance: Q4_K_M when it fits, else the largest file that fits, else the smallest
+            pick = next((f for f in fitting if "q4_k_m" in f["path"].lower()), None) or (fitting[-1] if fitting else out[0])
+            pick["selected"] = True
+        return {"repo": repo, "files": out, "budget_gb": cur.safe_memory_budget_gb}
+
+    @app.post("/api/models/custom")
+    def custom_models_add(req: CustomModelAddRequest, request: Request = None) -> dict:
+        """Add a GGUF from Hugging Face as an opt-in model for the given roles (download it afterwards as usual)."""
+        _require_admin(request)
+        repo, link_path, files = _hf_files(req.source)
+        path = (req.path or link_path or "").strip()
+        match = next((f for f in files if f["path"] == path), None)
+        if match is None:
+            raise HTTPException(status_code=400, detail="That file is not a GGUF model of the repository.")
+        try:
+            specs = custom_mod.build_custom_specs(repo, match["path"], match["size_bytes"], req.roles, registry)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        added = [s for s in specs if registry.add_model(s)]
+        if added and not mock:
+            custom_mod.save_custom_specs([m for m in registry.models if m.family == custom_mod.CUSTOM_FAMILY])
+        return {**_custom_payload(), "added": [s.id for s in added]}
+
+    @app.delete("/api/models/custom/{model_id}")
+    def custom_models_remove(model_id: str, request: Request = None) -> dict:
+        """Remove a custom model from the catalog (its file stays on disk until deleted from the disk list)."""
+        _require_admin(request)
+        try:
+            spec = registry.get(model_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}") from exc
+        if spec.family != custom_mod.CUSTOM_FAMILY:
+            raise HTTPException(status_code=400, detail="Only custom models can be removed.")
+        if model_id in state["pool"].stats().loaded_model_ids:
+            state["pool"]._evict_stale(model_id)
+        registry.remove_model(model_id)
+        if not mock:
+            custom_mod.save_custom_specs([m for m in registry.models if m.family == custom_mod.CUSTOM_FAMILY])
+        return _custom_payload()
 
     @app.get("/api/models/disk")
     def list_disk_models() -> dict:

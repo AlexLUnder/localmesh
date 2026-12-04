@@ -64,7 +64,10 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
   or the largest writes under 3 tok/s and a 3x faster one is about as good (any role). The system panel says
   when and why. The `opt_in` flag stays: it only keeps unproven models out of the download suggestions, which
   a per-machine measurement cannot decide for a model that is not downloaded yet.
-- [ ] Add any Hugging Face GGUF from the UI (today: hand-edited `models.yaml`).
+- [x] **Add any Hugging Face GGUF from the UI.** "Add a model from Hugging Face" in the system panel: a
+  repository name or file link, the list of its GGUF files with size and whether each fits, one or more roles.
+  Saved in `~/.localmesh/custom_models.yaml` as opt-in entries (never suggested, used once downloaded); they
+  download, run, are measured and selected like bundled models. Public repositories only; split files work.
 - [ ] Sweep MTP draft size, cache quantisation and context per model.
 
 Done when: on a new machine, one button picks the models and shows the numbers behind the choice.
