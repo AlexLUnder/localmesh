@@ -221,6 +221,13 @@ class BenchStore:
 
     def all(self) -> dict[str, ModelBenchResult]:
         try:
+            stamp = self.path.stat().st_mtime_ns
+        except OSError:
+            return {}
+        cached = getattr(self, "_cache", None)
+        if cached is not None and cached[0] == stamp:
+            return dict(cached[1])  # model selection asks on every request: do not re-read an unchanged file
+        try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
@@ -230,7 +237,8 @@ class BenchStore:
                 out[key] = ModelBenchResult.model_validate(item)
             except ValueError:
                 continue
-        return out
+        self._cache = (stamp, out)
+        return dict(out)
 
     def get(self, model: ModelSpec) -> Optional[ModelBenchResult]:
         return self.all().get(model.filename)

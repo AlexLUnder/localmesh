@@ -407,6 +407,8 @@ const IT = {
 const IT_PATTERNS = [
   [/^(.*)waiting for the GPU to be free \((.+?) is using it(?:, (\d+) min so far)?\)$/s, (m, pre, who, mins) => `${pre}in attesa che la GPU si liberi (la sta usando ${who}${mins ? `, da ${mins} min` : ""})`],
   [/^(.*)waiting for the GPU to be free(.*)$/s, "$1in attesa che la GPU si liberi$2"],
+  [/^In use now: (.+) \(measured on this machine: (\d+)\/(\d+) code tasks, against (\d+)\/(\d+) for (.+)\)$/s, "In uso ora: $1 (misurato su questa macchina: $2/$3 compiti di codice, contro $4/$5 di $6)"],
+  [/^In use now: (.+) \(measured on this machine: ([\d.]+) tok\/s, against ([\d.]+) tok\/s for (.+)\)$/s, "In uso ora: $1 (misurato su questa macchina: $2 tok/s, contro $3 tok/s di $4)"],
   [/^Measured here: (\d+)\/(\d+) code tasks · (\d+) tok\/s$/, "Misurato qui: $1/$2 compiti di codice · $3 tok/s"],
   [/^Measuring model (\d+) of (\d+): (.*?): task (\d+)\/(\d+)$/s, "Misuro il modello $1 di $2: $3, compito $4/$5"],
   [/^Measuring model (\d+) of (\d+): (.*?): long read$/s, "Misuro il modello $1 di $2: $3, lettura lunga"],

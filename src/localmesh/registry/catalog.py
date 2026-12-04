@@ -129,6 +129,8 @@ class ModelRegistry:
     def __init__(self, models: list[ModelSpec]) -> None:
         self._models = models
         self._by_id = {m.id: m for m in models}
+        #: optional measured results of this machine: callable(model) -> result of the model benchmark or None
+        self.measured: Optional[Callable[[ModelSpec], object]] = None
         #: optional "is this model's file on disk?" checker, set by the server (see select_best_model)
         self.availability: Optional[Callable[[ModelSpec], bool]] = None
         #: optional "is this model served by a healthy external llama-server?" checker (runtime/external.py)
@@ -189,6 +191,66 @@ class ModelRegistry:
         allow_fallback: bool = True,
         prefer_available: bool = False,
     ) -> ModelSpec:
+        """Choose the model for `role` on `profile` (see _select_with_reason for the rules)."""
+        return self._select_with_reason(role, profile, allow_fallback=allow_fallback, prefer_available=prefer_available)[0]
+
+    def selection_reason(self, role: SpecialistRole, profile: HardwareProfile) -> Optional[str]:
+        """Why the model in use differs from the largest one that fits, when measurements decided it."""
+        try:
+            return self._select_with_reason(role, profile, prefer_available=True)[1]
+        except (RuntimeError, ValueError):
+            return None
+
+    #: a smaller model replaces a larger one only when it passed at least this many more benchmark tasks
+    MEASURED_TASK_MARGIN = 2
+    #: below this writing speed a model is unusable for chat; a 3x faster one of similar quality replaces it
+    MEASURED_MIN_TOK_S = 3.0
+
+    def _measured(self, m: ModelSpec):
+        if self.measured is None:
+            return None
+        try:
+            res = self.measured(m)
+        except Exception:
+            return None
+        if res is None or getattr(res, "error", "") or int(getattr(res, "tasks_total", 0) or 0) < 5:
+            return None
+        return res
+
+    def _measured_choice(self, role: SpecialistRole, candidates: list[ModelSpec]) -> tuple[ModelSpec, Optional[str]]:
+        """Largest candidate, unless the model benchmark of this machine shows a smaller one is clearly better.
+
+        Quality (code tasks) decides for coder and reasoner only: the tasks say little about prose or vision.
+        Speed decides for every role, and only when the largest model is too slow to use."""
+        best = max(candidates, key=lambda m: (m.params_b, m.ctx_size))
+        rb = self._measured(best)
+        if rb is None:
+            return best, None
+        others = [(m, self._measured(m)) for m in candidates if m.filename != best.filename]
+        others = [(m, r) for m, r in others if r is not None]
+        if role in {SpecialistRole.CODER, SpecialistRole.REASONER}:
+            better = [(m, r) for m, r in others if r.tasks_passed - rb.tasks_passed >= self.MEASURED_TASK_MARGIN]
+            if better:
+                m, r = max(better, key=lambda mr: (mr[1].tasks_passed, mr[0].params_b))
+                return m, (f"measured on this machine: {r.tasks_passed}/{r.tasks_total} code tasks, "
+                           f"against {rb.tasks_passed}/{rb.tasks_total} for {best.name}")
+        if 0 < rb.write_tok_s < self.MEASURED_MIN_TOK_S:
+            faster = [(m, r) for m, r in others
+                      if r.write_tok_s >= 3 * rb.write_tok_s and r.tasks_passed >= rb.tasks_passed - 1]
+            if faster:
+                m, r = max(faster, key=lambda mr: (mr[1].tasks_passed, mr[1].write_tok_s))
+                return m, (f"measured on this machine: {r.write_tok_s:g} tok/s, against {rb.write_tok_s:g} tok/s "
+                           f"for {best.name}")
+        return best, None
+
+    def _select_with_reason(
+        self,
+        role: SpecialistRole,
+        profile: HardwareProfile,
+        *,
+        allow_fallback: bool = True,
+        prefer_available: bool = False,
+    ) -> tuple[ModelSpec, Optional[str]]:
         """Choose the most capable model for `role` that fits `profile`.
 
         With `prefer_available=True` (used when actually running a request) and an `availability` checker
@@ -205,7 +267,7 @@ class ModelRegistry:
         if self.served_externally is not None:
             external = [m for m in candidates if self._is_served_externally(m)]
             if external:
-                return max(external, key=lambda m: (m.params_b, m.ctx_size))
+                return max(external, key=lambda m: (m.params_b, m.ctx_size)), None
 
         # opt-in models (e.g. a new architecture still being benchmarked) are only used once downloaded
         if any(m.opt_in for m in candidates):
@@ -225,18 +287,18 @@ class ModelRegistry:
 
             fitting_avail = [m for m in fitting if _avail(m)]
             if fitting_avail:
-                return max(fitting_avail, key=lambda m: (m.params_b, m.ctx_size))
+                return self._measured_choice(role, fitting_avail)
             ideal = max(fitting, key=lambda m: (m.params_b, m.ctx_size)) if fitting else None
             if ideal is None or not _avail(ideal):
                 tier_avail = [m for m in candidates if m.min_tier <= int(profile.tier) and _avail(m)]
                 if tier_avail:
-                    return min(tier_avail, key=lambda m: m.estimated_memory_gb(profile.use_gpu))
+                    return min(tier_avail, key=lambda m: m.estimated_memory_gb(profile.use_gpu)), None
 
         if fitting:
-            return max(fitting, key=lambda m: (m.params_b, m.ctx_size))
+            return max(fitting, key=lambda m: (m.params_b, m.ctx_size)), None
 
         if allow_fallback:
-            return min(candidates, key=lambda m: m.estimated_memory_gb(profile.use_gpu))
+            return min(candidates, key=lambda m: m.estimated_memory_gb(profile.use_gpu)), None
 
         raise RuntimeError(
             f"No model for role '{role.value}' fits memory budget ({profile.safe_memory_budget_gb} GB)."
