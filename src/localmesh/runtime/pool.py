@@ -290,6 +290,11 @@ class ModelPoolManager:
                 if got:
                     self._running[key] = self._running.get(key, 0) + 1
                 self._cond.notify_all()
+        if got and last_ahead > 0 and on_queue is not None:
+            try:
+                on_queue(0)  # its turn: the caller clears the "queued" label
+            except Exception:
+                pass
         try:
             yield got
         finally:
