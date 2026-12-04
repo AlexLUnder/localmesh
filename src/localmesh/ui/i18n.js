@@ -162,8 +162,12 @@ const IT = {
   "Tier 2 · Prosumer (18 GB+)": "Tier 2 · Prosumer (18 GB+)",
   "Tier 3 · Cluster / 70B+ (48 GB+)": "Tier 3 · Cluster / 70B+ (48 GB+)",
   "Compact (8K · faster, less VRAM)": "Compatto (8K · più veloce, meno VRAM)",
-  "Auto by Tier (16K · balanced)": "Automatico per tier (16K · bilanciato)",
-  "Extended (64K on Tier 2 · long docs & chats)": "Esteso (64K su Tier 2 · documenti e chat lunghe)",
+  "Auto by Tier (balanced)": "Automatico per tier (bilanciato)",
+  "Extended (up to 128K on Tier 2 · long docs & chats)": "Esteso (fino a 128K su Tier 2 · documenti e chat lunghe)",
+  "GPU busy with other apps": "GPU occupata da altre app",
+  "Detect GPU again": "Rileva di nuovo la GPU",
+  "The GPU is still busy": "La GPU è ancora occupata",
+  "Older upload than the tested version: delete it and download again.": "Versione più vecchia di quella testata: eliminala e scaricala di nuovo.",
   "Import Local": "Importa locali",
   "Link existing GGUFs from Ollama, LM Studio & HuggingFace cache (0 GB extra)": "Collega i GGUF già presenti in Ollama, LM Studio e cache HuggingFace (0 GB in più)",
   "Setup All": "Configura tutto",
@@ -389,6 +393,10 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^Other apps were using ([\d.]+) GB of ([\d.]+) GB(.*?) when LocalMesh measured the GPU, so it is using smaller models \(budget ([\d.]+) GB\)\. Free the GPU, then detect it again\.$/s, "Altre app usavano $1 GB su $2 GB$3 quando LocalMesh ha misurato la GPU, quindi usa modelli più piccoli (budget $4 GB). Libera la GPU e poi rilevala di nuovo."],
+  [/^GPU free: budget ([\d.]+) GB$/, "GPU libera: budget $1 GB"],
+  [/^Could not detect the GPU again: (.*)$/s, "Impossibile rilevare di nuovo la GPU: $1"],
+  [/^(\d+)\/(\d+) models ready · ([\d.]+) GB · GPU busy$/, "$1/$2 modelli pronti · $3 GB · GPU occupata"],
   [/^Updated (\w+) -> (\w+)\. Restart LocalMesh and refresh your browser\.$/, "Aggiornato $1 → $2. Riavvia LocalMesh e ricarica la pagina."],
   [/^Updated (\w+) -> (\w+) \(dependencies refreshed\)\. Restart LocalMesh and refresh your browser\.$/, "Aggiornato $1 → $2 (dipendenze aggiornate). Riavvia LocalMesh e ricarica la pagina."],
   [/^Updated (\w+) -> (\w+)\. Dependencies changed: stop LocalMesh, run (.+), then start LocalMesh again\.$/s, "Aggiornato $1 → $2. Sono cambiate le dipendenze: ferma LocalMesh, esegui $3 e poi riavvialo."],

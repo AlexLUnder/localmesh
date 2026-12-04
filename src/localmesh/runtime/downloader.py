@@ -263,7 +263,7 @@ def install_llama_server(
 
 
 def hf_download_url(model: ModelSpec) -> str:
-    return f"https://huggingface.co/{model.hf_repo}/resolve/main/{model.filename}"
+    return model.hf_file_url(model.filename)
 
 
 def download_model(
@@ -286,7 +286,14 @@ def download_model(
 
     dest = target_dir / model.filename
     resolved_main = resolve_model_file(target_dir, model.filename)
-    main_exists = resolved_main.exists() and resolved_main.stat().st_size > 0 and not force
+    # split GGUFs: llama-server opens part 1 and finds the other parts next to it
+    extra_parts = model.part_filenames()[1:]
+    missing_parts = [
+        name
+        for name in extra_parts
+        if force or not ((resolved_main.parent / name).exists() and (resolved_main.parent / name).stat().st_size > 0)
+    ]
+    main_exists = resolved_main.exists() and resolved_main.stat().st_size > 0 and not force and not missing_parts
     local_mmproj = model.local_mmproj_filename()
     mmproj_dest = (target_dir / local_mmproj) if local_mmproj else None
     mmproj_needed = bool(
@@ -308,7 +315,9 @@ def download_model(
         headers={"User-Agent": "localmesh/0.1"},
     )
 
-    def _stream_file(url: str, target_path: Path, *, report_progress: bool) -> None:
+    def _stream_file(
+        url: str, target_path: Path, *, report_progress: bool, on_progress: Optional[ProgressCallback] = None
+    ) -> None:
         """Download to <name>.part with HTTP Range resume, SHA-256 verification and cancellation."""
         part_path = target_dir / f"{target_path.name}.part"
         lock = _file_lock(target_path)
@@ -322,7 +331,7 @@ def download_model(
                     part_path.unlink(missing_ok=True)
                     offset = 0
                     resp.close()
-                    return _stream_file(url, target_path, report_progress=report_progress)
+                    return _stream_file(url, target_path, report_progress=report_progress, on_progress=on_progress)
                 resp.raise_for_status()
                 resumed = offset > 0 and resp.status_code == 206
                 if not resumed:
@@ -346,8 +355,9 @@ def download_model(
                         if hasher is not None:
                             hasher.update(chunk)
                         downloaded += len(chunk)
-                        if report_progress and progress_callback:
-                            progress_callback(downloaded, total)
+                        cb = on_progress or progress_callback
+                        if report_progress and cb:
+                            cb(downloaded, total)
             if total and downloaded != total:
                 raise DownloadIntegrityError(
                     f"'{target_path.name}' is incomplete ({downloaded} of {total} bytes); retry to resume."
@@ -359,6 +369,10 @@ def download_model(
                     f"{hasher.hexdigest()[:12]}...). The corrupt file was deleted; download it again."
                 )
             part_path.replace(target_path)
+            if hasher is not None and expected_sha:
+                from localmesh.runtime.gguf_meta import write_sha256_sidecar
+
+                write_sha256_sidecar(target_path, expected_sha)
         except httpx.HTTPStatusError:
             # Wrong URL / auth problem: a partial file is useless
             part_path.unlink(missing_ok=True)
@@ -368,7 +382,20 @@ def download_model(
 
     try:
         if not main_exists:
-            _stream_file(hf_download_url(model), dest, report_progress=True)
+            names = [model.filename, *extra_parts]
+            done_before = 0
+            for name in names:
+                part_dest = target_dir / name
+                if part_dest.exists() and part_dest.stat().st_size > 0 and not force:
+                    done_before += part_dest.stat().st_size
+                    continue
+
+                def _part_progress(done: int, total: int, _base: int = done_before) -> None:
+                    if progress_callback:
+                        progress_callback(_base + done, _base + total if total else 0)
+
+                _stream_file(model.hf_file_url(name), part_dest, report_progress=True, on_progress=_part_progress)
+                done_before += part_dest.stat().st_size if part_dest.exists() else 0
         if mmproj_needed and mmproj_dest is not None and model.mmproj_filename:
             mmproj_url = f"https://huggingface.co/{model.hf_repo}/resolve/main/{model.mmproj_filename}"
             _stream_file(mmproj_url, mmproj_dest, report_progress=main_exists)

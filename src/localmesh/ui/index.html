@@ -243,11 +243,12 @@
             <span style="font-size:0.82rem;color:var(--muted);">Context Window:</span>
             <select id="contextPresetSelect">
               <option value="compact">Compact (8K · faster, less VRAM)</option>
-              <option value="auto">Auto by Tier (16K · balanced)</option>
-              <option value="extended">Extended (64K on Tier 2 · long docs &amp; chats)</option>
+              <option value="auto">Auto by Tier (balanced)</option>
+              <option value="extended">Extended (up to 128K on Tier 2 · long docs &amp; chats)</option>
             </select>
           </div>
           <div id="contextBudgetInfo" style="font-size:0.74rem;color:var(--muted);margin-bottom:12px;"></div>
+          <div id="gpuBusyNote" class="gpu-busy-note" role="status" hidden></div>
           <div id="specialistList" class="spec-grid"></div>
           <div id="onDeviceCard" style="margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">

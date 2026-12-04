@@ -499,6 +499,41 @@ document.querySelectorAll(".modal-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchModalTab(btn.dataset.tab));
 });
 
+function renderGpuBusy(info) {
+  const box = document.getElementById("gpuBusyNote");
+  if (!box) return;
+  if (!info) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const names = (info.processes || []).map((p) => p.name).filter(Boolean);
+  const who = names.length ? ` (${escapeHtml([...new Set(names)].join(", "))})` : "";
+  box.innerHTML = `
+    <div><strong>GPU busy with other apps</strong></div>
+    <div class="gpu-busy-text">Other apps were using ${info.used_by_others_gb} GB of ${info.total_gb} GB${who} when LocalMesh measured the GPU, so it is using smaller models (budget ${info.budget_gb} GB). Free the GPU, then detect it again.</div>
+    <button type="button" class="btn-ghost" id="gpuRedetectBtn">Detect GPU again</button>`;
+  box.hidden = false;
+  box.querySelector("#gpuRedetectBtn").addEventListener("click", async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/tier", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tier: null }),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      applySystemData(data);
+      showToast(data.gpu_busy ? "The GPU is still busy" : `GPU free: budget ${data.hardware.safe_memory_budget_gb} GB`);
+    } catch (err) {
+      showToast("Could not detect the GPU again: " + err);
+      btn.disabled = false;
+    }
+  });
+}
+
 function applySystemData(data) {
   lastSystemData = data;
   const hw = data.hardware;
@@ -513,7 +548,7 @@ function applySystemData(data) {
   const gpuShort = hw.gpus.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : `CPU (${hw.ram_total_gb} GB)`;
   const readyCount = data.specialists.filter((s) => s.downloaded).length;
   statusPillTitle.textContent = `${gpuShort} · Tier ${hw.tier}`;
-  statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${budgetGb} GB`;
+  statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${budgetGb} GB${data.gpu_busy ? " · GPU busy" : ""}`;
 
   // Onboarding check for new users in real mode
   if (data.mode === "real" && (!data.engine_installed || readyCount === 0)) {
@@ -537,6 +572,8 @@ function applySystemData(data) {
     <div class="hw-stat"><div class="hw-stat-k">Budget</div><div class="hw-stat-v">${budgetGb} GB</div></div>
   `;
 
+  renderGpuBusy(data.gpu_busy);
+
   const list = document.getElementById("specialistList");
   list.innerHTML = "";
   const fileRoles = {};
@@ -557,11 +594,16 @@ function applySystemData(data) {
     const action = s.downloaded
       ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="badge-ok">● Ready</span><button class="btn-ghost btn-del-model" type="button" style="padding:2px 6px;" title="Delete GGUF to free disk space" data-filename="${escapeHtml(s.filename || "")}" data-model-name="${escapeHtml(s.name)}">${icon("trash", 12)}</button></span>`
       : `<button class="btn-pull" type="button" data-model-id="${s.model_id}" data-filename="${escapeHtml(s.filename || "")}" data-has-mmproj="${s.has_mmproj ? "1" : "0"}">${icon("download", 13)} Download</button>`;
+    const outdatedBadge =
+      s.downloaded && s.version_status === "outdated"
+        ? `<div class="spec-outdated">Older upload than the tested version: delete it and download again.</div>`
+        : "";
     item.innerHTML = `
       <div class="spec-top"><span class="spec-role-wrap">${s.role}</span>${action}</div>
       <div class="spec-name">${escapeHtml(s.name)}</div>
       <div class="spec-meta"><span>${s.params_b}B · ${s.quantization}</span><span>~${s.est_memory_gb} GB</span></div>
       ${sharedBadge}
+      ${outdatedBadge}
       <div class="dl-bar-wrap">
         <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
         <div class="meter"><div class="meter-fill dl-fill"></div></div>

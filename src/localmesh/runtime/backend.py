@@ -378,6 +378,19 @@ def terminate_orphan_servers(bin_dir: Path, *, names: tuple[str, ...] = ("llama-
     return killed
 
 
+class _EarlyExit(Exception):
+    """llama-server died while loading (bad flag, unsupported model, out of memory)."""
+
+
+def _strip_args(cmd: list[str], seq: list[str]) -> list[str]:
+    """Remove the first contiguous occurrence of `seq` from `cmd`."""
+    n = len(seq)
+    for i in range(len(cmd) - n + 1):
+        if cmd[i : i + n] == seq:
+            return cmd[:i] + cmd[i + n :]
+    return list(cmd)
+
+
 def _port_is_free(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         try:
@@ -418,6 +431,7 @@ class LlamaServerBackend(InferenceBackend):
         self.context_preset: str = "auto"
         self.last_tuned_config: Optional[TunedLaunchConfig] = None
         self._rpc_supported_cache: Optional[bool] = None
+        self._help_cache: Optional[str] = None
         self._port_lock = threading.Lock()
         _LIVE_BACKENDS.add(self)
         # Free VRAM held by llama-servers orphaned by a previous LocalMesh that was killed hard.
@@ -448,26 +462,35 @@ class LlamaServerBackend(InferenceBackend):
             cleaned = f"{cleaned}:50052"
         return cleaned
 
+    def _engine_help(self) -> str:
+        """`llama-server --help` output (cached per binary), used to detect optional engine features."""
+        if self._help_cache is not None:
+            return self._help_cache
+        text = ""
+        if shutil.which(self.server_binary) or Path(self.server_binary).exists():
+            try:
+                proc = subprocess.run(
+                    [self.server_binary, "--help"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                )
+                text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            except Exception:
+                text = ""
+        self._help_cache = text
+        return text
+
     def supports_rpc(self) -> bool:
         """Check whether the configured llama-server binary was built with --rpc (GGML_RPC=ON)."""
-        if self._rpc_supported_cache is not None:
-            return self._rpc_supported_cache
-        if not shutil.which(self.server_binary) and not Path(self.server_binary).exists():
-            self._rpc_supported_cache = False
-            return False
-        try:
-            proc = subprocess.run(
-                [self.server_binary, "--help"],
-                capture_output=True,
-                text=True,
-                timeout=5.0,
-                check=False,
-            )
-            help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-            self._rpc_supported_cache = "--rpc" in help_text
-        except Exception:
-            self._rpc_supported_cache = False
+        if self._rpc_supported_cache is None:
+            self._rpc_supported_cache = "--rpc" in self._engine_help()
         return self._rpc_supported_cache
+
+    def supports_mtp(self) -> bool:
+        """True when the engine can use a GGUF's built-in MTP layers (`--spec-type draft-mtp`)."""
+        return "draft-mtp" in self._engine_help()
 
     def _resolve_model_path(self, model: ModelSpec) -> Path:
         if model.local_path:
@@ -520,7 +543,19 @@ class LlamaServerBackend(InferenceBackend):
                 "Install llama.cpp prebuilt binaries or pass --mock for simulated execution."
             )
 
+        from localmesh.runtime.gguf_meta import gguf_mtp_layers
+
+        missing_parts = [
+            name for name in model.part_filenames()[1:] if not (model_path.parent / name).exists()
+        ]
+        if missing_parts:
+            raise FileNotFoundError(
+                f"'{model.id}' is split into several files and {', '.join(missing_parts)} is missing next to "
+                f"'{model_path.name}'. Download the model again to fetch every part."
+            )
+
         port = self._allocate_port()
+        mtp_layers = gguf_mtp_layers(model_path)
 
         tuned = RuntimeTuner.tune(
             model,
@@ -529,6 +564,8 @@ class LlamaServerBackend(InferenceBackend):
             models_dir=self.models_dir,
             enable_speculative=self.enable_speculative,
             context_preset=self.context_preset,
+            mtp_layers=mtp_layers,
+            engine_supports_mtp=mtp_layers > 0 and self.supports_mtp(),
         )
         self.last_tuned_config = tuned
 
@@ -561,8 +598,13 @@ class LlamaServerBackend(InferenceBackend):
             rpc_list = ",".join(self.rpc_workers)
             cmd.extend(["--rpc", rpc_list])
             tuned.notes.append(f"LAN VRAM Pooling (RPC): {rpc_list}")
-        if tuned.draft_model_path is not None:
-            cmd.extend(["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)])
+        spec_args: list[str] = []
+        if tuned.spec_type:
+            spec_args = ["--spec-type", tuned.spec_type, "--spec-draft-n-max", str(tuned.draft_max_tokens)]
+        elif tuned.draft_model_path is not None:
+            spec_args = ["-md", str(tuned.draft_model_path), "--spec-draft-n-max", str(tuned.draft_max_tokens)]
+        cmd.extend(spec_args)
+        cmd.extend(model.extra_args)
         local_mmproj = model.local_mmproj_filename()
         if local_mmproj:
             mmproj_path = self.models_dir / local_mmproj
@@ -577,6 +619,31 @@ class LlamaServerBackend(InferenceBackend):
         server_cwd = str(binary_path.parent) if binary_path.exists() else None
 
         t0 = time.perf_counter()
+        try:
+            proc = self._spawn_and_wait(cmd, model, model_path, port, server_cwd, t0)
+        except _EarlyExit as exc:
+            if not spec_args:
+                raise RuntimeError(str(exc)) from None
+            # An engine/model combination that rejects speculative decoding must not block the model:
+            # start again without it (slower, but working) and say so in the launch notes.
+            cmd = _strip_args(cmd, spec_args)
+            tuned.notes.append("Speculative decoding was rejected by the engine; running without it.")
+            tuned.spec_type = None
+            tuned.draft_model_id = None
+            tuned.draft_model_path = None
+            try:
+                proc = self._spawn_and_wait(cmd, model, model_path, port, server_cwd, time.perf_counter())
+            except _EarlyExit as exc2:
+                raise RuntimeError(str(exc2)) from None
+
+        load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        self._servers[model.id] = _RunningServer(process=proc, port=port, model=model, ctx_size=tuned.ctx_size)
+        return load_ms
+
+    def _spawn_and_wait(
+        self, cmd: list[str], model: ModelSpec, model_path: Path, port: int, server_cwd: Optional[str], t0: float
+    ) -> subprocess.Popen:
+        """Start llama-server and wait for /health; raises _EarlyExit if the process dies while loading."""
         stderr_file = tempfile.TemporaryFile(mode="w+b")
         popen_kwargs: dict = {}
         if _PRCTL is not None:
@@ -598,7 +665,9 @@ class LlamaServerBackend(InferenceBackend):
         health_url = f"http://127.0.0.1:{port}/health"
         # Big models (17-43 GB) or RPC pools take far longer than 2 minutes to map from a cold disk.
         try:
-            size_gb = model_path.stat().st_size / 1e9
+            size_gb = sum(
+                (model_path.parent / name).stat().st_size for name in model.part_filenames()[1:]
+            ) / 1e9 + model_path.stat().st_size / 1e9
         except OSError:
             size_gb = 0.0
         startup_budget = max(self.startup_timeout_s, 30.0 + 8.0 * size_gb + (60.0 if self.rpc_workers else 0.0))
@@ -616,7 +685,7 @@ class LlamaServerBackend(InferenceBackend):
                     finally:
                         stderr_file.close()
                     detail = f" — {err_tail}" if err_tail else ""
-                    raise RuntimeError(
+                    raise _EarlyExit(
                         f"llama-server exited prematurely (code {proc.returncode}) for '{model.id}'{detail}"
                     )
                 try:
@@ -640,10 +709,7 @@ class LlamaServerBackend(InferenceBackend):
             raise TimeoutError(
                 f"Timed out after {startup_budget:.0f}s waiting for llama-server to load '{model.id}'."
             )
-
-        load_ms = round((time.perf_counter() - t0) * 1000.0, 2)
-        self._servers[model.id] = _RunningServer(process=proc, port=port, model=model, ctx_size=tuned.ctx_size)
-        return load_ms
+        return proc
 
     def openai_base_url(self, model_id: str) -> Optional[str]:
         srv = self._servers.get(model_id)
@@ -750,7 +816,7 @@ class LlamaServerBackend(InferenceBackend):
             ]
 
         url = f"http://127.0.0.1:{srv.port}/v1/chat/completions"
-        is_hybrid_thinking = model.family in {"qwen3.5", "qwen3.8"}
+        is_hybrid_thinking = model.family in {"qwen3.5", "qwen3.8", "qwen4"}
         wants_deep = "think step-by-step" in system_prompt.lower() or "deep" in system_prompt.lower()
         payload: dict[str, object] = {
             "model": model.id,
@@ -766,6 +832,8 @@ class LlamaServerBackend(InferenceBackend):
             "presence_penalty": 0.25,
             "stream": on_token is not None,
         }
+        # per-model official sampling (e.g. Qwen4 non-thinking); top_k must be an integer for llama-server
+        payload.update({k: (int(v) if k == "top_k" else v) for k, v in model.sampling.items()})
         if is_hybrid_thinking and not wants_deep:
             payload["chat_template_kwargs"] = {"enable_thinking": False}
 

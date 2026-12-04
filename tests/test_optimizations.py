@@ -285,7 +285,8 @@ def test_extended_and_compact_context_presets_scale_llama_ctx_size() -> None:
     assert compact.ctx_size == 8192
 
     extended = RuntimeTuner.tune(qwen27, rtx4090, context_preset="extended")
-    assert extended.ctx_size == 65536
+    # Qwen3.8 27B: 128K measured to fit fully in 24 GB with q4_0 KV and keep quality
+    assert extended.ctx_size == 131072
     assert extended.kv_quant == "q4_0"
 
 

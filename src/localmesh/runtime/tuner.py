@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -35,11 +36,16 @@ class TunedLaunchConfig(BaseModel):
     draft_model_id: Optional[str] = None
     draft_model_path: Optional[Path] = None
     draft_max_tokens: int = 8
+    #: llama-server --spec-type (e.g. "draft-mtp" for models with built-in MTP layers); None = off
+    spec_type: Optional[str] = None
     notes: list[str] = Field(default_factory=list)
 
 
 class RuntimeTuner:
     """Computes safe, high-throughput llama.cpp launch configs for consumer hardware."""
+
+    #: free VRAM/RAM beyond the model estimate required before a model's long Extended context is used
+    LONG_CONTEXT_HEADROOM_GB = 3.0
 
     _BASE_CONTEXT_BY_TIER = {
         HardwareTier.TIER_0_ULTRALIGHT: dict(
@@ -111,6 +117,8 @@ class RuntimeTuner:
         models_dir: Optional[Path] = None,
         enable_speculative: bool = False,
         context_preset: str = "auto",
+        mtp_layers: int = 0,
+        engine_supports_mtp: bool = False,
     ) -> TunedLaunchConfig:
         notes: list[str] = []
         est_mem = model.estimated_memory_gb(profile.use_gpu)
@@ -142,6 +150,14 @@ class RuntimeTuner:
                 HardwareTier.TIER_2_PROSUMER: 65536,
                 HardwareTier.TIER_3_CLUSTER: 65536,
             }[profile.tier]
+            # Models measured to keep quality at long context (e.g. Qwen3.8 27B: 128K with q4_0 KV fully in
+            # 24 GB VRAM) may go further, but only with real headroom left for the larger cache.
+            if (
+                model.max_ctx_extended
+                and profile.tier >= HardwareTier.TIER_2_PROSUMER
+                and headroom_gb >= cls.LONG_CONTEXT_HEADROOM_GB
+            ):
+                ext_target = max(ext_target, model.max_ctx_extended)
             ctx_size = max(ctx_size, ext_target)
             kv_quant = "q4_0"
             notes.append(f"Extended context preset: ctx_size={ctx_size} with q4_0 KV cache.")
@@ -176,10 +192,21 @@ class RuntimeTuner:
             HardwareTier.TIER_3_CLUSTER: 2048,
         }[profile.tier]
 
-        # 5. Optional speculative decoding: find a smaller same-family draft model on disk
+        # 5. Speculative decoding. Built-in MTP layers (Qwen3.8 / Qwen4 GGUFs) need no extra model and
+        # measured ~1.8x faster writing at equal quality, so they are on by default (LOCALMESH_MTP=0 disables).
         draft_model_id: Optional[str] = None
         draft_model_path: Optional[Path] = None
-        if enable_speculative and registry is not None and model.family:
+        draft_max_tokens = 8
+        spec_type: Optional[str] = None
+        mtp_disabled = os.environ.get("LOCALMESH_MTP", "1").strip().lower() in {"0", "false", "off", "no"}
+        if mtp_layers > 0 and not is_vision and not mtp_disabled:
+            if engine_supports_mtp:
+                spec_type = "draft-mtp"
+                draft_max_tokens = model.mtp_draft_max
+                notes.append(f"Built-in MTP speculative decoding active ({draft_max_tokens} draft tokens).")
+            else:
+                notes.append("This model has built-in MTP layers: update the engine to enable faster decoding.")
+        if spec_type is None and enable_speculative and registry is not None and model.family:
             draft = cls._find_compatible_draft(model, profile, registry, models_dir, headroom_gb)
             if draft is not None:
                 draft_spec, draft_path = draft
@@ -200,6 +227,8 @@ class RuntimeTuner:
             threads=profile.cpu_cores_physical,
             draft_model_id=draft_model_id,
             draft_model_path=draft_model_path,
+            draft_max_tokens=draft_max_tokens,
+            spec_type=spec_type,
             notes=notes,
         )
 
