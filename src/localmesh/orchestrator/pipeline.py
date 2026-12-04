@@ -42,6 +42,21 @@ StepDoneCallback = Callable[[int, int, StepResult], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
 
 
+def _peer_failure_notice(failure: tuple[str, Exception], local_model_id: str) -> str:
+    """Tell the user that a step meant for a mesh peer ran here instead, and why (never silently)."""
+    import httpx
+
+    peer, exc = failure
+    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+    if status in (401, 403):
+        return (
+            f"{peer} rejected the request (invalid token), so this step ran on this device with {local_model_id}. "
+            f"Pair this device with {peer} again (Mesh, PIN)."
+        )
+    reason = f"HTTP {status}" if status else type(exc).__name__
+    return f"{peer} did not answer ({reason}), so this step ran on this device with {local_model_id}."
+
+
 def _discard_token(_token: str) -> None:
     """Token sink for intermediate steps that are streamed but not displayed."""
 
@@ -263,6 +278,7 @@ class CollaborationPipeline:
             if role == SpecialistRole.REASONER and think_mode == "fast":
                 prompt += "\n\nKeep your reasoning concise and directly actionable."
             step_result: Optional[StepResult] = None
+            peer_failure: Optional[tuple[str, Exception]] = None
 
             # Try delegating heavy roles to a stronger online Tailscale/LAN mesh peer
             if self.mesh is not None:
@@ -290,6 +306,7 @@ class CollaborationPipeline:
                         if self.mesh.preferred_node.lower() == remote_peer.name.lower():
                             raise RuntimeError(f"Forced Mesh peer '{remote_peer.name}' failed: {exc}") from exc
                         step_result = None  # Automatic fallback to local model in auto mode
+                        peer_failure = (remote_peer.name, exc)
 
             if step_result is None:
                 model = self.registry.select_best_model(role, self.profile, prefer_available=True)
@@ -325,6 +342,7 @@ class CollaborationPipeline:
                     tokens_per_second=gen.tokens_per_second,
                     prompt_tokens=gen.prompt_tokens,
                     completion_tokens=gen.completion_tokens,
+                    notice=_peer_failure_notice(peer_failure, model.id) if peer_failure else None,
                 )
 
             next_role = plan.steps[idx + 1] if (idx + 1) < total_steps else None

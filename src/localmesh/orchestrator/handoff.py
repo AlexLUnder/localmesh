@@ -93,6 +93,8 @@ class StepResult(BaseModel):
     tokens_per_second: float = Field(ge=0.0)
     prompt_tokens: int = Field(ge=0)
     completion_tokens: int = Field(ge=0)
+    #: shown to the user, e.g. why a step ran locally instead of on the chosen mesh peer
+    notice: Optional[str] = None
 
 
 class HandoffPacket(BaseModel):

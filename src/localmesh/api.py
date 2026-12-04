@@ -348,6 +348,7 @@ def iter_pipeline_sse(
                             "tokens_per_second": step.tokens_per_second,
                             "ttft_ms": step.ttft_ms,
                             "tuning_notes": tuning_notes,
+                            "notice": step.notice,
                         },
                     )
                 )
@@ -403,6 +404,7 @@ def iter_pipeline_sse(
                 "peak_memory_gb": res.pool_stats.peak_memory_gb,
                 "memory_budget_gb": res.pool_stats.memory_budget_gb,
                 "swap_count": res.pool_stats.swap_count,
+                "notices": [s.notice for s in res.steps if s.notice],
             }
 
             if store is not None and req.session_id:
