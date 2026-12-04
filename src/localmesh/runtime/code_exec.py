@@ -23,7 +23,14 @@ _CLASSIC_JS_TYPES = {"", "text/javascript", "application/javascript", "text/ecma
 _JSON_SCRIPT_TYPES = {"importmap", "application/json", "application/ld+json", "speculationrules"}
 
 
-def _node_check(node_bin: str, code: str, suffix: str, timeout_s: float) -> Optional[str]:
+_NODE_LOC_RE = re.compile(r":(\d+)\s*$")
+_NODE_ERR_RE = re.compile(r"^\s*(\w*Error\b.*)$", re.MULTILINE)
+
+
+def _node_check(node_bin: str, code: str, suffix: str, timeout_s: float, *, line_offset: int = 0,
+                kind: str = "script") -> Optional[str]:
+    """`node --check` one script. The error names the line in the HTML file and shows the code, e.g.
+    "SyntaxError: Unexpected token ';' (line 214 of the HTML, module script)" + the code line and caret."""
     with tempfile.TemporaryDirectory(prefix="localmesh_js_") as tmpdir:
         js_path = Path(tmpdir) / f"app{suffix}"
         js_path.write_text(code, encoding="utf-8")
@@ -37,9 +44,19 @@ def _node_check(node_bin: str, code: str, suffix: str, timeout_s: float) -> Opti
             )
         except (subprocess.SubprocessError, OSError):
             return None
-        if proc.returncode != 0:
-            return (proc.stderr or proc.stdout or "JavaScript syntax error").strip()[-400:]
-    return None
+        if proc.returncode == 0:
+            return None
+        raw = (proc.stderr or proc.stdout or "").replace(str(js_path), kind)
+    lines = raw.strip().splitlines()
+    err_m = _NODE_ERR_RE.search(raw)
+    headline = err_m.group(1).strip() if err_m else "SyntaxError"
+    loc_m = _NODE_LOC_RE.search(lines[0]) if lines else None
+    if loc_m:
+        headline += f" (line {int(loc_m.group(1)) + line_offset} of the HTML, {kind})"
+        # node prints: location, code line, caret line
+        snippet = "\n".join(lines[1:3]).rstrip()
+        return f"{headline}\n{snippet}" if snippet.strip() else headline
+    return headline
 
 
 def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]:
@@ -48,7 +65,7 @@ def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]
     Each inline script is checked by its type, as the browser runs it: classic scripts as .js, ES modules
     (`type="module"`, e.g. Three.js with an import map) as .mjs, import maps / JSON blocks as JSON; other types
     (shaders, templates) are data and are skipped. Checking an import map as JavaScript failed every Three.js
-    game and triggered a pointless full rewrite."""
+    game and triggered a pointless full rewrite. The first line of an error is a short summary."""
     stripped = html_code.strip()
     lower = stripped.lower()
     if "<html" not in lower and "<!doctype html" not in lower:
@@ -56,35 +73,32 @@ def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]
     if "</html>" not in lower:
         return "HTML output appears truncated (missing closing </html> tag)."
 
-    classic: list[str] = []
-    modules: list[str] = []
-    for attrs, body in _SCRIPT_TAG_RE.findall(stripped):
-        body = body.strip()
-        if not body:
+    scripts: list[tuple[str, str, int]] = []  # (suffix, code, line offset in the HTML)
+    for m in _SCRIPT_TAG_RE.finditer(stripped):
+        attrs, body = m.group(1), m.group(2)
+        if not body.strip():
             continue
-        m = _SCRIPT_TYPE_RE.search(attrs)
-        stype = (m.group(1) if m else "").strip().lower()
+        tm = _SCRIPT_TYPE_RE.search(attrs)
+        stype = (tm.group(1) if tm else "").strip().lower()
+        offset = stripped.count("\n", 0, m.start(2))
         if stype in _JSON_SCRIPT_TYPES:
             try:
                 json.loads(body)
             except ValueError as exc:
                 return f'<script type="{stype}"> is not valid JSON: {exc}'
         elif stype == "module":
-            modules.append(body)
+            scripts.append((".mjs", body, offset))
         elif stype in _CLASSIC_JS_TYPES:
-            classic.append(body)
-    if not classic and not modules:
+            scripts.append((".js", body, offset))
+    if not scripts:
         return None
 
     node_bin = shutil.which("node")
     if not node_bin:
         return None
-    if classic:
-        err = _node_check(node_bin, "\n;\n".join(classic), ".js", timeout_s)
-        if err:
-            return err
-    for body in modules:  # each module is its own scope
-        err = _node_check(node_bin, body, ".mjs", timeout_s)
+    for suffix, body, offset in scripts:
+        err = _node_check(node_bin, body, suffix, timeout_s, line_offset=offset,
+                          kind="module script" if suffix == ".mjs" else "script")
         if err:
             return err
     return None
