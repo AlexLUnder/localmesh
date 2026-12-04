@@ -726,13 +726,54 @@ def kb_search_cmd(
         console.print(Panel(h.content[:500], title=f"{h.source} (#{h.chunk_index}, score {h.score})", border_style="cyan"))
 
 
+@app.command(name="verify-models")
+def verify_models_cmd(
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+) -> None:
+    """Hash downloaded models once and flag copies that are older than the tested upload."""
+    from localmesh.runtime.gguf_meta import compute_sha256, known_sha256, write_sha256_sidecar
+    from localmesh.runtime.local_import import resolve_model_file
+
+    target = models_dir or default_models_dir()
+    registry = ModelRegistry.load_default()
+    seen: set[str] = set()
+    outdated = 0
+    for spec in registry.models:
+        if not spec.sha256 or spec.filename in seen:
+            continue
+        seen.add(spec.filename)
+        path = resolve_model_file(target, spec.filename)
+        if not path.exists():
+            continue
+        digest = known_sha256(path)
+        if digest is None:
+            console.print(f"Hashing {spec.filename} ({path.stat().st_size / 1e9:.1f} GB)...")
+            digest = compute_sha256(path)
+            if path.parent.resolve() == target.resolve():
+                write_sha256_sidecar(path, digest)
+        if digest == spec.sha256.lower():
+            console.print(f"[green]OK[/green] {spec.filename}")
+        else:
+            outdated += 1
+            console.print(
+                f"[yellow]OUTDATED[/yellow] {spec.filename}: {digest[:12]}… is not the tested upload "
+                f"{spec.sha256[:12]}… — delete it and download again (or `localmesh import-local`)."
+            )
+    if outdated:
+        raise typer.Exit(code=1)
+
+
 @app.command(name="import-local")
-def import_local_cmd() -> None:
+def import_local_cmd(
+    extra_dir: Optional[list[Path]] = typer.Option(
+        None, "--dir", help="Extra folder to scan for .gguf files (repeatable), e.g. a manual llama.cpp download."
+    ),
+) -> None:
     """Discover and zero-copy link existing GGUF models from Ollama, LM Studio, and HuggingFace cache."""
     from localmesh.runtime.local_import import discover_and_link_local_models
 
     registry = ModelRegistry.load_default()
-    report = discover_and_link_local_models(registry)
+    report = discover_and_link_local_models(registry, extra_dirs=list(extra_dir or []))
     if report["linked_count"] > 0:
         for item in report["linked"]:
             console.print(

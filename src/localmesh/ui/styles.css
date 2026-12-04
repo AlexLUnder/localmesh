@@ -1712,3 +1712,20 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 @media (hover: none) {
   .search-input, select, #profileSelect { min-height: 36px; }
 }
+
+/* Other apps hold the GPU: LocalMesh fell back to small models */
+.gpu-busy-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--warn);
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface-2));
+  font-size: 0.8rem;
+  display: grid;
+  gap: 6px;
+  justify-items: start;
+}
+.gpu-busy-note[hidden] { display: none; }
+.gpu-busy-text { color: var(--muted); line-height: 1.4; }
+.gpu-busy-note .btn-ghost { min-height: 40px; }
+.spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }

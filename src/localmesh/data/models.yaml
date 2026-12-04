@@ -91,9 +91,44 @@ models:
     est_ram_gb: 18.0
     est_vram_gb: 17.0
     min_tier: 2
-    ctx_size: 16384
+    # Measured on an RTX 4090 (Dec 2026): q4_0 KV keeps quality and fits 128K fully in VRAM; built-in MTP
+    # (4 draft tokens) writes ~75 tok/s instead of ~41 at the same error rate. Pinned to the tested upload.
+    sha256: "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
+    ctx_size: 32768
+    max_ctx_extended: 131072
+    mtp_draft_max: 4
+    gpu_layers: -1
+    kv_quant: "q4_0"
+    system_prompt: >
+      You are a principal software engineer. Write complete, polished, bug-free production code,
+      architectures, and high-craft interactive applications. For single-file HTML/CSS/JS apps,
+      keep code clean and concise (under ~240 lines) so it always finishes completely with closing
+      </html> and ``` fences.
+
+  # Qwen4 35B-A3B (MoE, 3B active): +7 points on coordination and ~2x faster than the 27B in Dec 2026 tests.
+  - id: "qwen4-35b-a3b-coder"
+    name: "Qwen 4 35B-A3B (Coder)"
+    role: "coder"
+    family: "qwen4"
+    hf_repo: "unsloth/Qwen4-35B-A3B-GGUF"
+    hf_subdir: "UD-IQ4_XS"
+    filename: "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    sha256: "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+    quantization: "UD-IQ4_XS"
+    params_b: 35.0
+    est_ram_gb: 33.0
+    est_vram_gb: 20.5
+    min_tier: 2
+    ctx_size: 32768
     gpu_layers: -1
     kv_quant: "q8_0"
+    mtp_draft_max: 2
+    # Unsloth's 24 GB recipe: the engram (per-layer token embeddings) stays in RAM, read lazily via mmap
+    extra_args: ["-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on"]
+    # official non-thinking sampling (LocalMesh sends enable_thinking=false unless deep reasoning is asked)
+    sampling: {top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repeat_penalty: 1.0}
+    # opt-in until benchmarked on each machine: used only once downloaded
+    opt_in: true
     system_prompt: >
       You are a principal software engineer. Write complete, polished, bug-free production code,
       architectures, and high-craft interactive applications. For single-file HTML/CSS/JS apps,
@@ -166,9 +201,40 @@ models:
     est_ram_gb: 18.0
     est_vram_gb: 17.0
     min_tier: 2
-    ctx_size: 16384
+    # Measured on an RTX 4090 (Dec 2026): q4_0 KV keeps quality and fits 128K fully in VRAM; built-in MTP
+    # (4 draft tokens) writes ~75 tok/s instead of ~41 at the same error rate. Pinned to the tested upload.
+    sha256: "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
+    ctx_size: 32768
+    max_ctx_extended: 131072
+    mtp_draft_max: 4
+    gpu_layers: -1
+    kv_quant: "q4_0"
+    system_prompt: >
+      You are a deep reasoning specialist. Evaluate trade-offs, edge cases, and produce rigorous plans.
+
+  - id: "qwen4-35b-a3b-reasoner"
+    name: "Qwen 4 35B-A3B (Reasoner)"
+    role: "reasoner"
+    family: "qwen4"
+    hf_repo: "unsloth/Qwen4-35B-A3B-GGUF"
+    hf_subdir: "UD-IQ4_XS"
+    filename: "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+    sha256: "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+    quantization: "UD-IQ4_XS"
+    params_b: 35.0
+    est_ram_gb: 33.0
+    est_vram_gb: 20.5
+    min_tier: 2
+    ctx_size: 32768
     gpu_layers: -1
     kv_quant: "q8_0"
+    mtp_draft_max: 2
+    # Unsloth's 24 GB recipe: the engram (per-layer token embeddings) stays in RAM, read lazily via mmap
+    extra_args: ["-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on"]
+    # official non-thinking sampling (LocalMesh sends enable_thinking=false unless deep reasoning is asked)
+    sampling: {top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repeat_penalty: 1.0}
+    # opt-in until benchmarked on each machine: used only once downloaded
+    opt_in: true
     system_prompt: >
       You are a deep reasoning specialist. Evaluate trade-offs, edge cases, and produce rigorous plans.
 
@@ -344,6 +410,7 @@ models:
     hf_repo: "unsloth/Qwen3.8-27B-GGUF"
     filename: "Qwen3.8-27B-UD-Q4_K_M.gguf"
     mmproj_filename: "mmproj-F16.gguf"
+    sha256: "1bce504dfecd84153666928a41d8a66706f0158d3a317bc5196b72819d7dc529"
     quantization: "UD-Q4_K_M"
     params_b: 27.0
     est_ram_gb: 18.8

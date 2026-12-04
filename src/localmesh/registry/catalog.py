@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from localmesh.hardware.profiler import HardwareProfile
 
@@ -44,6 +44,47 @@ class ModelSpec(BaseModel):
     kv_quant: str = "q8_0"
     system_prompt: str = ""
     local_path: Optional[str] = None
+    #: folder inside the Hugging Face repo holding the file(s), e.g. "UD-IQ4_XS" for split quants
+    hf_subdir: str = ""
+    #: SHA-256 of the tested file (first part for split GGUFs): an older local copy is flagged as outdated
+    sha256: Optional[str] = None
+    #: draft tokens per step when the GGUF has built-in MTP layers (llama-server --spec-type draft-mtp)
+    mtp_draft_max: int = Field(default=3, ge=1, le=16)
+    #: largest context the Extended preset may use for this model (None = the tier default)
+    max_ctx_extended: Optional[int] = Field(default=None, ge=512)
+    #: extra llama-server flags (allow-listed below), e.g. keeping Qwen4's engram embeddings in RAM
+    extra_args: list[str] = Field(default_factory=list)
+    #: sampling overrides sent with every request (top_p, top_k, min_p, presence_penalty, repeat_penalty)
+    sampling: dict[str, float] = Field(default_factory=dict)
+    #: never recommended for download automatically; used only once the user has downloaded it
+    opt_in: bool = False
+
+    @field_validator("extra_args")
+    @classmethod
+    def _check_extra_args(cls, args: list[str]) -> list[str]:
+        for a in args:
+            if a.startswith("-") and a not in _ALLOWED_EXTRA_FLAGS:
+                raise ValueError(f"llama-server flag '{a}' is not allowed in models.yaml extra_args")
+        return args
+
+    @field_validator("sampling")
+    @classmethod
+    def _check_sampling(cls, values: dict[str, float]) -> dict[str, float]:
+        unknown = set(values) - _ALLOWED_SAMPLING_KEYS
+        if unknown:
+            raise ValueError(f"unsupported sampling keys: {sorted(unknown)}")
+        return values
+
+    def part_filenames(self) -> list[str]:
+        """Every file of the model: one name, or all parts of a split GGUF (x-00001-of-0000N.gguf)."""
+        from localmesh.runtime.gguf_meta import split_part_names
+
+        return split_part_names(self.filename)
+
+    def hf_file_url(self, filename: str) -> str:
+        sub = self.hf_subdir.strip("/")
+        path = f"{sub}/{filename}" if sub else filename
+        return f"https://huggingface.co/{self.hf_repo}/resolve/main/{path}"
 
     def estimated_memory_gb(self, use_gpu: bool) -> float:
         """Return estimated memory footprint based on execution target."""
@@ -57,6 +98,22 @@ class ModelSpec(BaseModel):
         if self.mmproj_filename.lower() in generic:
             return f"{self.id}-{self.mmproj_filename}"
         return self.mmproj_filename
+
+
+_ALLOWED_EXTRA_FLAGS = {
+    "-ot",
+    "--override-tensor",
+    "-lm",
+    "--load-mode",
+    "-lzm",
+    "--lazy-mode",
+    "--cpu-moe",
+    "--n-cpu-moe",
+    "--swa-full",
+    "--no-mmap",
+    "--mlock",
+}
+_ALLOWED_SAMPLING_KEYS = {"top_p", "top_k", "min_p", "presence_penalty", "repeat_penalty"}
 
 
 class CatalogFile(BaseModel):
@@ -141,6 +198,11 @@ class ModelRegistry:
         candidates = self.by_role(role)
         if not candidates:
             raise ValueError(f"No models registered for role '{role.value}'.")
+        # opt-in models (e.g. a new architecture still being benchmarked) are only used once downloaded
+        if any(m.opt_in for m in candidates):
+            downloaded_opt_in = {m.id for m in candidates if m.opt_in and self._is_available(m)}
+            regular = [m for m in candidates if not m.opt_in or m.id in downloaded_opt_in]
+            candidates = regular or candidates
 
         fitting = [
             m
@@ -150,11 +212,7 @@ class ModelRegistry:
         ]
 
         if prefer_available and self.availability is not None:
-            def _avail(m: ModelSpec) -> bool:
-                try:
-                    return bool(self.availability(m))
-                except Exception:
-                    return False
+            _avail = self._is_available
 
             fitting_avail = [m for m in fitting if _avail(m)]
             if fitting_avail:
@@ -174,6 +232,14 @@ class ModelRegistry:
         raise RuntimeError(
             f"No model for role '{role.value}' fits memory budget ({profile.safe_memory_budget_gb} GB)."
         )
+
+    def _is_available(self, m: ModelSpec) -> bool:
+        if self.availability is None:
+            return False
+        try:
+            return bool(self.availability(m))
+        except Exception:
+            return False
 
     def recommend_for_profile(self, profile: HardwareProfile) -> dict[SpecialistRole, ModelSpec]:
         """Return the recommended specialist lineup for the given hardware profile."""

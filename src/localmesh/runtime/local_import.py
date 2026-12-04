@@ -65,6 +65,40 @@ def resolve_model_file(models_dir: Path, filename: str) -> Path:
     return direct
 
 
+def model_files_present(models_dir: Path, model: ModelSpec) -> bool:
+    """True when every file the model needs is on disk: the GGUF (all parts if split) and its projector."""
+    try:
+        first = resolve_model_file(models_dir, model.filename)
+        if not (first.exists() and first.stat().st_size > 0):
+            return False
+        for name in model.part_filenames()[1:]:
+            part = first.parent / name
+            if not (part.exists() and part.stat().st_size > 0):
+                return False
+        mmproj = model.local_mmproj_filename()
+        if mmproj:
+            proj = models_dir / mmproj
+            return proj.exists() and proj.stat().st_size > 0
+        return True
+    except OSError:
+        return False
+
+
+def model_version_status(models_dir: Path, model: ModelSpec) -> Optional[str]:
+    """'ok' / 'outdated' against the catalog's tested SHA-256, None when unknown (no recorded hash)."""
+    if not model.sha256:
+        return None
+    from localmesh.runtime.gguf_meta import known_sha256
+
+    first = resolve_model_file(models_dir, model.filename)
+    if not first.exists():
+        return None
+    digest = known_sha256(first)
+    if digest is None:
+        return None
+    return "ok" if digest == model.sha256.lower() else "outdated"
+
+
 def _link_zero_copy(src: Path, dest: Path, models_dir: Path) -> str:
     """Create a zero-copy hardlink, symlink, or pointer manifest entry (works cross-drive & without admin)."""
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -149,6 +183,8 @@ def _scan_ollama_models(ollama_root: Path) -> list[dict[str, Any]]:
                 "source": "ollama",
                 "label": label,
                 "norm": norm,
+                # Ollama names blobs after their content hash: an exact, free version check
+                "sha256": digest.split("-", 1)[-1].lower() if digest.startswith("sha256-") else None,
                 "path": blob_path,
                 "size_gb": round(blob_path.stat().st_size / (1024**3), 2),
             }
@@ -191,7 +227,8 @@ def discover_and_link_local_models(
     target_dir.mkdir(parents=True, exist_ok=True)
 
     home = Path.home()
-    resolved_ollama = ollama_dir or (home / ".ollama" / "models")
+    env_ollama = os.environ.get("OLLAMA_MODELS")
+    resolved_ollama = ollama_dir or (Path(env_ollama) if env_ollama else home / ".ollama" / "models")
     scan_dirs: list[tuple[str, Path]] = [
         ("lmstudio", home / ".lmstudio" / "models"),
         ("lmstudio", home / ".cache" / "lm-studio" / "models"),
@@ -220,16 +257,29 @@ def discover_and_link_local_models(
         primary = specs[0]
         _, match_keys = _spec_match_tokens(primary)
         matched_cand: Optional[dict[str, Any]] = None
+        pinned_sha = next((sp.sha256.lower() for sp in specs if sp.sha256), None)
+        parts = primary.part_filenames()
 
-        # 1. Exact filename match first
-        for cand in candidates:
-            if cand["path"].name.lower() == filename.lower():
-                matched_cand = cand
-                break
+        # 0. The exact tested upload (Ollama blob named after the catalog SHA-256)
+        if pinned_sha:
+            matched_cand = next((c for c in candidates if c.get("sha256") == pinned_sha), None)
 
-        # 2. Normalized model name + size match (e.g. ollama qwen3.8:27b -> qwen3827b)
+        # 1. Exact filename match (for split GGUFs every part must sit next to the first one)
         if matched_cand is None:
             for cand in candidates:
+                if cand["path"].name.lower() == filename.lower() and all(
+                    (cand["path"].parent / name).exists() for name in parts[1:]
+                ):
+                    matched_cand = cand
+                    break
+
+        # 2. Normalized model name match (e.g. ollama qwen3.8:27b -> qwen3827b). Never for split models, and
+        # never an Ollama blob whose hash proves it is a different upload than the pinned one (Ollama's own
+        # library quant of Qwen3.8 27B reasons ~4x less than the Unsloth file in our tests).
+        if matched_cand is None and len(parts) == 1:
+            for cand in candidates:
+                if pinned_sha and cand.get("sha256") and cand["sha256"] != pinned_sha:
+                    continue
                 cnorm = cand["norm"]
                 if any(cnorm == k or cnorm.startswith(k) or k == cnorm for k in match_keys):
                     matched_cand = cand
@@ -238,6 +288,12 @@ def discover_and_link_local_models(
         if matched_cand is not None:
             try:
                 link_mode = _link_zero_copy(matched_cand["path"], dest, target_dir)
+                for name in parts[1:]:
+                    _link_zero_copy(matched_cand["path"].parent / name, target_dir / name, target_dir)
+                if matched_cand.get("sha256") and link_mode in {"hardlink", "symlink"}:
+                    from localmesh.runtime.gguf_meta import write_sha256_sidecar
+
+                    write_sha256_sidecar(dest, matched_cand["sha256"])
                 linked.append(
                     {
                         "filename": filename,

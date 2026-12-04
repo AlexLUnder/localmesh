@@ -621,12 +621,10 @@ def create_app(
     if not mock:
         from localmesh.runtime.local_import import resolve_model_file as _resolve_model_file
 
+        from localmesh.runtime.local_import import model_files_present as _model_files_present
+
         def _model_on_disk(m) -> bool:
-            f = _resolve_model_file(resolved_models_dir, m.filename)
-            if not (f.exists() and f.stat().st_size > 0):
-                return False
-            mmproj = m.local_mmproj_filename()
-            return not mmproj or (resolved_models_dir / mmproj).exists()
+            return _model_files_present(resolved_models_dir, m)
 
         registry.availability = _model_on_disk
     resolved_bin_dir = bin_dir or default_bin_dir()
@@ -783,6 +781,18 @@ def create_app(
 
     _code_isolation = sandbox_status() if allow_code_exec else "disabled"
 
+    def _gpu_busy_payload(cur_profile) -> Optional[dict]:
+        """Other apps held a large share of the GPU when the model budget was measured (see /api/tier)."""
+        if mock:
+            return None
+        info = HardwareProfiler.gpu_contention(cur_profile)
+        if info is None:
+            return None
+        own = {srv.process.pid for srv in getattr(backend, "_servers", {}).values()}
+        procs = [p for p in HardwareProfiler.gpu_processes() if p["pid"] not in own]
+        info["processes"] = [{"name": p["name"], "used_gb": p["used_gb"]} for p in procs[:6]]
+        return info
+
     def _build_system_payload() -> dict:
         cur_profile = state["profile"]
         lineup = registry.recommend_for_profile(cur_profile)
@@ -791,19 +801,12 @@ def create_app(
         except OSError:
             engine = None
 
-        from localmesh.runtime.local_import import resolve_model_file
+        from localmesh.runtime.local_import import model_files_present, model_version_status
 
         specialists = []
         for role, model in lineup.items():
-            local_file = resolve_model_file(resolved_models_dir, model.filename)
-            try:
-                downloaded = local_file.exists() and local_file.stat().st_size > 0
-                local_mmproj = model.local_mmproj_filename()
-                if downloaded and local_mmproj:
-                    mmproj_file = resolved_models_dir / local_mmproj
-                    downloaded = mmproj_file.exists() and mmproj_file.stat().st_size > 0
-            except OSError:
-                downloaded = False
+            downloaded = model_files_present(resolved_models_dir, model)
+            version_status = model_version_status(resolved_models_dir, model) if downloaded else None
             specialists.append(
                 {
                     "role": role.value,
@@ -815,6 +818,9 @@ def create_app(
                     "ctx_size": model.ctx_size,
                     "downloaded": downloaded,
                     "filename": model.filename,
+                    "parts": len(model.part_filenames()),
+                    # "outdated": the local file is an older upload than the version LocalMesh was tested with
+                    "version_status": version_status,
                     "has_mmproj": bool(model.mmproj_filename),
                     # approximate download size (weights + projector) for the first-run wizard
                     "download_gb": round(float(model.est_ram_gb), 1),
@@ -852,6 +858,7 @@ def create_app(
                 "safe_memory_budget_gb": cur_profile.safe_memory_budget_gb,
                 "max_concurrent_models": cur_profile.recommended_max_concurrent_models,
             },
+            "gpu_busy": _gpu_busy_payload(cur_profile),
             "context_preset": state["context_preset"],
             "context_budget": state["context_budget"].model_dump(),
             "rpc_workers": list(getattr(backend, "rpc_workers", [])),
@@ -997,8 +1004,17 @@ def create_app(
 
         # Unload any active model in VRAM before deleting to avoid file locks on Windows
         state["pool"].unload_all()
-        size_bytes = target.stat().st_size
-        target.unlink()
+        from localmesh.runtime.gguf_meta import sha256_sidecar, split_part_names
+
+        # a split GGUF is one model: deleting any part removes all of them
+        names = split_part_names(filename) if filename.endswith(".gguf") else [filename]
+        size_bytes = 0
+        for name in names:
+            part = resolved_models_dir / name
+            if part.is_file():
+                size_bytes += part.stat().st_size
+                part.unlink()
+            sha256_sidecar(part).unlink(missing_ok=True)
         return {
             "status": "deleted",
             "filename": filename,
@@ -1008,8 +1024,11 @@ def create_app(
     @app.post("/api/tier")
     def switch_tier(req: TierSwitchRequest) -> dict:
         new_tier = HardwareTier(req.tier) if req.tier is not None else None
-        new_profile = HardwareProfiler.detect(override_tier=new_tier)
+        # Unload our own models first: the budget follows the VRAM that is free once they are gone.
         state["pool"].unload_all()
+        if not mock:
+            time.sleep(1.0)
+        new_profile = HardwareProfiler.detect(override_tier=new_tier)
         state["profile"] = new_profile
         state["pool"] = ModelPoolManager(backend, new_profile)
         state["pipeline"] = CollaborationPipeline(

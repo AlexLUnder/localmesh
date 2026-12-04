@@ -416,6 +416,62 @@ class HardwareProfiler:
                 return []
         return gpus
 
+    @staticmethod
+    def gpu_processes() -> list[dict]:
+        """Processes holding NVIDIA GPU memory: [{pid, name, used_gb|None}] (Windows WDDM reports no per-process size)."""
+        try:
+            proc = subprocess.run(
+                [
+                    "nvidia-smi",
+                    "--query-compute-apps=pid,process_name,used_memory",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+        except (FileNotFoundError, subprocess.SubprocessError, OSError):
+            return []
+        if proc.returncode != 0:
+            return []
+        out: list[dict] = []
+        for line in proc.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            try:
+                used_gb: Optional[float] = round(float(parts[2]) / 1024.0, 2)
+            except ValueError:
+                used_gb = None
+            out.append({"pid": pid, "name": Path(parts[1].replace("\\", "/")).name or parts[1], "used_gb": used_gb})
+        return out
+
+    @staticmethod
+    def gpu_contention(profile: HardwareProfile) -> Optional[dict]:
+        """How much dedicated VRAM other apps held when the budget was computed (None = GPU was mostly free).
+
+        The model budget follows the VRAM free at startup, so an app such as Ollama holding 20 GB of a 24 GB
+        card silently pushes LocalMesh down to small models; the UI shows this with a "detect again" action.
+        """
+        gpu = profile.primary_gpu
+        if gpu is None or not profile.use_gpu or gpu.vendor != "nvidia" or gpu.vram_total_gb <= 0:
+            return None
+        used_by_others = round(max(0.0, gpu.vram_total_gb - gpu.vram_free_gb), 2)
+        if used_by_others < max(3.0, 0.2 * gpu.vram_total_gb):
+            return None
+        return {
+            "gpu": gpu.name,
+            "total_gb": gpu.vram_total_gb,
+            "free_gb": gpu.vram_free_gb,
+            "used_by_others_gb": used_by_others,
+            "budget_gb": profile.safe_memory_budget_gb,
+        }
+
     @classmethod
     def live_telemetry(cls) -> LiveNodeTelemetry:
         """Collect lightweight real-time CPU, RAM, disk, and GPU metrics."""
