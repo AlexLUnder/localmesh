@@ -1730,3 +1730,4 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .gpu-busy-note .btn-ghost { min-height: 40px; }
 .spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }
 .spec-external { font-size: 0.7rem; color: var(--accent-2); margin-top: 2px; overflow-wrap: anywhere; }
+.step-notice { margin: 6px 0; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--warn); color: var(--text); background: color-mix(in srgb, var(--warn) 10%, transparent); font-size: 0.78rem; line-height: 1.4; }

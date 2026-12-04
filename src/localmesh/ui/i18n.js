@@ -393,6 +393,8 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^⚠ (.+?) rejected the request \(invalid token\), so this step ran on this device with (.+?)\. Pair this device with (.+?) again \(Mesh, PIN\)\.$/s, "⚠ $1 ha rifiutato la richiesta (token non valido): questo passaggio è stato eseguito su questo dispositivo con $2. Associa di nuovo questo dispositivo a $3 (Mesh, PIN)."],
+  [/^⚠ (.+?) did not answer \((.+?)\), so this step ran on this device with (.+?)\.$/s, "⚠ $1 non ha risposto ($2): questo passaggio è stato eseguito su questo dispositivo con $3."],
   [/^Served by the external llama-server at (.+)$/s, "Servito dal llama-server esterno su $1"],
   [/^Other apps were using ([\d.]+) GB of ([\d.]+) GB(.*?) when LocalMesh measured the GPU, so it is using smaller models \(budget ([\d.]+) GB\)\. Free the GPU, then detect it again\.$/s, "Altre app usavano $1 GB su $2 GB$3 quando LocalMesh ha misurato la GPU, quindi usa modelli più piccoli (budget $4 GB). Libera la GPU e poi rilevala di nuovo."],
   [/^GPU free: budget ([\d.]+) GB$/, "GPU libera: budget $1 GB"],

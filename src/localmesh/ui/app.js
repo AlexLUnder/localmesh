@@ -2283,6 +2283,13 @@ async function sendPrompt(text) {
 
         if (eventType === "step_start") {
           ribbonText.textContent = ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
+          if (chips[payload.index]) {
+            // same step restarted elsewhere (mesh peer failed -> local model): relabel, don't add a chip
+            activeStepLabel = `${payload.role} (${payload.model_id})`;
+            chips[payload.index].textContent = activeStepLabel;
+            activeChip = chips[payload.index];
+            continue;
+          }
           if (payload.index > 1) {
             const arrow = document.createElement("span");
             arrow.className = "relay-arrow";
@@ -2325,6 +2332,14 @@ async function sendPrompt(text) {
           if (chip) {
             chip.className = "step-chip done";
             chip.textContent = `✓ ${payload.role} · ${payload.tokens_per_second} tok/s · swap ${(payload.swap_time_ms / 1000).toFixed(2)}s`;
+            chip.title = payload.model_id || "";
+          }
+          if (payload.notice) {
+            const note = document.createElement("div");
+            note.className = "step-notice";
+            note.setAttribute("role", "status");
+            note.textContent = `⚠ ${payload.notice}`;
+            timeline.after(note);
           }
           if (payload.tuning_notes && payload.tuning_notes.length) {
             const warn = document.createElement("span");
