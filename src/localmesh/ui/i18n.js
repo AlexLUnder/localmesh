@@ -168,6 +168,7 @@ const IT = {
   "Fix it": "Correggi",
   "Waiting for the GPU: another job is using it, the answer starts as soon as it is free...":
     "In attesa della GPU: la sta usando un altro lavoro, la risposta parte appena si libera...",
+  "Waiting in line: the model is answering another request...": "In coda: il modello sta rispondendo a un'altra richiesta...",
   "Testing the app in a browser...": "Provo l'app in un browser...",
   "The app crashed in the test: fixing it...": "L'app si è bloccata nella prova: la faccio correggere...",
   "line": "riga",
@@ -400,6 +401,7 @@ const IT = {
 
 const IT_PATTERNS = [
   [/^(.*)waiting for the GPU to be free(.*)$/s, "$1in attesa che la GPU si liberi$2"],
+  [/^(.*)· queued \((\d+) ahead\)(.*)$/s, "$1· in coda ($2 davanti)$3"],
   [/^(.*)· testing the app(.*)$/s, "$1· provo l'app$2"],
   [/^(.*)· fixing the app(.*)$/s, "$1· correggo l'app$2"],
   [/^The app crashed in a test run \((.+)\), so it was fixed automatically\.$/s, "L'app si è bloccata durante una prova ($1): l'ho fatta correggere automaticamente."],

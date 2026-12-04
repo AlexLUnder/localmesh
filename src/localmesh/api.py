@@ -1023,6 +1023,7 @@ def create_app(
             "loaded_models": loaded_ids,
             "loaded_roles": loaded_roles,
             "active_jobs": cur_jobs,
+            "queued_requests": sum(q["waiting"] for q in state["pool"].queue_depth().values()),
             "gpu_util_pct": gpu_util,
             "vram_free_gb": vram_free,
         }
@@ -2056,12 +2057,13 @@ def create_app(
                         "usage": {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out},
                     }
                 body = {**payload, "stream": False}
-                try:
-                    resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
-                except _httpx.ConnectError:
-                    pool.reload(model_spec)  # server died (sleep/OOM): reload once
-                    base = pool.backend.openai_base_url(model_spec.id)
-                    resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                with pool.slot(model_spec):  # FIFO with chat runs when the server's slots are all busy
+                    try:
+                        resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                    except _httpx.ConnectError:
+                        pool.reload(model_spec)  # server died (sleep/OOM): reload once
+                        base = pool.backend.openai_base_url(model_spec.id)
+                        resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
                 if resp.status_code >= 400:
                     detail = _explain_upstream(resp.status_code, _upstream_detail(resp.text))
                     _record_direct(model_spec, t0, load_ms=load_ms, error=f"HTTP {resp.status_code}: {detail}")
@@ -2113,6 +2115,8 @@ def create_app(
                     }
                     return
                 body = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+                seen["slot"] = pool.slot(model_spec)  # FIFO with chat runs when the server's slots are all busy
+                seen["slot"].__enter__()
                 for attempt in (0, 1):
                     try:
                         with _httpx.Client(timeout=_gen_timeout) as client:
@@ -2154,6 +2158,8 @@ def create_app(
                         pool.reload(model_spec)
                         base = pool.backend.openai_base_url(model_spec.id)
         finally:
+            if seen.get("slot") is not None:
+                seen["slot"].__exit__(None, None, None)
             if seen["opened"] or seen["error"]:
                 _record_direct(model_spec, t0, usage=seen["usage"], timings=seen["timings"], ttft_ms=seen["ttft_ms"],
                                load_ms=seen["load_ms"], error=seen["error"])
