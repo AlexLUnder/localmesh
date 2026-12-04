@@ -70,6 +70,14 @@ class ChatMessage(BaseModel):
     content: Optional[Union[str, list[Any]]] = None
 
 
+#: OpenAI / llama-server request fields the direct /v1 path forwards untouched (structured output, sampling)
+_DIRECT_PASSTHROUGH = (
+    "response_format", "json_schema", "grammar", "seed", "top_p", "top_k", "min_p", "presence_penalty",
+    "frequency_penalty", "repeat_penalty", "logit_bias", "logprobs", "top_logprobs", "parallel_tool_calls",
+    "cache_prompt",
+)
+
+
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -744,9 +752,23 @@ def create_app(
     mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
     pairing_mgr = PairingManager(auth_token=auth_token)
     active_jobs_lock = threading.Lock()
+    from localmesh.storage.metrics import MetricsStore
+
+    metrics: Optional[MetricsStore] = None
+    try:
+        metrics = MetricsStore((db_path.parent / "metrics.db") if db_path is not None else None)
+    except Exception:
+        metrics = None  # read-only home: run without metrics
+    _record_metric = metrics.record if metrics is not None else None
+
+    def _new_pool(pool_profile) -> ModelPoolManager:
+        pool = ModelPoolManager(backend, pool_profile)
+        pool.on_generation = _record_metric
+        return pool
+
     state: dict = {
         "profile": profile,
-        "pool": ModelPoolManager(backend, profile),
+        "pool": _new_pool(profile),
         "context_preset": "auto",
         "context_budget": initial_budget,
         "mesh": mesh_coord,
@@ -761,6 +783,7 @@ def create_app(
         allow_code_exec=allow_code_exec,
         external_waiter=_wait_for_external,
         html_smoke_test=_html_smoke,
+        metrics_hook=_record_metric,
     )
     lan_responder: Optional[LANDiscoveryResponder] = None
     if enable_lan_discovery:
@@ -1004,6 +1027,13 @@ def create_app(
             "vram_free_gb": vram_free,
         }
 
+    @app.get("/api/metrics")
+    def metrics_summary(hours: float = 24.0) -> dict:
+        """Per-model speed, waits, errors and notices over the last `hours` (max 90 days)."""
+        if metrics is None:
+            return {"hours": hours, "generations": 0, "models": [], "problems": [], "available": False}
+        return {**metrics.summary(hours=max(0.1, min(hours, 24.0 * 90))), "available": True}
+
     @app.get("/api/system")
     def system_info() -> dict:
         return _build_system_payload()
@@ -1093,7 +1123,7 @@ def create_app(
             time.sleep(1.0)
         new_profile = HardwareProfiler.detect(override_tier=new_tier)
         state["profile"] = new_profile
-        state["pool"] = ModelPoolManager(backend, new_profile)
+        state["pool"] = _new_pool(new_profile)
         state["pipeline"] = CollaborationPipeline(
             registry,
             new_profile,
@@ -1103,6 +1133,7 @@ def create_app(
             allow_code_exec=allow_code_exec,
             external_waiter=_wait_for_external,
             html_smoke_test=_html_smoke,
+            metrics_hook=_record_metric,
         )
         new_budget = _context_budget_for(new_profile, state["context_preset"])
         state["context_budget"] = new_budget
@@ -1941,6 +1972,7 @@ def create_app(
         tool_choice: Any,
         stop: Any,
         thinking: bool,
+        extra: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         msgs: list[dict[str, Any]] = []
         for m in messages:
@@ -1965,6 +1997,13 @@ def create_app(
                 payload["tool_choice"] = tool_choice
         if stop:
             payload["stop"] = stop
+        # client-requested structured output and sampling, forwarded as-is to llama-server
+        for key in _DIRECT_PASSTHROUGH:
+            if extra and extra.get(key) is not None:
+                payload[key] = extra[key]
+        # the model's own recommended sampling fills what the client left unset
+        for key, value in model_spec.sampling.items():
+            payload.setdefault(key, int(value) if key == "top_k" else value)
         return payload
 
     def _mock_direct_text(model_spec, payload: dict[str, Any]) -> tuple[str, int]:
@@ -1976,17 +2015,38 @@ def create_app(
         )
         return gen.content, gen.completion_tokens
 
+    def _record_direct(model_spec, t0: float, *, usage: Optional[dict] = None, timings: Optional[dict] = None,
+                       ttft_ms: float = 0.0, load_ms: float = 0.0, error: str = "") -> None:
+        """Log a direct /v1 call (client-supplied messages, bypasses pool.generate) in the metrics store."""
+        if _record_metric is None:
+            return
+        usage, timings = usage or {}, timings or {}
+        total_ms = (time.perf_counter() - t0) * 1000
+        n_out = int(usage.get("completion_tokens") or timings.get("predicted_n") or 0)
+        tps = float(timings.get("predicted_per_second") or 0.0)
+        if not tps and n_out and total_ms > ttft_ms:
+            tps = n_out / max(0.001, (total_ms - ttft_ms) / 1000)
+        external = bool(getattr(state["pool"].backend, "serves_externally", lambda m: False)(model_spec))
+        _record_metric(
+            model_id=model_spec.id, role=model_spec.role.value, source="external" if external else "local",
+            prompt_tokens=int(usage.get("prompt_tokens") or timings.get("prompt_n") or 0), completion_tokens=n_out,
+            ttft_ms=ttft_ms or float(timings.get("prompt_ms") or 0.0), total_ms=total_ms,
+            tokens_per_second=round(tps, 2), load_ms=load_ms, ok=not error, error=error,
+        )
+
     def _direct_completion(model_spec, payload: dict[str, Any]) -> dict[str, Any]:
         """Non-streaming OpenAI chat completion against the local server hosting `model_spec`."""
         pool = state["pool"]
         with active_jobs_lock:
             state["active_jobs"] += 1
+        t0 = time.perf_counter()
         try:
-            with pool.lease(model_spec):
+            with pool.lease(model_spec) as load_ms:
                 base = pool.backend.openai_base_url(model_spec.id)
                 if base is None:
                     text, n_out = _mock_direct_text(model_spec, payload)
                     n_in = estimate_tokens(json.dumps(payload["messages"]))
+                    _record_direct(model_spec, t0, usage={"prompt_tokens": n_in, "completion_tokens": n_out}, load_ms=load_ms)
                     return {
                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                         "object": "chat.completion",
@@ -2003,8 +2063,12 @@ def create_app(
                     base = pool.backend.openai_base_url(model_spec.id)
                     resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
                 if resp.status_code >= 400:
-                    raise _UpstreamError(resp.status_code, _explain_upstream(resp.status_code, _upstream_detail(resp.text)))
-                return resp.json()
+                    detail = _explain_upstream(resp.status_code, _upstream_detail(resp.text))
+                    _record_direct(model_spec, t0, load_ms=load_ms, error=f"HTTP {resp.status_code}: {detail}")
+                    raise _UpstreamError(resp.status_code, detail)
+                data = resp.json()
+                _record_direct(model_spec, t0, usage=data.get("usage"), timings=data.get("timings"), load_ms=load_ms)
+                return data
         finally:
             with active_jobs_lock:
                 state["active_jobs"] = max(0, state["active_jobs"] - 1)
@@ -2030,12 +2094,17 @@ def create_app(
         pool = state["pool"]
         with active_jobs_lock:
             state["active_jobs"] += 1
+        t0 = time.perf_counter()
+        seen: dict[str, Any] = {"usage": None, "timings": None, "ttft_ms": 0.0, "error": "", "load_ms": 0.0, "opened": False}
         try:
-            with pool.lease(model_spec):
+            with pool.lease(model_spec) as load_ms:
+                seen["load_ms"] = load_ms
                 base = pool.backend.openai_base_url(model_spec.id)
                 if base is None:
+                    seen["opened"] = True
                     yield _OPENED
                     text, n_out = _mock_direct_text(model_spec, payload)
+                    seen["usage"] = {"prompt_tokens": estimate_tokens(json.dumps(payload["messages"])), "completion_tokens": n_out}
                     for i, word in enumerate(text.split(" ")):
                         yield {"choices": [{"index": 0, "delta": {"content": word if i == 0 else " " + word}}]}
                     yield {
@@ -2050,7 +2119,10 @@ def create_app(
                             with client.stream("POST", f"{base}/chat/completions", json=body) as resp:
                                 if resp.status_code >= 400:
                                     raw = resp.read().decode("utf-8", errors="replace")
-                                    raise _UpstreamError(resp.status_code, _explain_upstream(resp.status_code, _upstream_detail(raw)))
+                                    detail = _explain_upstream(resp.status_code, _upstream_detail(raw))
+                                    seen["error"] = f"HTTP {resp.status_code}: {detail}"
+                                    raise _UpstreamError(resp.status_code, detail)
+                                seen["opened"] = True
                                 yield _OPENED
                                 for line in resp.iter_lines():
                                     if not line.startswith("data:"):
@@ -2065,7 +2137,15 @@ def create_app(
                                     if isinstance(chunk, dict) and chunk.get("error"):
                                         err = chunk["error"]
                                         msg = err.get("message") if isinstance(err, dict) else str(err)
+                                        seen["error"] = str(msg)
                                         raise _UpstreamError(500, _explain_upstream(500, str(msg)))
+                                    if isinstance(chunk, dict):
+                                        if chunk.get("usage"):
+                                            seen["usage"] = chunk["usage"]
+                                        if chunk.get("timings"):
+                                            seen["timings"] = chunk["timings"]
+                                        if not seen["ttft_ms"] and chunk.get("choices"):
+                                            seen["ttft_ms"] = (time.perf_counter() - t0) * 1000
                                     yield chunk
                                 return
                     except _httpx.ConnectError:
@@ -2074,6 +2154,9 @@ def create_app(
                         pool.reload(model_spec)
                         base = pool.backend.openai_base_url(model_spec.id)
         finally:
+            if seen["opened"] or seen["error"]:
+                _record_direct(model_spec, t0, usage=seen["usage"], timings=seen["timings"], ttft_ms=seen["ttft_ms"],
+                               load_ms=seen["load_ms"], error=seen["error"])
             with active_jobs_lock:
                 state["active_jobs"] = max(0, state["active_jobs"] - 1)
 
@@ -2103,7 +2186,8 @@ def create_app(
         # Single-role remote delegation runs locally on this node (no recursive re-delegation)
         active_pipeline = (
             CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None,
-                                  external_waiter=_wait_for_external, html_smoke_test=_html_smoke)
+                                  external_waiter=_wait_for_external, html_smoke_test=_html_smoke,
+                                  metrics_hook=_record_metric)
             if explicit_roles is not None
             else state["pipeline"]
         )
@@ -2280,6 +2364,7 @@ def create_app(
             tool_choice=req.tool_choice,
             stop=req.stop,
             thinking=bool((req.model_extra or {}).get("reasoning_effort")),
+            extra=req.model_extra,
         )
         try:
             if req.stream:

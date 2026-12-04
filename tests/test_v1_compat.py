@@ -215,6 +215,21 @@ def test_openai_non_streaming_tool_calls(server):
     assert resp.choices[0].message.tool_calls[0].function.name == "read_file"
 
 
+def test_structured_output_and_sampling_reach_the_model_server(server):
+    import httpx
+
+    schema = {"type": "json_schema", "json_schema": {"name": "p", "schema": {"type": "object", "properties": {"n": {"type": "integer"}}}}}
+    RECEIVED.clear()
+    r = httpx.post(f"{server}/v1/chat/completions", timeout=30, json={
+        "model": "localmesh-coder", "messages": [{"role": "user", "content": "give me json"}],
+        "response_format": schema, "seed": 7, "top_p": 0.5, "grammar": 'root ::= "x"', "not_a_real_field": 1,
+    })
+    assert r.status_code == 200
+    sent = RECEIVED[-1]
+    assert sent["response_format"] == schema and sent["seed"] == 7 and sent["top_p"] == 0.5 and sent["grammar"] == 'root ::= "x"'
+    assert "not_a_real_field" not in sent
+
+
 def test_context_overflow_becomes_actionable_http_error(server):
     import httpx
 

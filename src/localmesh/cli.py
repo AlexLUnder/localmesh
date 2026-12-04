@@ -750,6 +750,31 @@ def kb_search_cmd(
         console.print(Panel(h.content[:500], title=f"{h.source} (#{h.chunk_index}, score {h.score})", border_style="cyan"))
 
 
+@app.command(name="stats")
+def stats_cmd(
+    hours: float = typer.Option(24.0, "--hours", help="Look back this many hours (up to 90 days are kept)."),
+) -> None:
+    """Show per-model speed, waits, errors and notices recorded by `localmesh serve`."""
+    from localmesh.storage.metrics import MetricsStore
+
+    data = MetricsStore().summary(hours=hours)
+    if not data["generations"]:
+        console.print(f"No generations recorded in the last {hours:g} h.")
+        return
+    table = Table(title=f"LocalMesh generations, last {hours:g} h ({data['generations']})")
+    for col in ("Model", "Where", "Runs", "Errors", "tok/s (median)", "First token ms", "Queue ms", "Load ms"):
+        table.add_column(col)
+    for m in data["models"]:
+        if m["source"] == "notice":
+            continue
+        table.add_row(m["model_id"], m["source"], str(m["generations"]), str(m["errors"]),
+                      f"{m['tokens_per_second_median']:g}", f"{m['ttft_ms_median']:g}",
+                      f"{m['wait_ms_median']:g}", f"{m['load_ms_median']:g}")
+    console.print(table)
+    for pr in data["problems"][-10:]:
+        console.print(f"[yellow]{pr['ts']}[/yellow] {pr['model_id']}: {pr['error'] or pr['notice']}")
+
+
 @app.command(name="verify-models")
 def verify_models_cmd(
     models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
