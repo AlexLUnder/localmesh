@@ -499,6 +499,111 @@ document.querySelectorAll(".modal-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchModalTab(btn.dataset.tab));
 });
 
+// Custom models: add any public GGUF from Hugging Face, then download / remove it here.
+let customRepoSource = "";
+function renderCustomList(data) {
+  const list = document.getElementById("customList");
+  if (!list) return;
+  list.innerHTML = "";
+  (data.models || []).forEach((m) => {
+    const row = document.createElement("div");
+    row.className = "custom-item";
+    row.dataset.role = m.role;
+    const measured = m.bench ? ` · ${m.bench.tasks_passed}/${m.bench.tasks_total} code tasks · ${Math.round(m.bench.write_tok_s)} tok/s` : "";
+    const fit = m.fits ? "" : " · does not fit the memory free now";
+    row.innerHTML = `
+      <div class="custom-item-name"><strong>${escapeHtml(m.name)}</strong> <span class="spec-role-wrap">${escapeHtml(m.role)}</span>
+        <div class="custom-item-meta">${escapeHtml(m.hf_repo)} · ${m.params_b}B · ${escapeHtml(m.quantization)} · ~${m.est_memory_gb} GB${escapeHtml(t(fit))}${escapeHtml(measured)}</div>
+        <div class="dl-bar-wrap"><div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div><div class="meter"><div class="meter-fill dl-fill"></div></div></div>
+      </div>
+      <span style="display:inline-flex;gap:6px;align-items:center;">
+        ${m.downloaded ? `<span class="badge-ok">● Ready</span>` : `<button class="btn-pull custom-dl" type="button">${icon("download", 13)} Download</button>`}
+        <button class="btn-ghost custom-rm" type="button" title="Remove from the list (the file stays on disk)">${icon("trash", 12)}</button>
+      </span>`;
+    const dl = row.querySelector(".custom-dl");
+    if (dl) dl.addEventListener("click", () => pullModelInUI(m.model_id, dl, row));
+    row.querySelector(".custom-rm").addEventListener("click", async () => {
+      const res = await apiFetch(`/api/models/custom/${encodeURIComponent(m.model_id)}`, { method: "DELETE" });
+      if (res.ok) renderCustomList(await res.json());
+      else showToast("Could not remove the model");
+    });
+    list.appendChild(row);
+  });
+}
+async function loadCustomModels() {
+  try {
+    const res = await apiFetch("/api/models/custom");
+    if (res.ok) renderCustomList(await res.json());
+  } catch (_) {}
+}
+function initCustomModels() {
+  const findBtn = document.getElementById("customFindBtn");
+  if (!findBtn) return;
+  if (findBtn.dataset.wired) {
+    loadCustomModels(); // system data changed (download finished, GPU re-detected): refresh the list
+    return;
+  }
+  findBtn.dataset.wired = "1";
+  const input = document.getElementById("customSource");
+  const files = document.getElementById("customFiles");
+  const roles = document.getElementById("customRoles");
+  const post = (url, body) => apiFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  findBtn.addEventListener("click", async () => {
+    const source = input.value.trim();
+    if (!source) return;
+    findBtn.disabled = true;
+    files.textContent = t("Looking at the repository...");
+    roles.hidden = true;
+    try {
+      const res = await post("/api/models/custom/inspect", { source });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      customRepoSource = data.repo;
+      files.innerHTML = "";
+      if (!data.files.length) {
+        files.textContent = t("This repository has no GGUF model files.");
+        return;
+      }
+      data.files.forEach((f) => {
+        const label = document.createElement("label");
+        if (!f.fits) label.className = "nofit";
+        const parts = f.parts > 1 ? `, ${f.parts} parts` : "";
+        const note = f.fits ? "" : " · " + t("does not fit the memory free now");
+        label.innerHTML = `<input type="radio" name="customFile" value="${escapeHtml(f.path)}"${f.selected ? " checked" : ""}> <span>${escapeHtml(f.path)} (${f.size_gb} GB${parts}, ~${f.est_memory_gb} GB)${escapeHtml(note)}</span>`;
+        files.appendChild(label);
+      });
+      roles.hidden = false;
+    } catch (err) {
+      files.textContent = t("Could not read the repository: " + (err.message || err));
+    } finally {
+      findBtn.disabled = false;
+    }
+  });
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") findBtn.click();
+  });
+  document.getElementById("customAddBtn").addEventListener("click", async () => {
+    const picked = files.querySelector('input[name="customFile"]:checked');
+    const chosen = [...roles.querySelectorAll('input[type="checkbox"]:checked')].map((c) => c.value);
+    if (!picked || !chosen.length) {
+      showToast("Choose a file and at least one role");
+      return;
+    }
+    try {
+      const res = await post("/api/models/custom", { source: customRepoSource, path: picked.value, roles: chosen });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderCustomList(data);
+      files.innerHTML = "";
+      roles.hidden = true;
+      showToast(data.added.length ? "Model added: download it from the list below" : "That model is already in the list");
+    } catch (err) {
+      showToast("Could not add the model: " + (err.message || err));
+    }
+  });
+  loadCustomModels();
+}
+
 // Model benchmark: start a measurement of the usable models and show its progress; numbers land in the list.
 let benchPollTimer = null;
 function renderBenchJob(job) {
@@ -644,6 +749,7 @@ function applySystemData(data) {
   renderGpuStatus(data.gpu_status);
   renderGpuBusy(data.gpu_busy);
   initBenchButton();
+  initCustomModels();
 
   const list = document.getElementById("specialistList");
   list.innerHTML = "";

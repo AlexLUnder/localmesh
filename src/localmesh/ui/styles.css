@@ -1737,6 +1737,21 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .bench-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .bench-row .btn-ghost { min-height: 40px; }
 .bench-status { font-size: 0.76rem; color: var(--muted); overflow-wrap: anywhere; }
+/* add a model from Hugging Face + the list of custom models */
+.custom-card { margin-top: 12px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2); font-size: 0.8rem; }
+.custom-card > summary { cursor: pointer; font-weight: 600; min-height: 32px; display: flex; align-items: center; }
+.custom-form { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+.custom-form input { flex: 1 1 220px; min-width: 0; min-height: 40px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 0.82rem; }
+.custom-form .btn-ghost, .custom-roles .btn-pull { min-height: 40px; }
+.custom-files { display: grid; gap: 4px; margin-top: 8px; max-height: 240px; overflow: auto; }
+.custom-files label, .custom-roles label { display: flex; align-items: center; gap: 8px; min-height: 32px; overflow-wrap: anywhere; }
+.custom-files .nofit { color: var(--muted); }
+.custom-roles { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
+.custom-roles[hidden] { display: none; }
+.custom-list { display: grid; gap: 6px; margin-top: 10px; }
+.custom-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
+.custom-item-name { flex: 1 1 200px; overflow-wrap: anywhere; }
+.custom-item-meta { color: var(--muted); font-size: 0.72rem; }
 .spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }
 .spec-external { font-size: 0.7rem; color: var(--accent-2); margin-top: 2px; overflow-wrap: anywhere; }
 .step-notice { margin: 6px 0; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--warn); color: var(--text); background: color-mix(in srgb, var(--warn) 10%, transparent); font-size: 0.78rem; line-height: 1.4; }

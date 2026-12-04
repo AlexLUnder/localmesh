@@ -251,6 +251,21 @@
           <div id="gpuStatusNote" class="gpu-status-note" role="status" hidden></div>
           <div id="gpuBusyNote" class="gpu-busy-note" role="status" hidden></div>
           <div id="specialistList" class="spec-grid"></div>
+          <details id="customModelCard" class="custom-card">
+            <summary>Add a model from Hugging Face</summary>
+            <div class="custom-form">
+              <input id="customSource" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="owner/repository or a link to a .gguf file" aria-label="Hugging Face repository or file link">
+              <button id="customFindBtn" class="btn-ghost" type="button">Find files</button>
+            </div>
+            <div id="customFiles" class="custom-files"></div>
+            <div id="customRoles" class="custom-roles" hidden>
+              <label><input type="checkbox" value="coder" checked> coder</label>
+              <label><input type="checkbox" value="reasoner"> reasoner</label>
+              <label><input type="checkbox" value="writer"> writer</label>
+              <button id="customAddBtn" class="btn-pull" type="button">Add model</button>
+            </div>
+            <div id="customList" class="custom-list"></div>
+          </details>
           <div class="bench-row">
             <button id="benchRunBtn" class="btn-ghost" type="button" title="Run code tasks and speed tests on the models this device uses">Measure models</button>
             <span id="benchStatus" class="bench-status" role="status"></span>
