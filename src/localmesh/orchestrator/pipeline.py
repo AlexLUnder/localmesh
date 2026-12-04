@@ -387,10 +387,16 @@ class CollaborationPipeline:
                     step_role = role
                     step_token_cb = lambda tok, _i=step_num, _t=total_steps, _r=step_role: on_token(_i, _t, _r, tok)
 
+                def _queued(ahead: int, _i=idx + 1, _r=role, _m=model.id) -> None:
+                    # every slot of the model server is busy (another device or app): show the position
+                    if on_step_start:
+                        on_step_start(_i, total_steps, _r, f"{_m} · queued ({ahead} ahead)" if ahead else _m)
+
                 gen, swap_ms = self.pool.generate(
                     model,
                     model.system_prompt,
                     prompt,
+                    on_queue=_queued,
                     max_tokens=step_max_tokens,
                     on_token=step_token_cb,
                     cancel_event=cancel_event,

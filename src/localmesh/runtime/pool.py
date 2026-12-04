@@ -77,6 +77,9 @@ class ModelPoolManager:
         self._pending_unload: set[str] = set()
         #: called with one dict per generation (success or failure); see storage.metrics.MetricsStore.record
         self.on_generation: Optional[Callable[..., None]] = None
+        # per-server request queue: weights key -> requests running / tickets waiting (FIFO)
+        self._running: dict[str, int] = {}
+        self._waiting: dict[str, list[object]] = {}
 
     def _report(self, model: ModelSpec, load_ms: float, wait_ms: float, *, result=None, ok: bool = True,
                 error: str = "", total_ms: float = 0.0) -> None:
@@ -238,6 +241,74 @@ class ModelPoolManager:
             self._cond.notify_all()
 
     @contextmanager
+    def slot(
+        self,
+        model: ModelSpec,
+        *,
+        cancel_event: Optional[threading.Event] = None,
+        on_queue: Optional[Callable[[int], None]] = None,
+    ) -> Iterator[bool]:
+        """Take one of the server's parallel slots for a request, waiting in FIFO order when all are busy.
+
+        `on_queue(ahead)` is called while waiting, whenever the number of requests ahead changes. Yields
+        False when the wait was cancelled (the caller must not generate). Servers with unknown capacity are
+        not limited. Call with the model already loaded (inside generate / lease)."""
+        try:
+            capacity = self.backend.slot_capacity(model)
+        except Exception:
+            capacity = None
+        if not capacity:
+            yield True
+            return
+        key = self._key(model)
+        ticket = object()
+        got = False
+        with self._cond:
+            queue = self._waiting.setdefault(key, [])
+            queue.append(ticket)
+            last_ahead = -1
+            try:
+                while True:
+                    ahead = queue.index(ticket)
+                    if ahead == 0 and self._running.get(key, 0) < capacity:
+                        got = True
+                        break
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    shown = ahead + max(0, self._running.get(key, 0) - capacity + 1)
+                    if on_queue is not None and shown != last_ahead:
+                        last_ahead = shown
+                        try:
+                            on_queue(shown)
+                        except Exception:
+                            pass
+                    self._cond.wait(timeout=0.5)
+            finally:
+                queue.remove(ticket)
+                if not queue:
+                    self._waiting.pop(key, None)
+                if got:
+                    self._running[key] = self._running.get(key, 0) + 1
+                self._cond.notify_all()
+        try:
+            yield got
+        finally:
+            if got:
+                with self._cond:
+                    left = self._running.get(key, 0) - 1
+                    if left > 0:
+                        self._running[key] = left
+                    else:
+                        self._running.pop(key, None)
+                    self._cond.notify_all()
+
+    def queue_depth(self) -> dict[str, dict[str, int]]:
+        """Requests running / waiting per server (weights key), for status endpoints."""
+        with self._cond:
+            keys = set(self._running) | set(self._waiting)
+            return {k: {"running": self._running.get(k, 0), "waiting": len(self._waiting.get(k, []))} for k in keys}
+
+    @contextmanager
     def lease(self, model: ModelSpec) -> Iterator[float]:
         """Hold `model` loaded (never evicted) for the duration of the block; yields load time in ms."""
         load_ms = self._checkout(model)
@@ -264,10 +335,25 @@ class ModelPoolManager:
         on_token: Optional[TokenCallback] = None,
         cancel_event: Optional[threading.Event] = None,
         images: Optional[list[str]] = None,
+        on_queue: Optional[Callable[[int], None]] = None,
     ) -> tuple[GenerationResult, float]:
-        """Acquire the model (hot-swapping if necessary) and run inference."""
+        """Acquire the model (hot-swapping if necessary), wait for a free server slot, and run inference."""
         t_checkout = time.perf_counter()
         load_ms = self._checkout(model)
+        try:
+            slot_cm = self.slot(model, cancel_event=cancel_event, on_queue=on_queue)
+            got_slot = slot_cm.__enter__()
+        except BaseException:
+            self._release(model.id)
+            raise
+        if not got_slot:  # cancelled while queued
+            slot_cm.__exit__(None, None, None)
+            self._release(model.id)
+            return (
+                GenerationResult(content="", model_id=model.id, prompt_tokens=0, completion_tokens=0, ttft_ms=0.0,
+                                 total_time_ms=0.0, tokens_per_second=0.0),
+                load_ms,
+            )
         wait_ms = max(0.0, (time.perf_counter() - t_checkout) * 1000 - load_ms)  # queued behind other work
         t_gen = time.perf_counter()
         kwargs: dict = {
@@ -307,6 +393,7 @@ class ModelPoolManager:
                              total_ms=(time.perf_counter() - t_gen) * 1000)
             raise
         finally:
+            slot_cm.__exit__(None, None, None)
             self._release(model.id)
         self._report(model, load_ms, wait_ms, result=result)
         return result, load_ms

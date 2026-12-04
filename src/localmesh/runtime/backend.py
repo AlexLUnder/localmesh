@@ -77,6 +77,11 @@ class InferenceBackend(ABC):
         (e.g. coder / reasoner / vision built on the same GGUF), so switching role costs nothing."""
         return model.id
 
+    def slot_capacity(self, model: ModelSpec) -> Optional[int]:
+        """How many requests the server hosting this model runs at once (None = unknown / no limit).
+        The pool queues the rest and tells the caller its position instead of letting them wait silently."""
+        return None
+
     def openai_base_url(self, model_id: str) -> Optional[str]:
         """OpenAI-compatible base URL (".../v1") of the server hosting a loaded model, if any.
 
@@ -242,6 +247,8 @@ class _RunningServer:
         self.base_url = base_url or f"http://127.0.0.1:{port}"
         #: owned by another service (see runtime/external.py): never started or stopped by LocalMesh
         self.external = external
+        #: parallel slots of the server (/props total_slots), read once on first use; 0 = unknown
+        self.slots: Optional[int] = None
 
 
 # Read timeout = max silence between streamed tokens (long CPU prompt processing can take minutes before
@@ -555,6 +562,18 @@ class LlamaServerBackend(InferenceBackend):
         # Same GGUF (+ same vision projector) => one llama-server serves every role built on it;
         # the role's system prompt is sent per request.
         return f"{model.filename}|{model.local_mmproj_filename() or ''}"
+
+    def slot_capacity(self, model: ModelSpec) -> Optional[int]:
+        srv = self._servers.get(model.id)
+        if srv is None:
+            return None
+        if srv.slots is None:
+            try:
+                props = httpx.get(f"{srv.base_url}/props", timeout=3.0).json()
+                srv.slots = max(0, int(props.get("total_slots") or 0))
+            except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+                srv.slots = 0
+        return srv.slots or None
 
     def _find_sibling_server(self, model: ModelSpec) -> Optional[_RunningServer]:
         want_mmproj = model.local_mmproj_filename()

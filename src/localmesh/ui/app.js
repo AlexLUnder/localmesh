@@ -2289,6 +2289,8 @@ async function sendPrompt(text) {
           const stepLabel = String(payload.model_id || "");
           ribbonText.textContent = stepLabel.includes("waiting for the GPU")
             ? t("Waiting for the GPU: another job is using it, the answer starts as soon as it is free...")
+            : stepLabel.includes("· queued (")
+              ? t("Waiting in line: the model is answering another request...")
             : stepLabel.endsWith("· testing the app")
               ? t("Testing the app in a browser...")
               : stepLabel.endsWith("· fixing the app")

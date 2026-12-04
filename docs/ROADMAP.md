@@ -21,9 +21,11 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   excerpts, previous code, and a summary of earlier turns. Nothing but the system prompt is reusable from the
   model server's cache, and the model never sees earlier answers in full. Measure first-token time across turns,
   then move to real turns with a stable prefix where the context allows it.
-- [ ] **Parallel slots and a queue.** The pool lets several requests use one model at once, but `llama-server` is
-  started without a slot setting and the user's external Qwen4 service has one slot. Set slots per tier, queue
-  the rest, and show the queue position in the UI.
+- [x] **Request queue.** The pool reads each model server's slot count (`/props`), runs that many requests at
+  once and queues the rest in arrival order, for chat runs and `/v1` calls alike. A waiting chat step shows
+  "queued (N ahead)"; `/health` reports `queued_requests`; queue time is in the metrics. LocalMesh's own servers
+  use llama-server's automatic slot count. The user's external Qwen4 service runs with `-np 1`, so two devices
+  take turns there; raising it is a setting of that service.
 
 Done when: turn 5 of a chat starts as fast as turn 1, and two devices can generate at once.
 
