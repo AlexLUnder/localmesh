@@ -103,7 +103,15 @@ def check_blender_script_safety(code: str) -> Optional[str]:
     try:
         tree = ast.parse(code)
     except SyntaxError as exc:
-        return f"SyntaxError: {exc}"
+        msg = str(exc)
+        if any(k in msg for k in ("was never closed", "unexpected EOF", "EOF while scanning", "expected an indented block")):
+            last = len(code.rstrip().splitlines())
+            if exc.lineno and exc.lineno >= last - 40:
+                return (
+                    "The script is incomplete: the answer was cut off before the end "
+                    f"(SyntaxError: {msg}). Press Regenerate."
+                )
+        return f"SyntaxError: {msg}"
 
     imported = set()
     for node in ast.walk(tree):

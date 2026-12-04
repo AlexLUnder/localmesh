@@ -648,6 +648,16 @@ def create_app(
         registry.availability = _available
     resolved_bin_dir = bin_dir or default_bin_dir()
 
+    def _context_budget_for(profile, preset: str):
+        """Prompt/output budgets. Local VRAM only limits models LocalMesh loads itself: when an external
+        llama-server (--external) answers, its model is not squeezed into the VRAM left next to it."""
+        external_up = any(srv.healthy() for srv in set(external_map.values()))
+        return RuntimeTuner.context_budget(
+            profile.tier,
+            preset,
+            safe_memory_budget_gb=None if external_up else profile.safe_memory_budget_gb,
+        )
+
     use_mlx = (
         not mock
         and (
@@ -683,11 +693,7 @@ def create_app(
             )
         )
     )
-    initial_budget = RuntimeTuner.context_budget(
-        profile.tier,
-        "auto",
-        safe_memory_budget_gb=profile.safe_memory_budget_gb,
-    )
+    initial_budget = _context_budget_for(profile, "auto")
     mesh_coord = mesh if mesh is not None else MeshCoordinator(peers=[])
     mesh_state_path = (db_path.parent / "mesh_state.json") if db_path is not None else (default_models_dir().parent / "mesh_state.json")
     if mesh is None:
@@ -1064,11 +1070,7 @@ def create_app(
             mcp_client=mcp_mgr,
             allow_code_exec=allow_code_exec,
         )
-        new_budget = RuntimeTuner.context_budget(
-            new_profile.tier,
-            state["context_preset"],
-            safe_memory_budget_gb=new_profile.safe_memory_budget_gb,
-        )
+        new_budget = _context_budget_for(new_profile, state["context_preset"])
         state["context_budget"] = new_budget
         memory.apply_budget(
             max_turns=new_budget.max_turns,
@@ -1083,11 +1085,7 @@ def create_app(
         if hasattr(backend, "context_preset"):
             backend.context_preset = req.preset
         state["pool"].unload_all()
-        new_budget = RuntimeTuner.context_budget(
-            state["profile"].tier,
-            req.preset,
-            safe_memory_budget_gb=state["profile"].safe_memory_budget_gb,
-        )
+        new_budget = _context_budget_for(state["profile"], req.preset)
         state["context_budget"] = new_budget
         memory.apply_budget(
             max_turns=new_budget.max_turns,

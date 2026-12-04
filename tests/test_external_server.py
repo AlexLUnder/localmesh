@@ -148,3 +148,34 @@ def test_api_system_marks_externally_served_specialists(tmp_path: Path, monkeypa
         assert by_role[role]["served_by"] == fake_server
         assert by_role[role]["downloaded"] is True
     assert by_role["router"]["served_by"] is None
+
+
+def test_output_budget_is_not_shrunk_by_vram_held_by_the_external_server(tmp_path: Path, monkeypatch, fake_server) -> None:
+    """omen: Qwen4 service holds the GPU -> 1.5 GB local budget; replies were capped at tier 0's 3584 tokens."""
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+
+    def tiny_budget(cls, override_tier=None):
+        return HardwareProfiler.classify(
+            os_name="Windows", cpu_arch="AMD64", cpu_cores_physical=16, cpu_cores_logical=32, ram_total_gb=32.0,
+            ram_available_gb=12.0,
+            gpus=[GPUInfo(name="NVIDIA GeForce RTX 4090", vendor="nvidia", vram_total_gb=23.99, vram_free_gb=1.3)],
+        )
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(tiny_budget))
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    common = dict(mock=False, models_dir=tmp_path / "models", bin_dir=tmp_path / "bin")
+    with_ext = api_mod.create_app(db_path=tmp_path / "a.sqlite", external_servers=[f"qwen4-35b-a3b={fake_server}"], **common)
+    budget = TestClient(with_ext).get("/api/system").json()["context_budget"]
+    assert budget["max_output_tokens"] == 6144  # tier 2, not 3584
+    without = api_mod.create_app(db_path=tmp_path / "b.sqlite", **common)
+    assert TestClient(without).get("/api/system").json()["context_budget"]["max_output_tokens"] == 3584
+
+
+def test_truncated_blender_script_gets_an_actionable_message() -> None:
+    from localmesh.runtime.blender_exec import check_blender_script_safety
+
+    cut = "import bpy\n\nbpy.ops.mesh.primitive_uv_sphere_add(radius=1, location=(0, 0,\n"
+    msg = check_blender_script_safety(cut)
+    assert msg and msg.startswith("The script is incomplete: the answer was cut off")

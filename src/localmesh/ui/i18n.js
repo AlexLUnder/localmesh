@@ -393,6 +393,7 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^The script is incomplete: the answer was cut off before the end \(SyntaxError: (.+)\)\. Press Regenerate\.$/s, "Lo script è incompleto: la risposta si è interrotta prima della fine (SyntaxError: $1). Premi Rigenera."],
   [/^⚠ (.+?) rejected the request \(invalid token\), so this step ran on this device with (.+?)\. Pair this device with (.+?) again \(Mesh, PIN\)\.$/s, "⚠ $1 ha rifiutato la richiesta (token non valido): questo passaggio è stato eseguito su questo dispositivo con $2. Associa di nuovo questo dispositivo a $3 (Mesh, PIN)."],
   [/^⚠ (.+?) did not answer \((.+?)\), so this step ran on this device with (.+?)\.$/s, "⚠ $1 non ha risposto ($2): questo passaggio è stato eseguito su questo dispositivo con $3."],
   [/^Served by the external llama-server at (.+)$/s, "Servito dal llama-server esterno su $1"],
