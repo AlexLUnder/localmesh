@@ -41,6 +41,13 @@ StepStartCallback = Callable[[int, int, SpecialistRole, str], None]
 StepDoneCallback = Callable[[int, int, StepResult], None]
 #: a whole game is ~25-30K chars: the fix prompt carries the complete file, not a prefix the model must guess past
 _FIX_HTML_MAX_CHARS = 60000
+#: fix rounds for a web app that fails its checks (each: full rewrite + re-test)
+_FIX_HTML_ATTEMPTS = 2
+
+
+def _short_error(err: str) -> str:
+    """One-line summary of a check error for the user (validate_html_js puts it on the first line)."""
+    return err.strip().splitlines()[0][:200] if err and err.strip() else "error"
 #: (role, cancel_event, notify) -> None: blocks while the external server for that role is paused (GPU turn)
 ExternalWaiter = Callable[[SpecialistRole, Optional[threading.Event], Callable[[str], None]], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
@@ -424,14 +431,18 @@ class CollaborationPipeline:
                     if html_err is None and self.html_smoke_test is not None:
                         _status(f"{_model_id} · testing the app")
                         html_err = self.html_smoke_test(html_block)
-                    if html_err and not (cancel_event is not None and cancel_event.is_set()):
+                    first_err = html_err
+                    current_html, current_output = html_block, None
+                    for _attempt in range(_FIX_HTML_ATTEMPTS):
+                        if not html_err or (cancel_event is not None and cancel_event.is_set()):
+                            break
                         _status(f"{_model_id} · fixing the app")
                         fix_html_prompt = (
                             f"{prompt}\n\n"
                             f"YOUR PREVIOUS HTML5/JS APP FAILED WITH THIS ERROR:\n{html_err}\n\n"
-                            f"PREVIOUS HTML (complete):\n```html\n{html_block[:_FIX_HTML_MAX_CHARS]}\n```\n\n"
-                            "Fix the bug, keep everything else (features, style, text) as it is, and return the COMPLETE "
-                            "corrected file in ONE ```html ... ``` block ending with </html>."
+                            f"PREVIOUS HTML (complete):\n```html\n{current_html[:_FIX_HTML_MAX_CHARS]}\n```\n\n"
+                            "Fix that bug (and any other obvious one), keep everything else (features, style, text) as it "
+                            "is, and return the COMPLETE corrected file in ONE ```html ... ``` block ending with </html>."
                         )
                         coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile, prefer_available=True)
                         retry_gen, _ = self.pool.generate(
@@ -442,27 +453,29 @@ class CollaborationPipeline:
                             cancel_event=cancel_event,
                         )
                         fixed_html = extract_best_html_block(retry_gen.content)
-                        fixed_ok = bool(fixed_html) and validate_html_js(fixed_html) is None
-                        if fixed_ok and self.html_smoke_test is not None:
+                        if not fixed_html:
+                            continue  # no usable file: try again with the same error
+                        current_html, current_output = fixed_html, retry_gen.content
+                        html_err = validate_html_js(fixed_html)
+                        if html_err is None and self.html_smoke_test is not None:
                             _status(f"{_model_id} · testing the app")
-                            fixed_ok = self.html_smoke_test(fixed_html) is None
-                        if fixed_ok:
-                            first_line = html_err.strip().splitlines()[0][:200]
-                            step_result = step_result.model_copy(update={
-                                "output": retry_gen.content,
-                                "notice": "\n".join(filter(None, [
-                                    step_result.notice,
-                                    f"The app crashed in a test run ({first_line}), so it was fixed automatically.",
-                                ])),
-                            })
-                            handoff.completed_steps[-1] = step_result
-                        else:
-                            step_result = step_result.model_copy(update={"notice": "\n".join(filter(None, [
+                            html_err = self.html_smoke_test(fixed_html)
+                    if first_err and current_output is not None and html_err is None:
+                        step_result = step_result.model_copy(update={
+                            "output": current_output,
+                            "notice": "\n".join(filter(None, [
                                 step_result.notice,
-                                f"The app may not work: a test run failed ({html_err.strip().splitlines()[0][:200]}). "
-                                "Use Fix it in the canvas or Regenerate.",
-                            ]))})
-                            handoff.completed_steps[-1] = step_result
+                                f"The app crashed in a test run ({_short_error(first_err)}), so it was fixed automatically.",
+                            ])),
+                        })
+                        handoff.completed_steps[-1] = step_result
+                    elif first_err:
+                        step_result = step_result.model_copy(update={"notice": "\n".join(filter(None, [
+                            step_result.notice,
+                            f"The app may not work: a test run failed ({_short_error(first_err)}). "
+                            "Use Fix it in the canvas or Regenerate.",
+                        ]))})
+                        handoff.completed_steps[-1] = step_result
 
             # If coder produced Python code, only run it when code execution is explicitly enabled
             should_exec_python = self.allow_code_exec if execute_coder_python is None else bool(execute_coder_python)

@@ -166,3 +166,28 @@ def test_smoke_test_runs_the_app_presses_play_and_blocks_local_network(monkeypat
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_second_fix_round_uses_the_new_error_and_the_notice_is_one_line() -> None:
+    class _TwoRounds(_Coder):
+        def generate(self, model, system_prompt, user_prompt, **kwargs):
+            self.prompts.append(user_prompt)
+            html = {1: GOOD, 2: GOOD.replace("x = 1", "x = 3"), 3: FIXED}[len(self.prompts)]
+            return GenerationResult(content=f"```html\n{html}\n```", model_id=model.id, prompt_tokens=10,
+                                    completion_tokens=10, ttft_ms=1.0, total_time_ms=2.0, tokens_per_second=100.0)
+
+    backend = _TwoRounds(FIXED)
+    errs = {"x = 1": "TypeError: first\n  at line 3", "x = 3": "ReferenceError: second"}
+    res, _ = _run(backend, lambda html: next((e for k, e in errs.items() if k in html), None))
+    assert len(backend.prompts) == 3
+    assert "ReferenceError: second" in backend.prompts[2] and "x = 3" in backend.prompts[2]
+    assert extract_best_html_block(res.steps[0].output) == FIXED
+    assert res.steps[0].notice == "The app crashed in a test run (TypeError: first), so it was fixed automatically."
+
+
+@needs_node
+def test_syntax_error_names_the_html_line_and_shows_the_code() -> None:
+    html = "<!DOCTYPE html><html><body>\n<p>hi</p>\n<script type=\"module\">\nlet a = 1;\nfor (let i = 0; i < 3; ci = 0; i++) {}\n</script></body></html>"
+    err = validate_html_js(html)
+    assert err.splitlines()[0] == "SyntaxError: Unexpected token ';' (line 5 of the HTML, module script)"
+    assert "for (let i = 0; i < 3; ci = 0; i++)" in err and "localmesh_js_" not in err
