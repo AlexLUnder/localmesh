@@ -292,7 +292,7 @@ class CollaborationPipeline:
                         step_result = None  # Automatic fallback to local model in auto mode
 
             if step_result is None:
-                model = self.registry.select_best_model(role, self.profile)
+                model = self.registry.select_best_model(role, self.profile, prefer_available=True)
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
 
@@ -348,7 +348,7 @@ class CollaborationPipeline:
                             f"PREVIOUS HTML:\n```html\n{html_block[:3500]}\n```\n\n"
                             "Fix the JavaScript/HTML bug and return ONE complete, valid ```html ... ``` document ending with </html>."
                         )
-                        coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile)
+                        coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile, prefer_available=True)
                         retry_gen, _ = self.pool.generate(
                             coder_model,
                             coder_model.system_prompt,
@@ -386,7 +386,7 @@ class CollaborationPipeline:
                         "and save with plt.savefig('chart.png', dpi=140, bbox_inches='tight')). "
                         "Return ONLY the corrected ```python``` block."
                     )
-                    coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile)
+                    coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile, prefer_available=True)
                     retry_gen, _ = self.pool.generate(
                         coder_model,
                         coder_model.system_prompt,
