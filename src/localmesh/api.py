@@ -917,6 +917,13 @@ def create_app(
         avail = registry.availability
         return bool(avail(model)) if avail is not None else True
 
+    def _bench_fits(model) -> bool:
+        # a model another service serves costs nothing here; one LocalMesh must load has to fit the budget
+        if bool(getattr(backend, "serves_externally", lambda m: False)(model)):
+            return True
+        cur = state["profile"]
+        return model.estimated_memory_gb(cur.use_gpu) <= cur.safe_memory_budget_gb
+
     def _bench_worker(models: list, cancel: threading.Event) -> None:
         try:
             for i, model in enumerate(models):
@@ -951,9 +958,12 @@ def create_app(
     def bench_run(req: BenchRunRequest, request: Request = None) -> dict:
         """Measure the usable text models (or the ones named) in the background, queued with normal requests."""
         _require_admin(request)
-        models = bench_candidates(registry, _bench_available, model_ids=req.model_ids)
+        models = bench_candidates(registry, _bench_available, model_ids=req.model_ids, fits=_bench_fits)
         if not models:
-            raise HTTPException(status_code=400, detail="No downloaded or externally served model to measure.")
+            raise HTTPException(
+                status_code=400,
+                detail="No model to measure: nothing is downloaded or served externally, or it does not fit the memory free now.",
+            )
         with bench_lock:
             if bench_job["running"]:
                 raise HTTPException(status_code=409, detail="A measurement is already running.")

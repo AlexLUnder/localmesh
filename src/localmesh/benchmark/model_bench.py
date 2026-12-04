@@ -101,13 +101,15 @@ def check_answer(answer: str, task: BenchTask) -> bool:
     return bool(found) and int(found.group(2)) == len(task.checks) and found.group(1) == found.group(2)
 
 
-def long_read_prompt(ctx_size: int) -> tuple[str, str]:
-    """A long list of records with one to look up: (prompt, expected code). About 40% of the context, max ~6K tokens."""
-    lines_n = max(40, min(600, int(ctx_size * 0.4 / 10)))
+def long_read_prompt(ctx_size: int, *, nonce: str = "") -> tuple[str, str]:
+    """A long list of records with one to look up: (prompt, expected code). About 40% of the context, at most
+    600 lines. `nonce` goes first so a repeated run is not answered from the server's prompt cache."""
+    lines_n = max(40, min(600, int(ctx_size * 0.4 / 12)))
     target = (lines_n * 37) // 61
     lines = [f"record {i:04d}: code {(i * 7919 + 1237) % 100000:05d}" for i in range(lines_n)]
     want = f"{(target * 7919 + 1237) % 100000:05d}"
-    prompt = "\n".join(lines) + f"\n\nWhat is the code of record {target:04d}? Answer with the five digits only."
+    head = f"List {nonce}\n" if nonce else ""
+    prompt = head + "\n".join(lines) + f"\n\nWhat is the code of record {target:04d}? Answer with the five digits only."
     return prompt, want
 
 
@@ -191,7 +193,7 @@ def bench_model(
         if not cancelled() and not out.error:
             if on_progress:
                 on_progress(f"{model.id}: long read")
-            prompt, want = long_read_prompt(out.ctx_size)
+            prompt, want = long_read_prompt(out.ctx_size, nonce=f"{time.time_ns():x}")
             res, _ = pool.generate(model, "Answer briefly.", prompt, max_tokens=24, temperature=0.0,
                                    on_token=lambda _t: None, cancel_event=cancel_event)
             out.read_prompt_tokens = res.prompt_tokens
@@ -246,9 +248,11 @@ class BenchStore:
 BENCH_ROLES = ("coder", "reasoner", "writer")
 
 
-def bench_candidates(registry, is_available: Callable[[ModelSpec], bool], *, model_ids: Optional[list[str]] = None) -> list[ModelSpec]:
+def bench_candidates(registry, is_available: Callable[[ModelSpec], bool], *, model_ids: Optional[list[str]] = None,
+                     fits: Optional[Callable[[ModelSpec], bool]] = None) -> list[ModelSpec]:
     """Models to measure: the ones named, else every usable (downloaded or externally served) text model.
-    One per weights file; vision models are skipped (the tasks are text only)."""
+    One per weights file; vision models are skipped (the tasks are text only). `fits` (optional) drops
+    models that do not fit the memory that is free now."""
     seen: set[str] = set()
     out: list[ModelSpec] = []
     wanted = {m.lower() for m in model_ids} if model_ids else None
@@ -260,6 +264,8 @@ def bench_candidates(registry, is_available: Callable[[ModelSpec], bool], *, mod
             continue
         if model.filename in seen or not is_available(model):
             continue
+        if fits is not None and not fits(model):
+            continue  # would be loaded next to what already holds the memory: never measure by thrashing the machine
         seen.add(model.filename)
         out.append(model)
     return out
