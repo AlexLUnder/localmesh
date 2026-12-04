@@ -104,6 +104,11 @@ class StreamRunRequest(BaseModel):
     max_tokens: Optional[int] = None
 
 
+class BenchRunRequest(BaseModel):
+    #: catalog model ids to measure; default: every usable text model (one run per weights file)
+    model_ids: Optional[list[str]] = None
+
+
 class UploadDocumentRequest(BaseModel):
     session_id: str = Field(min_length=1)
     filename: str = Field(min_length=1)
@@ -774,6 +779,12 @@ def create_app(
         metrics = None  # read-only home: run without metrics
     _record_metric = metrics.record if metrics is not None else None
 
+    from localmesh.benchmark.model_bench import BenchStore, bench_candidates, bench_model
+
+    bench_store = BenchStore((db_path.parent / "model_bench.json") if db_path is not None else None)
+    bench_job: dict[str, Any] = {"running": False, "progress": "", "done": 0, "total": 0, "error": "", "cancel": None}
+    bench_lock = threading.Lock()
+
     def _new_pool(pool_profile) -> ModelPoolManager:
         pool = ModelPoolManager(backend, pool_profile)
         pool.on_generation = _record_metric
@@ -893,6 +904,72 @@ def create_app(
         info["processes"] = [{"name": p["name"], "path": p["path"], "used_gb": p["used_gb"]} for p in procs[:6]]
         return info
 
+    def _bench_summary(res) -> Optional[dict]:
+        if res is None or res.error:
+            return None
+        return {
+            "tasks_passed": res.tasks_passed, "tasks_total": res.tasks_total, "write_tok_s": res.write_tok_s,
+            "ttft_ms": res.ttft_ms, "read_tok_s": res.read_tok_s, "needle_ok": res.needle_ok,
+            "timestamp_utc": res.timestamp_utc, "source": res.source,
+        }
+
+    def _bench_available(model) -> bool:
+        avail = registry.availability
+        return bool(avail(model)) if avail is not None else True
+
+    def _bench_worker(models: list, cancel: threading.Event) -> None:
+        try:
+            for i, model in enumerate(models):
+                if cancel.is_set():
+                    break
+                with bench_lock:
+                    bench_job.update(done=i, progress=f"{model.id}: starting")
+                res = bench_model(state["pool"], model, cancel_event=cancel,
+                                  on_progress=lambda text: bench_job.update(progress=text))
+                if res.error != "cancelled":
+                    bench_store.save(res)
+            with bench_lock:
+                bench_job.update(done=len(models) if not cancel.is_set() else bench_job["done"])
+        except Exception as exc:
+            with bench_lock:
+                bench_job["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        finally:
+            with bench_lock:
+                bench_job.update(running=False, progress="", cancel=None)
+
+    def _bench_payload() -> dict:
+        with bench_lock:
+            job = {k: bench_job[k] for k in ("running", "progress", "done", "total", "error")}
+        return {"job": job, "results": {k: v.model_dump() for k, v in bench_store.all().items()}}
+
+    @app.get("/api/bench")
+    def bench_status() -> dict:
+        """Model benchmark results of this machine and the state of a running measurement."""
+        return _bench_payload()
+
+    @app.post("/api/bench/run")
+    def bench_run(req: BenchRunRequest, request: Request = None) -> dict:
+        """Measure the usable text models (or the ones named) in the background, queued with normal requests."""
+        _require_admin(request)
+        models = bench_candidates(registry, _bench_available, model_ids=req.model_ids)
+        if not models:
+            raise HTTPException(status_code=400, detail="No downloaded or externally served model to measure.")
+        with bench_lock:
+            if bench_job["running"]:
+                raise HTTPException(status_code=409, detail="A measurement is already running.")
+            cancel = threading.Event()
+            bench_job.update(running=True, progress="starting", done=0, total=len(models), error="", cancel=cancel)
+        threading.Thread(target=_bench_worker, args=(models, cancel), daemon=True, name="localmesh-bench").start()
+        return _bench_payload()
+
+    @app.post("/api/bench/cancel")
+    def bench_cancel(request: Request = None) -> dict:
+        _require_admin(request)
+        with bench_lock:
+            if bench_job["cancel"] is not None:
+                bench_job["cancel"].set()
+        return _bench_payload()
+
     def _build_system_payload() -> dict:
         cur_profile = state["profile"]
         lineup = registry.recommend_for_profile(cur_profile)
@@ -903,6 +980,7 @@ def create_app(
 
         from localmesh.runtime.local_import import model_files_present, model_version_status
 
+        bench_results = bench_store.all()
         specialists = []
         for role, model in lineup.items():
             ext = external_map.get(model.filename) if not model.mmproj_filename else None
@@ -930,6 +1008,8 @@ def create_app(
                     "download_gb": round(float(model.est_ram_gb), 1),
                     # the specialists needed for everyday use; router/summarizer/vision are optional
                     "essential": role.value in {"coder", "reasoner", "writer"},
+                    # measured on this machine by the model benchmark (None until it has run)
+                    "bench": _bench_summary(bench_results.get(model.filename)),
                 }
             )
 

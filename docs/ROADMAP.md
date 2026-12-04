@@ -8,7 +8,8 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 - [x] Nightly test with a real (tiny) model (`.github/workflows/nightly.yml`, `scripts/real_model_smoke.py`):
   engine start, generation, streaming, slot count and structured output.
 - [ ] Find the one flaky test (failed once in about 12 local runs, never in CI).
-- [ ] Confirm on a real FLUX turn that requests wait for the paused external server (`--external-pause`).
+- [x] Confirmed on omen (2026-12-04) with the real turn commands: while the LLM service was stopped the request
+  showed "waiting for the GPU", did not fall back to a small model, and resumed on Qwen4 when it came back.
 
 ## Phase 1: engine correctness and speed
 
@@ -53,8 +54,12 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
 
 ## Phase 3: auto-benchmark and model management
 
-- [ ] `localmesh bench` runs on the real backend by default and measures speed, code tasks and a long-context
-  read; model selection uses the stored results and the `opt_in` flag goes away.
+- [x] **Model benchmark.** `localmesh bench-models`, or "Measure models" in the UI (queued with normal requests):
+  10 code tasks with executable tests run in the sandbox, writing speed, first-token time, reading speed on a
+  long prompt with a fact to find, load time. One run per weights file, stored per machine in
+  `~/.localmesh/model_bench.json`, shown next to each model (`GET /api/bench`, `bench` in `/api/system`).
+  The old `localmesh bench` (pipeline run with keyword checks, mock by default) is unchanged.
+- [ ] Model selection uses the measured results, and the `opt_in` flag goes away.
 - [ ] Add any Hugging Face GGUF from the UI (today: hand-edited `models.yaml`).
 - [ ] Sweep MTP draft size, cache quantisation and context per model.
 

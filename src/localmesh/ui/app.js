@@ -499,6 +499,52 @@ document.querySelectorAll(".modal-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchModalTab(btn.dataset.tab));
 });
 
+// Model benchmark: start a measurement of the usable models and show its progress; numbers land in the list.
+let benchPollTimer = null;
+function renderBenchJob(job) {
+  const btn = document.getElementById("benchRunBtn");
+  const status = document.getElementById("benchStatus");
+  if (!btn || !status) return;
+  btn.disabled = !!job.running;
+  if (job.running) status.textContent = t(`Measuring model ${Math.min(job.done + 1, job.total)} of ${job.total}: ${job.progress}`);
+  else if (job.error) status.textContent = t("Measurement failed: " + job.error);
+  else if (job.total && job.done >= job.total) status.textContent = t("Measurement finished");
+}
+async function pollBench() {
+  try {
+    const res = await apiFetch("/api/bench");
+    if (!res.ok) return;
+    const data = await res.json();
+    renderBenchJob(data.job);
+    if (data.job.running) {
+      benchPollTimer = setTimeout(pollBench, 3000);
+    } else if (benchPollTimer !== null) {
+      benchPollTimer = null;
+      const sys = await apiFetch("/api/system");
+      if (sys.ok) applySystemData(await sys.json());
+    }
+  } catch (_) {}
+}
+function initBenchButton() {
+  const btn = document.getElementById("benchRunBtn");
+  if (!btn || btn.dataset.wired) return;
+  btn.dataset.wired = "1";
+  btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/bench/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      renderBenchJob(data.job);
+      benchPollTimer = setTimeout(pollBench, 2000);
+    } catch (err) {
+      showToast("Could not start the measurement: " + (err.message || err));
+      btn.disabled = false;
+    }
+  });
+  pollBench(); // a measurement started earlier (or from another device) keeps showing its progress
+}
+
 // Who holds the GPU now (the LLM service LocalMesh uses, or a neighbour such as the image worker).
 function renderGpuStatus(info) {
   const box = document.getElementById("gpuStatusNote");
@@ -597,6 +643,7 @@ function applySystemData(data) {
 
   renderGpuStatus(data.gpu_status);
   renderGpuBusy(data.gpu_busy);
+  initBenchButton();
 
   const list = document.getElementById("specialistList");
   list.innerHTML = "";
@@ -631,6 +678,7 @@ function applySystemData(data) {
       ${sharedBadge}
       ${outdatedBadge}
       ${s.served_by ? `<div class="spec-external">Served by the external llama-server at ${escapeHtml(s.served_by)}</div>` : ""}
+      ${s.bench ? `<div class="spec-bench">Measured here: ${s.bench.tasks_passed}/${s.bench.tasks_total} code tasks · ${Math.round(s.bench.write_tok_s)} tok/s</div>` : ""}
       <div class="dl-bar-wrap">
         <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
         <div class="meter"><div class="meter-fill dl-fill"></div></div>
