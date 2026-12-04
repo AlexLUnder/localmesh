@@ -911,6 +911,8 @@ class LlamaServerBackend(InferenceBackend):
             "presence_penalty": 0.25,
             "stream": on_token is not None,
         }
+        if on_token is not None:
+            payload["stream_options"] = {"include_usage": True}  # real prompt token count, not a word estimate
         # per-model official sampling (e.g. Qwen4 non-thinking); top_k must be an integer for llama-server
         payload.update({k: (int(v) if k == "top_k" else v) for k, v in model.sampling.items()})
         if is_hybrid_thinking and not wants_deep:
@@ -963,9 +965,10 @@ class LlamaServerBackend(InferenceBackend):
                                 continue
                             if "timings" in chunk and isinstance(chunk["timings"], dict):
                                 timings = chunk["timings"]
-                            if "usage" in chunk and isinstance(chunk["usage"], dict):
-                                prompt_tokens = int(chunk["usage"].get("prompt_tokens", prompt_tokens))
-                                completion_tokens = int(chunk["usage"].get("completion_tokens", completion_tokens))
+                            if "usage" in chunk and isinstance(chunk["usage"], dict) and detect_restart_against is None:
+                                # real prompt size of the first request (continuations re-send the text); the
+                                # completion count stays the running sum over all requests
+                                prompt_tokens = int(chunk["usage"].get("prompt_tokens") or prompt_tokens)
                             choices = chunk.get("choices") or []
                             if choices:
                                 if choices[0].get("finish_reason"):

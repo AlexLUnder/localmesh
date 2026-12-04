@@ -241,3 +241,22 @@ def test_api_runs_a_measurement_in_the_background_and_shows_it_on_the_specialist
     coder = next(s for s in client.get("/api/system").json()["specialists"] if s["role"] == "coder")
     assert coder["bench"]["tasks_total"] == 10
     assert client.post("/api/bench/run", json={"model_ids": ["no-such-model"]}).status_code == 400
+
+
+def test_candidates_skip_models_that_do_not_fit_and_dedupe_shared_weights() -> None:
+    from localmesh.benchmark.model_bench import bench_candidates
+
+    reg = ModelRegistry.load_default()
+    everything = bench_candidates(reg, lambda m: True)
+    files = [m.filename for m in everything]
+    assert len(files) == len(set(files)) and all(not m.mmproj_filename for m in everything)
+    small_only = bench_candidates(reg, lambda m: True, fits=lambda m: m.params_b <= 9)
+    assert small_only and all(m.params_b <= 9 for m in small_only) and len(small_only) < len(everything)
+    assert bench_candidates(reg, lambda m: True, model_ids=["qwen3.8-27b-coder"], fits=lambda m: False) == []
+    assert [m.id for m in bench_candidates(reg, lambda m: True, model_ids=["QWEN3.8-27B-CODER"])] == ["qwen3.8-27b-coder"]
+
+
+def test_long_read_nonce_changes_the_prompt_start() -> None:
+    a, _ = long_read_prompt(8192, nonce="aa")
+    b, _ = long_read_prompt(8192, nonce="bb")
+    assert a.split("\n", 1)[1] == b.split("\n", 1)[1] and a[:8] != b[:8]
