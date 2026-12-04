@@ -39,6 +39,8 @@ class PipelineRunResult(BaseModel):
 
 StepStartCallback = Callable[[int, int, SpecialistRole, str], None]
 StepDoneCallback = Callable[[int, int, StepResult], None]
+#: a whole game is ~25-30K chars: the fix prompt carries the complete file, not a prefix the model must guess past
+_FIX_HTML_MAX_CHARS = 60000
 #: (role, cancel_event, notify) -> None: blocks while the external server for that role is paused (GPU turn)
 ExternalWaiter = Callable[[SpecialistRole, Optional[threading.Event], Callable[[str], None]], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
@@ -102,9 +104,12 @@ class CollaborationPipeline:
         mcp_client: Optional[MCPClientManager] = None,
         allow_code_exec: bool = False,
         external_waiter: Optional[ExternalWaiter] = None,
+        html_smoke_test: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self.registry = registry
         self.external_waiter = external_waiter
+        #: runs a generated web app briefly and returns its error (runtime.html_smoke.smoke_test_html), or None
+        self.html_smoke_test = html_smoke_test
         self.profile = profile
         self.pool = pool
         self.router = router or TaskRouter(registry=registry, profile=profile, pool=pool)
@@ -400,7 +405,8 @@ class CollaborationPipeline:
             if self.mcp_client is not None and "<mcp_call>" in step_result.output.lower():
                 self._execute_mcp_calls(step_result.output, handoff)
 
-            # HTML5/JS self-healing validation: check inline JS syntax via `node --check` and retry once if broken
+            # HTML5/JS self-healing: syntax check (node --check per script type), then a short real run in headless
+            # Chromium when available; on an error the coder fixes the COMPLETE file once and the fix is re-tested.
             if (
                 role == SpecialistRole.CODER
                 and wants_web_app
@@ -408,13 +414,24 @@ class CollaborationPipeline:
             ):
                 html_block = extract_best_html_block(step_result.output)
                 if html_block:
+                    _i, _model_id = idx + 1, step_result.model_id
+
+                    def _status(label: str, _i=_i, _r=role) -> None:
+                        if on_step_start:
+                            on_step_start(_i, total_steps, _r, label)
+
                     html_err = validate_html_js(html_block)
-                    if html_err:
+                    if html_err is None and self.html_smoke_test is not None:
+                        _status(f"{_model_id} · testing the app")
+                        html_err = self.html_smoke_test(html_block)
+                    if html_err and not (cancel_event is not None and cancel_event.is_set()):
+                        _status(f"{_model_id} · fixing the app")
                         fix_html_prompt = (
                             f"{prompt}\n\n"
-                            f"YOUR PREVIOUS HTML5/JS FAILED VALIDATION WITH THIS ERROR:\n{html_err}\n\n"
-                            f"PREVIOUS HTML:\n```html\n{html_block[:3500]}\n```\n\n"
-                            "Fix the JavaScript/HTML bug and return ONE complete, valid ```html ... ``` document ending with </html>."
+                            f"YOUR PREVIOUS HTML5/JS APP FAILED WITH THIS ERROR:\n{html_err}\n\n"
+                            f"PREVIOUS HTML (complete):\n```html\n{html_block[:_FIX_HTML_MAX_CHARS]}\n```\n\n"
+                            "Fix the bug, keep everything else (features, style, text) as it is, and return the COMPLETE "
+                            "corrected file in ONE ```html ... ``` block ending with </html>."
                         )
                         coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile, prefer_available=True)
                         retry_gen, _ = self.pool.generate(
@@ -425,8 +442,26 @@ class CollaborationPipeline:
                             cancel_event=cancel_event,
                         )
                         fixed_html = extract_best_html_block(retry_gen.content)
-                        if fixed_html and validate_html_js(fixed_html) is None:
-                            step_result = step_result.model_copy(update={"output": retry_gen.content})
+                        fixed_ok = bool(fixed_html) and validate_html_js(fixed_html) is None
+                        if fixed_ok and self.html_smoke_test is not None:
+                            _status(f"{_model_id} · testing the app")
+                            fixed_ok = self.html_smoke_test(fixed_html) is None
+                        if fixed_ok:
+                            first_line = html_err.strip().splitlines()[0][:200]
+                            step_result = step_result.model_copy(update={
+                                "output": retry_gen.content,
+                                "notice": "\n".join(filter(None, [
+                                    step_result.notice,
+                                    f"The app crashed in a test run ({first_line}), so it was fixed automatically.",
+                                ])),
+                            })
+                            handoff.completed_steps[-1] = step_result
+                        else:
+                            step_result = step_result.model_copy(update={"notice": "\n".join(filter(None, [
+                                step_result.notice,
+                                f"The app may not work: a test run failed ({html_err.strip().splitlines()[0][:200]}). "
+                                "Use Fix it in the canvas or Regenerate.",
+                            ]))})
                             handoff.completed_steps[-1] = step_result
 
             # If coder produced Python code, only run it when code execution is explicitly enabled

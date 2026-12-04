@@ -670,6 +670,11 @@ def create_app(
             budget = budget.model_copy(update={"max_output_tokens": out})
         return budget
 
+    from localmesh.runtime.html_smoke import html_smoke_available, smoke_test_html
+
+    # generated web apps get a short real run in headless Chromium (optional: playwright + its chromium)
+    _html_smoke = smoke_test_html if (not mock and html_smoke_available()) else None
+
     def _wait_for_external(role, cancel_event, notify) -> None:
         """Hold a step while the external server for its role is paused (e.g. Qwen4 stopped for a FLUX turn)."""
         if not external_map:
@@ -755,6 +760,7 @@ def create_app(
         mcp_client=mcp_mgr,
         allow_code_exec=allow_code_exec,
         external_waiter=_wait_for_external,
+        html_smoke_test=_html_smoke,
     )
     lan_responder: Optional[LANDiscoveryResponder] = None
     if enable_lan_discovery:
@@ -1096,6 +1102,7 @@ def create_app(
             mcp_client=mcp_mgr,
             allow_code_exec=allow_code_exec,
             external_waiter=_wait_for_external,
+            html_smoke_test=_html_smoke,
         )
         new_budget = _context_budget_for(new_profile, state["context_preset"])
         state["context_budget"] = new_budget
@@ -2096,7 +2103,7 @@ def create_app(
         # Single-role remote delegation runs locally on this node (no recursive re-delegation)
         active_pipeline = (
             CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None,
-                                  external_waiter=_wait_for_external)
+                                  external_waiter=_wait_for_external, html_smoke_test=_html_smoke)
             if explicit_roles is not None
             else state["pipeline"]
         )

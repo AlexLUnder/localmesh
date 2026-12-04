@@ -168,6 +168,8 @@ const IT = {
   "Fix it": "Correggi",
   "Waiting for the GPU: another job is using it, the answer starts as soon as it is free...":
     "In attesa della GPU: la sta usando un altro lavoro, la risposta parte appena si libera...",
+  "Testing the app in a browser...": "Provo l'app in un browser...",
+  "The app crashed in the test: fixing it...": "L'app si è bloccata nella prova: la faccio correggere...",
   "line": "riga",
   "Detect GPU again": "Rileva di nuovo la GPU",
   "The GPU is still busy": "La GPU è ancora occupata",
@@ -398,6 +400,10 @@ const IT = {
 
 const IT_PATTERNS = [
   [/^(.*)waiting for the GPU to be free(.*)$/s, "$1in attesa che la GPU si liberi$2"],
+  [/^(.*)· testing the app(.*)$/s, "$1· provo l'app$2"],
+  [/^(.*)· fixing the app(.*)$/s, "$1· correggo l'app$2"],
+  [/^The app crashed in a test run \((.+)\), so it was fixed automatically\.$/s, "L'app si è bloccata durante una prova ($1): l'ho fatta correggere automaticamente."],
+  [/^The app may not work: a test run failed \((.+)\)\. Use Fix it in the canvas or Regenerate\.$/s, "L'app potrebbe non funzionare: una prova è fallita ($1). Usa Correggi nel canvas o Rigenera."],
   [/^The app in the canvas \((.+?)\) crashes with this JavaScript error: "(.*)"(?: at line (\d+))?\. Fix the bug and return the complete corrected file in one ```html block\.$/s, (m, f, e, l) => `L'app nel canvas (${f}) si blocca con questo errore JavaScript: "${e}"${l ? ` alla riga ${l}` : ""}. Correggi il bug e restituisci il file completo corretto in un unico blocco \`\`\`html.`],
   [/^The app stopped with an error: (.+)$/s, "L'app si è bloccata con un errore: $1"],
   [/^The script is incomplete: the answer was cut off before the end \(SyntaxError: (.+)\)\. Press Regenerate\.$/s, "Lo script è incompleto: la risposta si è interrotta prima della fine (SyntaxError: $1). Premi Rigenera."],
