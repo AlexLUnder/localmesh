@@ -279,12 +279,25 @@ def test_gpu_contention_reported_only_when_other_apps_hold_vram(monkeypatch) -> 
     assert busy is not None and busy["used_by_others_gb"] == pytest.approx(19.99)
 
     def fake_run(*a, **k):
-        return subprocess.CompletedProcess(a, 0, stdout="1234, C:\\Program Files\\Ollama\\ollama.exe, [N/A]\n77, /usr/bin/python3, 2048\n")
+        return subprocess.CompletedProcess(
+            a,
+            0,
+            stdout=(
+                "2144, C:\\Windows\\System32\\dwm.exe, [N/A]\n"
+                "5232, C:\\Windows\\explorer.exe, [N/A]\n"
+                "31416, C:\\Program Files\\NVIDIA Corporation\\NVIDIA app\\CEF\\NVIDIA Overlay.exe, [N/A]\n"
+                "7216, C:\\Users\\a\\AppData\\Local\\Programs\\OpenBot\\OpenBot.exe, [N/A]\n"
+                "17828, C:\\Users\\a\\qwen4-unsloth\\llama\\llama-server.exe, [N/A]\n"
+                "77, /usr/bin/python3, 2048\n"
+            ),
+        )
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     procs = HardwareProfiler.gpu_processes()
-    assert procs[0] == {"pid": 1234, "name": "ollama.exe", "used_gb": None}
-    assert procs[1]["used_gb"] == 2.0
+    names = [p["name"] for p in procs]
+    assert "dwm.exe" not in names and "explorer.exe" not in names and "NVIDIA Overlay.exe" not in names
+    assert names[:2] == ["python3", "llama-server.exe"]  # heavy GPU users first, largest known size first
+    assert procs[0]["used_gb"] == 2.0 and procs[1]["used_gb"] is None
 
 
 def test_api_system_exposes_gpu_busy_and_redetect_unloads_first(tmp_path: Path, monkeypatch) -> None:

@@ -790,7 +790,7 @@ def create_app(
             return None
         own = {srv.process.pid for srv in getattr(backend, "_servers", {}).values()}
         procs = [p for p in HardwareProfiler.gpu_processes() if p["pid"] not in own]
-        info["processes"] = [{"name": p["name"], "used_gb": p["used_gb"]} for p in procs[:6]]
+        info["processes"] = [{"name": p["name"], "path": p["path"], "used_gb": p["used_gb"]} for p in procs[:6]]
         return info
 
     def _build_system_payload() -> dict:
