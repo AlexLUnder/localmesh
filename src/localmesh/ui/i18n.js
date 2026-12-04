@@ -172,6 +172,7 @@ const IT = {
   "Add model": "Aggiungi modello",
   "Looking at the repository...": "Leggo il repository...",
   "This repository has no GGUF model files.": "Questo repository non contiene modelli GGUF.",
+  "None of these files fits the memory free now: a model you add would run slowly or not load.": "Nessuno di questi file entra nella memoria libera adesso: un modello aggiunto sarebbe lento o non si caricherebbe.",
   "does not fit the memory free now": "non entra nella memoria libera adesso",
   "· does not fit the memory free now": "· non entra nella memoria libera adesso",
   "Choose a file and at least one role": "Scegli un file e almeno un ruolo",

@@ -124,8 +124,8 @@ def test_api_inspect_add_list_remove(tmp_path: Path, monkeypatch) -> None:
     # the suggestion depends on this machine's memory: Q4_K_M when it fits, else the largest that fits, else the smallest
     fitting = [f for f in data["files"] if f["fits"]]
     q4 = next((f for f in fitting if "q4_k_m" in f["path"].lower()), None)
-    expected = q4 or (fitting[-1] if fitting else data["files"][0])
-    assert [f["path"] for f in data["files"] if f["selected"]] == [expected["path"]]
+    expected = q4 or (fitting[-1] if fitting else None)
+    assert [f["path"] for f in data["files"] if f["selected"]] == ([expected["path"]] if expected else [])
     linked = client.post("/api/models/custom/inspect", json={"source": "https://huggingface.co/owner/Model-12B-GGUF/blob/main/Model-12B-Q8_0.gguf"}).json()
     assert [f["path"] for f in linked["files"] if f["selected"]] == ["Model-12B-Q8_0.gguf"]  # a file link picks that file
     assert client.post("/api/models/custom/inspect", json={"source": "https://evil.example/a/b"}).status_code == 400

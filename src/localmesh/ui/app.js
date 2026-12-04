@@ -573,6 +573,12 @@ function initCustomModels() {
         files.appendChild(label);
       });
       roles.hidden = false;
+      if (!data.files.some((f) => f.fits)) {
+        const warn = document.createElement("div");
+        warn.className = "custom-item-meta";
+        warn.textContent = t("None of these files fits the memory free now: a model you add would run slowly or not load.");
+        files.prepend(warn);
+      }
     } catch (err) {
       files.textContent = t("Could not read the repository: " + (err.message || err));
     } finally {
