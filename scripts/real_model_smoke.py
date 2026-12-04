@@ -48,18 +48,29 @@ def main(base: Path) -> int:
         check((backend.slot_capacity(model) or 0) >= 1, "server reports its slot count")
 
         base_url = backend.openai_base_url(model.id)
-        schema = {"type": "object", "properties": {"city": {"type": "string"}, "population": {"type": "integer"}},
-                  "required": ["city", "population"]}
-        r = httpx.post(f"{base_url}/chat/completions", timeout=120, json={
-            "messages": [{"role": "user", "content": "Give a city and its population as JSON."}], "max_tokens": 64,
-            "response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": schema}},
-        })
-        try:
-            obj = json.loads(r.json()["choices"][0]["message"]["content"])
-            ok = isinstance(obj.get("city"), str) and isinstance(obj.get("population"), int)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            ok = False
-        check(r.status_code == 200 and ok, "structured output follows the JSON schema")
+        # only finite values (enum, boolean): checks that the grammar is applied without depending on a 0.5B
+        # model ending a free string by itself (it rambles inside one until the token limit)
+        schema = {"type": "object", "properties": {"color": {"type": "string", "enum": ["red", "green", "blue"]},
+                                                   "warm": {"type": "boolean"}},
+                  "required": ["color", "warm"], "additionalProperties": False}
+        # several seeds: the grammar must hold for every sample
+        for seed in (1, 2, 3, 4, 5):
+            r = httpx.post(f"{base_url}/chat/completions", timeout=120, json={
+                "messages": [{"role": "user", "content": "Pick a color and say if it is warm, as JSON."}],
+                "max_tokens": 256, "temperature": 0.7, "seed": seed,
+                "response_format": {"type": "json_schema", "json_schema": {"name": "city", "schema": schema}},
+            })
+            raw = ""
+            try:
+                choice = r.json()["choices"][0]
+                raw = choice["message"]["content"]
+                obj = json.loads(raw)
+                ok = obj.get("color") in {"red", "green", "blue"} and isinstance(obj.get("warm"), bool) and len(obj) == 2
+            except (ValueError, KeyError, TypeError, AttributeError):
+                ok = False
+            check(r.status_code == 200 and ok, f"structured output follows the JSON schema (seed {seed})")
+            if not ok:
+                print(f"  HTTP {r.status_code}; body: {r.text[:400]!r}", flush=True)
     finally:
         pool.unload_all()
         backend.close()
