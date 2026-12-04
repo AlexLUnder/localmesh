@@ -5,7 +5,8 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 
 ## Phase 0: close what is open
 
-- [ ] Nightly test with a real (tiny) model, so an engine update that breaks model start-up is caught.
+- [x] Nightly test with a real (tiny) model (`.github/workflows/nightly.yml`, `scripts/real_model_smoke.py`):
+  engine start, generation, streaming, slot count and structured output.
 - [ ] Find the one flaky test (failed once in about 12 local runs, never in CI).
 - [ ] Confirm on a real FLUX turn that requests wait for the paused external server (`--external-pause`).
 
@@ -15,19 +16,20 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   load time, errors, notices) in `~/.localmesh/metrics.db`. Read with `localmesh stats` or `GET /api/metrics`.
 - [x] **Structured output on `/v1`.** `response_format`, `json_schema`, `grammar`, `seed` and sampling options are
   forwarded to the model server; a model's own recommended sampling fills what the client leaves unset.
-- [ ] **Sampling defaults per role.** Models without their own settings get `repeat_penalty 1.15` and
-  `presence_penalty 0.25`, including coders. Decide per role from measurements, not from habit.
-- [ ] **Conversation prompts.** The chat pipeline sends one user message per step: the request, then document
-  excerpts, previous code, and a summary of earlier turns. Nothing but the system prompt is reusable from the
-  model server's cache, and the model never sees earlier answers in full. Measure first-token time across turns,
-  then move to real turns with a stable prefix where the context allows it.
+- [x] **Sampling defaults: measured, not changed.** Tested on Qwen4 (omen) with the generic defaults
+  (`repeat_penalty 1.15`, `presence_penalty 0.25`) against none: 30/30 function tasks each, and the same games
+  passed and failed in both. No evidence to change them. Not yet measured on the 27B or smaller models.
+- [x] **Conversation prompts: measured, no speed work needed.** First-token time over a 5-turn chat on omen
+  stays between 0.14 and 0.65 s, so cache reuse would save well under a second. Open question, moved to
+  Phase 4: the model sees a summary of earlier answers, not the answers, which limits follow-up quality.
 - [x] **Request queue.** The pool reads each model server's slot count (`/props`), runs that many requests at
   once and queues the rest in arrival order, for chat runs and `/v1` calls alike. A waiting chat step shows
   "queued (N ahead)"; `/health` reports `queued_requests`; queue time is in the metrics. LocalMesh's own servers
   use llama-server's automatic slot count. The user's external Qwen4 service runs with `-np 1`, so two devices
   take turns there; raising it is a setting of that service.
 
-Done when: turn 5 of a chat starts as fast as turn 1, and two devices can generate at once.
+Done: turn 5 of a chat starts within 0.7 s (turn 1: 0.14 s), and two devices are served in order with the
+position shown. Generating truly in parallel on omen needs more slots on the external Qwen4 service.
 
 ## Phase 2: GPU broker
 

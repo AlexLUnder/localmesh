@@ -65,6 +65,7 @@ def test_requests_beyond_the_slots_wait_in_order_and_see_their_position() -> Non
     assert backend.peak == 1 and backend.order == ["a", "b", "c"]
     assert positions["b"][0] == 1 and positions["c"][0] == 2
     assert positions["c"] == sorted(positions["c"], reverse=True)  # only ever moves forward
+    assert positions["b"][-1] == 0 and positions["c"][-1] == 0  # told when its turn starts (label cleared)
     assert pool.queue_depth() == {}
 
 

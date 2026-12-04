@@ -1,0 +1,37 @@
+name: Nightly real-model check
+
+# The PR suite uses a mock backend. This runs a real (tiny) model every night, so a llama.cpp release that
+# breaks model start-up, streaming or structured output is noticed within a day.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+jobs:
+  real-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install LocalMesh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Cache the model file
+        uses: actions/cache@v4
+        with:
+          path: smoke/models
+          key: smoke-model-qwen2.5-0.5b-q4_k_m
+
+      - name: Download the engine (latest) and the 0.5B model
+        run: localmesh pull --tier 0 --roles router --models-dir smoke/models --bin-dir smoke/bin
+
+      - name: Real-model smoke test
+        run: python scripts/real_model_smoke.py smoke
