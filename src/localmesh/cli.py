@@ -758,6 +758,58 @@ def kb_search_cmd(
         console.print(Panel(h.content[:500], title=f"{h.source} (#{h.chunk_index}, score {h.score})", border_style="cyan"))
 
 
+@app.command(name="bench-models")
+def bench_models_cmd(
+    models: Optional[str] = typer.Option(None, "--models", help="Comma-separated catalog ids. Default: every downloaded text model."),
+    models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing llama-server."),
+    speculative: bool = typer.Option(True, "--speculative/--no-speculative", help="Use MTP / draft decoding as `serve --speculative` does."),
+    external: Optional[list[str]] = typer.Option(None, "--external", envvar="LOCALMESH_EXTERNAL", help="MODEL=URL, as for `serve`."),
+) -> None:
+    """Measure each model on this machine: code tasks with real tests, writing and reading speed.
+
+    Loads the models itself, so stop `localmesh serve` first (or use the "Measure models" button of a
+    running server, which queues the measurement with normal requests)."""
+    from localmesh.benchmark.model_bench import BenchStore, bench_candidates, bench_model
+    from localmesh.runtime.downloader import default_bin_dir, default_models_dir
+    from localmesh.runtime.external import external_for, parse_external_specs
+    from localmesh.runtime.local_import import model_files_present
+
+    registry = ModelRegistry.load_default()
+    profile = HardwareProfiler.detect()
+    mdir = models_dir or default_models_dir()
+    ext = parse_external_specs(external or [], registry)
+    if ext:
+        registry.served_externally = lambda m: external_for(m, ext) is not None
+    backend = LlamaServerBackend(models_dir=mdir, bin_dir=bin_dir or default_bin_dir(), registry=registry,
+                                 enable_speculative=speculative, external_servers=ext)
+    wanted = [m.strip() for m in models.split(",") if m.strip()] if models else None
+    todo = bench_candidates(
+        registry, lambda m: external_for(m, ext) is not None or model_files_present(mdir, m), model_ids=wanted
+    )
+    if not todo:
+        console.print("[yellow]No downloaded or externally served model to measure.[/yellow]")
+        raise typer.Exit(code=1)
+    store = BenchStore()
+    table = Table(title="Model benchmark on this machine")
+    for col in ("Model", "Code tasks", "Write tok/s", "First token ms", "Read tok/s", "Found the fact", "Load s", "Notes"):
+        table.add_column(col)
+    with ModelPoolManager(backend, profile) as pool:
+        for model in todo:
+            console.print(f"Measuring [cyan]{model.id}[/cyan] ...")
+            res = bench_model(pool, model, on_progress=lambda text: console.print(f"  {text}", style="dim"))
+            store.save(res)
+            pool.unload_all()
+            table.add_row(
+                model.id, f"{res.tasks_passed}/{res.tasks_total}", f"{res.write_tok_s:g}", f"{res.ttft_ms:g}",
+                f"{res.read_tok_s:g}", {True: "yes", False: "no", None: "-"}[res.needle_ok], f"{res.load_ms / 1000:.1f}",
+                res.error or (("failed: " + ", ".join(res.failed_tasks)) if res.failed_tasks else res.settings),
+            )
+    backend.close()
+    console.print(table)
+    console.print(f"Saved to {store.path}")
+
+
 @app.command(name="stats")
 def stats_cmd(
     hours: float = typer.Option(24.0, "--hours", help="Look back this many hours (up to 90 days are kept)."),

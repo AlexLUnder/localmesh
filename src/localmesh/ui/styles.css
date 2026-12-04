@@ -1732,6 +1732,11 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .gpu-status-note .gpu-status-sub { color: var(--muted); font-size: 0.74rem; }
 .gpu-busy-text { color: var(--muted); line-height: 1.4; }
 .gpu-busy-note .btn-ghost { min-height: 40px; }
+/* model benchmark: measured numbers under each specialist + the button that starts a measurement */
+.spec-bench { font-size: 0.7rem; color: var(--muted); margin-top: 2px; }
+.bench-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+.bench-row .btn-ghost { min-height: 40px; }
+.bench-status { font-size: 0.76rem; color: var(--muted); overflow-wrap: anywhere; }
 .spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }
 .spec-external { font-size: 0.7rem; color: var(--accent-2); margin-top: 2px; overflow-wrap: anywhere; }
 .step-notice { margin: 6px 0; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--warn); color: var(--text); background: color-mix(in srgb, var(--warn) 10%, transparent); font-size: 0.78rem; line-height: 1.4; }
