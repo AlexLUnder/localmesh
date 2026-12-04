@@ -138,13 +138,15 @@ def _spec_match_tokens(spec: ModelSpec) -> tuple[str, list[str]]:
 
 def _scan_ollama_models(ollama_root: Path) -> list[dict[str, Any]]:
     """Parse Ollama manifests and resolve their underlying GGUF blob files."""
-    manifests_dir = ollama_root / "manifests"
     blobs_dir = ollama_root / "blobs"
-    if not manifests_dir.exists() or not blobs_dir.exists():
+    # Ollama >= 0.40.21 writes manifests to "manifests-v2" (same JSON); older ones to "manifests"
+    manifest_dirs = [d for d in (ollama_root / "manifests-v2", ollama_root / "manifests") if d.exists()]
+    if not manifest_dirs or not blobs_dir.exists():
         return []
 
     found: list[dict[str, Any]] = []
-    for mf in manifests_dir.rglob("*"):
+    seen_blobs: set[Path] = set()
+    for manifests_dir, mf in ((d, f) for d in manifest_dirs for f in d.rglob("*")):
         if not mf.is_file():
             continue
         try:
@@ -162,8 +164,9 @@ def _scan_ollama_models(ollama_root: Path) -> list[dict[str, Any]]:
 
         digest = str(model_layer["digest"]).replace(":", "-")
         blob_path = blobs_dir / digest
-        if not _is_valid_gguf(blob_path):
+        if blob_path in seen_blobs or not _is_valid_gguf(blob_path):
             continue
+        seen_blobs.add(blob_path)
 
         # Relative path looks like registry.ollama.ai/library/qwen3.8/27b
         parts = mf.relative_to(manifests_dir).parts

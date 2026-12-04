@@ -90,3 +90,23 @@ def test_discover_and_link_ollama_and_custom_gguf_zero_copy(tmp_path: Path) -> N
     )
     assert report2["linked_count"] == 0
     assert report2["already_present_count"] >= 2
+
+
+def test_ollama_manifests_v2_layout_is_scanned(tmp_path: Path) -> None:
+    """Ollama 0.40.21+ keeps manifests in manifests-v2/ollama.com/...; the pinned blob must still be found."""
+    registry = ModelRegistry.load_default()
+    pinned = registry.get("qwen3.8-27b-coder").sha256
+    ollama_dir = tmp_path / "o"
+    (ollama_dir / "blobs").mkdir(parents=True)
+    (ollama_dir / "blobs" / f"sha256-{pinned}").write_bytes(b"GGUF" + b"\x00" * 64)
+    mf = ollama_dir / "manifests-v2" / "ollama.com" / "library" / "qwen3.8-unsloth" / "27b-ud-q4"
+    mf.parent.mkdir(parents=True)
+    mf.write_text(
+        json.dumps({"schemaVersion": 2, "layers": [
+            {"mediaType": "application/vnd.ollama.image.model", "digest": f"sha256:{pinned}", "size": 68},
+            {"mediaType": "application/vnd.ollama.image.projector", "digest": "sha256:" + "cd" * 32, "size": 1},
+        ]}),
+        encoding="utf-8",
+    )
+    report = discover_and_link_local_models(registry, models_dir=tmp_path / "m", ollama_dir=ollama_dir)
+    assert "Qwen3.8-27B-UD-Q4_K_M.gguf" in {x["filename"] for x in report["linked"]}
