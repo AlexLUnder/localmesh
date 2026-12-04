@@ -112,7 +112,10 @@ class CollaborationPipeline:
         allow_code_exec: bool = False,
         external_waiter: Optional[ExternalWaiter] = None,
         html_smoke_test: Optional[Callable[[str], Optional[str]]] = None,
+        metrics_hook: Optional[Callable[..., None]] = None,
     ) -> None:
+        #: storage.metrics.MetricsStore.record
+        self.metrics_hook = metrics_hook
         self.registry = registry
         self.external_waiter = external_waiter
         #: runs a generated web app briefly and returns its error (runtime.html_smoke.smoke_test_html), or None
@@ -361,6 +364,7 @@ class CollaborationPipeline:
                         step_result = None  # Automatic fallback to local model in auto mode
                         peer_failure = (remote_peer.name, exc)
 
+            ran_on_peer = step_result is not None
             if step_result is None:
                 if self.external_waiter is not None:
                     # e.g. Qwen4 stopped for a FLUX image turn: wait for it rather than answer with a tiny model
@@ -534,6 +538,22 @@ class CollaborationPipeline:
                     err_msg = exec_res.blocked_reason or exec_res.stderr
                     handoff.artifacts["coder_execution_output"] = f"[Python Execution Error]\n{err_msg}"
 
+            if self.metrics_hook is not None and (ran_on_peer or step_result.notice):
+                # local generations are logged by the pool; here: steps a peer ran, and notices (fallbacks, fixes)
+                try:
+                    self.metrics_hook(
+                        model_id=step_result.model_id,
+                        role=role.value,
+                        source="peer" if ran_on_peer else "notice",
+                        prompt_tokens=step_result.prompt_tokens if ran_on_peer else 0,
+                        completion_tokens=step_result.completion_tokens if ran_on_peer else 0,
+                        ttft_ms=step_result.ttft_ms if ran_on_peer else 0.0,
+                        total_ms=step_result.generation_time_ms if ran_on_peer else 0.0,
+                        tokens_per_second=step_result.tokens_per_second if ran_on_peer else 0.0,
+                        notice=step_result.notice or "",
+                    )
+                except Exception:
+                    pass
             if on_step_done:
                 on_step_done(idx + 1, total_steps, step_result)
 

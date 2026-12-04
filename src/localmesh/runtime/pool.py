@@ -6,7 +6,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import threading
 import time
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
 
 import httpx
 from pydantic import BaseModel, Field
@@ -75,6 +75,32 @@ class ModelPoolManager:
         self._cond = threading.Condition(threading.RLock())
         self._in_use: dict[str, int] = {}
         self._pending_unload: set[str] = set()
+        #: called with one dict per generation (success or failure); see storage.metrics.MetricsStore.record
+        self.on_generation: Optional[Callable[..., None]] = None
+
+    def _report(self, model: ModelSpec, load_ms: float, wait_ms: float, *, result=None, ok: bool = True,
+                error: str = "", total_ms: float = 0.0) -> None:
+        hook = self.on_generation
+        if hook is None:
+            return
+        try:
+            external = bool(getattr(self.backend, "serves_externally", lambda m: False)(model))
+            hook(
+                model_id=model.id,
+                role=model.role.value,
+                source="external" if external else "local",
+                prompt_tokens=result.prompt_tokens if result else 0,
+                completion_tokens=result.completion_tokens if result else 0,
+                ttft_ms=result.ttft_ms if result else 0.0,
+                total_ms=result.total_time_ms if result else total_ms,
+                tokens_per_second=result.tokens_per_second if result else 0.0,
+                load_ms=load_ms,
+                wait_ms=wait_ms,
+                ok=ok,
+                error=error,
+            )
+        except Exception:
+            pass  # metrics must never break a generation
 
     def _key(self, model: ModelSpec) -> str:
         try:
@@ -240,7 +266,10 @@ class ModelPoolManager:
         images: Optional[list[str]] = None,
     ) -> tuple[GenerationResult, float]:
         """Acquire the model (hot-swapping if necessary) and run inference."""
+        t_checkout = time.perf_counter()
         load_ms = self._checkout(model)
+        wait_ms = max(0.0, (time.perf_counter() - t_checkout) * 1000 - load_ms)  # queued behind other work
+        t_gen = time.perf_counter()
         kwargs: dict = {
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -271,8 +300,15 @@ class ModelPoolManager:
                     user_prompt,
                     **kwargs,
                 )
+        except BaseException as exc:
+            cancelled = cancel_event is not None and cancel_event.is_set()
+            if not cancelled:
+                self._report(model, load_ms, wait_ms, ok=False, error=f"{type(exc).__name__}: {exc}",
+                             total_ms=(time.perf_counter() - t_gen) * 1000)
+            raise
         finally:
             self._release(model.id)
+        self._report(model, load_ms, wait_ms, result=result)
         return result, load_ms
 
     def stats(self) -> PoolStats:
