@@ -40,3 +40,13 @@ def test_coder_prompt_allows_only_the_named_library() -> None:
     p = _coder_prompt("Sviluppa un gioco in three.js")
     assert "zero external CDN dependencies" not in p and "import * as THREE from 'three'" in p
     assert "zero external CDN dependencies" in _coder_prompt("Crea un gioco arcade giocabile in HTML")
+
+
+def test_web_app_prompt_does_not_force_a_neon_style() -> None:
+    import inspect
+
+    from localmesh.orchestrator import pipeline
+
+    src = inspect.getsource(pipeline)
+    assert "crisp neon dark visuals" not in src
+    assert "Do not default to a neon" in src

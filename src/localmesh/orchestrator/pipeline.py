@@ -300,7 +300,10 @@ class CollaborationPipeline:
                     "starting with `<!DOCTYPE html>` and ending with `</html>`, with inline `<style>` and `<script>`, "
                     + deps_rule +
                     "For games/interactive Canvas apps: use `requestAnimationFrame` with clamped delta-time (`dt`), call `e.preventDefault()` on Arrow keys and Space, "
-                    "include Start / Playing / Game Over states, crisp neon dark visuals, particle/trail feedback, visible Score + Best Score, and a clickable Restart button."
+                    "include Start / Playing / Game Over states, particle/trail feedback, visible Score + Best Score, and a clickable Restart button. "
+                    "Visual style: follow any style the user names; otherwise choose an art direction that fits the subject "
+                    "(e.g. bright blocky voxels for a Minecraft-like game, colorful cartoon for a platformer, natural tones for a farm or nature theme). "
+                    "Do not default to a neon/cyberpunk look unless the request calls for it."
                 )
             if mcp_hint and role in {SpecialistRole.REASONER, SpecialistRole.CODER}:
                 prompt += f"\n\n{mcp_hint}"
