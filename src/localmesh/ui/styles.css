@@ -1729,3 +1729,4 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .gpu-busy-text { color: var(--muted); line-height: 1.4; }
 .gpu-busy-note .btn-ghost { min-height: 40px; }
 .spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }
+.spec-external { font-size: 0.7rem; color: var(--accent-2); margin-top: 2px; overflow-wrap: anywhere; }

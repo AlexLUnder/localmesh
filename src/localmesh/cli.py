@@ -530,6 +530,13 @@ def serve(
         help="Optional llama.cpp RPC worker address(es) (e.g. 192.168.1.50:50052) for wired LAN VRAM pooling.",
     ),
     no_auth: bool = typer.Option(False, "--no-auth", help=_NO_AUTH_HELP),
+    external: Optional[list[str]] = typer.Option(
+        None,
+        "--external",
+        envvar="LOCALMESH_EXTERNAL",
+        help="MODEL=URL: use a llama-server another service already runs for this catalog model "
+        "(e.g. qwen4-35b-a3b=http://127.0.0.1:11450) instead of loading a second copy. Repeatable.",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     explicit_token = bool(token)
@@ -542,6 +549,8 @@ def serve(
 
     mesh_line = f"\n[bold]Mesh Peers:[/bold] {len(mesh.peers)} configured" if mesh else ""
     rpc_line = f"\n[bold]LAN VRAM Pool (--rpc):[/bold] {', '.join(rpc)}" if rpc else ""
+    if external:
+        rpc_line += f"\n[bold]External llama-server:[/bold] {', '.join(external)}"
     auth_line = "\n[bold]Security:[/bold] Bearer Token enabled" if token else ""
     exec_line = "\n[bold]Python Auto-Exec:[/bold] [yellow]Enabled (--allow-code-exec)[/yellow]" if allow_code_exec else "\n[bold]Python Auto-Exec:[/bold] Disabled (safe default)"
     console.print(
@@ -577,6 +586,7 @@ def serve(
         backend_engine=engine if engine in {"auto", "llama", "mlx"} else "auto",
         allow_code_exec=allow_code_exec,
         rpc_workers=rpc,
+        external_servers=external,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

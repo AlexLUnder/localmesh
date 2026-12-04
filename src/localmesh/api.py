@@ -605,6 +605,7 @@ def create_app(
     backend_engine: Literal["auto", "llama", "mlx"] = "auto",
     allow_code_exec: bool = False,
     rpc_workers: Optional[list[str]] = None,
+    external_servers: Optional[list[str]] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -627,6 +628,22 @@ def create_app(
             return _model_files_present(resolved_models_dir, m)
 
         registry.availability = _model_on_disk
+    from localmesh.runtime.external import parse_external_specs
+
+    external_map = parse_external_specs(external_servers or [], registry) if not mock else {}
+    if external_map:
+        from localmesh.runtime.external import external_for as _external_for
+
+        def _external_ok(m) -> bool:
+            return _external_for(m, external_map) is not None
+
+        _disk_check = registry.availability
+
+        def _available(m) -> bool:
+            return _external_ok(m) or bool(_disk_check and _disk_check(m))
+
+        registry.served_externally = _external_ok
+        registry.availability = _available
     resolved_bin_dir = bin_dir or default_bin_dir()
 
     use_mlx = (
@@ -651,6 +668,7 @@ def create_app(
                 registry=registry,
                 enable_speculative=speculative,
                 rpc_workers=rpc_workers,
+                external_servers=external_map,
             )))
             if use_mlx
             else LlamaServerBackend(
@@ -659,6 +677,7 @@ def create_app(
                 registry=registry,
                 enable_speculative=speculative,
                 rpc_workers=rpc_workers,
+                external_servers=external_map,
             )
         )
     )
@@ -805,8 +824,10 @@ def create_app(
 
         specialists = []
         for role, model in lineup.items():
-            downloaded = model_files_present(resolved_models_dir, model)
-            version_status = model_version_status(resolved_models_dir, model) if downloaded else None
+            ext = external_map.get(model.filename) if not model.mmproj_filename else None
+            served_by = ext.base_url if ext is not None and ext.healthy() else None
+            downloaded = bool(served_by) or model_files_present(resolved_models_dir, model)
+            version_status = model_version_status(resolved_models_dir, model) if downloaded and not served_by else None
             specialists.append(
                 {
                     "role": role.value,
@@ -819,6 +840,8 @@ def create_app(
                     "downloaded": downloaded,
                     "filename": model.filename,
                     "parts": len(model.part_filenames()),
+                    # set when another service keeps this model loaded (--external): LocalMesh sends requests there
+                    "served_by": served_by,
                     # "outdated": the local file is an older upload than the version LocalMesh was tested with
                     "version_status": version_status,
                     "has_mmproj": bool(model.mmproj_filename),

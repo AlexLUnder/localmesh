@@ -142,6 +142,13 @@ class ModelPoolManager:
             self._loaded[model.id] = _PoolEntry(model=model, memory_gb=0.0, key=key)
             return False, load_ms
 
+        serves_externally = getattr(self.backend, "serves_externally", None)
+        if callable(serves_externally) and serves_externally(model):
+            # Another service keeps this model in its own VRAM: nothing to evict, nothing to account for.
+            load_ms = self.backend.load(model, self.profile)
+            self._loaded[model.id] = _PoolEntry(model=model, memory_gb=0.0, key=key)
+            return False, load_ms
+
         needed_gb = model.estimated_memory_gb(self.profile.use_gpu)
         evicted: list[str] = []
         deadline = time.monotonic() + self.wait_timeout_s

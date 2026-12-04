@@ -131,6 +131,8 @@ class ModelRegistry:
         self._by_id = {m.id: m for m in models}
         #: optional "is this model's file on disk?" checker, set by the server (see select_best_model)
         self.availability: Optional[Callable[[ModelSpec], bool]] = None
+        #: optional "is this model served by a healthy external llama-server?" checker (runtime/external.py)
+        self.served_externally: Optional[Callable[[ModelSpec], bool]] = None
 
     @classmethod
     def default_config_path(cls) -> Path:
@@ -198,6 +200,13 @@ class ModelRegistry:
         candidates = self.by_role(role)
         if not candidates:
             raise ValueError(f"No models registered for role '{role.value}'.")
+        # A model another service already keeps in VRAM (configured with --external) costs no local memory:
+        # it wins over anything LocalMesh would have to load itself, on any tier.
+        if self.served_externally is not None:
+            external = [m for m in candidates if self._is_served_externally(m)]
+            if external:
+                return max(external, key=lambda m: (m.params_b, m.ctx_size))
+
         # opt-in models (e.g. a new architecture still being benchmarked) are only used once downloaded
         if any(m.opt_in for m in candidates):
             downloaded_opt_in = {m.id for m in candidates if m.opt_in and self._is_available(m)}
@@ -232,6 +241,12 @@ class ModelRegistry:
         raise RuntimeError(
             f"No model for role '{role.value}' fits memory budget ({profile.safe_memory_budget_gb} GB)."
         )
+
+    def _is_served_externally(self, m: ModelSpec) -> bool:
+        try:
+            return bool(self.served_externally and self.served_externally(m))
+        except Exception:
+            return False
 
     def _is_available(self, m: ModelSpec) -> bool:
         if self.availability is None:
