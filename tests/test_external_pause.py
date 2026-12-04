@@ -18,7 +18,7 @@ from localmesh.runtime.backend import MockBackend
 from localmesh.runtime.external import ExternalServer, parse_external_specs, paused_server_for_role
 from localmesh.runtime.pool import ModelPoolManager
 
-from tests.test_external_server import _FakeLlama
+from test_external_server import _FakeLlama  # tests/ is on sys.path (rootdir conftest)
 
 
 def _free_port() -> int:
