@@ -1726,6 +1726,10 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   justify-items: start;
 }
 .gpu-busy-note[hidden] { display: none; }
+/* who holds the GPU right now (read-only status of the services that share it) */
+.gpu-status-note { margin: 0 0 12px; padding: 8px 12px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface-2); font-size: 0.8rem; line-height: 1.5; display: grid; gap: 2px; }
+.gpu-status-note[hidden] { display: none; }
+.gpu-status-note .gpu-status-sub { color: var(--muted); font-size: 0.74rem; }
 .gpu-busy-text { color: var(--muted); line-height: 1.4; }
 .gpu-busy-note .btn-ghost { min-height: 40px; }
 .spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }

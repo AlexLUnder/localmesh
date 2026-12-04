@@ -499,6 +499,29 @@ document.querySelectorAll(".modal-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchModalTab(btn.dataset.tab));
 });
 
+// Who holds the GPU now (the LLM service LocalMesh uses, or a neighbour such as the image worker).
+function renderGpuStatus(info) {
+  const box = document.getElementById("gpuStatusNote");
+  if (!box) return;
+  if (!info) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  const mins = info.since_s ? Math.floor(info.since_s / 60) : 0;
+  let head;
+  if (info.holder_kind === "llm") head = `GPU in use by ${info.holder} (ready for chat)`;
+  else if (info.holder_kind === "neighbor") head = mins ? `GPU in use by ${info.holder} for ${mins} min: chat waits for it` : `GPU in use by ${info.holder}: chat waits for it`;
+  else if (info.holder_kind === "other") head = "GPU in use by another job: chat waits for it";
+  else head = "GPU free: the model service is not running";
+  const STATE = { idle: "idle", preparing: "taking the GPU", active: "using the GPU", restoring: "giving the GPU back", unknown: "not reachable" };
+  const subs = (info.neighbors || []).map((n) => `${n.name}: ${STATE[n.reachable ? n.state : "unknown"] || n.state}`);
+  box.innerHTML =
+    `<div><strong>${escapeHtml(t(head))}</strong></div>` +
+    subs.map((line) => `<div class="gpu-status-sub">${escapeHtml(t(line))}</div>`).join("");
+  box.hidden = false;
+}
+
 function renderGpuBusy(info) {
   const box = document.getElementById("gpuBusyNote");
   if (!box) return;
@@ -572,6 +595,7 @@ function applySystemData(data) {
     <div class="hw-stat"><div class="hw-stat-k">Budget</div><div class="hw-stat-v">${budgetGb} GB</div></div>
   `;
 
+  renderGpuStatus(data.gpu_status);
   renderGpuBusy(data.gpu_busy);
 
   const list = document.getElementById("specialistList");
