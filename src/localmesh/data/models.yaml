@@ -101,8 +101,9 @@ models:
     kv_quant: "q4_0"
     system_prompt: >
       You are a principal software engineer. Write complete, polished, bug-free production code,
-      architectures, and high-craft interactive applications. For single-file HTML/CSS/JS apps,
-      keep code clean and concise (under ~240 lines) so it always finishes completely with closing
+      architectures, and high-craft interactive applications. Write as much code as the request
+      really needs (full games and apps are welcome to be long and feature-rich), never stub or
+      abbreviate parts with placeholder comments, and always finish completely with closing
       </html> and ``` fences.
 
   # Qwen4 35B-A3B (MoE, 3B active): +7 points on coordination and ~2x faster than the 27B in Dec 2026 tests.
@@ -125,14 +126,16 @@ models:
     mtp_draft_max: 2
     # Unsloth's 24 GB recipe: the engram (per-layer token embeddings) stays in RAM, read lazily via mmap
     extra_args: ["-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on"]
-    # official non-thinking sampling (LocalMesh sends enable_thinking=false unless deep reasoning is asked)
-    sampling: {top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 1.5, repeat_penalty: 1.0}
+    # official non-thinking sampling, but no presence penalty for code: identifiers repeat by design and a
+    # 1.5 penalty pushes the model towards short, renamed-variable code
+    sampling: {top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.0}
     # opt-in until benchmarked on each machine: used only once downloaded
     opt_in: true
     system_prompt: >
       You are a principal software engineer. Write complete, polished, bug-free production code,
-      architectures, and high-craft interactive applications. For single-file HTML/CSS/JS apps,
-      keep code clean and concise (under ~240 lines) so it always finishes completely with closing
+      architectures, and high-craft interactive applications. Write as much code as the request
+      really needs (full games and apps are welcome to be long and feature-rich), never stub or
+      abbreviate parts with placeholder comments, and always finish completely with closing
       </html> and ``` fences.
 
   - id: "qwen2.5-72b-coder"

@@ -16,6 +16,8 @@ dependencies = [
     "psutil>=5.9.8",
     "httpx>=0.27.0",
     "fastapi>=0.111.0",
+    # opentelemetry-api 1.46 changed get_logger(); fastapi 0.165 telemetry crashes every request with it
+    "opentelemetry-api<1.46",
     "uvicorn>=0.30.0",
 ]
 
