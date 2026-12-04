@@ -152,6 +152,20 @@ def _read_windows_adapter_registry() -> list[dict]:
     return entries
 
 
+# GPU clients that hold little VRAM (WDDM lists every desktop app; per-process memory is not reported there)
+_DESKTOP_GPU_PATH_MARKERS = (
+    "/windows/system32/",
+    "/windows/systemapps/",
+    "/windowsapps/",
+    "/windows/explorer.exe",
+    "edgewebview",
+    "/microsoft/edge/",
+    "microsoft shared/ink/",
+    "nvidia app/cef/",
+)
+_HEAVY_GPU_NAMES = ("llama", "ollama", "python", "comfy", "flux", "strata", "lmstudio", "lm studio", "vllm", "koboldcpp")
+
+
 class HardwareProfiler:
     """Detects local CPU, RAM, and GPU specs and computes safe execution budgets."""
 
@@ -448,7 +462,17 @@ class HardwareProfiler:
                 used_gb: Optional[float] = round(float(parts[2]) / 1024.0, 2)
             except ValueError:
                 used_gb = None
-            out.append({"pid": pid, "name": Path(parts[1].replace("\\", "/")).name or parts[1], "used_gb": used_gb})
+            path = parts[1].replace("\\", "/")
+            if any(marker in path.lower() for marker in _DESKTOP_GPU_PATH_MARKERS):
+                continue  # Windows shell / browsers / overlays: a few MB each, never the culprit
+            out.append({"pid": pid, "name": Path(path).name or parts[1], "path": parts[1], "used_gb": used_gb})
+
+        def _weight(p: dict) -> tuple:
+            name = p["name"].lower()
+            heavy = any(k in name for k in _HEAVY_GPU_NAMES)
+            return (0 if heavy else 1, -(p["used_gb"] or 0.0))
+
+        out.sort(key=_weight)
         return out
 
     @staticmethod
