@@ -168,7 +168,7 @@ def test_output_budget_is_not_shrunk_by_vram_held_by_the_external_server(tmp_pat
     common = dict(mock=False, models_dir=tmp_path / "models", bin_dir=tmp_path / "bin")
     with_ext = api_mod.create_app(db_path=tmp_path / "a.sqlite", external_servers=[f"qwen4-35b-a3b={fake_server}"], **common)
     budget = TestClient(with_ext).get("/api/system").json()["context_budget"]
-    assert budget["max_output_tokens"] == 6144  # tier 2, not 3584
+    assert budget["max_output_tokens"] == 16384  # a quarter of the external server's 64K window, not tier 0's 3584
     without = api_mod.create_app(db_path=tmp_path / "b.sqlite", **common)
     assert TestClient(without).get("/api/system").json()["context_budget"]["max_output_tokens"] == 3584
 
@@ -179,3 +179,11 @@ def test_truncated_blender_script_gets_an_actionable_message() -> None:
     cut = "import bpy\n\nbpy.ops.mesh.primitive_uv_sphere_add(radius=1, location=(0, 0,\n"
     msg = check_blender_script_safety(cut)
     assert msg and msg.startswith("The script is incomplete: the answer was cut off")
+
+
+def test_coder_prompt_and_sampling_do_not_force_short_code() -> None:
+    reg = ModelRegistry.load_default()
+    for mid in ("qwen4-35b-a3b-coder", "qwen3.8-27b-coder"):
+        assert "240 lines" not in reg.get(mid).system_prompt
+    assert reg.get("qwen4-35b-a3b-coder").sampling["presence_penalty"] == 0.0
+    assert reg.get("qwen4-35b-a3b-writer").sampling["presence_penalty"] == 1.5

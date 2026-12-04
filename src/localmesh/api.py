@@ -651,12 +651,19 @@ def create_app(
     def _context_budget_for(profile, preset: str):
         """Prompt/output budgets. Local VRAM only limits models LocalMesh loads itself: when an external
         llama-server (--external) answers, its model is not squeezed into the VRAM left next to it."""
-        external_up = any(srv.healthy() for srv in set(external_map.values()))
-        return RuntimeTuner.context_budget(
+        up = [srv for srv in set(external_map.values()) if srv.healthy()]
+        budget = RuntimeTuner.context_budget(
             profile.tier,
             preset,
-            safe_memory_budget_gb=None if external_up else profile.safe_memory_budget_gb,
+            safe_memory_budget_gb=None if up else profile.safe_memory_budget_gb,
         )
+        if up:
+            # a long-context external server (Qwen4 at 64K) can write whole apps: a quarter of its window
+            scale = {"compact": 0.6, "auto": 1.0, "extended": 1.5}.get(budget.preset, 1.0)
+            ext_out = int(min(srv.ctx_size() for srv in up) // 4 * scale)
+            out = max(budget.max_output_tokens, min(RuntimeTuner.MAX_OUTPUT_TOKENS, ext_out))
+            budget = budget.model_copy(update={"max_output_tokens": out})
+        return budget
 
     use_mlx = (
         not mock
@@ -1791,7 +1798,8 @@ def create_app(
             if req.session_id and active_cancels.get(req.session_id) is cancel_ev:
                 active_cancels.pop(req.session_id, None)
 
-        budget = state["context_budget"]
+        # re-read per run: the external server may have come back (or gone) since startup
+        budget = _context_budget_for(state["profile"], state["context_preset"]) if external_map else state["context_budget"]
         return StreamingResponse(
             iter_pipeline_sse(
                 state["pipeline"],

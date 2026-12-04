@@ -46,6 +46,8 @@ class RuntimeTuner:
 
     #: free VRAM/RAM beyond the model estimate required before a model's long Extended context is used
     LONG_CONTEXT_HEADROOM_GB = 3.0
+    #: hard ceiling for one reply (~1000+ lines of code); the backend still clamps it to the free context
+    MAX_OUTPUT_TOKENS = 16384
 
     _BASE_CONTEXT_BY_TIER = {
         HardwareTier.TIER_0_ULTRALIGHT: dict(
@@ -103,7 +105,7 @@ class RuntimeTuner:
             handoff_token_budget=max(400, min(8192, int(round(base["handoff_token_budget"] * scale)))),
             max_history_chars=max(1200, min(28000, int(round(base["max_history_chars"] * scale)))),
             max_doc_chars=max(1500, min(24000, int(round(base["max_doc_chars"] * scale)))),
-            max_output_tokens=max(512, min(8192, int(round(base["max_output_tokens"] * scale)))),
+            max_output_tokens=max(512, min(cls.MAX_OUTPUT_TOKENS, int(round(base["max_output_tokens"] * scale)))),
             max_turns=max(3, min(30, int(round(base["max_turns"] * scale)))),
         )
 
