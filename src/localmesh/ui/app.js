@@ -2286,7 +2286,10 @@ async function sendPrompt(text) {
         const payload = JSON.parse(dataStr);
 
         if (eventType === "step_start") {
-          ribbonText.textContent = ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
+          const waitingGpu = String(payload.model_id || "").includes("waiting for the GPU");
+          ribbonText.textContent = waitingGpu
+            ? t("Waiting for the GPU: another job is using it, the answer starts as soon as it is free...")
+            : ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
           if (chips[payload.index]) {
             // same step restarted elsewhere (mesh peer failed -> local model): relabel, don't add a chip
             activeStepLabel = `${payload.role} (${payload.model_id})`;

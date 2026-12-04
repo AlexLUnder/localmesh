@@ -537,6 +537,16 @@ def serve(
         help="MODEL=URL: use a llama-server another service already runs for this catalog model "
         "(e.g. qwen4-35b-a3b=http://127.0.0.1:11450) instead of loading a second copy. Repeatable.",
     ),
+    external_pause: Optional[Path] = typer.Option(
+        None,
+        "--external-pause",
+        envvar="LOCALMESH_EXTERNAL_PAUSE",
+        help="Marker file another job creates while it stops the --external server on purpose (e.g. a FLUX GPU turn). "
+        "While it exists, requests wait for the server instead of falling back to small local models.",
+    ),
+    external_wait: float = typer.Option(
+        1200.0, "--external-wait", help="Longest wait (seconds) for a paused --external server before falling back.",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     explicit_token = bool(token)
@@ -551,6 +561,8 @@ def serve(
     rpc_line = f"\n[bold]LAN VRAM Pool (--rpc):[/bold] {', '.join(rpc)}" if rpc else ""
     if external:
         rpc_line += f"\n[bold]External llama-server:[/bold] {', '.join(external)}"
+        if external_pause:
+            rpc_line += f" (waits while {external_pause} exists)"
     auth_line = "\n[bold]Security:[/bold] Bearer Token enabled" if token else ""
     exec_line = "\n[bold]Python Auto-Exec:[/bold] [yellow]Enabled (--allow-code-exec)[/yellow]" if allow_code_exec else "\n[bold]Python Auto-Exec:[/bold] Disabled (safe default)"
     console.print(
@@ -587,6 +599,8 @@ def serve(
         allow_code_exec=allow_code_exec,
         rpc_workers=rpc,
         external_servers=external,
+        external_pause_file=external_pause,
+        external_wait_s=external_wait,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 
