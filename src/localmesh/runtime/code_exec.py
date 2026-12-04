@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import json
 import os
 import re
 import shutil
@@ -16,30 +17,16 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 
-_SCRIPT_TAG_RE = re.compile(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.DOTALL | re.IGNORECASE)
+_SCRIPT_TAG_RE = re.compile(r"<script(?![^>]*\bsrc=)([^>]*)>(.*?)</script>", re.DOTALL | re.IGNORECASE)
+_SCRIPT_TYPE_RE = re.compile(r"""\btype\s*=\s*["']?([^"'\s>]+)""", re.IGNORECASE)
+_CLASSIC_JS_TYPES = {"", "text/javascript", "application/javascript", "text/ecmascript", "application/ecmascript"}
+_JSON_SCRIPT_TYPES = {"importmap", "application/json", "application/ld+json", "speculationrules"}
 
 
-def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]:
-    """Validate HTML5 structure and inline JS syntax via `node --check` when available."""
-    stripped = html_code.strip()
-    lower = stripped.lower()
-    if "<html" not in lower and "<!doctype html" not in lower:
-        return "HTML output is missing <!DOCTYPE html> / <html> root."
-    if "</html>" not in lower:
-        return "HTML output appears truncated (missing closing </html> tag)."
-
-    scripts = [s.strip() for s in _SCRIPT_TAG_RE.findall(stripped) if s.strip()]
-    if not scripts:
-        return None
-
-    node_bin = shutil.which("node")
-    if not node_bin:
-        return None
-
-    combined_js = "\n;\n".join(scripts)
+def _node_check(node_bin: str, code: str, suffix: str, timeout_s: float) -> Optional[str]:
     with tempfile.TemporaryDirectory(prefix="localmesh_js_") as tmpdir:
-        js_path = Path(tmpdir) / "app.js"
-        js_path.write_text(combined_js, encoding="utf-8")
+        js_path = Path(tmpdir) / f"app{suffix}"
+        js_path.write_text(code, encoding="utf-8")
         try:
             proc = subprocess.run(
                 [node_bin, "--check", str(js_path)],
@@ -48,11 +35,58 @@ def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]
                 timeout=timeout_s,
                 check=False,
             )
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or "JavaScript syntax error").strip()
-                return err[-400:]
         except (subprocess.SubprocessError, OSError):
             return None
+        if proc.returncode != 0:
+            return (proc.stderr or proc.stdout or "JavaScript syntax error").strip()[-400:]
+    return None
+
+
+def validate_html_js(html_code: str, *, timeout_s: float = 5.0) -> Optional[str]:
+    """Validate HTML5 structure and inline script syntax (`node --check` when available).
+
+    Each inline script is checked by its type, as the browser runs it: classic scripts as .js, ES modules
+    (`type="module"`, e.g. Three.js with an import map) as .mjs, import maps / JSON blocks as JSON; other types
+    (shaders, templates) are data and are skipped. Checking an import map as JavaScript failed every Three.js
+    game and triggered a pointless full rewrite."""
+    stripped = html_code.strip()
+    lower = stripped.lower()
+    if "<html" not in lower and "<!doctype html" not in lower:
+        return "HTML output is missing <!DOCTYPE html> / <html> root."
+    if "</html>" not in lower:
+        return "HTML output appears truncated (missing closing </html> tag)."
+
+    classic: list[str] = []
+    modules: list[str] = []
+    for attrs, body in _SCRIPT_TAG_RE.findall(stripped):
+        body = body.strip()
+        if not body:
+            continue
+        m = _SCRIPT_TYPE_RE.search(attrs)
+        stype = (m.group(1) if m else "").strip().lower()
+        if stype in _JSON_SCRIPT_TYPES:
+            try:
+                json.loads(body)
+            except ValueError as exc:
+                return f'<script type="{stype}"> is not valid JSON: {exc}'
+        elif stype == "module":
+            modules.append(body)
+        elif stype in _CLASSIC_JS_TYPES:
+            classic.append(body)
+    if not classic and not modules:
+        return None
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return None
+    if classic:
+        err = _node_check(node_bin, "\n;\n".join(classic), ".js", timeout_s)
+        if err:
+            return err
+    for body in modules:  # each module is its own scope
+        err = _node_check(node_bin, body, ".mjs", timeout_s)
+        if err:
+            return err
     return None
 
 
