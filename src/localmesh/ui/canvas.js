@@ -522,6 +522,21 @@ function parseCsvRows(text) {
   });
 }
 
+// Sandbox flags for model-written mini-apps: scripts run in an opaque origin (never allow-same-origin);
+// pointer lock is needed by first-person games (Minecraft-like mouse look), and is released with Esc.
+const MINI_APP_SANDBOX = "allow-scripts allow-forms allow-modals allow-pointer-lock";
+const MINI_APP_ALLOW = "fullscreen; gamepad";
+
+// In-memory storage shim (localStorage throws in an opaque origin) + uncaught-error reporter for the canvas.
+function prepareMiniAppHtml(content) {
+  const storageShim = `<script>(function(){try{window.localStorage.getItem("__t");}catch(e){var _m=function(){var s={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null;},setItem:function(k,v){s[String(k)]=String(v);},removeItem:function(k){delete s[String(k)];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}};};try{Object.defineProperty(window,"localStorage",{value:_m(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:_m(),configurable:true});}catch(_){}}})();</script>`;
+  const errorReporter = `<script>(function(){function send(m,l){try{parent.postMessage({type:"lm-app-error",message:String(m||"Error"),line:l||0},"*");}catch(_){}}window.addEventListener("error",function(e){send(e.message||(e.error&&e.error.message),e.lineno);});window.addEventListener("unhandledrejection",function(e){var r=e.reason;send(r&&r.message?r.message:r,0);});})();</script>`;
+  const rawHtml = String(content || "");
+  return /<head[^>]*>/i.test(rawHtml)
+    ? rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${storageShim}${errorReporter}`)
+    : `${storageShim}${errorReporter}\n${rawHtml}`;
+}
+
 export class CanvasController {
   constructor(els, onToast, onStateChange = null) {
     this.els = els;
@@ -618,7 +633,7 @@ export class CanvasController {
         '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">' +
         `<title>${escapeHtml(art.title || art.filename || "Mini-app")}</title>` +
         '<style>html,body{margin:0;height:100%;background:#0b0f0e}iframe{border:0;width:100%;height:100%;display:block}</style>' +
-        `</head><body><iframe sandbox="allow-scripts allow-forms allow-modals" srcdoc="${escapeHtml(art.content)}"></iframe></body></html>`;
+        `</head><body><iframe sandbox="${MINI_APP_SANDBOX}" allow="${MINI_APP_ALLOW}" srcdoc="${escapeHtml(prepareMiniAppHtml(art.content))}"></iframe></body></html>`;
       const blob = new Blob([wrapper], { type: "text/html;charset=utf-8" });
       window.open(URL.createObjectURL(blob), "_blank", "noopener,noreferrer");
     });
@@ -754,15 +769,9 @@ export class CanvasController {
       iframe.className = "canvas-iframe";
       // Keep strict origin isolation (no allow-same-origin), but inject an in-memory storage shim
       // so apps calling localStorage.getItem(...) don't crash on line 1 with SecurityError.
-      iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-modals");
-      const storageShim = `<script>(function(){try{window.localStorage.getItem("__t");}catch(e){var _m=function(){var s={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null;},setItem:function(k,v){s[String(k)]=String(v);},removeItem:function(k){delete s[String(k)];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}};};try{Object.defineProperty(window,"localStorage",{value:_m(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:_m(),configurable:true});}catch(_){}}})();</script>`;
-      // Report uncaught errors to the canvas (a crashed game otherwise just shows a frozen HUD).
-      const errorReporter = `<script>(function(){function send(m,l){try{parent.postMessage({type:"lm-app-error",message:String(m||"Error"),line:l||0},"*");}catch(_){}}window.addEventListener("error",function(e){send(e.message||(e.error&&e.error.message),e.lineno);});window.addEventListener("unhandledrejection",function(e){var r=e.reason;send(r&&r.message?r.message:r,0);});})();</script>`;
-      const rawHtml = String(art.content || "");
-      const shimmedHtml = /<head[^>]*>/i.test(rawHtml)
-        ? rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${storageShim}${errorReporter}`)
-        : `${storageShim}${errorReporter}\n${rawHtml}`;
-      iframe.srcdoc = shimmedHtml;
+      iframe.setAttribute("sandbox", MINI_APP_SANDBOX);
+      iframe.setAttribute("allow", MINI_APP_ALLOW);
+      iframe.srcdoc = prepareMiniAppHtml(art.content);
       this._appFrame = iframe;
       iframe.addEventListener("load", () => {
         try {
