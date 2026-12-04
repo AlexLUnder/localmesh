@@ -71,6 +71,8 @@ with sync_playwright() as p:
         page.wait_for_timeout(800)
     app_frames = [f for f in page.frames if f != page.main_frame]
     check(bool(app_frames), "HTML mini-app runs in the canvas iframe")
+    sandbox = page.get_attribute("iframe.canvas-iframe", "sandbox") or ""
+    check("allow-pointer-lock" in sandbox and "allow-same-origin" not in sandbox, "mini-app sandbox: pointer lock, opaque origin")
     if app_frames:
         app_frames[-1].evaluate("setTimeout(() => { throw new TypeError('smoke-test crash'); }, 10)")
         try:
