@@ -389,6 +389,12 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^Updated (\w+) -> (\w+)\. Restart LocalMesh and refresh your browser\.$/, "Aggiornato $1 → $2. Riavvia LocalMesh e ricarica la pagina."],
+  [/^Updated (\w+) -> (\w+) \(dependencies refreshed\)\. Restart LocalMesh and refresh your browser\.$/, "Aggiornato $1 → $2 (dipendenze aggiornate). Riavvia LocalMesh e ricarica la pagina."],
+  [/^Updated (\w+) -> (\w+)\. Dependencies changed: stop LocalMesh, run (.+), then start LocalMesh again\.$/s, "Aggiornato $1 → $2. Sono cambiate le dipendenze: ferma LocalMesh, esegui $3 e poi riavvialo."],
+  [/^Already up to date \((\w+)\)\.$/, "Già aggiornato ($1)."],
+  [/^LocalMesh is up to date \((\w+)\)\.$/, "LocalMesh è aggiornato ($1)."],
+  [/^Update available: (\w+) -> (\w+)$/, "Aggiornamento disponibile: $1 → $2"],
   [/^That address is this LocalMesh node itself, not another machine\.$/, "Quell'indirizzo è questo stesso nodo LocalMesh, non un'altra macchina."],
   [/^This is not a Blender script \(it never imports bpy\)\. Press Regenerate to get a Blender 3D script\.$/, "Non è uno script Blender (non importa bpy). Premi Rigenera per ottenere uno script 3D per Blender."],
   [/^The script imports (.+), which is not available inside Blender\. Press Regenerate to get a pure Blender \(bpy\) script\.$/, "Lo script importa $1, che non è disponibile in Blender. Premi Rigenera per ottenere uno script Blender (bpy) puro."],
