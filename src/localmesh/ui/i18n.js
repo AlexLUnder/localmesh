@@ -165,6 +165,8 @@ const IT = {
   "Auto by Tier (balanced)": "Automatico per tier (bilanciato)",
   "Extended (up to 128K on Tier 2 · long docs & chats)": "Esteso (fino a 128K su Tier 2 · documenti e chat lunghe)",
   "GPU busy with other apps": "GPU occupata da altre app",
+  "Fix it": "Correggi",
+  "line": "riga",
   "Detect GPU again": "Rileva di nuovo la GPU",
   "The GPU is still busy": "La GPU è ancora occupata",
   "Older upload than the tested version: delete it and download again.": "Versione più vecchia di quella testata: eliminala e scaricala di nuovo.",
@@ -393,6 +395,8 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^The app in the canvas \((.+?)\) crashes with this JavaScript error: "(.*)"(?: at line (\d+))?\. Fix the bug and return the complete corrected file in one ```html block\.$/s, (m, f, e, l) => `L'app nel canvas (${f}) si blocca con questo errore JavaScript: "${e}"${l ? ` alla riga ${l}` : ""}. Correggi il bug e restituisci il file completo corretto in un unico blocco \`\`\`html.`],
+  [/^The app stopped with an error: (.+)$/s, "L'app si è bloccata con un errore: $1"],
   [/^The script is incomplete: the answer was cut off before the end \(SyntaxError: (.+)\)\. Press Regenerate\.$/s, "Lo script è incompleto: la risposta si è interrotta prima della fine (SyntaxError: $1). Premi Rigenera."],
   [/^⚠ (.+?) rejected the request \(invalid token\), so this step ran on this device with (.+?)\. Pair this device with (.+?) again \(Mesh, PIN\)\.$/s, "⚠ $1 ha rifiutato la richiesta (token non valido): questo passaggio è stato eseguito su questo dispositivo con $2. Associa di nuovo questo dispositivo a $3 (Mesh, PIN)."],
   [/^⚠ (.+?) did not answer \((.+?)\), so this step ran on this device with (.+?)\.$/s, "⚠ $1 non ha risposto ($2): questo passaggio è stato eseguito su questo dispositivo con $3."],

@@ -65,6 +65,22 @@ with sync_playwright() as p:
     check(page.locator("#appShell.canvas-open, .canvas-open").count() >= 1 or page.locator(".artifact-card").count() >= 1, "canvas/artifact produced")
     page.screenshot(path=f"{SHOTS}/chat.png")
 
+    # A crashing mini-app reports its error in the canvas with a "Fix it" button (the demo coder writes HTML)
+    if page.locator(".app-shell.canvas-open").count() == 0:
+        page.click("#toggleCanvasBtn")
+        page.wait_for_timeout(800)
+    app_frames = [f for f in page.frames if f != page.main_frame]
+    check(bool(app_frames), "HTML mini-app runs in the canvas iframe")
+    if app_frames:
+        app_frames[-1].evaluate("setTimeout(() => { throw new TypeError('smoke-test crash'); }, 10)")
+        try:
+            page.wait_for_selector(".app-error-bar", timeout=5000)
+            bar = page.inner_text(".app-error-bar")
+            check("smoke-test crash" in bar and page.locator(".app-error-bar button").count() == 1, "app crash shown with Fix button")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"app crash shown with Fix button ({exc})")
+    errors[:] = [e for e in errors if "smoke-test crash" not in e]  # the crash above is intentional
+
     # Copy button reports a real result
     page.locator(".copy-msg-btn").last.click()
     page.wait_for_timeout(300)

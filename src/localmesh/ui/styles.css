@@ -1731,3 +1731,7 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .spec-outdated { font-size: 0.7rem; color: var(--warn); margin-top: 2px; }
 .spec-external { font-size: 0.7rem; color: var(--accent-2); margin-top: 2px; overflow-wrap: anywhere; }
 .step-notice { margin: 6px 0; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--warn); color: var(--text); background: color-mix(in srgb, var(--warn) 10%, transparent); font-size: 0.78rem; line-height: 1.4; }
+/* a mini-app in the canvas crashed: show why, offer a fix */
+.app-error-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--surface-2)); font-size: 0.8rem; }
+.app-error-text { flex: 1 1 220px; line-height: 1.4; overflow-wrap: anywhere; }
+.app-error-bar .btn-pull { min-height: 40px; }

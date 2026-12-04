@@ -182,6 +182,22 @@ class MockBackend(InferenceBackend):
                 "3. Execution plan: implement the core solution and synthesize it for the user."
             )
 
+        if role == SpecialistRole.CODER and "single-file html5 app" in lower:
+            # demo mode: a tiny playable canvas app, so the Canvas preview (and its tests) get real HTML
+            return (
+                "```html\n<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"UTF-8\"><title>Demo Game</title>"
+                "<style>html,body{margin:0;height:100%;background:#05060f;color:#e8f6ff;font-family:system-ui}"
+                "#hud{position:fixed;top:10px;left:12px}canvas{display:block}</style></head>"
+                "<body><div id=\"hud\">Score <span id=\"score\">0</span></div><canvas id=\"c\"></canvas><script>"
+                "const c=document.getElementById('c'),x=c.getContext('2d');let t=0,s=0;"
+                "function fit(){c.width=innerWidth;c.height=innerHeight}addEventListener('resize',fit);fit();"
+                "function loop(){t+=0.02;x.fillStyle='#05060f';x.fillRect(0,0,c.width,c.height);"
+                "x.fillStyle='#28f4de';x.beginPath();x.arc(c.width/2+Math.cos(t)*80,c.height/2+Math.sin(t)*80,14,0,7);x.fill();"
+                "s++;document.getElementById('score').textContent=s>>4;requestAnimationFrame(loop)}loop();"
+                "</script></body>\n</html>\n```\n"
+                "Demo mode: a simulated mini-app. Run with --real for games written by your local models."
+            )
+
         if role == SpecialistRole.CODER:
             return (
                 "```python\n"

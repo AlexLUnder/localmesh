@@ -2126,6 +2126,10 @@ async function stopCurrentRun() {
   showToast("Generation stopped");
 }
 
+canvas.onFixRequest = (prompt) => {
+  sendPrompt(t(prompt)); // in the UI language, so the model answers in it too
+};
+
 async function sendPrompt(text) {
   if (!text.trim()) return;
   setEmptyState("none");
