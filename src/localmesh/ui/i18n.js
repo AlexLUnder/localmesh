@@ -166,6 +166,8 @@ const IT = {
   "Extended (up to 128K on Tier 2 · long docs & chats)": "Esteso (fino a 128K su Tier 2 · documenti e chat lunghe)",
   "GPU busy with other apps": "GPU occupata da altre app",
   "Fix it": "Correggi",
+  "Waiting for the GPU: another job is using it, the answer starts as soon as it is free...":
+    "In attesa della GPU: la sta usando un altro lavoro, la risposta parte appena si libera...",
   "line": "riga",
   "Detect GPU again": "Rileva di nuovo la GPU",
   "The GPU is still busy": "La GPU è ancora occupata",
@@ -395,6 +397,7 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^(.*)waiting for the GPU to be free(.*)$/s, "$1in attesa che la GPU si liberi$2"],
   [/^The app in the canvas \((.+?)\) crashes with this JavaScript error: "(.*)"(?: at line (\d+))?\. Fix the bug and return the complete corrected file in one ```html block\.$/s, (m, f, e, l) => `L'app nel canvas (${f}) si blocca con questo errore JavaScript: "${e}"${l ? ` alla riga ${l}` : ""}. Correggi il bug e restituisci il file completo corretto in un unico blocco \`\`\`html.`],
   [/^The app stopped with an error: (.+)$/s, "L'app si è bloccata con un errore: $1"],
   [/^The script is incomplete: the answer was cut off before the end \(SyntaxError: (.+)\)\. Press Regenerate\.$/s, "Lo script è incompleto: la risposta si è interrotta prima della fine (SyntaxError: $1). Premi Rigenera."],

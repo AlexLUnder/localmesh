@@ -608,6 +608,8 @@ def create_app(
     allow_code_exec: bool = False,
     rpc_workers: Optional[list[str]] = None,
     external_servers: Optional[list[str]] = None,
+    external_pause_file: Optional[Path] = None,
+    external_wait_s: float = 1200.0,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -632,7 +634,9 @@ def create_app(
         registry.availability = _model_on_disk
     from localmesh.runtime.external import parse_external_specs
 
-    external_map = parse_external_specs(external_servers or [], registry) if not mock else {}
+    external_map = (
+        parse_external_specs(external_servers or [], registry, pause_file=external_pause_file) if not mock else {}
+    )
     if external_map:
         from localmesh.runtime.external import external_for as _external_for
 
@@ -651,7 +655,8 @@ def create_app(
     def _context_budget_for(profile, preset: str):
         """Prompt/output budgets. Local VRAM only limits models LocalMesh loads itself: when an external
         llama-server (--external) answers, its model is not squeezed into the VRAM left next to it."""
-        up = [srv for srv in set(external_map.values()) if srv.healthy()]
+        # a paused server (GPU turn, still loading) is coming back: size the reply for it, not for the tiny fallback
+        up = [srv for srv in set(external_map.values()) if srv.healthy() or srv.paused()]
         budget = RuntimeTuner.context_budget(
             profile.tier,
             preset,
@@ -664,6 +669,19 @@ def create_app(
             out = max(budget.max_output_tokens, min(RuntimeTuner.MAX_OUTPUT_TOKENS, ext_out))
             budget = budget.model_copy(update={"max_output_tokens": out})
         return budget
+
+    def _wait_for_external(role, cancel_event, notify) -> None:
+        """Hold a step while the external server for its role is paused (e.g. Qwen4 stopped for a FLUX turn)."""
+        if not external_map:
+            return
+        from localmesh.runtime.external import paused_server_for_role
+
+        found = paused_server_for_role(role, registry, external_map)
+        if found is None:
+            return
+        srv, model = found
+        notify(f"{model.id} · waiting for the GPU to be free")
+        srv.wait_until_ready(external_wait_s, cancel_event)
 
     use_mlx = (
         not mock
@@ -736,6 +754,7 @@ def create_app(
         mesh=mesh_coord,
         mcp_client=mcp_mgr,
         allow_code_exec=allow_code_exec,
+        external_waiter=_wait_for_external,
     )
     lan_responder: Optional[LANDiscoveryResponder] = None
     if enable_lan_discovery:
@@ -1076,6 +1095,7 @@ def create_app(
             mesh=state["mesh"],
             mcp_client=mcp_mgr,
             allow_code_exec=allow_code_exec,
+            external_waiter=_wait_for_external,
         )
         new_budget = _context_budget_for(new_profile, state["context_preset"])
         state["context_budget"] = new_budget
@@ -2075,7 +2095,8 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
         # Single-role remote delegation runs locally on this node (no recursive re-delegation)
         active_pipeline = (
-            CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None)
+            CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None,
+                                  external_waiter=_wait_for_external)
             if explicit_roles is not None
             else state["pipeline"]
         )

@@ -39,6 +39,8 @@ class PipelineRunResult(BaseModel):
 
 StepStartCallback = Callable[[int, int, SpecialistRole, str], None]
 StepDoneCallback = Callable[[int, int, StepResult], None]
+#: (role, cancel_event, notify) -> None: blocks while the external server for that role is paused (GPU turn)
+ExternalWaiter = Callable[[SpecialistRole, Optional[threading.Event], Callable[[str], None]], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
 
 
@@ -99,8 +101,10 @@ class CollaborationPipeline:
         mesh: Optional[MeshCoordinator] = None,
         mcp_client: Optional[MCPClientManager] = None,
         allow_code_exec: bool = False,
+        external_waiter: Optional[ExternalWaiter] = None,
     ) -> None:
         self.registry = registry
+        self.external_waiter = external_waiter
         self.profile = profile
         self.pool = pool
         self.router = router or TaskRouter(registry=registry, profile=profile, pool=pool)
@@ -346,6 +350,15 @@ class CollaborationPipeline:
                         peer_failure = (remote_peer.name, exc)
 
             if step_result is None:
+                if self.external_waiter is not None:
+                    # e.g. Qwen4 stopped for a FLUX image turn: wait for it rather than answer with a tiny model
+                    _i = idx + 1
+                    self.external_waiter(
+                        role, cancel_event,
+                        lambda label, _i=_i, _r=role: on_step_start and on_step_start(_i, total_steps, _r, label),
+                    )
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
                 model = self.registry.select_best_model(role, self.profile, prefer_available=True)
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
