@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import subprocess
 import sys
 from typing import Optional
@@ -48,13 +49,14 @@ def detect_repo_dir() -> Optional[Path]:
 
 
 def _run_git(repo_dir: Path, args: list[str], timeout_s: float = 8.0) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(repo_dir), *args],
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=False,
-    )
+    """Run git; a missing binary or a timeout becomes a failed result instead of an HTTP 500."""
+    cmd = ["git", "-C", str(repo_dir), *args]
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(cmd, 127, "", "git is not installed or not on PATH")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(cmd, 124, "", f"git {' '.join(args[:1])} timed out after {timeout_s:.0f}s")
 
 
 def _fetch_latest_commit(repo_dir: Optional[Path], timeout_s: float = 5.0) -> Optional[str]:
@@ -162,18 +164,59 @@ def apply_app_update(repo_dir: Optional[Path] = None) -> AppUpdateApplyResult:
             message=f"Already up to date ({new_sha}).",
         )
 
-    # Refresh package metadata / entry points cleanly without network bloat when deps unchanged
-    subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-e", str(target), "--no-deps", "-q"],
+    # Editable install: code changes only need a restart. Reinstall ONLY when packaging changed
+    # (dependencies, entry points, package data), never blindly while the server is running.
+    changed = _run_git(target, ["diff", "--name-only", prev_sha, new_sha], timeout_s=10.0)
+    packaging_changed = changed.returncode != 0 or any(
+        line.strip() in {"pyproject.toml", "setup.py", "setup.cfg"} for line in (changed.stdout or "").splitlines()
+    )
+    if not packaging_changed:
+        return AppUpdateApplyResult(
+            updated=True,
+            previous_commit=prev_sha,
+            current_commit=new_sha,
+            restart_required=True,
+            message=f"Updated {prev_sha} -> {new_sha}. Restart LocalMesh and refresh your browser.",
+        )
+
+    reinstall_cmd = f'"{sys.executable}" -m pip install -e "{target}"'
+    if os.name == "nt":
+        # Windows locks the running localmesh.exe: pip would uninstall the package and fail to write it back,
+        # leaving "No module named 'localmesh'". The reinstall must happen with LocalMesh stopped.
+        return AppUpdateApplyResult(
+            updated=True,
+            previous_commit=prev_sha,
+            current_commit=new_sha,
+            restart_required=True,
+            message=(
+                f"Updated {prev_sha} -> {new_sha}. Dependencies changed: stop LocalMesh, run {reinstall_cmd}, "
+                "then start LocalMesh again."
+            ),
+        )
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-e", str(target), "-q"],  # with deps: new ones must install
         capture_output=True,
         text=True,
-        timeout=60.0,
+        timeout=600.0,
         check=False,
     )
+    check = subprocess.run(
+        [sys.executable, "-c", "import localmesh, localmesh.api"], capture_output=True, text=True, timeout=60.0, check=False
+    )
+    if proc.returncode != 0 or check.returncode != 0:
+        err = (proc.stderr or check.stderr or "").strip()[-300:]
+        return AppUpdateApplyResult(
+            updated=True,
+            previous_commit=prev_sha,
+            current_commit=new_sha,
+            restart_required=True,
+            message=f"Updated {prev_sha} -> {new_sha}, but reinstalling dependencies failed: {err}. Run {reinstall_cmd} before restarting.",
+        )
     return AppUpdateApplyResult(
         updated=True,
         previous_commit=prev_sha,
         current_commit=new_sha,
         restart_required=True,
-        message=f"Updated {prev_sha} -> {new_sha}. Restart LocalMesh and refresh your browser.",
+        message=f"Updated {prev_sha} -> {new_sha} (dependencies refreshed). Restart LocalMesh and refresh your browser.",
     )
