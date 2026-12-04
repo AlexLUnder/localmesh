@@ -42,6 +42,32 @@ StepDoneCallback = Callable[[int, int, StepResult], None]
 StepTokenCallback = Callable[[int, int, SpecialistRole, str], None]
 
 
+# Libraries a user may name explicitly. Without one, web apps stay dependency-free (they then also work
+# offline). With one, the coder must use it: asked for "Three.js" while told "zero CDN dependencies", Qwen4
+# hand-wrote raw WebGL and crashed (only the HUD showed). Versions are pinned; the canvas iframe can load them.
+_WEB_LIBRARIES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        ("three.js", "threejs", "three js"),
+        'Three.js via `<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js",'
+        '"three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}</script>` and `<script type="module">import * as THREE from '
+        "'three';` (never `THREE` as a global).",
+    ),
+    (("phaser",), 'Phaser via `<script src="https://cdn.jsdelivr.net/npm/phaser@3.80.1/dist/phaser.min.js"></script>`.'),
+    (("p5.js", "p5js", "p5 "), 'p5.js via `<script src="https://cdn.jsdelivr.net/npm/p5@1.9.4/lib/p5.min.js"></script>`.'),
+    (("chart.js", "chartjs"), 'Chart.js via `<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>`.'),
+    (("d3.js", "d3js", " d3 "), 'D3 via `<script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>`.'),
+    (("tone.js", "tonejs"), 'Tone.js via `<script src="https://cdn.jsdelivr.net/npm/tone@14.7.77/build/Tone.js"></script>`.'),
+    (("matter.js", "matter-js", "matterjs"), 'Matter.js via `<script src="https://cdn.jsdelivr.net/npm/matter-js@0.19.0/build/matter.min.js"></script>`.'),
+    (("gsap",), 'GSAP via `<script src="https://cdn.jsdelivr.net/npm/gsap@3.12.5/dist/gsap.min.js"></script>`.'),
+)
+
+
+def requested_web_libraries(text: str) -> list[str]:
+    """Load instructions for the JS libraries the user explicitly named (empty: keep the app dependency-free)."""
+    t = f" {(text or '').lower()} "
+    return [how for names, how in _WEB_LIBRARIES if any(n in t for n in names)]
+
+
 def _peer_failure_notice(failure: tuple[str, Exception], local_model_id: str) -> str:
     """Tell the user that a step meant for a mesh peer ran here instead, and why (never silently)."""
     import httpx
@@ -262,9 +288,17 @@ class CollaborationPipeline:
                     "Use simple ASCII node IDs and double-quoted labels for any text containing parentheses, brackets, or punctuation."
                 )
             elif role == SpecialistRole.CODER and wants_web_app:
+                libs = requested_web_libraries(routing_prompt or user_request)
+                deps_rule = (
+                    "Load ONLY these libraries the user asked for, exactly as written (pinned CDN builds; no other external "
+                    "dependencies): " + " ".join(libs) + " Do not reimplement them by hand. "
+                    if libs
+                    else "zero external CDN dependencies. "
+                )
                 prompt += (
                     "\n\nREQUIRED: build a complete, polished, immediately playable single-file HTML5 app inside ONE ```html ... ``` code block "
-                    "starting with `<!DOCTYPE html>` and ending with `</html>`, with inline `<style>` and `<script>`, zero external CDN dependencies. "
+                    "starting with `<!DOCTYPE html>` and ending with `</html>`, with inline `<style>` and `<script>`, "
+                    + deps_rule +
                     "For games/interactive Canvas apps: use `requestAnimationFrame` with clamped delta-time (`dt`), call `e.preventDefault()` on Arrow keys and Space, "
                     "include Start / Playing / Game Over states, crisp neon dark visuals, particle/trail feedback, visible Score + Best Score, and a clickable Restart button."
                 )

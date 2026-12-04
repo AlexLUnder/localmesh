@@ -1,5 +1,6 @@
 // Canvas & Artifact Renderer Module for LocalMesh
 import { icon } from "/assets/icons.js";
+import { t } from "/assets/i18n.js";
 
 export const ARTIFACT_ICONS = {
   html: icon("layout", 14),
@@ -530,7 +531,45 @@ export class CanvasController {
     this.activeId = null;
     this.viewMode = "preview";
     this.loading = false;
+    /** set by the app: (prompt) => void, sends a "fix this error" request to the chat */
+    this.onFixRequest = null;
+    this._appFrame = null;
     this._bindEvents();
+    // Mini-apps run in an opaque-origin sandbox; their crashes are reported here (see APP_ERROR_REPORTER).
+    window.addEventListener("message", (ev) => {
+      if (!this._appFrame || ev.source !== this._appFrame.contentWindow) return;
+      const d = ev.data;
+      if (!d || d.type !== "lm-app-error" || typeof d.message !== "string") return;
+      this._showAppError(d.message.slice(0, 400), Number(d.line) || 0);
+    });
+  }
+
+  _showAppError(message, line) {
+    if (this.els.body.querySelector(".app-error-bar")) return; // first error is the useful one
+    const art = this.current();
+    const bar = document.createElement("div");
+    bar.className = "app-error-bar";
+    bar.setAttribute("role", "alert");
+    const text = document.createElement("div");
+    text.className = "app-error-text";
+    // the canvas body is excluded from automatic translation (it holds generated content): translate here
+    text.textContent = t(`The app stopped with an error: ${message}`) + (line ? ` (${t("line")} ${line})` : "");
+    bar.appendChild(text);
+    if (this.onFixRequest && art && art.kind === "html") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-pull";
+      btn.textContent = t("Fix it");
+      btn.addEventListener("click", () => {
+        btn.disabled = true;
+        this.onFixRequest(
+          `The app in the canvas (${art.filename || "app.html"}) crashes with this JavaScript error: "${message}"` +
+            `${line ? ` at line ${line}` : ""}. Fix the bug and return the complete corrected file in one \`\`\`html block.`
+        );
+      });
+      bar.appendChild(btn);
+    }
+    this.els.body.prepend(bar);
   }
 
   _bindEvents() {
@@ -717,11 +756,14 @@ export class CanvasController {
       // so apps calling localStorage.getItem(...) don't crash on line 1 with SecurityError.
       iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-modals");
       const storageShim = `<script>(function(){try{window.localStorage.getItem("__t");}catch(e){var _m=function(){var s={};return{getItem:function(k){return Object.prototype.hasOwnProperty.call(s,k)?s[k]:null;},setItem:function(k,v){s[String(k)]=String(v);},removeItem:function(k){delete s[String(k)];},clear:function(){s={};},key:function(i){return Object.keys(s)[i]||null;},get length(){return Object.keys(s).length;}};};try{Object.defineProperty(window,"localStorage",{value:_m(),configurable:true});Object.defineProperty(window,"sessionStorage",{value:_m(),configurable:true});}catch(_){}}})();</script>`;
+      // Report uncaught errors to the canvas (a crashed game otherwise just shows a frozen HUD).
+      const errorReporter = `<script>(function(){function send(m,l){try{parent.postMessage({type:"lm-app-error",message:String(m||"Error"),line:l||0},"*");}catch(_){}}window.addEventListener("error",function(e){send(e.message||(e.error&&e.error.message),e.lineno);});window.addEventListener("unhandledrejection",function(e){var r=e.reason;send(r&&r.message?r.message:r,0);});})();</script>`;
       const rawHtml = String(art.content || "");
       const shimmedHtml = /<head[^>]*>/i.test(rawHtml)
-        ? rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${storageShim}`)
-        : `${storageShim}\n${rawHtml}`;
+        ? rawHtml.replace(/<head[^>]*>/i, (m) => `${m}\n${storageShim}${errorReporter}`)
+        : `${storageShim}${errorReporter}\n${rawHtml}`;
       iframe.srcdoc = shimmedHtml;
+      this._appFrame = iframe;
       iframe.addEventListener("load", () => {
         try {
           iframe.contentWindow?.focus();
