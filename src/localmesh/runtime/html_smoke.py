@@ -14,7 +14,10 @@ from __future__ import annotations
 import glob
 import html as html_mod
 import os
+import shutil
+import tempfile
 import threading
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
 
@@ -92,6 +95,12 @@ def smoke_test_html(content: str, *, settle_ms: int = 2500, play_ms: int = 2500,
         'style="width:960px;height:640px;border:0;display:block" '
         f'srcdoc="{html_mod.escape(_with_shim(content), quote=True)}"></iframe></body></html>'
     )
+    # Loaded from a temp file, not page.set_content(): Edge/Chrome 158 on Windows close the page when a
+    # sandboxed srcdoc iframe is written into about:blank (seen on omen); a file:// host works everywhere.
+    tmpdir = tempfile.mkdtemp(prefix="localmesh_smoke_")
+    host_file = Path(tmpdir) / "host.html"
+    host_file.write_text(host, encoding="utf-8")
+    host_url = host_file.as_uri()
     errors: list[str] = []
 
     def on_error(exc) -> None:
@@ -101,6 +110,8 @@ def smoke_test_html(content: str, *, settle_ms: int = 2500, play_ms: int = 2500,
 
     def route(r) -> None:
         url = r.request.url
+        if url == host_url:
+            return r.continue_()
         scheme = url.split(":", 1)[0].lower()
         if scheme in {"data", "blob", "about"}:
             return r.continue_()
@@ -118,7 +129,7 @@ def smoke_test_html(content: str, *, settle_ms: int = 2500, play_ms: int = 2500,
                     page.set_default_timeout(timeout_s * 1000)
                     page.route("**/*", route)
                     page.on("pageerror", on_error)
-                    page.set_content(host, wait_until="load")
+                    page.goto(host_url, wait_until="load")
                     page.wait_for_timeout(settle_ms)
                     frame = page.frame_locator("#app")
                     clicked = False
@@ -143,6 +154,8 @@ def smoke_test_html(content: str, *, settle_ms: int = 2500, play_ms: int = 2500,
                     browser.close()
         except PWError:  # no usable browser / it crashed: no verdict rather than a false error
             return None
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
     if not errors:
         return None
     return "; ".join(errors[:3])
