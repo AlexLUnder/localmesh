@@ -755,6 +755,8 @@ function switchModalTab(tabName) {
     const active = b.dataset.tab === tabName;
     b.classList.toggle("active", active);
     b.setAttribute("aria-selected", String(active));
+    // on narrow screens (Fold cover) the tabs are one scrolling row: keep the chosen one in view
+    if (active && b.scrollIntoView) b.scrollIntoView({ block: "nearest", inline: "nearest" });
   });
   document.querySelectorAll(".modal-tab-panel").forEach((p) => {
     p.style.display = p.dataset.panel === tabName ? "block" : "none";

@@ -264,7 +264,10 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] Proper markdown and code highlighting (2026-12-05): vendored, pinned marked 12.0.2 + DOMPurify 3.1.6 +
   highlight.js 11.9.0 (no CDN); links open in a new tab, remote images are dropped, the old renderer stays
   as a fallback.
-- [ ] Tokens and base components; Settings split into pages; agent and knowledge base as tools; command palette.
+- [x] **Settings as pages.** The Control Center is now "Settings": a fixed-size page (no jumping between tabs)
+  with a left nav on desktop (Models, This computer, Network and devices, Appearance and preferences, then
+  Tools: project agent, knowledge base, connect apps and IDEs) and one scrolling tab row, full screen, on phones.
+- [ ] Tokens and base components; command palette.
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 

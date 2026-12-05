@@ -1920,3 +1920,33 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .answer h3 { font-size: 1.05rem; margin: 12px 0 6px; }
 .answer h4, .answer h5, .answer h6 { font-size: 0.98rem; margin: 10px 0 4px; }
 .answer input[type="checkbox"] { margin-right: 6px; }
+
+/* ---- Phase D: Settings as a page with a section list (no more 7 wrapping tabs, no resizing per tab) ---- */
+#systemModal .modal { width: min(1100px, 100%); height: min(88vh, 900px); max-height: none; }
+#systemModal .modal-tabs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+#systemModal .modal-tabs::-webkit-scrollbar { display: none; }
+#systemModal .modal-tab-btn { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
+.modal-tab-group { display: none; }
+/* side nav from 700px: also the Galaxy Z Fold main screen opened (about 750-880 px wide), where a scrolling tab
+   row would hide half the sections; full screen there, framed modal only from 900px */
+@media (min-width: 700px) {
+  #systemModal .modal { display: grid; grid-template-columns: 200px 1fr; grid-template-rows: auto 1fr; }
+  #systemModal .modal-head { grid-column: 1 / -1; }
+  #systemModal .modal-tabs { flex-direction: column; align-items: stretch; gap: 4px; padding: 14px 10px; border-bottom: none;
+    border-right: 1px solid var(--border); overflow-y: auto; }
+  #systemModal .modal-tab-btn { justify-content: flex-start; border-radius: 10px; padding: 9px 12px; text-align: left;
+    white-space: normal; min-height: 44px; }
+  #systemModal .modal-tab-btn.active { background: var(--surface-2); color: var(--accent); }
+  #systemModal .modal-body { min-height: 0; }
+  .modal-tab-group { display: block; margin: 14px 12px 4px; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+}
+@media (min-width: 900px) { #systemModal .modal { grid-template-columns: 240px 1fr; } }
+@media (max-width: 699px) {
+  /* fade on the right edge: there are more sections than fit, swipe to see them */
+  #systemModal .modal-tabs { -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
+    mask-image: linear-gradient(90deg, #000 85%, transparent); scroll-padding-inline: 16px; }
+}
+@media (max-width: 899px) {
+  #systemModal { padding: 0; }
+  #systemModal .modal { width: 100%; height: 100%; border-radius: 0; border: none; padding-top: env(safe-area-inset-top); }
+}

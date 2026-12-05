@@ -223,22 +223,23 @@
   </div>
 
   <!-- System & Models Modal -->
-  <div id="systemModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="System and Models">
+  <div id="systemModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Settings">
     <div class="modal">
       <div class="modal-head">
-        <strong>LocalMesh Control Center</strong>
+        <strong>Settings</strong>
         <div style="display:flex;align-items:center;gap:10px;">
           <button id="modalCloseBtn" class="btn-ghost btn-icon" type="button" aria-label="Close" title="Close (Esc)"><span data-ico="x" data-ico-size="15"></span></button>
         </div>
       </div>
-      <div class="modal-tabs">
-        <button class="seg-btn modal-tab-btn active" data-tab="models" type="button">Specialists &amp; Downloads</button>
-        <button class="seg-btn modal-tab-btn" data-tab="settings" type="button">Settings</button>
-        <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
-        <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
-        <button class="seg-btn modal-tab-btn" data-tab="kb" type="button">Knowledge Base</button>
-        <button class="seg-btn modal-tab-btn" data-tab="agent" type="button">Project agent</button>
-        <button class="seg-btn modal-tab-btn" data-tab="connect" type="button">Connect Apps &amp; IDEs</button>
+      <div class="modal-tabs" role="tablist" aria-label="Settings sections">
+        <button class="seg-btn modal-tab-btn active" data-tab="models" type="button" role="tab" aria-selected="true"><span data-ico="cpu" data-ico-size="14"></span> Models</button>
+        <button class="seg-btn modal-tab-btn" data-tab="diag" type="button" role="tab" aria-selected="false"><span data-ico="chart" data-ico-size="14"></span> This computer</button>
+        <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button" role="tab" aria-selected="false"><span data-ico="network" data-ico-size="14"></span> Network and devices</button>
+        <button class="seg-btn modal-tab-btn" data-tab="settings" type="button" role="tab" aria-selected="false"><span data-ico="sliders" data-ico-size="14"></span> Appearance and preferences</button>
+        <span class="modal-tab-group">Tools</span>
+        <button class="seg-btn modal-tab-btn" data-tab="agent" type="button" role="tab" aria-selected="false"><span data-ico="terminal" data-ico-size="14"></span> Project agent</button>
+        <button class="seg-btn modal-tab-btn" data-tab="kb" type="button" role="tab" aria-selected="false"><span data-ico="book" data-ico-size="14"></span> Knowledge Base</button>
+        <button class="seg-btn modal-tab-btn" data-tab="connect" type="button" role="tab" aria-selected="false"><span data-ico="code" data-ico-size="14"></span> Connect apps and IDEs</button>
       </div>
       <div class="modal-body">
         <div class="modal-tab-panel" data-panel="models">

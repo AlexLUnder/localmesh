@@ -48,13 +48,17 @@ AUDIT_JS = r"""
   const visible = (el) => { const r = el.getBoundingClientRect(); const cs = getComputedStyle(el);
     return r.width > 0 && r.height > 0 && cs.visibility !== 'hidden' && cs.display !== 'none' && cs.opacity !== '0'; };
   const label = (el) => (el.id ? '#' + el.id : '') + (el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).slice(0,2).join('.') : '') + ' "' + (el.innerText || el.getAttribute('aria-label') || el.title || '').trim().slice(0, 24) + '"';
+  // a control in a row that scrolls sideways (e.g. the settings tabs on a phone) is reachable by swiping, not clipped
+  const inScroller = (el) => { for (let p = el.parentElement; p; p = p.parentElement) {
+    const ox = getComputedStyle(p).overflowX;
+    if ((ox === 'auto' || ox === 'scroll') && p.scrollWidth > p.clientWidth + 1) return true; } return false; };
   for (const el of document.querySelectorAll('button, a[href], select, input:not([type=hidden]), [role=button]')) {
     if (!visible(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.right < 0 || r.left > vw || r.bottom < 0 || r.top > vh) continue;  // off-screen drawers
     if (el.closest('.sidebar') && !document.querySelector('.app-shell.mobile-drawer-open') && vw <= 900) continue;
     if (Math.min(r.width, r.height) < 32) out.smallTargets.push(label(el) + ` ${Math.round(r.width)}x${Math.round(r.height)}`);
-    if (r.right > vw + 1 || r.left < -1) out.offscreen.push(label(el));
+    if ((r.right > vw + 1 || r.left < -1) && !inScroller(el)) out.offscreen.push(label(el));
   }
   const comp = document.querySelector('.composer'), nav = document.querySelector('.mobile-nav');
   if (comp && nav && visible(nav)) {
