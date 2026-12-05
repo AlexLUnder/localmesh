@@ -320,6 +320,7 @@ class BlenderRunRequest(BaseModel):
 
 class PairConfirmRequest(BaseModel):
     pin: str = Field(min_length=4, max_length=12)
+    name: Optional[str] = Field(default=None, max_length=80)  # the joining node, to name its peer token
 
 
 class PairJoinRequest(BaseModel):
@@ -725,6 +726,29 @@ def is_origin_allowed(origin_header: Optional[str], host_header: Optional[str]) 
     return origin_port == req_port
 
 
+#: reachable without a token: the app shell (it asks for the token itself), liveness, and pairing confirm (the
+#: joining node has no token yet; it is protected by the short-lived PIN, which burns after a few wrong tries)
+_PUBLIC_PATHS = {"/", "/manifest.json", "/sw.js", "/health", "/api/mesh/pair/confirm"}
+
+
+def _is_public_path(path: str) -> bool:
+    return path in _PUBLIC_PATHS or path.startswith("/assets/")
+
+
+def _scope_allows(scope: str, method: str, path: str) -> bool:
+    """What a device token of each scope may call (see localmesh.devices.SCOPES)."""
+    if scope == "full":
+        return True
+    if path.startswith("/v1/") or path == "/v1":
+        return True  # the model APIs: every scope
+    if scope == "api":
+        return path.startswith("/flux/")
+    if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs
+        return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender"}) or (
+            method == "POST" and path == "/api/tools/blender/run")
+    return False
+
+
 def is_request_authorized(request: Request, expected_token: Optional[str], devices=None) -> bool:
     """Validate optional Bearer / X-LocalMesh-Token / x-api-key / ?token= auth for /api/* and /v1/* routes.
 
@@ -733,17 +757,16 @@ def is_request_authorized(request: Request, expected_token: Optional[str], devic
     if not expected_token:
         return True
     path = request.url.path
-    if not (path.startswith("/api/") or path.startswith("/v1/") or path == "/mcp"):
-        return True
-    if path in _TOKEN_EXEMPT_PATHS:
-        return True
+    if _is_public_path(path):
+        return True  # everything else needs a token (default deny: /flux, /docs and future routes included)
     auth_header = request.headers.get("authorization", "")
     bearer = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
     x_tok = request.headers.get("x-localmesh-token", "").strip()
     x_api_key = request.headers.get("x-api-key", "").strip()
-    q_tok = request.query_params.get("token", "").strip()
+    # no ?token= on API routes: URLs end up in access logs and browser history (the login link opens "/",
+    # which stores the token and strips it from the address bar)
     expected = expected_token.encode("utf-8")
-    candidates = [c for c in (bearer, x_tok, x_api_key, q_tok) if c]
+    candidates = [c for c in (bearer, x_tok, x_api_key) if c]
     if any(hmac.compare_digest(c.encode("utf-8"), expected) for c in candidates):
         request.state.auth = "owner"
         return True
@@ -757,9 +780,9 @@ def is_request_authorized(request: Request, expected_token: Optional[str], devic
     return False
 
 
-# Pairing confirm is how a joining node obtains the token, so it cannot itself require it.
-# It is protected by the short-lived PIN, which burns after a few wrong attempts.
-_TOKEN_EXEMPT_PATHS = {"/api/mesh/pair/confirm"}
+def _is_proxied(request: Request) -> bool:
+    """A local reverse proxy (tailscale serve, nginx) makes every remote client look like 127.0.0.1."""
+    return any(h in request.headers for h in ("x-forwarded-for", "forwarded", "x-real-ip", "tailscale-user-login"))
 
 
 def _is_loopback_client(request: Request) -> bool:
@@ -792,6 +815,7 @@ def create_app(
     gpu_neighbors: Optional[list[str]] = None,
     devices_path: Optional[Path] = None,
     chat_priority: bool = False,
+    allow_blender: bool = False,
     agent_model: str = "local",
     agent_chat=None,
     workspaces_dir: Optional[Path] = None,
@@ -1038,7 +1062,16 @@ def create_app(
         except Exception:
             pass
     mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
-    pairing_mgr = PairingManager(auth_token=auth_token)
+    def _issue_peer_token(joiner: Optional[str]) -> Optional[str]:
+        """A paired node gets its own revocable token with the peer scope, never the owner's main token."""
+        if not auth_token or device_tokens is None:
+            return None  # no token configured: nothing to hand out
+        base = re.sub(r"[^\w .,'()+-]", "-", (joiner or "node").strip())[:30] or "node"
+        name = f"peer {base} {time.strftime('%Y-%m-%d %H-%M-%S')}"
+        _device, token = device_tokens.add(name, "peer")
+        return token
+
+    pairing_mgr = PairingManager(auth_token=auth_token, issue_token=_issue_peer_token)
     active_jobs_lock = threading.Lock()
     from localmesh.storage.metrics import MetricsStore
 
@@ -1155,6 +1188,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        from localmesh.security import install_access_log_redaction
+
+        install_access_log_redaction()  # after uvicorn configured its loggers
         if lan_responder is not None:
             lan_responder.start()
         try:
@@ -1189,6 +1225,11 @@ def create_app(
         async def _token_auth_middleware(request: Request, call_next):
             if not is_request_authorized(request, auth_token, device_tokens):
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing token."})
+            device = getattr(request.state, "device", None)
+            if device is not None and not _scope_allows(device.get("scope", "full"), request.method, request.url.path):
+                return JSONResponse(status_code=403, content={
+                    "detail": f"The device token '{device.get('name')}' has scope '{device.get('scope')}', which does "
+                              "not allow this. The owner can widen it: localmesh devices scope <id> --scope full"})
             return await call_next(request)
 
     def _require_admin(request: Request = None) -> None:
@@ -1197,22 +1238,28 @@ def create_app(
         With a token configured, the auth middleware has already authenticated the caller. Without one
         (only possible on loopback, or with --no-auth), remote network clients are refused.
         """
-        if request is None or auth_token or _is_loopback_client(request):
+        if request is None or auth_token or (_is_loopback_client(request) and not _is_proxied(request)):
             return  # request is None only for direct in-process calls (tests, embedding)
         raise HTTPException(
             status_code=403,
             detail="This action is only allowed from this machine or with an access token (start the server with --token).",
         )
 
-    def _require_owner(request: Request) -> None:
-        """Managing device tokens: the main token or this machine, never a device token."""
-        if not auth_token or getattr(request.state, "auth", None) == "owner":
+    def _require_owner(request: Optional[Request]) -> None:
+        """The owner's actions (device tokens, pairing, peers, updates): the main token or this machine, never a
+        device token."""
+        if request is None:
+            return  # direct in-process calls (tests, embedding)
+        if getattr(request.state, "auth", None) == "owner":
             return
-        # a local reverse proxy (tailscale serve, nginx) makes every remote client look like 127.0.0.1
-        proxied = any(h in request.headers for h in ("x-forwarded-for", "forwarded", "tailscale-user-login"))
-        if _is_loopback_client(request) and not proxied and getattr(request.state, "auth", None) != "device":
+        if _is_loopback_client(request) and not _is_proxied(request) and getattr(request.state, "auth", None) != "device":
             return
-        raise HTTPException(status_code=403, detail="Only the owner (main access token or this machine) can manage devices.")
+        if not auth_token and getattr(request.state, "auth", None) != "device":
+            # no token at all (loopback bind or --no-auth): the old rule, any caller but a proxied one
+            if not _is_proxied(request):
+                return
+        raise HTTPException(status_code=403, detail="Only the owner (main access token or this machine) can do this: "
+                                                    "devices, pairing, peers and updates.")
 
     @app.get("/api/devices")
     def list_devices(request: Request) -> dict:
@@ -1944,7 +1991,7 @@ def create_app(
 
     @app.post("/api/mesh/peers")
     def mesh_add_peer(req: AddMeshPeerRequest, request: Request = None) -> dict:
-        _require_admin(request)
+        _require_owner(request)
         if is_self_url(req.url.strip(), advertise_port):
             raise HTTPException(status_code=400, detail="That address is this LocalMesh node itself, not another machine.")
         roles = [SpecialistRole.REASONER, SpecialistRole.CODER, SpecialistRole.WRITER]
@@ -1999,7 +2046,7 @@ def create_app(
 
     @app.post("/api/mesh/rpc")
     def mesh_set_rpc_workers(req: RpcWorkersRequest, request: Request = None) -> dict:
-        _require_admin(request)
+        _require_owner(request)
         cleaned: list[str] = []
         seen: set[str] = set()
         for raw in req.workers:
@@ -2015,7 +2062,7 @@ def create_app(
 
     @app.delete("/api/mesh/peers/{peer_name}")
     def mesh_remove_peer(peer_name: str, request: Request = None) -> dict:
-        _require_admin(request)
+        _require_owner(request)
         coord: MeshCoordinator = state["mesh"]
         removed = coord.remove_peer(peer_name)
         if removed:
@@ -2026,13 +2073,14 @@ def create_app(
         return {"status": "ok", "removed": removed, "preferred_node": coord.preferred_node}
 
     @app.post("/api/mesh/pair/start")
-    def mesh_pair_start() -> dict:
+    def mesh_pair_start(request: Request = None) -> dict:
+        _require_owner(request)  # a device token must not be able to mint itself a peer (or the owner's) token
         session = pairing_mgr.start_pairing()
         return session.model_dump()
 
     @app.post("/api/mesh/pair/confirm")
     def mesh_pair_confirm(req: PairConfirmRequest) -> dict:
-        res = pairing_mgr.confirm_pin(req.pin)
+        res = pairing_mgr.confirm_pin(req.pin, joiner=req.name)
         if res is None:
             raise HTTPException(status_code=401, detail="Invalid or expired pairing PIN.")
         return res
@@ -2040,7 +2088,7 @@ def create_app(
     @app.post("/api/mesh/pair/join")
     def mesh_pair_join(req: PairJoinRequest, request: Request = None) -> dict:
         """Joining side of PIN pairing: redeem the PIN shown on the remote node and store its token."""
-        _require_admin(request)
+        _require_owner(request)
         import httpx as _httpx
 
         base = req.url.strip().rstrip("/")
@@ -2049,7 +2097,8 @@ def create_app(
         if is_self_url(base, advertise_port):
             raise HTTPException(status_code=400, detail="That address is this LocalMesh node itself, not another machine.")
         try:
-            r = _httpx.post(f"{base}/api/mesh/pair/confirm", json={"pin": req.pin.strip()}, timeout=6.0)
+            r = _httpx.post(f"{base}/api/mesh/pair/confirm", json={"pin": req.pin.strip(), "name": pairing_mgr.node_name},
+                            timeout=6.0)
         except Exception as exc:
             raise HTTPException(status_code=502, detail=f"Could not reach {base}: {exc}") from exc
         if r.status_code != 200:
@@ -2137,7 +2186,7 @@ def create_app(
 
     @app.post("/api/app/update")
     def app_update_apply(request: Request = None) -> dict:
-        _require_admin(request)
+        _require_owner(request)
         res = apply_app_update()
         if not res.updated and "Could not" in res.message:
             raise HTTPException(status_code=500, detail=res.message)
@@ -2146,14 +2195,19 @@ def create_app(
     @app.get("/api/tools/blender")
     def blender_tool_status() -> dict:
         b = find_blender_binary()
-        return {"installed": b is not None, "path": str(b) if b else None}
+        # "installed" means usable here: a node that does not allow Blender is skipped by peers looking for one
+        return {"installed": b is not None and allow_blender, "found": b is not None, "allowed": allow_blender,
+                "path": str(b) if b else None}
 
     @app.post("/api/tools/blender/run")
     def blender_tool_run(req: BlenderRunRequest, request: Request = None) -> dict:
         # Blender runs arbitrary Python (the AST check is a lint, not a sandbox): local or authenticated callers only.
         _require_admin(request)
         is_peer_hop = bool(request is not None and request.headers.get(HOP_HEADER))
-        if find_blender_binary() is None:
+        if find_blender_binary() is not None and not allow_blender and is_peer_hop:
+            raise HTTPException(status_code=403, detail="Blender is installed on this node but not allowed "
+                                                        "(start it with --allow-blender).")
+        if find_blender_binary() is None or not allow_blender:
             if is_peer_hop:
                 raise HTTPException(status_code=404, detail="Blender is not installed on this node.")
             # Proxy to an online LocalMesh peer that actually has Blender (e.g. GPU PC from a Mac).
@@ -2231,7 +2285,7 @@ def create_app(
 
     @app.post("/api/engine/update")
     def update_engine(request: Request = None) -> dict:
-        _require_admin(request)
+        _require_owner(request)
         if mock:
             return {"status": "ok", "release_tag": "mock", "binary_path": "mock"}
         state["pool"].unload_all()

@@ -190,3 +190,56 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [ ] **Keep video loaded between clips** the same way (about 4 of a clip's 9.5 minutes are the switch and the
   model load), if clips are made in series.
 
+
+## Phase 9: security hardening (plan A, started 2026-12-05 after the status review)
+
+- [x] **Default deny.** With a token, every route needs it except the app shell, `/health` and PIN pairing
+  confirm. `/flux/*` had no authentication at all (any LAN client could render, unload FLUX and force a GPU turn);
+  `/docs` and `/openapi.json` were open too. `?token=` no longer works on API routes (it lands in access logs).
+- [x] **Device token scopes.** `full` (phones, laptops), `api` (`/v1`, `/flux` only, for apps such as the game),
+  `peer` (what another node calls). `localmesh devices add/scope … --scope`.
+- [x] **Owner-only actions.** Device tokens, pairing start/join, peers, RPC workers, app and engine updates need
+  the main token or this machine. A device token could start a pairing and receive the main token.
+- [x] **Peer tokens.** PIN pairing hands the joining node a revocable `peer` device token, never the main token.
+- [x] **Sandbox.** bubblewrap now clears the environment (the server's token leaked into agent commands), hides
+  `/run` (the session D-Bus allowed `systemd-run --user` outside the sandbox) and every home directory.
+- [x] **Blender behind `--allow-blender`.** It is arbitrary Python with no sandbox on Windows/macOS.
+- [x] **Proxy-aware trust.** Behind `tailscale serve`/nginx, proxied requests are not "this machine".
+- [x] **Tokens out of logs.** Services do not print the token (`localmesh link` shows the login link); the access
+  log redacts `token=`.
+- [ ] Move the existing omen ↔ minisforum pairing and the game to scoped tokens (owner's decision).
+
+## Phase 10: reliability and release (plan B)
+
+- [ ] Logging (`--log-level`, rotating `~/.localmesh/logs/`, per-model engine logs; no swallowed exceptions).
+- [ ] One job manager for benchmark, downloads, image, video, CAD and agent runs: bounded history, cancel,
+  persisted results (media survive a reload), disk cleanup and a startup sweep.
+- [ ] Fix the stuck `active_jobs` counter when a streamed run fails before its worker starts.
+- [ ] Model loads outside the pool lock; cached telemetry so `/health` never blocks.
+- [ ] Desktop bundles: include `localmesh/data` (the catalog) and smoke-test the bundle before publishing.
+- [ ] Pinned, digest-checked llama.cpp engine with rollback; updates follow tags; version shows the commit.
+- [ ] CI: ruff, a type check on the protocol modules, Windows/macOS and Python 3.11–3.13 matrix; tag builds
+  run the tests.
+
+## Phase 11: UI quick wins (plan C)
+
+- [ ] Italian everywhere (hero, agent, Control Center, code-block and viewer controls; key-based strings + CI check).
+- [ ] Restore the last chat on reload; back button closes overlays; restored messages keep their actions.
+- [ ] Image/video/part modes one-shot and mutually exclusive; Stop for CAD and benchmark; no canvas auto-open
+  on phones while streaming.
+- [ ] Light-theme contrast, message actions at full opacity, safe areas, "new version, reload" notice.
+
+## Phase 12: UI refresh (plan D)
+
+- [ ] Tokens and base components; four destinations (Chat, Activity, Library, Settings); Activity = jobs
+  centre; Library = gallery of images, videos, parts, apps; Settings split; agent and knowledge base as tools;
+  proper markdown and code highlighting; command palette.
+
+## Phase 13: differentiators (plan E) and refactor (plan F)
+
+- [ ] `localmesh launch claude|codex|opencode|pi` (writes the client config, checks the endpoint).
+- [ ] The GPU governor as a documented standalone component with an MCP interface.
+- [ ] Public agent-fidelity suite (thinking, tools, cache reuse) from the 2026-12-05 sweep; check the Claude Code
+  attribution header's effect on llama.cpp prompt caching.
+- [ ] Media refresh by licence (Z-Image / FLUX.2 klein 4B; LTX-2.x beside Wan 2.2).
+- [ ] Split `create_app` into routers (media and agent/CAD first) and `ui/app.js` into modules.

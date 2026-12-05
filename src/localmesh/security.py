@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import ipaddress
+import logging
 import os
+import re
 import secrets
 from pathlib import Path
 from typing import Optional
@@ -56,3 +58,23 @@ def resolve_access_token(host: str, token: Optional[str], *, allow_no_token: boo
 
 def browse_host_for(host: str) -> str:
     return "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+
+
+_TOKEN_IN_URL = re.compile(r"([?&](?:token|api_key|key)=)[^&\s\"]+", re.IGNORECASE)
+
+
+class _RedactTokens(logging.Filter):
+    """Access-log lines never carry a token (the one-tap login link is /?token=...)."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(_TOKEN_IN_URL.sub(r"\1***", a) if isinstance(a, str) else a for a in record.args)
+        elif isinstance(record.msg, str):
+            record.msg = _TOKEN_IN_URL.sub(r"\1***", record.msg)
+        return True
+
+
+def install_access_log_redaction() -> None:
+    logger = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, _RedactTokens) for f in logger.filters):
+        logger.addFilter(_RedactTokens())
