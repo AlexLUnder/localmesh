@@ -79,11 +79,31 @@ def requested_web_libraries(text: str) -> list[str]:
     return [how for names, how in _WEB_LIBRARIES if any(n in t for n in names)]
 
 
-def _peer_failure_notice(failure: tuple[str, Exception], local_model_id: str) -> str:
+def _continuation_prompt(prompt: str, partial: str) -> str:
+    """Ask a model to finish an answer another node started (the user has already seen the start)."""
+    return (
+        f"{prompt}\n\n---\nThe beginning of your answer was already written and shown to the user; it was cut "
+        "off at the end below. Continue it exactly where it stops, mid-sentence or mid-code if needed. Do not "
+        "repeat any of it, do not restart, and do not comment on the interruption.\n\n"
+        f"<answer_so_far>\n{partial}\n</answer_so_far>"
+    )
+
+
+def _joined(result: StepResult, partial: str, failure: Optional[tuple[str, Exception]]) -> StepResult:
+    """A peer's continuation joined to the part a failed peer had already streamed."""
+    full = partial + result.output
+    notice = f"{failure[0]} stopped mid-answer; {result.model_id.split('/')[0]} continued it." if failure else None
+    return result.model_copy(update={"output": full, "compressed_summary": HandoffPacket.compress_text(full),
+                                     "notice": notice})
+
+
+def _peer_failure_notice(failure: tuple[str, Exception], local_model_id: str, *, continued: bool = False) -> str:
     """Tell the user that a step meant for a mesh peer ran here instead, and why (never silently)."""
     import httpx
 
     peer, exc = failure
+    if continued:
+        return f"{peer} stopped mid-answer, so this device continued it with {local_model_id}."
     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
     if status in (401, 403):
         return (
@@ -336,10 +356,18 @@ class CollaborationPipeline:
             step_result: Optional[StepResult] = None
             peer_failure: Optional[tuple[str, Exception]] = None
 
-            # Try delegating heavy roles to a stronger online Tailscale/LAN mesh peer
+            # Try delegating heavy roles to a stronger online Tailscale/LAN mesh peer. A peer that stops
+            # mid-answer is replaced by the next one (or this node) which continues from where it stopped.
+            partial = ""
             if self.mesh is not None:
-                remote_peer = self.mesh.select_remote_peer(role, int(self.profile.tier))
-                if remote_peer is not None:
+                from localmesh.mesh.coordinator import PeerStreamBroken
+
+                tried: set[str] = set()
+                for _attempt in range(3):
+                    remote_peer = self.mesh.select_remote_peer(role, int(self.profile.tier), exclude=set(tried))
+                    if remote_peer is None or remote_peer.name in tried:
+                        break
+                    tried.add(remote_peer.name)
                     if on_step_start:
                         on_step_start(idx + 1, total_steps, role, f"{remote_peer.name}/{role.value}")
                     try:
@@ -349,20 +377,27 @@ class CollaborationPipeline:
                         step_result = self.mesh.invoke_remote(
                             remote_peer,
                             role,
-                            prompt,
+                            _continuation_prompt(prompt, partial) if partial else prompt,
                             max_tokens=max_tokens,
                             on_token=remote_cb,
                             cancel_event=cancel_event,
                         )
+                        if partial:
+                            step_result = _joined(step_result, partial, peer_failure)
+                        break
                     except Exception as exc:
                         import sys as _sys
 
                         print(f"[LocalMesh Mesh] Remote peer '{remote_peer.name}' failed: {exc}", file=_sys.stderr)
                         self.mesh.invalidate_health(remote_peer.name)
-                        if self.mesh.preferred_node.lower() == remote_peer.name.lower():
+                        if isinstance(exc, PeerStreamBroken):
+                            partial += exc.partial
+                        if self.mesh.preferred_node.lower() == remote_peer.name.lower() and not partial:
                             raise RuntimeError(f"Forced Mesh peer '{remote_peer.name}' failed: {exc}") from exc
-                        step_result = None  # Automatic fallback to local model in auto mode
+                        step_result = None  # next peer, then this node
                         peer_failure = (remote_peer.name, exc)
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
 
             ran_on_peer = step_result is not None
             if step_result is None:
@@ -395,7 +430,7 @@ class CollaborationPipeline:
                 gen, swap_ms = self.pool.generate(
                     model,
                     model.system_prompt,
-                    prompt,
+                    _continuation_prompt(prompt, partial) if partial else prompt,
                     on_queue=_queued,
                     max_tokens=step_max_tokens,
                     on_token=step_token_cb,
@@ -406,15 +441,16 @@ class CollaborationPipeline:
                 step_result = StepResult(
                     role=role,
                     model_id=model.id,
-                    output=gen.content,
-                    compressed_summary=HandoffPacket.compress_text(gen.content),
+                    output=partial + gen.content,
+                    compressed_summary=HandoffPacket.compress_text(partial + gen.content),
                     ttft_ms=gen.ttft_ms,
                     generation_time_ms=gen.total_time_ms,
                     swap_time_ms=swap_ms,
                     tokens_per_second=gen.tokens_per_second,
                     prompt_tokens=gen.prompt_tokens,
                     completion_tokens=gen.completion_tokens,
-                    notice=_peer_failure_notice(peer_failure, model.id) if peer_failure else None,
+                    notice=(_peer_failure_notice(peer_failure, model.id, continued=bool(partial))
+                            if peer_failure else None),
                 )
 
             next_role = plan.steps[idx + 1] if (idx + 1) < total_steps else None

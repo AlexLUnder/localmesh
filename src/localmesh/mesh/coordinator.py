@@ -79,6 +79,17 @@ class ForcedPeerUnavailable(RuntimeError):
     """The user pinned execution to a specific peer, but it is missing or offline."""
 
 
+class PeerStreamBroken(RuntimeError):
+    """A peer stopped in the middle of its answer (network drop, crash, sleep). `partial` is what had arrived:
+    the caller continues from there on another node instead of starting over (the user already saw it)."""
+
+    def __init__(self, peer: str, partial: str, cause: BaseException) -> None:
+        super().__init__(f"{peer} stopped mid-answer after {len(partial)} characters: {cause}")
+        self.peer = peer
+        self.partial = partial
+        self.cause = cause
+
+
 class MeshPeer(BaseModel):
     """Remote inference node reachable over Tailscale or LAN (LocalMesh or OpenAI-compatible engine)."""
 
@@ -379,6 +390,7 @@ class MeshCoordinator:
         local_tier: int,
         *,
         client: Optional[httpx.Client] = None,
+        exclude: Optional[set[str]] = None,
     ) -> Optional[MeshPeer]:
         """Select the best online peer for `role` using warm-model affinity and workload-aware ranking.
 
@@ -393,6 +405,8 @@ class MeshCoordinator:
             if pref.lower() == "local":
                 return None
             if pref.lower() != "auto":
+                if exclude and pref.lower() in {e.lower() for e in exclude}:
+                    return None  # the pinned peer already failed this step
                 forced = [p for p in self.peers if p.name.lower() == pref.lower() and p.enabled]
                 if not forced:
                     raise ForcedPeerUnavailable(
@@ -406,6 +420,7 @@ class MeshCoordinator:
                 p
                 for p in self.peers
                 if role in p.roles
+                and p.name not in (exclude or set())
                 and (p.tier >= local_tier or (p.engine == "openai" and role.value in p.model_map))
             ]
 
@@ -476,6 +491,7 @@ class MeshCoordinator:
             else f"role:{role.value}"
         )
         first_token_ms: Optional[float] = None
+        parts: list[str] = []
         try:
             with http.stream(
                 "POST",
@@ -491,16 +507,18 @@ class MeshCoordinator:
             ) as resp:
                 resp.raise_for_status()
                 if "text/event-stream" in resp.headers.get("content-type", ""):
-                    parts: list[str] = []
                     usage: dict = {}
                     telemetry: dict = {}
+                    done = False
                     for line in resp.iter_lines():
                         if cancel_event is not None and cancel_event.is_set():
+                            done = True
                             break  # leaving the block closes the socket -> the peer cancels its run
                         if not line.startswith("data:"):
                             continue
                         raw = line[5:].strip()
                         if raw == "[DONE]":
+                            done = True
                             break
                         try:
                             chunk = json.loads(raw)
@@ -521,6 +539,11 @@ class MeshCoordinator:
                                 parts.append(delta)
                                 if on_token is not None:
                                     on_token(delta)
+                            if choice.get("finish_reason"):
+                                done = True
+                    if not done and parts:
+                        # the stream ended without [DONE] or a finish_reason: the peer went away mid-answer
+                        raise httpx.RemoteProtocolError("stream ended before the answer was complete")
                     data = {
                         "choices": [{"message": {"content": "".join(parts)}}],
                         "usage": usage,
@@ -532,6 +555,10 @@ class MeshCoordinator:
                     data = resp.json()
                     if on_token is not None and data["choices"][0]["message"].get("content"):
                         on_token(data["choices"][0]["message"]["content"])
+        except (httpx.HTTPError, RuntimeError, OSError) as exc:
+            if parts and not (cancel_event is not None and cancel_event.is_set()):
+                raise PeerStreamBroken(peer.name, "".join(parts), exc) from exc
+            raise
         finally:
             if owns:
                 http.close()
