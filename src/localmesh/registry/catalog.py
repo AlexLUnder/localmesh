@@ -56,8 +56,11 @@ class ModelSpec(BaseModel):
     max_ctx_extended: Optional[int] = Field(default=None, ge=512)
     #: extra llama-server flags (allow-listed below), e.g. keeping Qwen4's engram embeddings in RAM
     extra_args: list[str] = Field(default_factory=list)
-    #: sampling overrides sent with every request (top_p, top_k, min_p, presence_penalty, repeat_penalty)
+    #: sampling that fills what a request leaves unset (top_p, top_k, min_p, presence_penalty, repeat_penalty)
     sampling: dict[str, float] = Field(default_factory=dict)
+    #: the same while the model thinks (reasoning on); may also set temperature. Empty = use `sampling`.
+    #: Qwen4 thinking with the non-thinking 0.2 / top_p 0.8 looped without ever closing (Claude Code, 2026-12-05)
+    sampling_thinking: dict[str, float] = Field(default_factory=dict)
     #: never recommended for download automatically; used only once the user has downloaded it
     opt_in: bool = False
 
@@ -69,10 +72,11 @@ class ModelSpec(BaseModel):
                 raise ValueError(f"llama-server flag '{a}' is not allowed in models.yaml extra_args")
         return args
 
-    @field_validator("sampling")
+    @field_validator("sampling", "sampling_thinking")
     @classmethod
-    def _check_sampling(cls, values: dict[str, float]) -> dict[str, float]:
-        unknown = set(values) - _ALLOWED_SAMPLING_KEYS
+    def _check_sampling(cls, values: dict[str, float], info) -> dict[str, float]:
+        allowed = _ALLOWED_SAMPLING_KEYS | ({"temperature"} if info.field_name == "sampling_thinking" else set())
+        unknown = set(values) - allowed
         if unknown:
             raise ValueError(f"unsupported sampling keys: {sorted(unknown)}")
         return values

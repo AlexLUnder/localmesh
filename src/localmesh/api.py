@@ -122,7 +122,7 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage] = Field(min_length=1)
     max_tokens: Optional[int] = None
     max_completion_tokens: Optional[int] = None
-    temperature: Optional[float] = 0.2
+    temperature: Optional[float] = None  # unset: the model's own sampling decides (see _build_direct_payload)
     stream: bool = False
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[Union[str, dict[str, Any]]] = None
@@ -345,7 +345,7 @@ class AnthropicMessagesRequest(BaseModel):
     messages: list[AnthropicMessage] = Field(min_length=1)
     system: Optional[Union[str, list[dict[str, Any]]]] = None
     max_tokens: int = 1024
-    temperature: Optional[float] = 0.2
+    temperature: Optional[float] = None  # Claude Code sends none
     stream: bool = False
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[dict[str, Any]] = None
@@ -2670,6 +2670,7 @@ def create_app(
         thinking: bool,
         extra: Optional[dict[str, Any]] = None,
         default_system: bool = True,
+        default_temperature: Optional[float] = None,
     ) -> dict[str, Any]:
         msgs: list[dict[str, Any]] = []
         for m in messages:
@@ -2703,9 +2704,14 @@ def create_app(
         for key in _DIRECT_PASSTHROUGH:
             if extra and extra.get(key) is not None:
                 payload[key] = extra[key]
-        # the model's own recommended sampling fills what the client left unset
-        for key, value in model_spec.sampling.items():
+        # the model's own recommended sampling fills what the client left unset: the thinking profile while it
+        # thinks (Qwen4: 1.0 / top_p 0.95; with the non-thinking 0.2 / 0.8 it reasoned in circles), else the
+        # non-thinking one and LocalMesh's low default temperature
+        profile = (model_spec.sampling_thinking or model_spec.sampling) if thinking else model_spec.sampling
+        for key, value in profile.items():
             payload.setdefault(key, int(value) if key == "top_k" else value)
+        if "temperature" not in payload and default_temperature is not None and not (thinking and model_spec.sampling_thinking):
+            payload["temperature"] = float(default_temperature)
         return payload
 
     def _mock_direct_text(model_spec, payload: dict[str, Any]) -> tuple[str, int]:
@@ -3108,6 +3114,7 @@ def create_app(
             thinking=bool(client_thinking(req.model_extra)),
             extra=req.model_extra,
             default_system=req.model in _direct_role_aliases or req.model == "localmesh-auto",
+            default_temperature=0.2,
         )
         try:
             if req.stream:
@@ -3589,7 +3596,8 @@ def create_app(
             return JSONResponse(status_code=503, content=anthropic_error(turn.message, err_type="overloaded_error"),
                                 headers={"Retry-After": str(turn.extra.get("retry_after_s", 60))})
         model_spec = _resolve_direct_model(req.model, _has_images(messages))
-        thinking = bool(req.thinking and req.thinking.get("type") == "enabled")
+        # Claude Code sends {"type": "adaptive"} (newer) or {"type": "enabled", "budget_tokens": N}
+        thinking = bool(req.thinking and req.thinking.get("type") in {"enabled", "adaptive"})
         payload = _build_direct_payload(
             model_spec,
             messages,
@@ -3599,6 +3607,7 @@ def create_app(
             tool_choice=anthropic_tool_choice_to_openai(req.tool_choice),
             stop=req.stop_sequences,
             thinking=thinking,
+            default_temperature=0.2,
         )
         try:
             if req.stream:

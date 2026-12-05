@@ -274,3 +274,36 @@ def test_every_part_of_a_split_gguf_counts_as_in_use(tmp_path: Path) -> None:
     files = {f["filename"]: f for f in TestClient(app).get("/api/models/disk").json()["files"]}
     assert files["Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"]["in_catalog"]  # not offered to 'Clean Unused'
     assert files["Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"]["in_catalog"] and not files["old.gguf"]["in_catalog"]
+
+
+def test_thinking_requests_get_the_thinking_sampling(tmp_path: Path, monkeypatch, fake_server) -> None:
+    """Claude Code (2026-12-05) sends thinking {"type": "adaptive"} and no temperature: Qwen4 must think, with its
+    official thinking sampling (1.0 / top_p 0.95), not LocalMesh's 0.2 and the non-thinking top_p 0.8."""
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(_free_4090))
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    app = api_mod.create_app(mock=False, db_path=tmp_path / "a.sqlite", models_dir=tmp_path / "models",
+                             bin_dir=tmp_path / "bin", external_servers=[f"qwen4-35b-a3b={fake_server}"])
+    client = TestClient(app)
+    msg = {"model": "qwen4-35b-a3b", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}]}
+
+    def sent(path: str, body: dict) -> dict:
+        _FakeLlama.requests.clear()
+        r = client.post(path, json=body)
+        assert r.status_code == 200, r.text
+        return _FakeLlama.requests[-1]
+
+    s = sent("/v1/messages", {**msg, "thinking": {"type": "adaptive", "display": "omitted"}})
+    assert s["chat_template_kwargs"]["enable_thinking"] is True
+    assert (s["temperature"], s["top_p"], s["top_k"], s["presence_penalty"]) == (1.0, 0.95, 20, 0.0)
+    s = sent("/v1/messages", {**msg, "thinking": {"type": "enabled", "budget_tokens": 2000}, "temperature": 0.6})
+    assert s["chat_template_kwargs"]["enable_thinking"] is True and s["temperature"] == 0.6 and s["top_p"] == 0.95
+    s = sent("/v1/messages", msg)  # no thinking: the non-thinking profile and LocalMesh's low default
+    assert s["chat_template_kwargs"]["enable_thinking"] is False and (s["temperature"], s["top_p"]) == (0.2, 0.8)
+    s = sent("/v1/chat/completions", {**msg, "reasoning_effort": "high"})
+    assert s["chat_template_kwargs"]["enable_thinking"] is True and (s["temperature"], s["top_p"]) == (1.0, 0.95)
+    s = sent("/v1/chat/completions", msg)
+    assert (s["temperature"], s["top_p"]) == (0.2, 0.8)
