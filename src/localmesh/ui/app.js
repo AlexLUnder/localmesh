@@ -30,6 +30,10 @@ const presetSelect = document.getElementById("presetSelect");
 const useRouterModel = document.getElementById("useRouterModel");
 const webSearchToggle = document.getElementById("webSearchToggle");
 const onDeviceToggle = document.getElementById("onDeviceToggle");
+const imageModeToggle = document.getElementById("imageModeToggle");
+const imageModeLabel = document.getElementById("imageModeLabel");
+// brokered services on the server (GET /api/media): FLUX images and Speaches voice
+const media = { images: false, speech: false };
 const onDeviceLabel = document.getElementById("onDeviceLabel");
 const onDeviceModelSelect = document.getElementById("onDeviceModelSelect");
 const onDeviceLoadBtn = document.getElementById("onDeviceLoadBtn");
@@ -166,6 +170,7 @@ function renderActiveModeChips() {
     { el: onDeviceToggle, label: "On-Device" },
     { el: deepThinkToggle, label: "Deep" },
     { el: useKbToggle, label: "KB" },
+    { el: imageModeToggle, label: "Image" },
   ];
   activeModeChips.innerHTML = "";
   defs.forEach(({ el, label }) => {
@@ -181,9 +186,99 @@ function renderActiveModeChips() {
     activeModeChips.appendChild(chip);
   });
 }
-[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle].forEach((el) => {
+[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle].forEach((el) => {
   if (el) el.addEventListener("change", renderActiveModeChips);
 });
+
+async function loadMediaStatus() {
+  try {
+    const res = await apiFetch("/api/media");
+    if (!res.ok) return;
+    const data = await res.json();
+    media.images = Boolean(data.images);
+    media.speech = Boolean(data.speech && data.speech.transcription);
+    media.tts = Boolean(data.speech && data.speech.speech);
+    if (imageModeLabel) imageModeLabel.style.display = media.images ? "" : "none";
+    if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
+  } catch (_) {}
+}
+loadMediaStatus();
+
+/** One image from the server's FLUX worker, shown as a chat turn. Waits while the GPU changes hands. */
+async function sendImagePrompt(text) {
+  setEmptyState("none");
+  const userEl = document.createElement("div");
+  userEl.className = "msg user";
+  userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div class="user-text">${icon("image", 13)} ${escapeHtml(text)}</div>`;
+  feedInner.appendChild(userEl);
+  const botEl = document.createElement("div");
+  botEl.className = "msg";
+  botEl.innerHTML = `<div class="msg-label"><span>LocalMesh</span></div>
+    <div class="status-ribbon"><div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">${escapeHtml(t("Creating the image… (the GPU may first need to switch from the chat model: up to a few minutes)"))}</span></div><div class="shimmer-bar"></div></div>
+    <div class="answer"></div>`;
+  feedInner.appendChild(botEl);
+  scrollFeedToBottom(true);
+  const ribbon = botEl.querySelector(".status-ribbon");
+  const answer = botEl.querySelector(".answer");
+  const t0 = performance.now();
+  try {
+    const res = await apiFetch("/v1/images/generations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: text, size: "1280x768" }),
+    });
+    if (!res.ok) {
+      let msg = `HTTP ${res.status}`;
+      try { msg = (await res.json()).error?.message || msg; } catch (_) {}
+      throw new Error(msg);
+    }
+    const data = await res.json();
+    const b64 = data.data?.[0]?.b64_json;
+    if (!b64) throw new Error("no image in the answer");
+    const src = `data:image/png;base64,${b64}`;
+    const secs = ((performance.now() - t0) / 1000).toFixed(0);
+    answer.innerHTML = `<img class="gen-image" alt="${escapeHtml(text)}" src="${src}" />
+      <div class="gen-image-meta">${escapeHtml(data.size || "")} · ${secs} s · <a href="${src}" download="localmesh-image.png">${escapeHtml(t("Download"))}</a></div>`;
+  } catch (err) {
+    answer.innerHTML = `<div class="error-text">${escapeHtml(t("Image not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
+  } finally {
+    ribbon.remove();
+    scrollFeedToBottom(true);
+  }
+}
+
+let currentAudio = null;
+/** Read text aloud with the server's voice (Speaches). Returns false when the server has none. */
+async function speakOnServer(text, btn, idleHtml, playingHtml) {
+  if (!media.tts) return false;
+  if (currentAudio) {
+    currentAudio.pause();
+    const was = currentAudio;
+    currentAudio = null;
+    if (was._btn === btn) { btn.innerHTML = idleHtml; return true; }
+  }
+  btn.innerHTML = playingHtml;
+  try {
+    const res = await apiFetch("/v1/audio/speech", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: text.slice(0, 4000), response_format: "mp3" }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const url = URL.createObjectURL(await res.blob());
+    const audio = new Audio(url);
+    audio._btn = btn;
+    currentAudio = audio;
+    const done = () => { btn.innerHTML = idleHtml; URL.revokeObjectURL(url); if (currentAudio === audio) currentAudio = null; };
+    audio.onended = done;
+    audio.onerror = done;
+    await audio.play();
+  } catch (err) {
+    btn.innerHTML = idleHtml;
+    showToast(t("Could not read aloud:") + " " + (err.message || err));
+  }
+  return true;
+}
 
 // OpenAI-compatible peers (Ollama / LM Studio / vLLM) need a real model name and optional API key.
 function buildPeerPayload(name, url, engine) {
@@ -2278,7 +2373,12 @@ function createBotMessageCard(promptText) {
   });
   const speakBtn = botEl.querySelector(".speak-msg-btn");
   if (speakBtn) {
-    speakBtn.addEventListener("click", () => {
+    speakBtn.addEventListener("click", async () => {
+      if (finalAnswerText && media.tts) {
+        const clean = finalAnswerText.replace(/```[\s\S]*?```/g, " ").replace(/[#*_`>|]/g, " ");
+        await speakOnServer(clean, speakBtn, `${icon("volume", 12)}<span class="lbl"> Speak</span>`, `${icon("mute", 12)}<span class="lbl"> Mute</span>`);
+        return;
+      }
       if (!("speechSynthesis" in window)) {
         showToast("Speech synthesis not supported in this browser");
         return;
@@ -2511,6 +2611,9 @@ canvas.onFixRequest = (prompt) => {
 
 async function sendPrompt(text) {
   if (!text.trim()) return;
+  if (imageModeToggle && imageModeToggle.checked && media.images) {
+    return sendImagePrompt(text.trim());
+  }
   setEmptyState("none");
 
   const userEl = document.createElement("div");
@@ -2910,10 +3013,63 @@ document.querySelectorAll(".example-btn").forEach((btn) => {
   btn.addEventListener("click", () => sendPrompt(t(btn.dataset.prompt)));
 });
 
+// Dictation on the server (Whisper in Speaches): the audio never leaves the user's machines, unlike the
+// browser's own speech recognition, which on Chrome sends it to Google.
+let recorder = null;
+async function toggleServerDictation() {
+  if (recorder && recorder.state === "recording") {
+    recorder.stop();
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (_) {
+    showToast(t("Microphone not available (the page needs HTTPS and permission)"));
+    return;
+  }
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onstart = () => {
+    micBtn.classList.add("mic-active");
+    micBtn.innerHTML = icon("stop", 15);
+  };
+  recorder.onstop = async () => {
+    stream.getTracks().forEach((tr) => tr.stop());
+    micBtn.classList.remove("mic-active");
+    micBtn.innerHTML = icon("loader", 15);
+    try {
+      const type = recorder.mimeType || "audio/webm";
+      const blob = new Blob(chunks, { type });
+      const form = new FormData();
+      form.append("file", blob, type.includes("mp4") ? "voice.m4a" : type.includes("ogg") ? "voice.ogg" : "voice.webm");
+      form.append("language", (currentLang() || "en").slice(0, 2));
+      const res = await apiFetch("/v1/audio/transcriptions", { method: "POST", body: form });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = ((await res.json()).text || "").trim();
+      if (text) {
+        promptInput.value = (promptInput.value ? promptInput.value + " " : "") + text;
+        promptInput.dispatchEvent(new Event("input"));
+        promptInput.focus();
+      }
+    } catch (err) {
+      showToast(t("Dictation failed:") + " " + (err.message || err));
+    } finally {
+      micBtn.innerHTML = icon("mic", 16);
+    }
+  };
+  recorder.start();
+}
+
 if (micBtn) {
   let recognition = null;
   let listening = false;
   micBtn.addEventListener("click", () => {
+    if (media.speech && navigator.mediaDevices && window.MediaRecorder) {
+      toggleServerDictation();
+      return;
+    }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) {
       showToast("Voice dictation is not supported in this browser");
