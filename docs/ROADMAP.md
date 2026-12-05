@@ -249,7 +249,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   closes settings, canvas and chat list; restored messages have the same actions as live ones.
 - [x] Image/video/part modes one-shot and mutually exclusive; Stop for printable parts; no canvas auto-open
   on phones while streaming; mobile "Sistema" opens Models.
-- [ ] Stop for the benchmark.
+- [x] Stop for the benchmark; a QR code of a new device's access link (vendored qrcode-generator 1.4.4).
 - [x] Light-theme contrast, message actions at full opacity (and 36 px on touch), safe areas, status bar
   colour per theme, "new version, reload" banner.
 

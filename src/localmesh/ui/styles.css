@@ -1899,3 +1899,6 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   .hub-panel { width: 100vw; border-left: none; bottom: calc(60px + env(safe-area-inset-bottom)); }
   .hub-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 }
+
+.device-qr { width: 200px; max-width: 70vw; margin-top: 8px; background: #fff; padding: 8px; border-radius: 10px; }
+.device-qr svg { width: 100%; height: auto; display: block; }

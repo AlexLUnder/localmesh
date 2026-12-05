@@ -23,6 +23,7 @@ const IT = {
     "L'agente lavora su una copia: legge e modifica i file ed esegue i test in una sandbox senza rete, poi mostra le modifiche.",
   "Your folder changes only when you press Apply to my folder.": "La tua cartella cambia solo quando premi Applica alla mia cartella.",
   "Apply": "Applica",
+  "Or scan it with the device's camera.": "Oppure inquadralo con la fotocamera del dispositivo.",
   "Activity": "Attività",
   "Library": "Libreria",
   "Activity and Library": "Attività e Libreria",
