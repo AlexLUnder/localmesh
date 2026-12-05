@@ -89,6 +89,16 @@ def release_lock() -> None:
         pass
 
 
+def _mem(tag: str) -> None:
+    try:
+        import torch
+
+        print(f"[mem] {tag}: allocated {torch.cuda.memory_allocated() / 2**30:.2f} GB, "
+              f"reserved {torch.cuda.memory_reserved() / 2**30:.2f} GB", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def load(model_dir: str) -> None:
     """Transformer (bf16, ~10 GB) and VAE stay on the GPU; the ~11 GB text encoder stays on the CPU and only
     encodes the prompt (the official recipe's t5_cpu). diffusers' enable_model_cpu_offload() was tried first:
@@ -107,13 +117,8 @@ def load(model_dir: str) -> None:
     pipe.vae.to("cuda")
     if hasattr(pipe.vae, "enable_tiling"):
         pipe.vae.enable_tiling()  # 73+ frames at 720p decoded in tiles, not all at once
+    _mem("loaded")
     STATE["pipe"] = pipe
-    try:
-        from diffusers import WanImageToVideoPipeline
-
-        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
-    except Exception as exc:  # image-to-video is optional
-        print(f"image-to-video not available: {exc}", file=sys.stderr)
     STATE["loaded"] = True
 
 
@@ -158,7 +163,7 @@ def main() -> None:
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "loaded": STATE["loaded"], "busy": STATE["busy"],
-                "progress": round(STATE["progress"], 3), "error": STATE["error"], "i2v": STATE["i2v"] is not None}
+                "progress": round(STATE["progress"], 3), "error": STATE["error"]}
 
     @app.post("/generate")
     def generate(req: GenerateRequest) -> Response:
@@ -186,6 +191,7 @@ def main() -> None:
             pipe.transformer.to("cpu")  # 9.3 + 11.3 GB do not fit together on a 24 GB card
             torch.cuda.empty_cache()
             te.to("cuda")
+            _mem("text encoder on the GPU")
             pipe.text_encoder = te
             try:
                 with torch.no_grad():
@@ -198,14 +204,20 @@ def main() -> None:
                 torch.cuda.empty_cache()
                 pipe.transformer.to("cuda")
                 pipe.vae.to("cuda")
+                _mem("back to transformer + VAE")
             pe = pe.to("cuda")
             npe = npe.to("cuda") if npe is not None else None
             common = dict(prompt_embeds=pe, negative_prompt_embeds=npe, height=req.height, width=req.width,
                           num_frames=frames, num_inference_steps=req.steps, guidance_scale=req.guidance,
                           generator=gen, callback_on_step_end=on_step)
             if req.image_base64:
-                if STATE["i2v"] is None:
-                    raise HTTPException(status_code=400, detail="image-to-video is not available in this install")
+                if STATE["i2v"] is None:  # built on first use only: it is not needed for text-to-video
+                    try:
+                        from diffusers import WanImageToVideoPipeline
+
+                        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"image-to-video is not available: {exc}")
                 from PIL import Image
 
                 img = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB").resize((req.width, req.height))
