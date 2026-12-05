@@ -123,7 +123,10 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   generation records the engine build (llama-server `--version`, or `/props` build_info for an external
   server); System → Speed and health charts median speed per model and flags a model whose median on the
   current build is 15% or more below the previous build (≥5 generations each), also in `localmesh stats`.
-- [ ] Mesh failover mid-stream.
+- [x] **Mesh failover mid-stream.** A peer whose stream ends without `[DONE]` or a finish reason raises
+  `PeerStreamBroken` with the text that arrived; the pipeline tries up to two more peers, then this node,
+  asking each to continue that text without repeating it. The user sees one uninterrupted answer and a note
+  on which node took over.
 - [x] **One token per device, revocable alone.** "Devices and access" in the system panel, `localmesh devices
   add|list|revoke`, or `/api/devices` (owner only: the main token; behind a local proxy such as `tailscale
   serve` the main token is required even from 127.0.0.1). Only a hash of each token is stored
