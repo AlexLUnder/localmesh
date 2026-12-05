@@ -1902,3 +1902,21 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 
 .device-qr { width: 200px; max-width: 70vw; margin-top: 8px; background: #fff; padding: 8px; border-radius: 10px; }
 .device-qr svg { width: 100%; height: auto; display: block; }
+/* ---- highlight.js tokens on the app's syntax palette (both themes) ---- */
+.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-section, .hljs-built_in, .hljs-type { color: var(--syn-kw); font-weight: 600; }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-attribute, .hljs-template-tag { color: var(--syn-str); }
+.hljs-number, .hljs-symbol, .hljs-bullet, .hljs-variable.constant_ { color: var(--syn-num); }
+.hljs-comment, .hljs-quote, .hljs-deletion, .hljs-meta { color: var(--syn-com); font-style: italic; }
+.hljs-title, .hljs-title.function_, .hljs-title.class_, .hljs-name, .hljs-attr { color: var(--accent-2); }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+/* markdown elements marked now produces */
+.answer blockquote { margin: 8px 0; padding: 6px 12px; border-left: 3px solid var(--border-bright); color: var(--muted); background: var(--surface-2); border-radius: 0 8px 8px 0; }
+.answer hr { border: none; border-top: 1px solid var(--border); margin: 14px 0; }
+.answer a { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.answer ul ul, .answer ol ol, .answer ul ol, .answer ol ul { margin: 4px 0 4px 18px; }
+.answer del { opacity: 0.7; }
+.answer h1, .answer h2 { font-size: 1.15rem; margin: 14px 0 6px; }
+.answer h3 { font-size: 1.05rem; margin: 12px 0 6px; }
+.answer h4, .answer h5, .answer h6 { font-size: 0.98rem; margin: 10px 0 4px; }
+.answer input[type="checkbox"] { margin-right: 6px; }
