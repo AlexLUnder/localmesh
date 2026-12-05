@@ -64,9 +64,9 @@ def test_device_scopes_and_owner_only_actions(tmp_path: Path) -> None:
 
 
 def test_blender_needs_its_own_opt_in(tmp_path: Path, monkeypatch) -> None:
-    from localmesh import api as api_mod
+    from localmesh import routes_mesh
 
-    monkeypatch.setattr(api_mod, "find_blender_binary", lambda: Path("/usr/bin/blender"), raising=False)
+    monkeypatch.setattr(routes_mesh, "find_blender_binary", lambda: Path("/usr/bin/blender"))
     c = TestClient(_app(tmp_path))
     h = {"Authorization": "Bearer owner-secret", "X-LocalMesh-Hop": "1"}
     st = c.get("/api/tools/blender", headers=h).json()
