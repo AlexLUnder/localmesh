@@ -213,8 +213,11 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 - [x] Logging (`--log-level`, rotating `~/.localmesh/logs/`, per-model engine logs that outlive the load; the
   swallowed exceptions in the API now log). The build (`version+commit`) is in `/api/system`.
-- [ ] One job manager for benchmark, downloads, image, video, CAD and agent runs: bounded history, cancel,
-  persisted results (media survive a reload), disk cleanup and a startup sweep.
+- [x] Media library (`~/.localmesh/library`, bounded to 1000 items / 20 GB): images, videos and parts persist
+  with their prompt and chat; `/api/library`, and `/api/jobs` lists every long-running job in one place. Agent
+  history bounded to 50 runs, memory sessions LRU (200), evicted CAD folders deleted, startup sweep of old agent
+  workspaces and part folders. Videos survive a restart (`/v1/videos/{id}` falls back to the library).
+- [ ] Show library items again in restored chats; one cancel API across job kinds (with the Activity view, phase 12).
 - [x] Fix the stuck `active_jobs` counter when a streamed run fails before its worker starts.
 - [ ] Model loads outside the pool lock; cached telemetry so `/health` never blocks.
 - [x] Desktop bundles: include `localmesh/data` (the catalog) and smoke-test the bundle before publishing.

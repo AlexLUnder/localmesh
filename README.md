@@ -121,6 +121,15 @@ days, with its errors and the latest notices. When a model's median speed on the
 least 15% below the build before it, measured over 5 or more generations on each, the card and
 `localmesh stats` show an alert. This also catches an update of an external server LocalMesh does not manage.
 `GET /api/metrics/dashboard?hours=24` returns the same data.
+## Media library and jobs
+
+Every image, video and printable part is kept in `~/.localmesh/library` (one folder per item with its files and
+prompt), so a 10-minute clip survives a reload, a restart or a chat switch. The oldest items go first beyond
+1000 items or 20 GB. `GET /api/library` lists them (filter by `kind` = image | video | part, or by `session_id`),
+`GET /api/library/{id}/files/{name}` serves a file, `DELETE /api/library/{id}` removes one. `GET /api/jobs` lists
+everything long-running in one place (images, videos, parts, agent runs) with its status and who holds the GPU.
+At start-up LocalMesh removes agent workspaces untouched for 7 days and stale part folders.
+
 ## Logs and diagnosis
 
 LocalMesh writes its log to `~/.localmesh/logs/localmesh.log` (rotated at 5 MB, 5 files kept) and each model

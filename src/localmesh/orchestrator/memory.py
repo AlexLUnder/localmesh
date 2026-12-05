@@ -105,10 +105,16 @@ class ConversationMemory:
         self.max_history_chars = max(800, max_history_chars)
         self.max_doc_chars = max(1000, max_doc_chars)
 
+    #: sessions kept in RAM (documents up to 250 KB and images up to 8 MB each): the least recently used go first;
+    #: their history stays in the session database
+    max_sessions = 200
+
     def get_or_create(self, session_id: str) -> SessionState:
-        if session_id not in self._sessions:
-            self._sessions[session_id] = SessionState(session_id=session_id)
-        return self._sessions[session_id]
+        state = self._sessions.pop(session_id, None) or SessionState(session_id=session_id)
+        self._sessions[session_id] = state  # most recently used last
+        while len(self._sessions) > self.max_sessions:
+            self._sessions.pop(next(iter(self._sessions)))
+        return state
 
     def add_document(self, session_id: str, name: str, content: str) -> AttachedDocument:
         state = self.get_or_create(session_id)

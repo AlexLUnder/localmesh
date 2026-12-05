@@ -308,6 +308,15 @@ def test_video_jobs_run_in_a_video_turn(tmp_path) -> None:
     content = client.get(f"/v1/videos/{vid}/content")
     assert content.status_code == 200 and content.headers["content-type"] == "video/mp4" and b"ftyp" in content.content
     assert client.post("/v1/videos", json={"prompt": "x", "seconds": "lots"}).status_code == 400
+    # the clip is in the library, listed in the jobs overview, and still there after a restart
+    jobs = client.get("/api/jobs").json()["jobs"]
+    assert any(j["id"] == vid and j["kind"] == "video" and j["status"] == "completed" for j in jobs)
+    item = client.get(f"/api/library/{vid}").json()
+    assert item["kind"] == "video" and item["prompt"] == "waves on a beach"
+    restarted = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
+    assert restarted.get(f"/v1/videos/{vid}").json()["status"] == "completed"
+    assert b"ftyp" in restarted.get(f"/v1/videos/{vid}/content").content
+    assert restarted.get(f"/api/library/{vid}/files/video.mp4").headers["content-type"] == "video/mp4"
     plain = TestClient(create_app(mock=True, db_path=tmp_path / "db2.sqlite"))
     assert plain.post("/v1/videos", json={"prompt": "x"}).status_code == 404
 

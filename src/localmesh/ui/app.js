@@ -232,7 +232,7 @@ async function sendImagePrompt(text) {
     const res = await apiFetch("/v1/images/generations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: text, size: "1280x768" }),
+      body: JSON.stringify({ prompt: text, size: "1280x768", session_id: sessionId }),
     });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
@@ -360,14 +360,14 @@ async function sendCadPrompt(text) {
   const ribbonText = botEl.querySelector(".ribbon-text");
   const answer = botEl.querySelector(".answer");
   try {
-    let res = await apiFetch("/api/cad/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text }) });
+    let res = await apiFetch("/api/cad/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, session_id: sessionId }) });
     if (res.status === 400) {
       const detail = (await res.json()).detail || "";
       if (/not installed/i.test(detail)) {
         ribbonText.textContent = t("Installing OpenSCAD on the server (15 MB, once)…");
         const inst = await apiFetch("/api/cad/install", { method: "POST" });
         if (!inst.ok) throw new Error(await errorMessage(inst));
-        res = await apiFetch("/api/cad/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text }) });
+        res = await apiFetch("/api/cad/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, session_id: sessionId }) });
       } else {
         throw new Error(detail);
       }
@@ -435,7 +435,7 @@ async function sendVideoPrompt(text) {
   const answer = botEl.querySelector(".answer");
   const t0 = performance.now();
   try {
-    const res = await apiFetch("/v1/videos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, seconds: "5" }) });
+    const res = await apiFetch("/v1/videos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, seconds: "5", session_id: sessionId }) });
     if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error?.message || m; } catch (_) {} throw new Error(m); }
     let job = await res.json();
     while (job.status === "queued" || job.status === "in_progress") {

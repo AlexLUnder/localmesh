@@ -36,3 +36,25 @@ def test_build_info_names_the_version(tmp_path: Path) -> None:
     app = create_app(mock=True, db_path=tmp_path / "db.sqlite", models_dir=tmp_path, bin_dir=tmp_path)
     build = TestClient(app).get("/api/system").json()["build"]
     assert build["version"] and build["label"].startswith(build["version"])
+
+
+def test_library_is_bounded_and_rejects_bad_names(tmp_path: Path) -> None:
+    import pytest
+
+    from localmesh.storage.library import LibraryError, MediaLibrary, sweep_old_dirs
+
+    lib = MediaLibrary(tmp_path / "lib", max_items=3)
+    ids = [lib.add("image", f"p{i}", {"image.png": b"x" * 10})["id"] for i in range(5)]
+    assert [m["id"] for m in lib.list()] == ids[:1:-1]  # the 3 newest survive
+    with pytest.raises(LibraryError):
+        lib.add("image", "p", {"../evil.png": b"x"})
+    with pytest.raises(LibraryError):
+        lib.file_path("../x", "image.png")
+    old = tmp_path / "ws" / "old"
+    old.mkdir(parents=True)
+    import os
+    import time
+
+    os.utime(old, (time.time() - 10 * 86400,) * 2)
+    (tmp_path / "ws" / "new").mkdir()
+    assert sweep_old_dirs(tmp_path / "ws", max_age_s=7 * 86400) == 1 and (tmp_path / "ws" / "new").exists()
