@@ -145,14 +145,16 @@ class SpeechService:
         self.stt_model = stt_model
         self.tts_model = tts_model
         self.voice = voice
-        self._models: tuple[float, list[dict[str, Any]]] = (0.0, [])
+        # None = never probed. (0.0 looked "fresh" for the first minute after boot: time.monotonic() starts near 0 on
+        # a just-booted machine, so a new CI runner, or a mini-PC right after a reboot, saw no speech models at all)
+        self._models: tuple[Optional[float], list[dict[str, Any]]] = (None, [])
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
 
     def models(self, fresh: bool = False) -> list[dict[str, Any]]:
         at, cached = self._models
-        if not fresh and time.monotonic() - at < 60:
+        if not fresh and at is not None and time.monotonic() - at < 60:
             return cached
         try:
             r = httpx.get(f"{self.url}/v1/models", headers=self._headers(), timeout=4.0)
