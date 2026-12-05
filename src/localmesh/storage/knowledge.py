@@ -1,12 +1,19 @@
-"""Persistent local Folder RAG Knowledge Base backed by stdlib SQLite FTS5 (BM25)."""
+"""Persistent local Folder RAG Knowledge Base: SQLite FTS5 (BM25) keyword search, plus search by meaning
+when an embedder is available.
+
+With an embedder (runtime/embedder.py) every chunk also gets a vector; a search then merges the keyword
+ranking and the meaning ranking (reciprocal rank fusion), so "come si riavvia il server" finds a passage
+that says "restart the service". Without one, search is keyword-only as before. Vectors are float32 blobs
+in the same database; the scan is brute force, fine for the few thousand chunks of personal folders."""
 
 from __future__ import annotations
 
+import array
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
-from typing import Optional
+from typing import Callable, Optional
 
 from pydantic import BaseModel
 
@@ -23,6 +30,17 @@ _IGNORE_DIRS = {".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest
 # Unicode-aware (città, perché, Straße, 日本): FTS5's unicode61 tokenizer folds accents on both sides.
 _TOKEN_RE = re.compile(r"\w{2,}", re.UNICODE)
 _MAX_SCANNED_ENTRIES = 50_000
+#: rank-fusion constant (the usual 60) and how many candidates each ranking contributes
+_RRF_K = 60
+_CANDIDATES = 20
+#: the keyword ranking ORs every word of the query, common ones too ("the", "di"): on a tie, meaning wins
+_KEYWORD_WEIGHT = 0.7
+#: meaning candidates must reach this share of the best similarity: a far-off passage that happens to rank
+#: third out of four must not be lifted by a stray keyword match
+_MEANING_FLOOR = 0.5
+
+#: texts -> normalised vectors; query=True marks a search query (embedders may phrase it differently)
+EmbedFn = Callable[..., list[list[float]]]
 
 
 class KnowledgeHit(BaseModel):
@@ -41,10 +59,19 @@ def default_kb_path() -> Path:
 class KnowledgeBase:
     """Zero-VRAM local document store with SQLite FTS5 BM25 retrieval across folders."""
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(self, db_path: Optional[Path] = None, *, embed: Optional[EmbedFn] = None,
+                 embed_ready: Optional[Callable[[], bool]] = None) -> None:
         self.db_path = db_path or default_kb_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.embed = embed
+        self.embed_ready = embed_ready or (lambda: embed is not None)
         self._init_schema()
+
+    def _semantic(self) -> bool:
+        try:
+            return self.embed is not None and bool(self.embed_ready())
+        except Exception:
+            return False
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(str(self.db_path))
@@ -64,6 +91,12 @@ class KnowledgeBase:
                     source UNINDEXED,
                     chunk_index UNINDEXED,
                     content
+                );
+                CREATE TABLE IF NOT EXISTS kb_vectors (
+                    source TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    vec BLOB NOT NULL,
+                    PRIMARY KEY (source, chunk_index)
                 );
                 """
             )
@@ -107,8 +140,15 @@ class KnowledgeBase:
 
         source_key = display_name or str(file_path.resolve())
         now = self._now()
+        vectors = self._embed_chunks(chunks)
         with self._connect() as conn:
             conn.execute("DELETE FROM kb_chunks_fts WHERE source = ?", (source_key,))
+            conn.execute("DELETE FROM kb_vectors WHERE source = ?", (source_key,))
+            if vectors:
+                conn.executemany(
+                    "INSERT INTO kb_vectors (source, chunk_index, vec) VALUES (?, ?, ?)",
+                    [(source_key, idx, array.array("f", v).tobytes()) for idx, v in enumerate(vectors)],
+                )
             conn.executemany(
                 "INSERT INTO kb_chunks_fts (source, chunk_index, content) VALUES (?, ?, ?)",
                 [(source_key, idx, c) for idx, c in enumerate(chunks)],
@@ -168,7 +208,86 @@ class KnowledgeBase:
 
         return {"files_indexed": files_indexed, "chunks_indexed": chunks_indexed, "truncated": int(truncated)}
 
+    def _embed_chunks(self, chunks: list[str]) -> Optional[list[list[float]]]:
+        if not self._semantic():
+            return None
+        try:
+            return self.embed(chunks)
+        except Exception:
+            return None  # keyword search still works; `embed_missing` can fill the vectors in later
+
+    def embed_missing(self, *, limit: int = 5000) -> int:
+        """Give a vector to chunks indexed before the embedder was available. Returns how many were added."""
+        if not self._semantic():
+            return 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT f.source, f.chunk_index, f.content FROM kb_chunks_fts f
+                   LEFT JOIN kb_vectors v ON v.source = f.source AND v.chunk_index = CAST(f.chunk_index AS INTEGER)
+                   WHERE v.source IS NULL LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        done = 0
+        for i in range(0, len(rows), 64):
+            part = rows[i:i + 64]
+            vecs = self.embed([str(r["content"]) for r in part])
+            with self._connect() as conn:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO kb_vectors (source, chunk_index, vec) VALUES (?, ?, ?)",
+                    [(str(r["source"]), int(r["chunk_index"]), array.array("f", v).tobytes()) for r, v in zip(part, vecs)],
+                )
+            done += len(part)
+        return done
+
+    def _semantic_ranking(self, query: str, limit: int) -> list[tuple[str, int, float]]:
+        try:
+            qvec = self.embed([query], query=True)[0]
+        except Exception:
+            return []
+        scored: list[tuple[float, str, int]] = []
+        with self._connect() as conn:
+            for r in conn.execute("SELECT source, chunk_index, vec FROM kb_vectors"):
+                v = array.array("f")
+                v.frombytes(r["vec"])
+                if len(v) != len(qvec):
+                    continue
+                scored.append((sum(a * b for a, b in zip(qvec, v)), str(r["source"]), int(r["chunk_index"])))
+        scored.sort(reverse=True)
+        if not scored or scored[0][0] <= 0:
+            return []
+        floor = scored[0][0] * _MEANING_FLOOR
+        return [(src, idx, score) for score, src, idx in scored[:limit] if score >= floor]
+
     def search(self, query: str, *, top_k: int = 5) -> list[KnowledgeHit]:
+        """Keyword (BM25) search, merged with search by meaning when an embedder is available."""
+        keyword = self._keyword_search(query, top_k=_CANDIDATES if self._semantic() else top_k)
+        if not self._semantic():
+            return keyword
+        meaning = self._semantic_ranking(query, _CANDIDATES)
+        if not meaning:
+            return keyword[:top_k]
+        fused: dict[tuple[str, int], float] = {}
+        for rank, h in enumerate(keyword):
+            fused[(h.source, h.chunk_index)] = fused.get((h.source, h.chunk_index), 0.0) + _KEYWORD_WEIGHT / (_RRF_K + rank + 1)
+        for rank, (src, idx, _score) in enumerate(meaning):
+            fused[(src, idx)] = fused.get((src, idx), 0.0) + 1.0 / (_RRF_K + rank + 1)
+        best = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
+        known = {(h.source, h.chunk_index): h.content for h in keyword}
+        hits: list[KnowledgeHit] = []
+        with self._connect() as conn:
+            for (src, idx), score in best:
+                content = known.get((src, idx))
+                if content is None:
+                    row = conn.execute(
+                        "SELECT content FROM kb_chunks_fts WHERE source = ? AND chunk_index = ?", (src, idx)
+                    ).fetchone()
+                    if row is None:
+                        continue
+                    content = str(row["content"])
+                hits.append(KnowledgeHit(source=src, chunk_index=idx, content=content, score=round(score * 1000, 3)))
+        return hits
+
+    def _keyword_search(self, query: str, *, top_k: int = 5) -> list[KnowledgeHit]:
         """Search indexed chunks using SQLite FTS5 BM25 ranking."""
         tokens = _TOKEN_RE.findall(query.lower())
         if not tokens:
@@ -202,9 +321,12 @@ class KnowledgeBase:
             rows = conn.execute(
                 "SELECT source, chunk_count, updated_at FROM kb_sources ORDER BY updated_at DESC LIMIT 50"
             ).fetchall()
+            vectors = int(conn.execute("SELECT COUNT(*) FROM kb_vectors").fetchone()[0])
         return {
             "files": int(totals["files"]),
             "chunks": int(totals["chunks"]),
+            "vectors": vectors,
+            "semantic": self._semantic(),
             "sources": [dict(r) for r in rows],
         }
 
@@ -212,6 +334,7 @@ class KnowledgeBase:
         with self._connect() as conn:
             conn.execute("DELETE FROM kb_chunks_fts")
             conn.execute("DELETE FROM kb_sources")
+            conn.execute("DELETE FROM kb_vectors")
 
     def format_context(self, query: str, *, top_k: int = 4, max_chars: int = 2400) -> str:
         hits = self.search(query, top_k=top_k)

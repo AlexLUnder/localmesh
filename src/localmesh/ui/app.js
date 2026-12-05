@@ -436,6 +436,23 @@ async function loadKnowledgeBase() {
     statusEl.textContent = d.files
       ? `${d.files} files · ${d.chunks} searchable chunks${d.files > (d.sources || []).length ? ` (showing the ${d.sources.length} most recent)` : ""}`
       : "Empty — index a folder to get started.";
+    // search by meaning: on when the embedding model is downloaded; older chunks can get their vectors later
+    const sem = document.createElement("div");
+    sem.className = "kb-semantic";
+    if (!d.semantic) {
+      sem.textContent = t("Search by meaning: off (download the Qwen3 Embedding model in System → Models).");
+    } else if (d.vectors < d.chunks) {
+      sem.innerHTML = `<span>${escapeHtml(t(`Search by meaning: ${d.vectors} of ${d.chunks} chunks ready.`))}</span> <button class="btn-ghost" type="button">${escapeHtml(t("Prepare the rest"))}</button>`;
+      sem.querySelector("button").addEventListener("click", async (ev) => {
+        ev.target.disabled = true;
+        const r = await apiFetch("/api/kb/embed", { method: "POST" });
+        if (!r.ok) showToast(await errorMessage(r));
+        loadKnowledgeBase();
+      });
+    } else if (d.chunks) {
+      sem.textContent = t("Search by meaning: on.");
+    }
+    statusEl.appendChild(sem);
     listEl.innerHTML = (d.sources || [])
       .map(
         (src) => `<div class="mesh-row" style="padding:5px 8px;"><span style="font-size:0.75rem;overflow-wrap:anywhere;">${escapeHtml(src.source)}</span><span style="font-size:0.7rem;color:var(--muted);white-space:nowrap;">${num(src.chunk_count, "0")} chunks</span></div>`
