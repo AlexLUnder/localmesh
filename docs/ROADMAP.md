@@ -30,6 +30,27 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   without a temperature got LocalMesh's 0.2 plus the model's non-thinking top_p 0.8. Now `adaptive` turns
   reasoning on, and a thinking request gets the model's `sampling_thinking` (Qwen4: 1.0 / top_p 0.95 / top_k 20,
   the same flags as the owner's llama-server). Values the client sends always win.
+- [x] **Client fidelity sweep (2026-12-05).** An audit for the same family of bugs found and fixed:
+  - Claude Code's context: the stream's final usage now carries the real prompt size, and images count as
+    ~800 tokens instead of their base64 text (a screenshot looked like 300K tokens and caused needless compaction);
+  - images inside tool results (a screenshot, a PNG the agent read) reached the model as "(empty result)": now
+    they follow the tool results as a user image;
+  - a missing `max_tokens` (Codex, OpenAI SDKs) meant 4096, which a thinking model spends before answering: now
+    the context window's reply budget (16K on omen);
+  - context overflow now answers `prompt is too long: …` (Anthropic, Claude Code compacts) and
+    `code: context_length_exceeded` (OpenAI, Codex);
+  - the model's reasoning streams to Anthropic clients as thinking blocks, and comes back to the model as
+    `reasoning_content` between tool calls;
+  - several tool calls per turn (`parallel_tool_calls` on unless the client says otherwise, Anthropic's
+    `disable_parallel_tool_use` honoured); `/v1/messages` forwards `top_p`, `top_k` and `output_config.effort`;
+  - several system/developer messages (Codex) merged into one leading system message;
+  - a tool call cut by the token limit is reported as `max_tokens`, not as a finished call;
+  - no 0.2 default temperature while any model thinks; LocalMesh's own reasoner uses the thinking sampling;
+  - both spellings of llama-server's reasoning field (`reasoning_content`, `reasoning`);
+  - `LOCALMESH_GEN_TIMEOUT` for slow machines.
+- [ ] **Still open from the sweep.** `localmesh-auto` with one user turn goes to the multi-step pipeline and drops
+  the system message, images and `response_format` on `/v1/chat/completions`; Codex's freeform `custom` tools
+  (`apply_patch`) are not translated; stop sequences are not reported back; PDF documents are dropped silently.
 - [x] **Conversation prompts: measured, no speed work needed.** First-token time over a 5-turn chat on omen
   stays between 0.14 and 0.65 s, so cache reuse would save well under a second. Open question, moved to
   Phase 4: the model sees a summary of earlier answers, not the answers, which limits follow-up quality.

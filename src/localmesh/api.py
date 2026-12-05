@@ -30,11 +30,14 @@ from localmesh.compat import (
     AnthropicStreamTranslator,
     anthropic_error,
     anthropic_error_type,
+    anthropic_parallel_tools,
     anthropic_to_openai_messages,
     anthropic_tool_choice_to_openai,
     anthropic_tools_to_openai,
+    estimate_message_tokens,
     estimate_tokens,
     flatten_text,
+    is_context_overflow,
     openai_error,
     openai_to_anthropic_response,
     sse,
@@ -2527,7 +2530,10 @@ def create_app(
         "localmesh-reasoner": SpecialistRole.REASONER,
         "localmesh-vision": SpecialistRole.VISION,
     }
-    _gen_timeout = _httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
+    # how long a model server may stay silent (prompt reading before the first token; a whole non-streamed reply):
+    # slow CPU-only machines and long thinking replies need more than the default 10 minutes
+    _gen_timeout = _httpx.Timeout(connect=10.0, read=float(os.environ.get("LOCALMESH_GEN_TIMEOUT", "600")),
+                                  write=60.0, pool=10.0)
 
     class _UpstreamError(Exception):
         def __init__(self, status: int, message: str, *, err_type: str = "", extra: Optional[dict] = None) -> None:
@@ -2609,11 +2615,13 @@ def create_app(
             body["error"].update(exc.extra)
             return JSONResponse(status_code=503, content=body,
                                 headers={"Retry-After": str(exc.extra.get("retry_after_s", 60))})
-        return JSONResponse(status_code=exc.status if exc.status < 500 else 502, content=openai_error(exc.message, status=exc.status))
+        body = openai_error(exc.message, status=exc.status)
+        if exc.status < 500 and is_context_overflow(exc.message):
+            body["error"]["code"] = "context_length_exceeded"  # what Codex and the OpenAI SDKs look for
+        return JSONResponse(status_code=exc.status if exc.status < 500 else 502, content=body)
 
     def _explain_upstream(status: int, detail: str) -> str:
-        low = detail.lower()
-        if "context" in low and ("exceed" in low or "too long" in low or "size" in low):
+        if is_context_overflow(detail):
             return (
                 f"{detail} — the conversation does not fit the loaded context window. In LocalMesh open "
                 "System & Models -> Context and pick Extended (64K); agents like Claude Code need >= 32K."
@@ -2658,6 +2666,10 @@ def create_app(
                 return True
         return False
 
+    def _default_max_output() -> int:
+        budget = _context_budget_for(state["profile"], state["context_preset"]) if external_map else state["context_budget"]
+        return int(budget.max_output_tokens)
+
     def _build_direct_payload(
         model_spec,
         messages: list[dict[str, Any]],
@@ -2682,10 +2694,18 @@ def create_app(
             # the role's prompt only for LocalMesh's own aliases without tools: with a named model or tools the
             # client owns the behaviour (Qwen4 with the coder prompt skipped tool calls 2 times in 6, 2026-12-05)
             msgs.insert(0, {"role": "system", "content": model_spec.system_prompt})
+        if sum(1 for m in msgs if m.get("role") == "system") > 1 or any(
+                m.get("role") == "system" for m in msgs[1:]):
+            # one leading system message: Codex sends instructions plus developer items, and Qwen-style templates
+            # reject a system message that is not the first one
+            sys_text = "\n\n".join(flatten_text(m.get("content")) for m in msgs if m.get("role") == "system")
+            msgs = [{"role": "system", "content": sys_text}] + [m for m in msgs if m.get("role") != "system"]
         payload: dict[str, Any] = {
             "model": model_spec.id,
             "messages": msgs,
-            "max_tokens": int(max_tokens or 4096),
+            # no limit from the client (Codex, the OpenAI SDKs): the reply budget of the context window, not a fixed
+            # 4096 that a thinking model can spend before it starts answering
+            "max_tokens": int(max_tokens or _default_max_output()),
             # Qwen-style templates: no hidden <think> phase unless the client asked for reasoning
             "chat_template_kwargs": {**((extra or {}).get("chat_template_kwargs") or {}), "enable_thinking": bool(thinking)},
         }
@@ -2698,6 +2718,8 @@ def create_app(
             payload["tools"] = tools
             if tool_choice is not None:
                 payload["tool_choice"] = tool_choice
+            # agents expect several tool calls in one turn (the OpenAI default); llama-server defaults to one
+            payload["parallel_tool_calls"] = True
         if stop:
             payload["stop"] = stop
         # client-requested structured output and sampling, forwarded as-is to llama-server
@@ -2710,7 +2732,7 @@ def create_app(
         profile = (model_spec.sampling_thinking or model_spec.sampling) if thinking else model_spec.sampling
         for key, value in profile.items():
             payload.setdefault(key, int(value) if key == "top_k" else value)
-        if "temperature" not in payload and default_temperature is not None and not (thinking and model_spec.sampling_thinking):
+        if "temperature" not in payload and default_temperature is not None and not thinking:
             payload["temperature"] = float(default_temperature)
         return payload
 
@@ -3598,6 +3620,11 @@ def create_app(
         model_spec = _resolve_direct_model(req.model, _has_images(messages))
         # Claude Code sends {"type": "adaptive"} (newer) or {"type": "enabled", "budget_tokens": N}
         thinking = bool(req.thinking and req.thinking.get("type") in {"enabled", "adaptive"})
+        a_extra = req.model_extra or {}
+        extra: dict[str, Any] = {k: a_extra[k] for k in ("top_p", "top_k") if a_extra.get(k) is not None}
+        effort = (a_extra.get("output_config") or {}).get("effort") if isinstance(a_extra.get("output_config"), dict) else None
+        if effort:
+            extra["reasoning_effort"] = effort
         payload = _build_direct_payload(
             model_spec,
             messages,
@@ -3607,20 +3634,29 @@ def create_app(
             tool_choice=anthropic_tool_choice_to_openai(req.tool_choice),
             stop=req.stop_sequences,
             thinking=thinking,
+            extra=extra,
+            default_system=req.model in _direct_role_aliases or req.model == "localmesh-auto",
             default_temperature=0.2,
         )
+        parallel = anthropic_parallel_tools(req.tool_choice)
+        if parallel is not None and "tools" in payload:
+            payload["parallel_tool_calls"] = parallel
         try:
             if req.stream:
                 chunks = _open_stream(_direct_stream(model_spec, payload))
                 return StreamingResponse(
-                    _anthropic_sse(chunks, req.model, estimate_tokens(json.dumps(messages))),
+                    _anthropic_sse(chunks, req.model, estimate_message_tokens(messages, payload.get("tools"))),
                     media_type="text/event-stream",
                     headers=_sse_headers,
                 )
             data = _direct_completion(model_spec, payload)
         except _UpstreamError as exc:
             status = exc.status if exc.status < 500 else 502
-            return JSONResponse(status_code=status, content=anthropic_error(exc.message, err_type=anthropic_error_type(status)))
+            message = exc.message
+            if status < 500 and is_context_overflow(message):
+                # Claude Code compacts the conversation when it sees this prefix, instead of stopping
+                status, message = 400, f"prompt is too long: {message}"
+            return JSONResponse(status_code=status, content=anthropic_error(message, err_type=anthropic_error_type(status)))
         except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
             return JSONResponse(status_code=503, content=anthropic_error(str(exc), err_type="overloaded_error"))
         return openai_to_anthropic_response(data, model=req.model)
@@ -3629,8 +3665,7 @@ def create_app(
     def anthropic_count_tokens(req: AnthropicCountTokensRequest) -> dict:
         """Approximate token count (Claude Code calls this to manage its context window)."""
         messages = anthropic_to_openai_messages(req.system, req.messages)
-        text = json.dumps(messages, ensure_ascii=False) + json.dumps(req.tools or [], ensure_ascii=False)
-        return {"input_tokens": estimate_tokens(text)}
+        return {"input_tokens": estimate_message_tokens(messages, req.tools or [])}
 
     # ------------------------------------------------------------------------------------------
     # Agent loop (Phase 4): a model with native tool calls works on a sandboxed copy of a project

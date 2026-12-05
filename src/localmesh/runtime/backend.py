@@ -914,9 +914,12 @@ class LlamaServerBackend(InferenceBackend):
         if on_token is not None:
             payload["stream_options"] = {"include_usage": True}  # real prompt token count, not a word estimate
         # per-model official sampling (e.g. Qwen4 non-thinking); top_k must be an integer for llama-server
-        payload.update({k: (int(v) if k == "top_k" else v) for k, v in model.sampling.items()})
-        if is_hybrid_thinking and not wants_deep:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        thinking = is_hybrid_thinking and wants_deep
+        # while the model thinks, its thinking sampling (Qwen4: 1.0 / top_p 0.95), not the non-thinking one
+        profile = (model.sampling_thinking or model.sampling) if thinking else model.sampling
+        payload.update({k: (int(v) if k == "top_k" else v) for k, v in profile.items()})
+        if is_hybrid_thinking:
+            payload["chat_template_kwargs"] = {"enable_thinking": thinking}
 
         def _looks_like_restart(so_far: str, extra_head: str) -> bool:
             prior = so_far.lower()
@@ -975,7 +978,7 @@ class LlamaServerBackend(InferenceBackend):
                                     local_finish = str(choices[0]["finish_reason"])
                                 delta_obj = choices[0].get("delta", {})
                                 delta = delta_obj.get("content")
-                                r_delta = delta_obj.get("reasoning_content")
+                                r_delta = delta_obj.get("reasoning_content") or delta_obj.get("reasoning")
                                 if r_delta:
                                     reasoning_chunks.append(r_delta)
                                 if delta:
@@ -1120,8 +1123,9 @@ class LlamaServerBackend(InferenceBackend):
             choice0 = data["choices"][0]
             msg = choice0["message"]
             content = msg.get("content") or ""
-            if not content.strip() and msg.get("reasoning_content"):
-                content = f"<think>\n{str(msg['reasoning_content']).strip()}\n</think>"
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning")  # newer llama-server builds: "reasoning"
+            if not content.strip() and reasoning:
+                content = f"<think>\n{str(reasoning).strip()}\n</think>"
 
             # Auto-continuation for non-streaming calls truncated at max_tokens or unclosed code fence
             cont_passes = 0

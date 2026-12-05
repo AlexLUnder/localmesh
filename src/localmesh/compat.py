@@ -40,9 +40,38 @@ def estimate_tokens(text: str) -> int:
     return max(1, int(len(text or "") / 3.5))
 
 
+#: what one image costs a vision model's context, roughly (instead of counting its base64 characters)
+IMAGE_TOKENS = 800
+
+
+def estimate_message_tokens(messages: Any, tools: Any = None) -> int:
+    """Token estimate of OpenAI messages (+ tools) with images counted as images, not as base64 text: a 1 MB
+    screenshot used to look like ~300K tokens and made Claude Code compact for nothing."""
+    images = 0
+
+    def strip(obj: Any) -> Any:
+        nonlocal images
+        if isinstance(obj, dict):
+            if obj.get("type") == "image_url" or (obj.get("type") == "image" and isinstance(obj.get("source"), dict)):
+                images += 1
+                return None
+            return {k: strip(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [strip(v) for v in obj]
+        return obj
+
+    text = json.dumps(strip(messages), ensure_ascii=False) + (json.dumps(tools, ensure_ascii=False) if tools else "")
+    return estimate_tokens(text) + images * IMAGE_TOKENS
+
+
 def sse(data: dict[str, Any], event: Optional[str] = None) -> str:
     head = f"event: {event}\n" if event else ""
     return f"{head}data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def is_context_overflow(message: str) -> bool:
+    low = (message or "").lower()
+    return "context" in low and ("exceed" in low or "too long" in low or "size" in low)
 
 
 def openai_error(message: str, *, status: int = 400, err_type: str = "invalid_request_error") -> dict[str, Any]:
@@ -102,6 +131,7 @@ def anthropic_to_openai_messages(system: Any, messages: Iterable[Any]) -> list[d
 
         if role == "assistant":
             texts: list[str] = []
+            thoughts: list[str] = []
             tool_calls: list[dict[str, Any]] = []
             for block in content or []:
                 if not isinstance(block, dict):
@@ -119,8 +149,14 @@ def anthropic_to_openai_messages(system: Any, messages: Iterable[Any]) -> list[d
                             },
                         }
                     )
-                # thinking / redacted_thinking blocks are dropped: local models can't verify signatures
+                elif block.get("type") == "thinking" and block.get("thinking"):
+                    # the model's own reasoning goes back as reasoning_content: Qwen-style templates keep it for
+                    # the steps of the current turn (between tool calls) and drop it for older turns
+                    thoughts.append(str(block["thinking"]))
+                # redacted_thinking blocks (Anthropic's encrypted reasoning) mean nothing to a local model
             assistant: dict[str, Any] = {"role": "assistant", "content": "\n".join(texts) if texts else None}
+            if thoughts:
+                assistant["reasoning_content"] = "\n".join(thoughts)
             if tool_calls:
                 assistant["tool_calls"] = tool_calls
             if assistant["content"] is None and not tool_calls:
@@ -136,6 +172,15 @@ def anthropic_to_openai_messages(system: Any, messages: Iterable[Any]) -> list[d
             btype = block.get("type")
             if btype == "tool_result":
                 result_text = flatten_text(block.get("content"))
+                images = [img for b in (block.get("content") if isinstance(block.get("content"), list) else [])
+                          if isinstance(b, dict) and b.get("type") == "image"
+                          for img in [_anthropic_image_to_openai(b)] if img]
+                if images:
+                    # tool messages carry text only: the images (a screenshot, a PNG the agent read) follow in the
+                    # user message right after the tool results, so a vision model sees them
+                    parts.append({"type": "text", "text": f"[image from the result of tool call {block.get('tool_use_id') or ''}]"})
+                    parts.extend(images)
+                    result_text = result_text or "(the image is attached below)"
                 if block.get("is_error"):
                     result_text = f"[tool error] {result_text}"
                 out.append(
@@ -183,6 +228,13 @@ def anthropic_tools_to_openai(tools: Optional[list[dict[str, Any]]]) -> Optional
             }
         )
     return converted or None
+
+
+def anthropic_parallel_tools(choice: Any) -> Optional[bool]:
+    """Anthropic's tool_choice.disable_parallel_tool_use as OpenAI's parallel_tool_calls (None = not said)."""
+    if isinstance(choice, dict) and isinstance(choice.get("disable_parallel_tool_use"), bool):
+        return not choice["disable_parallel_tool_use"]
+    return None
 
 
 def anthropic_tool_choice_to_openai(choice: Any) -> Any:
@@ -251,7 +303,8 @@ def openai_to_anthropic_response(data: dict[str, Any], *, model: str) -> dict[st
     if not blocks:
         blocks.append({"type": "text", "text": ""})
     finish = choice.get("finish_reason") or "stop"
-    stop_reason = "tool_use" if msg.get("tool_calls") else _STOP_REASON.get(finish, "end_turn")
+    # a reply cut by max_tokens is reported as such even mid tool call: its arguments may be incomplete
+    stop_reason = "tool_use" if msg.get("tool_calls") and finish != "length" else _STOP_REASON.get(finish, "end_turn")
     usage = data.get("usage") or {}
     return {
         "id": f"msg_{uuid.uuid4().hex[:20]}",
@@ -383,12 +436,14 @@ class AnthropicStreamTranslator:
                     "content_block_delta",
                 )
         out += self._close_block()
-        stop_reason = "tool_use" if self.saw_tool_call else _STOP_REASON.get(self.finish_reason or "stop", "end_turn")
+        cut = self.finish_reason == "length"
+        stop_reason = "tool_use" if self.saw_tool_call and not cut else _STOP_REASON.get(self.finish_reason or "stop", "end_turn")
         out += sse(
             {
                 "type": "message_delta",
                 "delta": {"stop_reason": stop_reason, "stop_sequence": None},
-                "usage": {"output_tokens": self.output_tokens},
+                # the real prompt size from the model server (message_start only had an estimate)
+                "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
             },
             "message_delta",
         )
