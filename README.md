@@ -212,6 +212,23 @@ LOCALMESH_VIDEO_MODEL=...\video\Wan2.2-TI2V-5B-Diffusers
 localmesh serve --real --external qwen4-35b-a3b=http://127.0.0.1:11450 --image-worker http://<ip>:11436
 ```
 
+### A second chat model in the same slot (e.g. an abliterated variant)
+
+With the governor on, a second llama-server can share the chat model's GPU slot. It is listed in `/v1/models`
+and started only when a request names it; the governor waits for the main model to finish, stops it, starts the
+alternate one, and gives the card back to the main model after 60 s without requests (longer in bursts).
+Requests for the main model while the alternate one is answering get the 503 `gpu_turn` with
+`holder: "llm-alt"` and `retry_after_s: 30`.
+
+```bash
+LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"   # catalog id = URL it will answer on
+LOCALMESH_GPU_ALT_CMD='"C:\path\llama-server.exe" -m C:\path\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf --port 11460 ...'
+```
+
+Catalog entries marked `explicit_only` (such as `qwen4-abliterated`) are never picked for a role or a pipeline
+step: agents keep the main model unless they ask for the other by name. Its output goes to
+`~/.localmesh/logs/engine-gpu-alt.log`.
+
 ### Video
 
 `POST /v1/videos {"prompt": "...", "seconds": "5", "size": "1280x720"}` creates a clip with **Wan 2.2 TI2V-5B**

@@ -684,6 +684,8 @@ def serve(
         video_python=os.environ.get("LOCALMESH_VIDEO_PYTHON") or None,
         video_model=os.environ.get("LOCALMESH_VIDEO_MODEL") or None,
         gpu_lock_path=os.environ.get("LOCALMESH_GPU_LOCK") or None,
+        gpu_alt=os.environ.get("LOCALMESH_GPU_ALT") or None,
+        gpu_alt_cmd=os.environ.get("LOCALMESH_GPU_ALT_CMD") or None,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

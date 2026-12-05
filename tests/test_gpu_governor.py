@@ -390,3 +390,45 @@ def test_video_worker_removes_a_stale_lock_of_its_own_dead_process(tmp_path) -> 
     lock.write_text("dr-eggbot test")  # someone else's lock is never removed
     vw._remove_stale_own_lock(str(lock))
     assert lock.read_text() == "dr-eggbot test"
+
+
+def test_process_llm_tenant_starts_and_stops_its_server(tmp_path) -> None:
+    """The alternate chat model (e.g. an abliterated variant): LocalMesh starts it with the owner's command when it
+    gets the card and stops it when the card goes back."""
+    import socket
+    import sys as _sys
+
+    from localmesh.runtime.gpu_governor import ProcessLlmTenant
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    script = tmp_path / "fake_llama.py"
+    script.write_text(
+        "import http.server, json, sys\n"
+        "class H(http.server.BaseHTTPRequestHandler):\n"
+        "    def log_message(self, *a): pass\n"
+        "    def do_GET(self):\n"
+        "        body = b'[]' if self.path == '/slots' else b'{\"status\": \"ok\"}'\n"
+        "        self.send_response(200); self.end_headers(); self.wfile.write(body)\n"
+        f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n", encoding="utf-8")
+    t = ProcessLlmTenant("alt", f"http://127.0.0.1:{port}", f'"{_sys.executable}" "{script}"',
+                         log_path=str(tmp_path / "alt.log"), start_timeout_s=30)
+    assert not t.is_loaded()
+    t.prepare()
+    assert t.is_loaded() and not t.busy()
+    t.release()
+    assert not t.is_loaded() and t.proc is None
+
+
+def test_explicit_only_models_are_never_picked_for_a_role(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+    from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+
+    reg = ModelRegistry.load_default()
+    assert reg.get("qwen4-abliterated").explicit_only
+    assert all(not m.explicit_only for m in reg.by_role(SpecialistRole.CODER))
+    ids = [m["id"] for m in TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite")).get("/v1/models").json()["data"]]
+    assert "qwen4-abliterated" not in ids  # listed only where LOCALMESH_GPU_ALT configures it

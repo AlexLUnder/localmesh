@@ -839,6 +839,8 @@ def create_app(
     video_python: Optional[str] = None,
     video_model: Optional[str] = None,
     gpu_lock_path: Optional[str] = None,
+    gpu_alt: Optional[str] = None,
+    gpu_alt_cmd: Optional[str] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -874,7 +876,8 @@ def create_app(
         _disk_check = registry.availability
 
         def _available(m) -> bool:
-            return _external_ok(m) or bool(_disk_check and _disk_check(m))
+            # the alternate chat model is started on demand by the GPU governor
+            return _external_ok(m) or m.filename in alt_filenames or bool(_disk_check and _disk_check(m))
 
         registry.served_externally = _external_ok
         registry.availability = _available
@@ -932,6 +935,7 @@ def create_app(
     from localmesh.runtime import gpu_governor as _gg
 
     gov = governor
+    alt_filenames: set[str] = set()  # GGUFs of the alternate chat model (llm-alt tenant)
     if gov is None and gpu_governor and not mock:
         if not external_map or not (gpu_llm_stop_cmd and gpu_llm_start_cmd):
             raise ValueError("--gpu-governor needs --external (the chat model server) and the commands that stop "
@@ -943,6 +947,19 @@ def create_app(
             _tenants["flux"] = _gg.FluxTenant("flux", image_worker, token=image_worker_token)
         if video_python and video_model:
             _tenants["video"] = _gg.VideoTenant("video", video_python, video_model, lock_path=gpu_lock_path)
+        if gpu_alt and gpu_alt_cmd:
+            # a second chat model for the same GPU slot (LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"):
+            # served only when a request names it, swapped in by the governor, handed back when idle
+            from localmesh.logs import logs_dir
+            from localmesh.runtime.external import parse_external_specs as _pes
+
+            _alt_map = _pes([gpu_alt], registry)
+            _alt_srv = next(iter(_alt_map.values()))
+            _tenants["llm-alt"] = _gg.ProcessLlmTenant(_alt_srv.label, _alt_srv.base_url, gpu_alt_cmd,
+                                                       log_path=str(logs_dir() / "engine-gpu-alt.log"))
+            for _fname, _srv2 in _alt_map.items():
+                external_map.setdefault(_fname, _srv2)
+                alt_filenames.add(_fname)
         gov = _gg.GpuGovernor(_tenants, "llm", janitor=_gg.OllamaJanitor(gpu_ollama) if gpu_ollama else None,
                               lock_path=gpu_lock_path)
 
@@ -950,12 +967,15 @@ def create_app(
         """Pool hook: a generation on the external chat model holds an "llm" lease for its whole run."""
 
         def _tenant(self, model) -> Optional[str]:
-            return "llm" if gov is not None and model is not None and model.filename in external_map else None
+            if gov is None or model is None or model.filename not in external_map:
+                return None
+            return "llm-alt" if model.filename in alt_filenames else "llm"
 
         def acquire(self, model) -> bool:
-            if self._tenant(model) is None:
+            tenant = self._tenant(model)
+            if tenant is None:
                 return False
-            gov.acquire("llm")
+            gov.acquire(tenant)
             return True
 
         def release(self, model_id: str) -> None:
@@ -963,8 +983,9 @@ def create_app(
                 model = registry.get(model_id)
             except KeyError:
                 return
-            if self._tenant(model) is not None:
-                gov.release("llm")
+            tenant = self._tenant(model)
+            if tenant is not None:
+                gov.release(tenant)
 
     _governor_gate = _GovernorGate() if gov is not None else None
 
@@ -2589,6 +2610,8 @@ def create_app(
         for alias in ("localmesh-coder", "localmesh-writer", "localmesh-reasoner", "localmesh-vision"):
             data.append({"id": alias, "object": "model", "created": now, "owned_by": "localmesh"})
         for m in registry.models:
+            if m.explicit_only and m.filename not in alt_filenames:
+                continue  # an alternate variant is listed only where the governor can swap it in
             data.append({"id": m.id, "object": "model", "created": now, "owned_by": m.hf_repo})
         if speech is not None:  # lets another LocalMesh use this one as its speech server
             for m in speech.models():
@@ -2655,7 +2678,15 @@ def create_app(
                 who = outsider.split()[0][:40]
                 return _UpstreamError(503, f"The GPU is in use by another program ({who}), so {label} is paused.",
                                       err_type="gpu_turn", extra={"holder": who, "model": label, "retry_after_s": 300})
+            spec = _named_spec(model_name)
+            if spec is not None and spec.filename in alt_filenames:
+                return None  # the alternate model: the lease waits for the chat model to finish and swaps it in
             holder = gov.holder
+            if holder == "llm-alt" and gov.holder_busy():
+                # the alternate model is answering: short retry (the bridge retries by itself up to 30 s)
+                label = next(iter(external_map.values())).label
+                return _UpstreamError(503, f"The GPU is in use by the alternate model, so {label} is paused. Retry in about 30 s.",
+                                      err_type="gpu_turn", extra={"holder": "llm-alt", "model": label, "retry_after_s": 30})
             if holder != "llm" and holder is not None and gov.holder_busy():
                 # another job is working on the card: say so at once (the phone shows "Omen busy")
                 retry = 300 if holder == "video" else 60
