@@ -56,12 +56,17 @@ class _FakeLlama(BaseHTTPRequestHandler):
                 self.wfile.write(_chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"main.py"}'}}]}))
                 self.wfile.write(_chunk({}, "tool_calls", {"prompt_tokens": 50, "completion_tokens": 12}))
             else:
+                if (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
+                    for piece in ["Let me", " think."]:
+                        self.wfile.write(_chunk({"reasoning_content": piece}))
                 for piece in ["Hello", " from", " local"]:
                     self.wfile.write(_chunk({"content": piece}))
                 self.wfile.write(_chunk({}, "stop", {"prompt_tokens": 40, "completion_tokens": 3}))
             self.wfile.write(b"data: [DONE]\n\n")
             return
         msg: dict = {"role": "assistant", "content": "Hello from local"}
+        if (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
+            msg["reasoning_content"] = "Let me think."
         finish = "stop"
         if wants_tool:
             msg = {
@@ -163,6 +168,28 @@ def test_anthropic_streaming_tool_use_with_official_sdk(server):
     sent = RECEIVED[-1]
     assert sent["tools"][0]["function"]["name"] == "read_file"
     assert sent["messages"][0] == {"role": "system", "content": "You are a coding agent."}
+
+
+def test_reasoning_reaches_anthropic_clients_as_thinking_blocks(server):
+    """Claude Code asks for adaptive thinking: the model's reasoning streams as a thinking block (progress while it
+    reasons), and a thinking block sent back in the history is dropped before it reaches the model."""
+    anthropic = pytest.importorskip("anthropic")
+    client = anthropic.Anthropic(base_url=server, api_key="localmesh")
+    common = dict(model="claude-sonnet-4-5", max_tokens=256, messages=[{"role": "user", "content": "hello"}],
+                  extra_body={"thinking": {"type": "adaptive", "display": "omitted"}})
+    with client.messages.stream(**common) as stream:
+        final = stream.get_final_message()
+    assert [b.type for b in final.content] == ["thinking", "text"]
+    assert final.content[0].thinking == "Let me think." and final.content[0].signature
+    assert final.content[1].text == "Hello from local"
+    plain = client.messages.create(**common)
+    assert [b.type for b in plain.content] == ["thinking", "text"] and plain.content[0].thinking == "Let me think."
+    client.messages.create(model="claude-sonnet-4-5", max_tokens=64, messages=[
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "secret", "signature": "x"},
+                                          {"type": "text", "text": "hi"}]},
+        {"role": "user", "content": "again"}])
+    assert "secret" not in json.dumps(RECEIVED[-1]["messages"])
 
 
 def test_anthropic_tool_result_roundtrip_non_streaming(server):

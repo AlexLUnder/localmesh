@@ -217,10 +217,24 @@ def _parse_arguments(raw: Any) -> dict[str, Any]:
         return {"_raw_arguments": str(raw)}
 
 
+#: Anthropic clients expect a signature on thinking blocks; a local model has none to give, and the blocks it gets
+#: back are dropped (see anthropic_to_openai_messages), so a fixed marker is enough
+THINKING_SIGNATURE = "localmesh-local-reasoning"
+
+
+def _reasoning_of(obj: dict[str, Any]) -> str:
+    """The model's reasoning text: llama-server's `reasoning_content` (or `reasoning` in newer builds)."""
+    value = obj.get("reasoning_content") or obj.get("reasoning")
+    return value if isinstance(value, str) else ""
+
+
 def openai_to_anthropic_response(data: dict[str, Any], *, model: str) -> dict[str, Any]:
     choice = (data.get("choices") or [{}])[0]
     msg = choice.get("message") or {}
     blocks: list[dict[str, Any]] = []
+    reasoning = _reasoning_of(msg)
+    if reasoning:
+        blocks.append({"type": "thinking", "thinking": reasoning, "signature": THINKING_SIGNATURE})
     text = msg.get("content") or ""
     if text:
         blocks.append({"type": "text", "text": text})
@@ -289,7 +303,11 @@ class AnthropicStreamTranslator:
     def _close_block(self) -> str:
         if self.block_type is None:
             return ""
-        out = sse({"type": "content_block_stop", "index": self.block_index}, "content_block_stop")
+        out = ""
+        if self.block_type == "thinking":
+            out += sse({"type": "content_block_delta", "index": self.block_index,
+                        "delta": {"type": "signature_delta", "signature": THINKING_SIGNATURE}}, "content_block_delta")
+        out += sse({"type": "content_block_stop", "index": self.block_index}, "content_block_stop")
         self.block_type = None
         return out
 
@@ -310,6 +328,14 @@ class AnthropicStreamTranslator:
             self.output_tokens = int(usage.get("completion_tokens") or self.output_tokens)
         for choice in chunk.get("choices") or []:
             delta = choice.get("delta") or {}
+            reasoning = _reasoning_of(delta)
+            if reasoning:  # streamed as a thinking block, so the client shows progress while the model reasons
+                if self.block_type != "thinking":
+                    out += self._open_block({"type": "thinking", "thinking": "", "signature": ""}, "thinking")
+                out += sse(
+                    {"type": "content_block_delta", "index": self.block_index, "delta": {"type": "thinking_delta", "thinking": reasoning}},
+                    "content_block_delta",
+                )
             text = delta.get("content")
             if text:
                 if self.block_type != "text":
