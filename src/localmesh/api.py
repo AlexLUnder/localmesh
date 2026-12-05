@@ -1352,7 +1352,8 @@ def create_app(
             # a role your own model server covers (--external) is shown as that model even while it is paused
             # for a GPU turn: suggesting a small download because the GPU looks full would be wrong
             configured = next((m for m in registry.by_role(role) if external_map and m.filename in external_map
-                               and (not m.mmproj_filename or external_map[m.filename].vision(cached_only=True))), None)
+                               and (not m.mmproj_filename or external_map[m.filename].vision(
+                                   cached_only=not external_map[m.filename].healthy()))), None)
             if configured is not None:
                 model = configured
             else:
@@ -1647,7 +1648,8 @@ def create_app(
     def list_disk_models() -> dict:
         catalog_files: dict[str, list[str]] = {}
         for m in registry.models:
-            catalog_files.setdefault(m.filename, []).append(m.id)
+            for part in m.part_filenames():  # every part of a split GGUF belongs to the model, not just the first
+                catalog_files.setdefault(part, []).append(m.id)
             local_mm = m.local_mmproj_filename()
             if local_mm:
                 catalog_files.setdefault(local_mm, []).append(m.id)

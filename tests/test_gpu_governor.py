@@ -308,3 +308,34 @@ def test_windows_commands_lose_their_grouping_quotes() -> None:
     cmd = r'C:\Windows\System32\schtasks.exe /run /tn "\LivingTable\LT turn stop"'
     assert split_command(cmd, windows=True) == [r"C:\Windows\System32\schtasks.exe", "/run", "/tn", r"\LivingTable\LT turn stop"]
     assert split_command("systemctl --user stop 'my llm'", windows=False) == ["systemctl", "--user", "stop", "my llm"]
+
+
+def test_video_worker_reads_the_request_body(tmp_path) -> None:
+    """omen 2026-12-05: /generate answered 422 'query.req missing' (the model class was not resolvable)."""
+    import socket
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import httpx
+
+    import localmesh.runtime.video_worker as vw
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    proc = subprocess.Popen([sys.executable, vw.__file__, "--model", str(tmp_path / "no-model"), "--port", str(port)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(100):
+            try:
+                h = httpx.get(f"http://127.0.0.1:{port}/health", timeout=1).json()
+                break
+            except httpx.HTTPError:
+                time.sleep(0.1)
+        assert h["ok"] and not h["loaded"]
+        r = httpx.post(f"http://127.0.0.1:{port}/generate", json={"prompt": "waves"}, timeout=5)
+        assert r.status_code == 503  # the body was parsed; the model is just not there (no torch/model here)
+        assert httpx.post(f"http://127.0.0.1:{port}/generate", json={}, timeout=5).status_code == 422
+    finally:
+        proc.kill()

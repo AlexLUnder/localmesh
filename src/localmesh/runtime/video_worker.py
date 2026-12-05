@@ -13,8 +13,7 @@ API (127.0.0.1 only):
     POST /unload    exits the process (the VRAM is freed when it is gone)
 """
 
-from __future__ import annotations
-
+# no `from __future__ import annotations`: FastAPI must see the request model defined inside main()
 import argparse
 import base64
 import io
