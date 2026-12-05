@@ -39,6 +39,7 @@ class MediaLibrary:
         self.max_items = max_items
         self.max_bytes = max_bytes
         self._lock = threading.Lock()
+        self._last_created = 0.0
 
     # -- helpers -------------------------------------------------------------------------------
     def _dir(self, item_id: str) -> Path:
@@ -76,7 +77,12 @@ class MediaLibrary:
                 shutil.copyfile(Path(content), target)
             size += target.stat().st_size
             names.append(name)
-        meta = {"id": item_id, "kind": kind, "prompt": (prompt or "")[:2000], "created": time.time(),
+        with self._lock:
+            # strictly increasing: Windows' clock ticks every ~16 ms, so items made in a burst got equal times
+            # and the order (newest first, oldest pruned first) was arbitrary
+            created = max(time.time(), self._last_created + 1e-6)
+            self._last_created = created
+        meta = {"id": item_id, "kind": kind, "prompt": (prompt or "")[:2000], "created": created,
                 "session_id": session_id, "files": names, "bytes": size, "extra": extra or {}}
         (tmp / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
         with self._lock:

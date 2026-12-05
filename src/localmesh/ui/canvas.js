@@ -47,6 +47,23 @@ export async function copyText(text) {
   }
 }
 
+// highlight.js (vendored, /assets/highlight.min.js, ~190 languages) when loaded; the small built-in tokenizer otherwise
+function highlightCode(code, lang = "") {
+  const hljs = window.hljs;
+  const l = (lang || "").toLowerCase();
+  if (hljs && l && l !== "text" && hljs.getLanguage(l)) {
+    try {
+      return hljs.highlight(String(code || ""), { language: l, ignoreIllegals: true }).value;
+    } catch (_) { /* fall through */ }
+  }
+  if (hljs && !l && String(code || "").length < 20000) {
+    try {
+      return hljs.highlightAuto(String(code || "")).value;
+    } catch (_) { /* fall through */ }
+  }
+  return highlightCodeHtml(code, lang);
+}
+
 export function highlightCodeHtml(code, lang = "") {
   const raw = String(code || "");
   const lower = (lang || "").toLowerCase();
@@ -121,6 +138,39 @@ export function renderMarkdown(text, onToast) {
     blockLangs.push((lang || "").trim());
     return `\n@@CODEBLOCK_${idx}@@\n`;
   });
+  let html = renderProse(withPlaceholders);
+  if (html === null) html = renderProseFallback(withPlaceholders);
+  return finishMarkdown(html, blocks, blockLangs, thinkBlocks, onToast);
+}
+
+// Markdown for the prose around code blocks: marked (GFM: links, emphasis, quotes, nested lists, tables, rules)
+// sanitized by DOMPurify; both are vendored assets (/assets/marked.min.js, /assets/purify.min.js), no CDN.
+let _mdReady = false;
+function renderProse(text) {
+  const marked = window.marked;
+  const purify = window.DOMPurify;
+  if (!marked || !purify) return null;
+  if (!_mdReady) {
+    _mdReady = true;
+    purify.addHook("afterSanitizeAttributes", (node) => {
+      // images only from data: URLs: a remote image in a model's answer would call out to an outside server
+      if (node.tagName === "IMG" && !String(node.getAttribute("src") || "").startsWith("data:image/")) {
+        node.remove();
+        return;
+      }
+      if (node.tagName === "A" && node.getAttribute("href")) {
+        node.setAttribute("target", "_blank");
+        node.setAttribute("rel", "noopener noreferrer");
+      }
+    });
+  }
+  const raw = marked.parse(String(text || ""), { gfm: true, breaks: true, async: false });
+  const clean = purify.sanitize(raw, { FORBID_TAGS: ["style", "form", "input", "button", "iframe"], FORBID_ATTR: ["style"] });
+  // tables get the same wrapper as before (horizontal scroll on phones)
+  return clean.replace(/<table>/g, '<div class="md-table-wrap"><table class="md-table">').replace(/<\/table>/g, "</table></div>");
+}
+
+function renderProseFallback(withPlaceholders) {
   let safe = escapeHtml(withPlaceholders);
 
   const lines = safe.split("\n");
@@ -189,11 +239,12 @@ export function renderMarkdown(text, onToast) {
     }
   }
   closeList();
+  return htmlLines.join("");
+}
 
-  let html = htmlLines.join("");
-
+function finishMarkdown(html, blocks, blockLangs, thinkBlocks, onToast) {
   blocks.forEach((code, idx) => {
-    const highlighted = highlightCodeHtml(code, blockLangs[idx]);
+    const highlighted = highlightCode(code, blockLangs[idx]);
     const langLower = (blockLangs[idx] || "").toLowerCase();
     const isBlender = /\b(import\s+bpy|from\s+bpy\b)/.test(code);
     const isMermaid = langLower === "mermaid";

@@ -260,8 +260,10 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   Stop, "open chat" and who holds the GPU, refreshed every 3 s while open, with a badge of running jobs.
   Library is a gallery of the media library with kind filters, thumbnails, a lightbox, download, delete and
   "open chat". The back button closes it.
-- [ ] Tokens and base components; Settings split into pages; agent and knowledge base as tools; proper
-  markdown and code highlighting; command palette.
+- [x] Proper markdown and code highlighting (2026-12-05): vendored, pinned marked 12.0.2 + DOMPurify 3.1.6 +
+  highlight.js 11.9.0 (no CDN); links open in a new tab, remote images are dropped, the old renderer stays
+  as a fallback.
+- [ ] Tokens and base components; Settings split into pages; agent and knowledge base as tools; command palette.
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 
