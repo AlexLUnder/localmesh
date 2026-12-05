@@ -339,3 +339,17 @@ def test_video_worker_reads_the_request_body(tmp_path) -> None:
         assert httpx.post(f"http://127.0.0.1:{port}/generate", json={}, timeout=5).status_code == 422
     finally:
         proc.kill()
+
+
+def test_video_worker_removes_a_stale_lock_of_its_own_dead_process(tmp_path) -> None:
+    import localmesh.runtime.video_worker as vw
+
+    lock = tmp_path / "gpu.lock"
+    lock.write_text("localmesh-video-999999999-abc-1796473002")
+    vw.take_lock(str(lock))
+    assert lock.read_text().startswith(f"localmesh-video-{__import__('os').getpid()}-")
+    vw.release_lock()
+    assert not lock.exists()
+    lock.write_text("dr-eggbot test")  # someone else's lock is never removed
+    vw._remove_stale_own_lock(str(lock))
+    assert lock.read_text() == "dr-eggbot test"

@@ -33,7 +33,37 @@ NEGATIVE = ("blurry, low quality, distorted, deformed, extra limbs, watermark, t
             "overexposed, worst quality, jpeg artifacts, ugly, bad anatomy")
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        import psutil
+
+        return psutil.pid_exists(pid)
+    except ImportError:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+
+def _remove_stale_own_lock(path: str) -> None:
+    """A lock left by an earlier video worker that died (crash, kill) would block the GPU forever."""
+    try:
+        content = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    parts = content.split("-")
+    if content.startswith("localmesh-video-") and len(parts) > 2 and parts[2].isdigit() and not _pid_alive(int(parts[2])):
+        try:
+            if Path(path).read_text(encoding="utf-8").strip() == content:
+                Path(path).unlink()
+                print(f"removed a stale lock of a dead video worker: {content}", file=sys.stderr)
+        except OSError:
+            pass
+
+
 def take_lock(path: str) -> None:
+    _remove_stale_own_lock(path)
     owner = f"localmesh-video-{os.getpid()}-{secrets.token_hex(6)}-{int(time.time())}"
     deadline = time.time() + 120
     while True:
