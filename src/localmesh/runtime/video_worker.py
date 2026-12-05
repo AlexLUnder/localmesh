@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None}
+STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None, "text_encoder": None}
 LOCK = {"path": None, "owner": None}
 _render = threading.Lock()
 
@@ -90,13 +90,20 @@ def release_lock() -> None:
 
 
 def load(model_dir: str) -> None:
+    """Transformer (bf16, ~10 GB) and VAE stay on the GPU; the ~11 GB text encoder stays on the CPU and only
+    encodes the prompt (the official recipe's t5_cpu). diffusers' enable_model_cpu_offload() was tried first:
+    on omen (32 GB RAM) it pushed the process to 115 GB of virtual memory and Windows killed it."""
     import torch
     from diffusers import AutoencoderKLWan, WanPipeline
 
     vae = AutoencoderKLWan.from_pretrained(model_dir, subfolder="vae", torch_dtype=torch.float32)
     pipe = WanPipeline.from_pretrained(model_dir, vae=vae, torch_dtype=torch.bfloat16)
-    # the text encoder alone is ~11 GB: components move to the GPU only while they run
-    pipe.enable_model_cpu_offload()
+    STATE["text_encoder"] = pipe.text_encoder
+    pipe.text_encoder = None  # so the pipeline runs on the GPU device; prompts are encoded separately
+    pipe.transformer.to("cuda")
+    pipe.vae.to("cuda")
+    if hasattr(pipe.vae, "enable_tiling"):
+        pipe.vae.enable_tiling()  # 73+ frames at 720p decoded in tiles, not all at once
     STATE["pipe"] = pipe
     try:
         from diffusers import WanImageToVideoPipeline
@@ -168,7 +175,18 @@ def main() -> None:
                 STATE["progress"] = (step + 1) / req.steps
                 return kwargs
 
-            common = dict(prompt=req.prompt, negative_prompt=req.negative_prompt, height=req.height, width=req.width,
+            pipe = STATE["pipe"]
+            pipe.text_encoder = STATE["text_encoder"]  # on the CPU, just for the prompt
+            try:
+                with torch.no_grad():
+                    pe, npe = pipe.encode_prompt(prompt=req.prompt, negative_prompt=req.negative_prompt,
+                                                 do_classifier_free_guidance=req.guidance > 1.0, num_videos_per_prompt=1,
+                                                 max_sequence_length=512, device=torch.device("cpu"), dtype=torch.bfloat16)
+            finally:
+                pipe.text_encoder = None
+            pe = pe.to("cuda")
+            npe = npe.to("cuda") if npe is not None else None
+            common = dict(prompt_embeds=pe, negative_prompt_embeds=npe, height=req.height, width=req.width,
                           num_frames=frames, num_inference_steps=req.steps, guidance_scale=req.guidance,
                           generator=gen, callback_on_step_end=on_step)
             if req.image_base64:
@@ -179,7 +197,7 @@ def main() -> None:
                 img = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB").resize((req.width, req.height))
                 out = STATE["i2v"](image=img, **common).frames[0]
             else:
-                out = STATE["pipe"](**common).frames[0]
+                out = pipe(**common).frames[0]
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "clip.mp4"
                 export_to_video(out, str(path), fps=req.fps)
