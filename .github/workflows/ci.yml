@@ -43,9 +43,6 @@ jobs:
   matrix:
     name: Tests on ${{ matrix.os }} / Python ${{ matrix.python }}
     needs: test
-    # reported, not blocking yet: the first runs found real platform gaps (OpenSCAD WASM render and the nvm
-    # path test on Windows, hardware-dependent budgets and code-exec timeouts on macOS) - see ROADMAP phase 10
-    continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
