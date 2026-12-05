@@ -5,6 +5,12 @@ waits for the LLM server to finish its current request, stops it, renders, and s
 guaranteed share for each side. A second controller would only fight that one. What LocalMesh adds is
 the view: which service holds the card now and for how long, so a waiting request says why it waits.
 
+Chat priority (opt-in, `serve --chat-priority`): when a chat request waits for the LLM and a neighbour
+holds the card with its model loaded but idle (not rendering), LocalMesh asks it to unload (POST /unload
+next to its health URL). The image worker then starts the LLM server again itself, as at the end of any
+turn; a neighbour that is rendering is never interrupted. Optional bearer token for that call:
+LOCALMESH_GPU_NEIGHBOR_TOKEN.
+
 A neighbour is any service with a JSON health endpoint; these optional fields are understood:
     turn   "idle" | "preparing" | "flux" | "restoring"   (the image worker's turn state)
     warm   true while its model is loaded on the GPU
@@ -14,6 +20,7 @@ A neighbour is any service with a JSON health endpoint; these optional fields ar
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from typing import Iterable, Optional
@@ -24,6 +31,8 @@ import httpx
 _TTL_S = 3.0
 #: neighbour states in which it owns (or is taking) the GPU
 HOLDING_STATES = {"active", "preparing"}
+#: at most one unload request per neighbour in this many seconds
+UNLOAD_MIN_INTERVAL_S = 30.0
 
 
 class GpuNeighbor:
@@ -35,6 +44,7 @@ class GpuNeighbor:
         self.url = url.strip()
         self._lock = threading.Lock()
         self._cached: tuple[float, dict] = (0.0, {})
+        self._last_unload = 0.0
 
     def status(self) -> dict:
         """{"name", "reachable", "state": idle|preparing|active|restoring|unknown, "rendering", "warm"}."""
@@ -62,6 +72,47 @@ class GpuNeighbor:
         with self._lock:
             self._cached = (time.monotonic(), out)
         return out
+
+
+    def unload_url(self) -> str:
+        parsed = urlparse(self.url)
+        base = parsed.path.rsplit("/", 1)[0] if "/" in parsed.path else ""
+        return f"{parsed.scheme}://{parsed.netloc}{base}/unload"
+
+    def idle_but_warm(self) -> bool:
+        """Holds the GPU with its model loaded, but is not rendering: freeing it costs only a reload later."""
+        st = self.status()
+        return st["state"] == "active" and st["warm"] and not st["rendering"]
+
+    def request_unload(self) -> bool:
+        """Ask the neighbour to unload its model. True when it did; False when it refused (409: a job started),
+        was unreachable, or was asked too recently."""
+        now = time.monotonic()
+        with self._lock:
+            if now - self._last_unload < UNLOAD_MIN_INTERVAL_S:
+                return False
+            self._last_unload = now
+            self._cached = (0.0, {})  # its state is about to change
+        token = os.environ.get("LOCALMESH_GPU_NEIGHBOR_TOKEN", "").strip()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        try:
+            resp = httpx.post(self.unload_url(), headers=headers, timeout=10.0)
+        except httpx.HTTPError:
+            return False
+        if resp.status_code != 200:
+            return False
+        try:
+            return bool(resp.json().get("unloaded", True))
+        except ValueError:
+            return True
+
+
+def claim_gpu_for_chat(neighbors: Iterable[GpuNeighbor]) -> Optional[str]:
+    """Ask the first idle-but-warm neighbour to unload. Returns its name when it did, else None."""
+    for n in neighbors:
+        if n.idle_but_warm() and n.request_unload():
+            return n.name
+    return None
 
 
 def parse_gpu_neighbors(values: Optional[Iterable[str]]) -> list[GpuNeighbor]:
