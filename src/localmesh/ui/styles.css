@@ -1814,3 +1814,30 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .part-summary { margin-top: 6px; font-size: 0.85rem; }
 .part-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .part-code pre { max-height: 320px; overflow: auto; font-size: 0.75rem; }
+
+/* ---- Phase C (2026-12-05): contrast, touch, safe areas ---- */
+/* light theme: dark text on the darker accent was 3.5:1; white text on it is above 4.5:1 */
+[data-theme="light"] .btn-new-chat,
+[data-theme="light"] .btn-send,
+[data-theme="light"] .btn-pull,
+[data-theme="light"] .ux-pill.active { color: #ffffff; }
+/* message actions were at 40% opacity (about 2:1) and touch screens have no hover to reveal them */
+.msg-actions { opacity: 1; }
+.msg-act-btn { color: var(--muted); }
+.msg-act-btn:hover { color: var(--text); }
+@media (hover: none) { .msg-act-btn { min-height: 36px; } }
+/* notches and rounded corners (viewport-fit=cover): keep the top bar and the sides clear */
+.topbar { padding-top: max(10px, env(safe-area-inset-top)); }
+.app-shell { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
+/* media kept in the library, shown again in restored chats */
+.lib-prompt { color: var(--muted); font-size: 0.85rem; margin-bottom: 8px; }
+.lib-media img, .lib-media video { max-width: 100%; border-radius: 12px; display: block; }
+.lib-media .msg-act-btn { margin: 0 6px 6px 0; }
+.cad-stop-btn { margin-left: auto; }
+.update-banner {
+  position: fixed; left: 50%; transform: translateX(-50%);
+  bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 3000;
+  display: flex; gap: 12px; align-items: center;
+  background: var(--surface-solid); color: var(--text); border: 1px solid var(--border-bright);
+  border-radius: 14px; padding: 10px 14px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35); max-width: calc(100vw - 32px);
+}

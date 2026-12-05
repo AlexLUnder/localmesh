@@ -202,7 +202,7 @@ export function renderMarkdown(text, onToast) {
       : isMermaid
         ? `<button class="copy-btn open-mermaid-btn" type="button" data-mermaid-idx="${idx}" style="right:68px;background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.55);color:#6ee7b7;">▶ Open Diagram</button>`
         : "";
-    const snippet = `<div class="code-wrap">${actionBtn}<button class="copy-btn" type="button" data-copy-idx="${idx}">Copy</button><pre><code>${highlighted}</code></pre></div>`;
+    const snippet = `<div class="code-wrap">${actionBtn}<button class="copy-btn" type="button" data-copy-idx="${idx}">${t("Copy")}</button><pre><code>${highlighted}</code></pre></div>`;
     html = html
       .replace(`<p>@@CODEBLOCK_${idx}@@</p>`, () => snippet)
       .replace(`@@CODEBLOCK_${idx}@@`, () => snippet);
@@ -210,7 +210,7 @@ export function renderMarkdown(text, onToast) {
 
   thinkBlocks.forEach((thought, idx) => {
     const words = thought ? thought.split(/\s+/).length : 0;
-    const thinkHtml = `<details class="think-block"><summary>${icon("brain", 14)} Thought process (${words} words)</summary><div class="think-body">${escapeHtml(thought).replace(/\n/g, "<br/>")}</div></details>`;
+    const thinkHtml = `<details class="think-block"><summary>${icon("brain", 14)} ${t("Thought process")} (${words} ${t("words")})</summary><div class="think-body">${escapeHtml(thought).replace(/\n/g, "<br/>")}</div></details>`;
     html = html.replace(`<p>@@THINKBLOCK_${idx}@@</p>`, thinkHtml).replace(`@@THINKBLOCK_${idx}@@`, thinkHtml);
   });
 
@@ -220,10 +220,10 @@ export function renderMarkdown(text, onToast) {
     btn.addEventListener("click", () => {
       const code = blocks[Number(btn.dataset.copyIdx)] || "";
       copyText(code).then((ok) => {
-        btn.textContent = ok ? "Copied ✓" : "Copy failed";
+        btn.textContent = ok ? t("Copied ✓") : t("Copy failed");
         if (onToast) onToast(ok ? "Code copied to clipboard" : "Copy failed: clipboard unavailable");
       });
-      setTimeout(() => (btn.textContent = "Copy"), 1600);
+      setTimeout(() => (btn.textContent = t("Copy")), 1600);
     });
   });
   wrapper.querySelectorAll(".run-blender-btn").forEach((btn) => {
@@ -262,12 +262,12 @@ function buildMermaidViewerHtml(mermaidSrc, title = "Diagram") {
   pre.fallback{max-width:90vw;max-height:75vh;overflow:auto;background:#0d141c;border:1px solid rgba(255,255,255,0.12);padding:14px;border-radius:10px;color:#cbd5e1;font-size:12px;user-select:text;}
 </style></head><body>
 <div class="hud">
-  <div class="pill"><span style="color:#10b981;">●</span><strong>${safeTitle}</strong><span id="status" style="color:#94a3b8;">Rendering...</span></div>
+  <div class="pill"><span style="color:#10b981;">●</span><strong>${safeTitle}</strong><span id="status" style="color:#94a3b8;">${t("Rendering...")}</span></div>
   <div class="btns">
     <button id="zoomOut" type="button">−</button>
     <button id="zoomIn" type="button">+</button>
-    <button id="resetBtn" type="button">Reset</button>
-    <button id="exportSvgBtn" type="button">Export SVG</button>
+    <button id="resetBtn" type="button">${t("Reset")}</button>
+    <button id="exportSvgBtn" type="button">${t("Export SVG")}</button>
   </div>
 </div>
 <div id="stage"><div id="viewport"></div></div>
@@ -347,11 +347,11 @@ function buildGlbViewerHtml(glbDataUrl, title = "3D Scene") {
   <div class="pill"><span style="color:#10b981;">●</span><strong>${safeTitle}</strong><span id="stats" style="color:#94a3b8;">Loading GLB...</span></div>
   <div class="btns">
     <button id="spinBtn" class="active" type="button">Auto-Spin</button>
-    <button id="wireBtn" type="button">Wireframe</button>
-    <button id="resetBtn" type="button">Reset</button>
+    <button id="wireBtn" type="button">${t("Wireframe")}</button>
+    <button id="resetBtn" type="button">${t("Reset")}</button>
   </div>
 </div>
-<div class="hint">Drag to orbit · Scroll / pinch to zoom</div>
+<div class="hint">${t("Drag to orbit · Scroll / pinch to zoom")}</div>
 <script>
 const GLB_DATA_URL = ${safeData};
 const canvas = document.getElementById("c");
