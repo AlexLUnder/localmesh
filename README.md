@@ -297,7 +297,13 @@ Apps that only speak Ollama can point at LocalMesh (`http://<node>:8000`) instea
 `GET /api/tags`, `POST /api/chat` (NDJSON streaming by default, `tools`, `images`, `think`, `options`, `format`),
 `POST /api/show` and `GET /api/version`. Requests take the same path as `/v1` (and wait for the GPU governor like
 any chat), so a model is never loaded twice on the card. A GPU turn answers the same 503 `gpu_turn` with
-`retry_after_s`. Device tokens with the `api` scope may call these four endpoints.
+`retry_after_s`. Device tokens with the `api` scope may call these endpoints.
+
+With an Ollama server configured (`LOCALMESH_GPU_OLLAMA`, or `LOCALMESH_OLLAMA_URL`), LocalMesh also forwards
+Ollama's own models: `/api/tags` lists both, a chat, generate or embed request for an Ollama model reaches Ollama
+unchanged after taking the card from the governor (tenant `ollama`: the chat model is stopped first and Ollama's
+models are unloaded when the card goes back), and `/api/ps`, `/api/pull`, `/api/delete` and `/api/show` pass
+through. An unload request (`keep_alive: 0` without a prompt) needs no GPU turn. `/health` reports `variant`.
 
 ## Start a coding agent on LocalMesh: `localmesh launch`
 

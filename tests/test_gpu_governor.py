@@ -456,3 +456,68 @@ def test_variant_switch_needs_an_alternate_model(tmp_path) -> None:
     assert c.post("/api/gpu/variant", json={"default": "alt"}).status_code == 400
     assert c.post("/api/gpu/variant", json={"default": "nope"}).status_code == 400
     assert c.post("/api/gpu/variant", json={"default": "main"}).json() == {"default": "main"}
+
+
+def test_ollama_models_are_forwarded_through_the_governor(tmp_path, monkeypatch) -> None:
+    """An app picks an Ollama model through LocalMesh's Ollama API: the request takes the card like any job and
+    reaches Ollama unchanged; tags, ps, pull and delete are passed through."""
+    import json as _json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    seen: list[tuple[str, str, dict]] = []
+
+    class FakeOllama(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, obj, ctype="application/json"):
+            body = obj if isinstance(obj, bytes) else _json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            seen.append(("GET", self.path, {}))
+            self._send({"models": [{"name": "qwen3.8:27b"}, {"name": "inkling-mobile:latest"}]} if self.path == "/api/tags" else {"models": []})
+
+        def _body(self):
+            return _json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+
+        def do_POST(self):
+            body = self._body()
+            seen.append(("POST", self.path, body))
+            if self.path == "/api/chat" and body.get("stream", True):
+                lines = [{"message": {"role": "assistant", "content": "ciao"}, "done": False}, {"done": True}]
+                self._send("".join(_json.dumps(x) + "\n" for x in lines).encode(), "application/x-ndjson")
+            else:
+                self._send({"message": {"role": "assistant", "content": "ciao"}, "done": True})
+
+        def do_DELETE(self):
+            seen.append(("DELETE", self.path, self._body()))
+            self._send({})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    monkeypatch.setenv("LOCALMESH_OLLAMA_URL", f"http://127.0.0.1:{srv.server_address[1]}")
+    log: list[str] = []
+    tenants = {"llm": FakeTenant("llm", log, loaded=True), "ollama": FakeTenant("ollama", log)}
+    gov = GpuGovernor(tenants, "llm", min_default_s=0, quiet_s=0, log=lambda m: None, background=False)
+    c = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
+    names = [m["name"] for m in c.get("/api/tags").json()["models"]]
+    assert "qwen3.8:27b" in names and "inkling-mobile:latest" in names
+    r = c.post("/api/chat", json={"model": "qwen3.8:27b", "stream": False, "messages": [{"role": "user", "content": "ciao"}]})
+    assert r.json()["message"]["content"] == "ciao" and gov.holder == "ollama" and log == ["release llm", "prepare ollama"]
+    assert seen[-1][1] == "/api/chat" and seen[-1][2]["model"] == "qwen3.8:27b"  # unchanged
+    lines = [_json.loads(x) for x in c.post("/api/chat", json={"model": "qwen3.8:27b", "messages": []}).text.splitlines() if x.strip()]
+    assert lines[-1]["done"] is True and gov.active["ollama"] == 0  # lease released after the stream
+    c.post("/api/generate", json={"model": "qwen3.8:27b", "keep_alive": 0})  # "unload": no GPU lease needed
+    assert c.request("DELETE", "/api/delete", json={"model": "old:1b"}).status_code == 200 and seen[-1][0] == "DELETE"
+    assert c.get("/api/ps").status_code == 200
+    assert c.get("/health").json()["variant"] == {"available": False, "default": "main"}
+    srv.shutdown()
