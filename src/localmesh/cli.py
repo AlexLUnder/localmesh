@@ -917,6 +917,27 @@ def stats_cmd(
         console.print(f"[yellow]{pr['ts']}[/yellow] {pr['model_id']}: {pr['error'] or pr['notice']}")
 
 
+@app.command(name="launch", context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
+def launch_cmd(
+    ctx: typer.Context,
+    agent: str = typer.Argument(..., help="claude | codex | opencode | pi"),
+    url: str = typer.Option("http://127.0.0.1:8000", "--url", envvar="LOCALMESH_URL", help="The LocalMesh node."),
+    token: Optional[str] = typer.Option(None, "--token", help="Access token (default: LOCALMESH_TOKEN, or this "
+                                        "machine's token for a local URL). Prefer a device token with --scope api."),
+    model: str = typer.Option("qwen4-35b-a3b", "--model", help="A model id from the node's /v1/models."),
+    dry_run: bool = typer.Option(False, "--dry-run", help="Show the command and environment (token hidden), do not start."),
+) -> None:
+    """Start a coding agent (Claude Code, Codex, OpenCode, Pi) against a LocalMesh node, configured for it.
+    Arguments after the agent's name go to the agent, e.g. `localmesh launch claude -- -p "fix the tests"`."""
+    from localmesh.launch import LaunchError, launch
+
+    try:
+        raise typer.Exit(launch(agent, url=url, token=token, model=model, extra=list(ctx.args), dry_run=dry_run))
+    except LaunchError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(1) from exc
+
+
 @app.command(name="link")
 def link_cmd(
     port: int = typer.Option(8000, "--port", help="The port LocalMesh listens on."),

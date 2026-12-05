@@ -297,6 +297,21 @@ Apps that only speak Ollama can point at LocalMesh (`http://<node>:8000`) instea
 any chat), so a model is never loaded twice on the card. A GPU turn answers the same 503 `gpu_turn` with
 `retry_after_s`. Device tokens with the `api` scope may call these four endpoints.
 
+## Start a coding agent on LocalMesh: `localmesh launch`
+
+```bash
+localmesh launch claude                       # Claude Code (Anthropic Messages API)
+localmesh launch codex                        # Codex CLI (Responses API, provider passed with -c, config.toml untouched)
+localmesh launch opencode                     # OpenCode (a provider in ~/.localmesh/launch/opencode.json)
+localmesh launch pi                           # Pi (a provider in ~/.localmesh/launch/pi, reasoning levels mapped)
+localmesh launch claude --url http://gpu-pc:8000 --model qwen4-35b-a3b -- -p "fix the failing test"
+```
+
+It checks that the node answers and offers the model, then starts the agent configured for it. The token comes
+from `--token`, `LOCALMESH_TOKEN`, or this machine's own token for a local URL; it travels in the environment,
+never on the command line. For another machine, give it a device token: `localmesh devices add "Laptop" --scope api`.
+`--dry-run` prints the command and environment (token hidden).
+
 ## Use with Claude Code, Cline, Cursor, Continue
 
 `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) run in two modes:
