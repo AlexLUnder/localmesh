@@ -1351,7 +1351,8 @@ def create_app(
         for role, model in list(lineup.items()):
             # a role your own model server covers (--external) is shown as that model even while it is paused
             # for a GPU turn: suggesting a small download because the GPU looks full would be wrong
-            configured = next((m for m in registry.by_role(role) if external_map and m.filename in external_map), None)
+            configured = next((m for m in registry.by_role(role) if external_map and m.filename in external_map
+                               and (not m.mmproj_filename or external_map[m.filename].vision(cached_only=True))), None)
             if configured is not None:
                 model = configured
             else:
