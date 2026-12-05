@@ -851,6 +851,44 @@ def stats_cmd(
         console.print(f"[yellow]{pr['ts']}[/yellow] {pr['model_id']}: {pr['error'] or pr['notice']}")
 
 
+@app.command(name="devices")
+def devices_cmd(
+    action: str = typer.Argument("list", help="list | add | revoke"),
+    value: Optional[str] = typer.Argument(None, help="add: the device name; revoke: its id (from list)"),
+) -> None:
+    """One access token per device: list them, add one (the token is shown once) or revoke one.
+    Changes apply to a running server at once (it re-reads ~/.localmesh/devices.json)."""
+    from localmesh.devices import DeviceTokens
+
+    store = DeviceTokens()
+    if action == "list":
+        devices = store.list()
+        if not devices:
+            console.print("No device tokens yet. Add one with: localmesh devices add \"Phone\"")
+            return
+        table = Table(title="Device tokens")
+        for col in ("Id", "Name", "Created", "Last used"):
+            table.add_column(col)
+        for d in devices:
+            table.add_row(d["id"], d["name"], d["created"], d.get("last_used") or "never")
+        console.print(table)
+    elif action == "add":
+        if not value:
+            raise typer.BadParameter("Give the device a name: localmesh devices add \"Phone\"")
+        try:
+            device, token = store.add(value)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        console.print(f"Added [bold]{device['name']}[/bold] (id {device['id']}). Its token, shown only now:")
+        print(token)
+    elif action == "revoke":
+        if not value or not store.revoke(value):
+            raise typer.BadParameter("Give the id of an existing device (see: localmesh devices list).")
+        console.print(f"Revoked {value}: that token no longer works.")
+    else:
+        raise typer.BadParameter("Use list, add or revoke.")
+
+
 @app.command(name="verify-models")
 def verify_models_cmd(
     models_dir: Optional[Path] = typer.Option(None, "--models-dir", help="Directory containing local .gguf files."),

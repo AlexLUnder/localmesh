@@ -544,6 +544,23 @@ async function loadKnowledgeBase() {
     statusEl.textContent = d.files
       ? `${d.files} files · ${d.chunks} searchable chunks${d.files > (d.sources || []).length ? ` (showing the ${d.sources.length} most recent)` : ""}`
       : "Empty — index a folder to get started.";
+    // search by meaning: on when the embedding model is downloaded; older chunks can get their vectors later
+    const sem = document.createElement("div");
+    sem.className = "kb-semantic";
+    if (!d.semantic) {
+      sem.textContent = t("Search by meaning: off (download the Qwen3 Embedding model in System → Models).");
+    } else if (d.vectors < d.chunks) {
+      sem.innerHTML = `<span>${escapeHtml(t(`Search by meaning: ${d.vectors} of ${d.chunks} chunks ready.`))}</span> <button class="btn-ghost" type="button">${escapeHtml(t("Prepare the rest"))}</button>`;
+      sem.querySelector("button").addEventListener("click", async (ev) => {
+        ev.target.disabled = true;
+        const r = await apiFetch("/api/kb/embed", { method: "POST" });
+        if (!r.ok) showToast(await errorMessage(r));
+        loadKnowledgeBase();
+      });
+    } else if (d.chunks) {
+      sem.textContent = t("Search by meaning: on.");
+    }
+    statusEl.appendChild(sem);
     listEl.innerHTML = (d.sources || [])
       .map(
         (src) => `<div class="mesh-row" style="padding:5px 8px;"><span style="font-size:0.75rem;overflow-wrap:anywhere;">${escapeHtml(src.source)}</span><span style="font-size:0.7rem;color:var(--muted);white-space:nowrap;">${num(src.chunk_count, "0")} chunks</span></div>`
@@ -718,6 +735,74 @@ function initCustomModels() {
   loadCustomModels();
 }
 
+// Device tokens: one revocable access link per device (owner only; hidden when the server has no token).
+function renderDeviceList(data) {
+  const card = document.getElementById("deviceCard");
+  const list = document.getElementById("deviceList");
+  if (!card || !list) return;
+  card.hidden = !data.enabled;
+  list.innerHTML = "";
+  (data.devices || []).forEach((d) => {
+    const row = document.createElement("div");
+    row.className = "custom-item";
+    const used = d.last_used ? t("last used") + " " + new Date(d.last_used).toLocaleString() : t("never used");
+    row.innerHTML = `
+      <div class="custom-item-name"><strong>${escapeHtml(d.name)}</strong>
+        <div class="custom-item-meta">${escapeHtml(used)}</div></div>
+      <button class="btn-ghost device-rm" type="button">${icon("trash", 12)} <span>Revoke</span></button>`;
+    row.querySelector(".device-rm").addEventListener("click", async () => {
+      if (!confirm(t("Revoke this device? Its link stops working at once."))) return;
+      const res = await apiFetch(`/api/devices/${encodeURIComponent(d.id)}`, { method: "DELETE" });
+      if (res.ok) renderDeviceList({ enabled: true, ...(await res.json()) });
+      else showToast("Could not revoke the device");
+    });
+    list.appendChild(row);
+  });
+}
+async function loadDevices() {
+  const card = document.getElementById("deviceCard");
+  try {
+    const res = await apiFetch("/api/devices");
+    if (!res.ok) {
+      if (card) card.hidden = true; // a device token cannot manage devices
+      return;
+    }
+    renderDeviceList(await res.json());
+  } catch (_) {}
+}
+function initDevices() {
+  const btn = document.getElementById("deviceAddBtn");
+  if (!btn) return;
+  if (btn.dataset.wired) return loadDevices();
+  btn.dataset.wired = "1";
+  const input = document.getElementById("deviceName");
+  const out = document.getElementById("deviceNew");
+  btn.addEventListener("click", async () => {
+    const name = input.value.trim();
+    if (!name) return input.focus();
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/devices", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name }) });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+      input.value = "";
+      out.hidden = false;
+      out.innerHTML = `<div class="custom-item-meta">${escapeHtml(t("Open this link on the device. It is shown only now."))}</div>
+        <div class="device-link"><code>${escapeHtml(data.link)}</code><button class="btn-ghost" type="button">${icon("copy", 12)} <span>Copy</span></button></div>`;
+      out.querySelector("button").addEventListener("click", async () => {
+        try { await navigator.clipboard.writeText(data.link); showToast("Link copied"); } catch (_) { showToast("Select the link and copy it"); }
+      });
+      renderDeviceList({ enabled: true, devices: data.devices });
+    } catch (err) {
+      showToast("Could not create the link: " + (err.message || err));
+    } finally {
+      btn.disabled = false;
+    }
+  });
+  input.addEventListener("keydown", (ev) => { if (ev.key === "Enter") btn.click(); });
+  loadDevices();
+}
+
 // Model benchmark: start a measurement of the usable models and show its progress; numbers land in the list.
 let benchPollTimer = null;
 function renderBenchJob(job) {
@@ -864,6 +949,7 @@ function applySystemData(data) {
   renderGpuBusy(data.gpu_busy);
   initBenchButton();
   initCustomModels();
+  initDevices();
 
   const list = document.getElementById("specialistList");
   list.innerHTML = "";

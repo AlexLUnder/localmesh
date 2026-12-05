@@ -84,6 +84,23 @@ press **Apply** to copy the changed files into your folder, or **Discard**. Comm
 bubblewrap sandbox: no network, read-only system, `$HOME` hidden, only the copy writable. A Linux node can use a
 stronger model on another node: `serve --agent-model <peer name>` (e.g. a GPU machine in the mesh).
 
+## Embeddings and search by meaning
+
+`POST /v1/embeddings` (OpenAI format; `dimensions` shortens the vectors, `input_type: "query"` marks search
+queries) runs **Qwen3 Embedding 0.6B** on the CPU, so it never takes VRAM from the chat models and works
+while the GPU is busy with something else. Download it from System → Models (role *embedder*). With it, the
+knowledge base finds passages by meaning as well as by keyword ("come riavvio il server" finds "restart the
+service"); chunks indexed earlier get their vectors with **Prepare the rest** in the Knowledge Base panel
+(`POST /api/kb/embed`).
+
+## Access tokens per device
+
+A server reachable from the network needs an access token (`~/.localmesh/token`, created on first start).
+Instead of sharing that one, give each phone, computer or app its own: **System → Devices and access →
+Create access link**, or `localmesh devices add "Phone"`. The link (or token) is shown once. Revoke a lost
+device alone from the same card or with `localmesh devices revoke <id>`; every other device keeps working.
+Device tokens can use everything except managing devices, which needs the main token.
+
 ## Use with Claude Code, Cline, Cursor, Continue
 
 `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) run in two modes:

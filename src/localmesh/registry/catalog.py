@@ -21,6 +21,8 @@ class SpecialistRole(str, Enum):
     WRITER = "writer"
     SUMMARIZER = "summarizer"
     VISION = "vision"
+    #: text embeddings (/v1/embeddings, knowledge-base search by meaning); never part of a chat pipeline
+    EMBEDDER = "embedder"
 
 
 class ModelSpec(BaseModel):

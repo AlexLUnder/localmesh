@@ -121,6 +121,21 @@ class AgentRunRequest(BaseModel):
     max_minutes: float = Field(default=30.0, gt=0, le=120)
 
 
+class EmbeddingsRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "localmesh-embed"
+    input: Union[str, list[Any]]
+    dimensions: Optional[int] = Field(default=None, ge=16, le=4096)
+    encoding_format: Optional[str] = None
+    #: "query" for search queries (adds the model's instruction), "document" (default) for passages
+    input_type: Optional[str] = None
+
+
+class DeviceAddRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
 class StreamRunRequest(BaseModel):
     prompt: str = Field(min_length=1)
     session_id: Optional[str] = None
@@ -614,8 +629,11 @@ def is_origin_allowed(origin_header: Optional[str], host_header: Optional[str]) 
     return origin_port == req_port
 
 
-def is_request_authorized(request: Request, expected_token: Optional[str]) -> bool:
-    """Validate optional Bearer / X-LocalMesh-Token / x-api-key / ?token= auth for /api/* and /v1/* routes."""
+def is_request_authorized(request: Request, expected_token: Optional[str], devices=None) -> bool:
+    """Validate optional Bearer / X-LocalMesh-Token / x-api-key / ?token= auth for /api/* and /v1/* routes.
+
+    The server's main token marks the caller as the owner (request.state.auth = "owner"); a device token
+    (localmesh.devices) as that device ("device", request.state.device)."""
     if not expected_token:
         return True
     path = request.url.path
@@ -629,7 +647,18 @@ def is_request_authorized(request: Request, expected_token: Optional[str]) -> bo
     x_api_key = request.headers.get("x-api-key", "").strip()
     q_tok = request.query_params.get("token", "").strip()
     expected = expected_token.encode("utf-8")
-    return any(c and hmac.compare_digest(c.encode("utf-8"), expected) for c in (bearer, x_tok, x_api_key, q_tok))
+    candidates = [c for c in (bearer, x_tok, x_api_key, q_tok) if c]
+    if any(hmac.compare_digest(c.encode("utf-8"), expected) for c in candidates):
+        request.state.auth = "owner"
+        return True
+    if devices is not None:
+        for c in candidates:
+            device = devices.match(c)
+            if device is not None:
+                request.state.auth = "device"
+                request.state.device = device
+                return True
+    return False
 
 
 # Pairing confirm is how a joining node obtains the token, so it cannot itself require it.
@@ -665,6 +694,7 @@ def create_app(
     external_pause_file: Optional[Path] = None,
     external_wait_s: float = 1200.0,
     gpu_neighbors: Optional[list[str]] = None,
+    devices_path: Optional[Path] = None,
     chat_priority: bool = False,
     agent_model: str = "local",
     agent_chat=None,
@@ -912,10 +942,19 @@ def create_app(
         # In restricted sandboxes where ~/.localmesh is read-only, run with in-memory sessions only
         store = None
 
+    from localmesh.runtime.embedder import Embedder, EmbedderUnavailable
+
+    # text embeddings on the CPU (no VRAM, works during GPU turns); none in mock mode
+    embedder = None if mock else Embedder(registry, resolved_models_dir, bin_dir or default_bin_dir())
+
+    def _kb_embed(texts: list[str], query: bool = False) -> list[list[float]]:
+        return embedder.embed(texts, query=query)[0]
+
     kb: Optional[KnowledgeBase] = None
     try:
         kb_path = (db_path.parent / "knowledge.db") if db_path is not None else None
-        kb = KnowledgeBase(db_path=kb_path)
+        kb = KnowledgeBase(db_path=kb_path, embed=_kb_embed if embedder is not None else None,
+                           embed_ready=(embedder.available if embedder is not None else None))
     except Exception:
         kb = None
 
@@ -946,10 +985,14 @@ def create_app(
                 return JSONResponse(status_code=403, content={"detail": "Cross-origin request blocked (CSRF protection)."})
         return await call_next(request)
 
+    from localmesh.devices import DeviceTokens
+
+    device_tokens = DeviceTokens(devices_path) if auth_token else None
+
     if auth_token:
         @app.middleware("http")
         async def _token_auth_middleware(request: Request, call_next):
-            if not is_request_authorized(request, auth_token):
+            if not is_request_authorized(request, auth_token, device_tokens):
                 return JSONResponse(status_code=401, content={"detail": "Invalid or missing token."})
             return await call_next(request)
 
@@ -965,6 +1008,43 @@ def create_app(
             status_code=403,
             detail="This action is only allowed from this machine or with an access token (start the server with --token).",
         )
+
+    def _require_owner(request: Request) -> None:
+        """Managing device tokens: the main token or this machine, never a device token."""
+        if not auth_token or getattr(request.state, "auth", None) == "owner":
+            return
+        # a local reverse proxy (tailscale serve, nginx) makes every remote client look like 127.0.0.1
+        proxied = any(h in request.headers for h in ("x-forwarded-for", "forwarded", "tailscale-user-login"))
+        if _is_loopback_client(request) and not proxied and getattr(request.state, "auth", None) != "device":
+            return
+        raise HTTPException(status_code=403, detail="Only the owner (main access token or this machine) can manage devices.")
+
+    @app.get("/api/devices")
+    def list_devices(request: Request) -> dict:
+        _require_owner(request)
+        if device_tokens is None:
+            return {"enabled": False, "devices": []}
+        return {"enabled": True, "devices": device_tokens.list()}
+
+    @app.post("/api/devices")
+    def add_device(req: DeviceAddRequest, request: Request) -> dict:
+        _require_owner(request)
+        if device_tokens is None:
+            raise HTTPException(status_code=400, detail="This server runs without an access token, so there is nothing to revoke per device.")
+        try:
+            device, token = device_tokens.add(req.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        base = str(request.base_url).rstrip("/")
+        # shown once: the server keeps only a hash of the token
+        return {"device": device, "token": token, "link": f"{base}/?token={token}", "devices": device_tokens.list()}
+
+    @app.delete("/api/devices/{device_id}")
+    def revoke_device(device_id: str, request: Request) -> dict:
+        _require_owner(request)
+        if device_tokens is None or not device_tokens.revoke(device_id):
+            raise HTTPException(status_code=404, detail="No such device.")
+        return {"devices": device_tokens.list()}
 
     from localmesh.runtime.code_exec import sandbox_status
 
@@ -2583,6 +2663,8 @@ def create_app(
                 explicit_roles = [SpecialistRole(role_name)]
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=f"Unknown specialist role '{role_name}'.") from exc
+            if explicit_roles == [SpecialistRole.EMBEDDER]:
+                raise HTTPException(status_code=400, detail="The embedder does not chat: use /v1/embeddings.")
         # Single-role remote delegation runs locally on this node (no recursive re-delegation)
         active_pipeline = (
             CollaborationPipeline(registry, state["profile"], state["pool"], mesh=None,
@@ -2783,6 +2865,37 @@ def create_app(
             return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
         data["model"] = req.model
         return data
+
+    @app.post("/v1/embeddings")
+    def embeddings(req: EmbeddingsRequest) -> Any:
+        """OpenAI embeddings: input is a string or a list of strings; `dimensions` cuts the vectors (default:
+        the full length of the model). input_type "query" (or a list whose items are search queries) adds the
+        model's query instruction; documents are embedded as they are."""
+        texts = [req.input] if isinstance(req.input, str) else list(req.input)
+        if not texts or any(not isinstance(t, str) for t in texts):
+            return JSONResponse(status_code=400, content=openai_error("input must be a string or a list of strings."))
+        if len(texts) > 512:
+            return JSONResponse(status_code=400, content=openai_error("At most 512 inputs per request."))
+        if embedder is None:
+            # mock mode: deterministic small vectors so clients can be tested without a model
+            import hashlib as _hl
+
+            vecs = [[(b - 127.5) / 127.5 for b in _hl.sha256(t.encode()).digest()[: (req.dimensions or 32)]] for t in texts]
+            tokens = sum(estimate_tokens(t) for t in texts)
+        else:
+            t0 = time.perf_counter()
+            try:
+                vecs, tokens = embedder.embed(texts, query=(req.input_type == "query"), dims=req.dimensions or 0)
+            except EmbedderUnavailable as exc:
+                return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
+            if _record_metric is not None:
+                m = embedder.model()
+                _record_metric(model_id=m.id if m else "embedder", role="embedder", source="local",
+                               prompt_tokens=tokens, total_ms=(time.perf_counter() - t0) * 1000)
+        m = embedder.model() if embedder is not None else None
+        data = [{"object": "embedding", "index": i, "embedding": v} for i, v in enumerate(vecs)]
+        return {"object": "list", "data": data, "model": m.id if m else "localmesh-embed",
+                "usage": {"prompt_tokens": tokens, "total_tokens": tokens}}
 
     @app.post("/v1/messages")
     def anthropic_messages(req: AnthropicMessagesRequest) -> Any:
@@ -3049,6 +3162,20 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/kb/embed")
+    def kb_embed_missing(request: Request = None) -> dict:
+        """Vectors for chunks indexed before the embedder was downloaded (search by meaning for them too)."""
+        _require_admin(request)
+        if kb is None:
+            raise HTTPException(status_code=503, detail="Knowledge Base storage unavailable.")
+        if embedder is None or not embedder.available():
+            raise HTTPException(status_code=400, detail="Download the embedding model first (System -> Models).")
+        try:
+            added = kb.embed_missing()
+        except EmbedderUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"status": "ok", "embedded": added, **kb.status()}
 
     @app.post("/api/kb/clear")
     def kb_clear(request: Request = None) -> dict:

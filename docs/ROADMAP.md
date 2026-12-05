@@ -98,8 +98,11 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   CPU: in VRAM it overflowed the card and text speed fell from ~150 to ~55 tok/s); images for
   `qwen4-35b-a3b` go to Qwen4 itself instead of loading the 27B beside it. `/v1` reasoning is off unless the
   client asks (`reasoning_effort`, `think`, `chat_template_kwargs`), and comes back in `reasoning_content`.
-
-- [ ] `/v1/embeddings`, and semantic search in the knowledge base (keyword-only today).
+- [x] **`/v1/embeddings` and search by meaning.** Qwen3 Embedding 0.6B (multilingual, 640 MB) on its own
+  llama-server **on the CPU**: no VRAM, and it keeps working during GPU turns; started on first use, stopped
+  after 10 idle minutes. The knowledge base stores a vector per chunk and merges keyword and meaning rankings;
+  on a test set (Italian and English documents) it answered 4/4 questions against 1/4 for keywords alone.
+  64 chunks embed in about 1 s on the minisforum CPU.
 - [ ] Images through the FLUX worker and speech through Speaches, both behind the broker; voice in the PWA.
 - [ ] `/v1/completions` and `/v1/responses`.
 
@@ -107,4 +110,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 - [ ] Dashboard on the Phase 1 metrics, with an alert when speed drops after an engine update.
 - [ ] Mesh failover mid-stream.
-- [ ] One token per device with revocation (today: one shared token).
+- [x] **One token per device, revocable alone.** "Devices and access" in the system panel, `localmesh devices
+  add|list|revoke`, or `/api/devices` (owner only: the main token; behind a local proxy such as `tailscale
+  serve` the main token is required even from 127.0.0.1). Only a hash of each token is stored
+  (`~/.localmesh/devices.json`); the main token keeps working for the owner and mesh peers.

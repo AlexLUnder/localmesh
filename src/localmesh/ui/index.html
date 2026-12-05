@@ -267,6 +267,16 @@
             </div>
             <div id="customList" class="custom-list"></div>
           </details>
+          <details id="deviceCard" class="custom-card">
+            <summary>Devices and access</summary>
+            <div class="custom-item-meta">Give each phone, computer or app its own access link: if one is lost, revoke it alone and the others keep working.</div>
+            <div class="custom-form">
+              <input id="deviceName" type="text" maxlength="60" autocomplete="off" placeholder="Device name, e.g. Phone" aria-label="Device name">
+              <button id="deviceAddBtn" class="btn-ghost" type="button">Create access link</button>
+            </div>
+            <div id="deviceNew" class="device-new" hidden></div>
+            <div id="deviceList" class="custom-list"></div>
+          </details>
           <div class="bench-row">
             <button id="benchRunBtn" class="btn-ghost" type="button" title="Run code tasks and speed tests on the models this device uses">Measure models</button>
             <span id="benchStatus" class="bench-status" role="status"></span>
