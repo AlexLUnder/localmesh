@@ -7,7 +7,9 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 
 - [x] Nightly test with a real (tiny) model (`.github/workflows/nightly.yml`, `scripts/real_model_smoke.py`):
   engine start, generation, streaming, slot count and structured output.
-- [ ] Find the one flaky test (failed once in about 12 local runs, never in CI).
+- [x] **The flaky test** (`test_smoke_test_runs_the_app_presses_play_and_blocks_local_network`, ~1 local run in 15,
+  never in CI): not LocalMesh. `moshi-hook serve` on the minisforum sends `GET /` to every new listening port, and
+  sometimes hit the test's spy server; the test now counts only its own unique paths (PR #43).
 - [x] Agent verified live (2026-12-05): on minisforum with omen's Qwen4 it fixed a failing test and added a
   function with 5 tests in 20 s and 11 steps; the original folder changed only on Apply.
 - [x] Confirmed on omen (2026-12-04) with the real turn commands: while the LLM service was stopped the request
