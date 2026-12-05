@@ -914,8 +914,9 @@ def create_app(
         if up:
             # a long-context external server (Qwen4 at 64K) can write whole apps: a quarter of its window
             scale = {"compact": 0.6, "auto": 1.0, "extended": 1.5}.get(budget.preset, 1.0)
-            ext_out = int(min(srv.ctx_size() for srv in up) // 4 * scale)
-            out = max(budget.max_output_tokens, min(RuntimeTuner.MAX_OUTPUT_TOKENS, ext_out))
+            ext_ctx = min(srv.ctx_size() for srv in up)
+            ext_out = int(ext_ctx // 4 * scale)
+            out = max(budget.max_output_tokens, min(RuntimeTuner.max_output_cap(ext_ctx), ext_out))
             budget = budget.model_copy(update={"max_output_tokens": out})
         return budget
 

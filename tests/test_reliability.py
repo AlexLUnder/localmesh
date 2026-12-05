@@ -149,3 +149,13 @@ def test_engine_install_is_pinned_digest_checked_and_rolls_back(tmp_path: Path, 
     with pytest.raises(dl.DownloadIntegrityError):
         dl.install_llama_server(bin_dir=tmp_path, force=True, prefer_cuda=False)
     assert binary.read_bytes() == b"new engine"  # nothing replaced by a tampered archive
+
+
+def test_reply_ceiling_follows_the_context_window(monkeypatch) -> None:
+    from localmesh.runtime.tuner import RuntimeTuner
+
+    monkeypatch.delenv("LOCALMESH_MAX_OUTPUT_TOKENS", raising=False)
+    assert RuntimeTuner.max_output_cap(131072) == 32768  # Qwen's recommendation fits in a 128K window
+    assert RuntimeTuner.max_output_cap(65536) == 16384
+    monkeypatch.setenv("LOCALMESH_MAX_OUTPUT_TOKENS", "8192")
+    assert RuntimeTuner.max_output_cap(131072) == 8192
