@@ -259,3 +259,18 @@ def test_wizard_shows_the_external_model_even_while_it_is_paused(tmp_path: Path,
     specs = {s["role"]: s for s in TestClient(app).get("/api/system").json()["specialists"]}
     for role in ("coder", "reasoner", "writer"):
         assert specs[role]["model_id"].startswith("qwen4-35b-a3b") and specs[role]["served_by"] and specs[role]["downloaded"]
+
+
+def test_every_part_of_a_split_gguf_counts_as_in_use(tmp_path: Path) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+
+    models = tmp_path / "models"
+    models.mkdir()
+    for part in ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", "old.gguf"):
+        (models / part).write_bytes(b"x")
+    app = api_mod.create_app(mock=True, db_path=tmp_path / "db.sqlite", models_dir=models)
+    files = {f["filename"]: f for f in TestClient(app).get("/api/models/disk").json()["files"]}
+    assert files["Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"]["in_catalog"]  # not offered to 'Clean Unused'
+    assert files["Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"]["in_catalog"] and not files["old.gguf"]["in_catalog"]
