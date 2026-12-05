@@ -150,3 +150,16 @@ def test_status_without_engine(tmp_path: Path) -> None:
     st = cad.cad_status(tmp_path)
     assert st["available"] is False and st["engine"] is False
     os.environ.get("PATH")  # (node presence varies by machine)
+
+
+def test_node_is_found_in_nvm_when_not_on_path(tmp_path: Path, monkeypatch) -> None:
+    for v in ("v20.1.0", "v22.23.4", "v9.0.0"):
+        b = tmp_path / ".nvm" / "versions" / "node" / v / "bin"
+        b.mkdir(parents=True)
+        (b / "node").write_text("")
+    monkeypatch.setattr(cad.Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(cad.shutil, "which", lambda name: None)
+    monkeypatch.delenv("LOCALMESH_NODE", raising=False)
+    assert cad.find_node().endswith("v22.23.4/bin/node")
+    monkeypatch.setenv("LOCALMESH_NODE", str(tmp_path / ".nvm/versions/node/v20.1.0/bin/node"))
+    assert cad.find_node().endswith("v20.1.0/bin/node")
