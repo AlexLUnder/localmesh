@@ -63,6 +63,9 @@ class ModelSpec(BaseModel):
     sampling_thinking: dict[str, float] = Field(default_factory=dict)
     #: never recommended for download automatically; used only once the user has downloaded it
     opt_in: bool = False
+    #: never picked for a role or a pipeline step: used only when a client names it (e.g. an abliterated variant
+    #: that shares the GPU slot of the main chat model)
+    explicit_only: bool = False
 
     @field_validator("extra_args")
     @classmethod
@@ -206,7 +209,8 @@ class ModelRegistry:
         return self._by_id[model_id]
 
     def by_role(self, role: SpecialistRole) -> list[ModelSpec]:
-        return [m for m in self._models if m.role == role]
+        """Models that may fill `role` (explicit-only variants are used only when a client names them)."""
+        return [m for m in self._models if m.role == role and not m.explicit_only]
 
     def select_best_model(
         self,

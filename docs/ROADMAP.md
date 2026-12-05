@@ -191,6 +191,12 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   model load), if clips are made in series.
 
 
+- [x] **A second chat model in the same GPU slot (2026-12-05).** `LOCALMESH_GPU_ALT` / `LOCALMESH_GPU_ALT_CMD`:
+  the governor swaps in an alternate llama-server (the abliterated Qwen4, measured equal to the original on
+  code and tools) when a request names it and hands the card back when idle; `explicit_only` catalog entries
+  are never picked for roles.
+- [ ] A global switch to make the alternate model the default for everyone.
+
 ## Phase 9: security hardening (plan A, started 2026-12-05 after the status review)
 
 - [x] **Default deny.** With a token, every route needs it except the app shell, `/health` and PIN pairing

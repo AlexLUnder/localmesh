@@ -212,6 +212,23 @@ LOCALMESH_VIDEO_MODEL=...\video\Wan2.2-TI2V-5B-Diffusers
 localmesh serve --real --external qwen4-35b-a3b=http://127.0.0.1:11450 --image-worker http://<ip>:11436
 ```
 
+### A second chat model in the same slot (e.g. an abliterated variant)
+
+With the governor on, a second llama-server can share the chat model's GPU slot. It is listed in `/v1/models`
+and started only when a request names it; the governor waits for the main model to finish, stops it, starts the
+alternate one, and gives the card back to the main model after 60 s without requests (longer in bursts).
+Requests for the main model while the alternate one is answering get the 503 `gpu_turn` with
+`holder: "llm-alt"` and `retry_after_s: 30`.
+
+```bash
+LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"   # catalog id = URL it will answer on
+LOCALMESH_GPU_ALT_CMD='"C:\path\llama-server.exe" -m C:\path\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf --port 11460 ...'
+```
+
+Catalog entries marked `explicit_only` (such as `qwen4-abliterated`) are never picked for a role or a pipeline
+step: agents keep the main model unless they ask for the other by name. Its output goes to
+`~/.localmesh/logs/engine-gpu-alt.log`.
+
 ### Video
 
 `POST /v1/videos {"prompt": "...", "seconds": "5", "size": "1280x720"}` creates a clip with **Wan 2.2 TI2V-5B**
@@ -330,6 +347,7 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
 - **Mesh pairing:** on node B open *Mesh → Pair PIN* (owner only); on node A enter B's URL + the PIN and click *Add Peer*. B creates a revocable `peer` token for A (listed with B's devices), and A uses it for every delegated call: B's main token never leaves B. The PIN expires after 2 minutes or 5 wrong attempts. Nodes paired before v0.5 still hold the main token: pair again to switch them to a peer token.
 - The llama.cpp engine LocalMesh downloads is pinned to a tested build and checked against the SHA-256 GitHub publishes; the previous engine is kept in `~/.localmesh/bin/previous`. `LOCALMESH_ENGINE_TAG=b13019` (or `latest`) picks another build.
+- When a client sets no `max_tokens`, a reply may use a quarter of the model's context, at most 32,768 tokens with a 128K+ window (Qwen's recommendation, thinking included) and 16,384 otherwise. `LOCALMESH_MAX_OUTPUT_TOKENS` sets another ceiling; a client that asks for more still gets it within the free context.
 - A model server may stay silent for up to 10 minutes (reading a long prompt, or a whole non-streamed reply) before LocalMesh gives up. Slow CPU-only machines can raise it with `LOCALMESH_GEN_TIMEOUT=1800` (seconds).
 - The model catalog ships inside the package; override it with `~/.localmesh/models.yaml` or `LOCALMESH_MODELS_YAML`. External MCP servers can be configured in `~/.localmesh/mcp.yaml`.
 

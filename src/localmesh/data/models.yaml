@@ -106,6 +106,33 @@ models:
       abbreviate parts with placeholder comments, and always finish completely with closing
       </html> and ``` fences.
 
+  # Qwen4 35B-A3B abliterated (SC117, same UD-IQ4_XS layout; only 78 middle-layer matrices changed, so MTP and the
+  # second GGUF part are byte-identical to unsloth's). Never picked for a role: a client asks for it by name and the
+  # GPU governor swaps it in for the main chat model (serve --gpu-alt). Measured on omen 2026-12-05 against the
+  # original: code 30/30 both, tools 10/10 both, no loops.
+  - id: "qwen4-abliterated"
+    name: "Qwen 4 35B-A3B Abliterated"
+    role: "coder"
+    family: "qwen4"
+    hf_repo: "SC117/Qwen4-35B-A3B-abliterated-UD-GGUF"
+    hf_subdir: "UD-IQ4_XS"
+    filename: "Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf"
+    sha256: "ba74a00bd2cecd3c64af682668fc7d28175765f769c020b8026a37d998c0b50e"
+    quantization: "UD-IQ4_XS"
+    params_b: 35.0
+    est_ram_gb: 33.0
+    est_vram_gb: 20.5
+    min_tier: 2
+    ctx_size: 32768
+    gpu_layers: -1
+    kv_quant: "q8_0"
+    mtp_draft_max: 2
+    extra_args: ["-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap", "--lazy-mode", "on"]
+    sampling: {top_p: 0.8, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.0}
+    sampling_thinking: {temperature: 1.0, top_p: 0.95, top_k: 20, min_p: 0.0, presence_penalty: 0.0, repeat_penalty: 1.0}
+    opt_in: true
+    explicit_only: true
+
   # Qwen4 35B-A3B (MoE, 3B active): +7 points on coordination and ~2x faster than the 27B in Dec 2026 tests.
   - id: "qwen4-35b-a3b-coder"
     name: "Qwen 4 35B-A3B (Coder)"

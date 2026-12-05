@@ -454,6 +454,74 @@ class ExternalLlmTenant:
             raise RuntimeError(f"{self.name} did not come back within {self.start_timeout_s:.0f} s")
 
 
+class ProcessLlmTenant:
+    """A second chat model for the same GPU slot (e.g. an abliterated variant of the main one): a llama-server that
+    LocalMesh starts with the owner's command when a request names it, and stops when the card goes back."""
+
+    def __init__(self, name: str, base_url: str, command: str, *, log_path: Optional[str] = None,
+                 start_timeout_s: float = 300.0) -> None:
+        self.name = name
+        self.base_url = base_url.rstrip("/").removesuffix("/v1")
+        self.command = command
+        self.log_path = log_path
+        self.start_timeout_s = start_timeout_s
+        self.proc: Optional[subprocess.Popen] = None
+
+    def is_loaded(self) -> bool:
+        try:
+            return httpx.get(f"{self.base_url}/health", timeout=2.0).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def busy(self) -> bool:
+        try:
+            r = httpx.get(f"{self.base_url}/slots", timeout=2.0)
+            return r.status_code == 200 and any(s.get("is_processing") for s in r.json())
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return False
+
+    def prepare(self) -> None:
+        if self.is_loaded():
+            return
+        argv = split_command(self.command)
+        log = open(self.log_path, "wb") if self.log_path else subprocess.DEVNULL
+        kwargs: dict = {"stdout": log, "stderr": subprocess.STDOUT if self.log_path else subprocess.DEVNULL}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(argv, **kwargs)
+        try:  # tie its life to LocalMesh's (Windows has no parent-death signal)
+            from localmesh.runtime.backend import _windows_job
+
+            if sys.platform == "win32":
+                _windows_job().assign(self.proc)
+        except Exception:
+            pass
+        end = time.monotonic() + self.start_timeout_s
+        while time.monotonic() < end:
+            if self.is_loaded():
+                return
+            if self.proc.poll() is not None:
+                code = self.proc.returncode
+                self.proc = None
+                raise RuntimeError(f"{self.name} exited while loading (code {code}); see {self.log_path or 'its log'}")
+            time.sleep(2.0)
+        self.release()
+        raise RuntimeError(f"{self.name} did not load within {self.start_timeout_s:.0f} s")
+
+    def release(self) -> None:
+        if self.proc is not None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=10)
+            self.proc = None
+        if not _wait(lambda: not self.is_loaded(), 30.0, poll_s=1.0):
+            raise RuntimeError(f"{self.name} is still answering after it was stopped (started outside LocalMesh?)")
+        time.sleep(3.0)  # let the driver hand the VRAM back
+
+
 class FluxTenant:
     """The FLUX image worker with its own turns switched off: LocalMesh frees the card, the worker renders."""
 
