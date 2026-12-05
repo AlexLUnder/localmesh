@@ -358,6 +358,22 @@ models:
       answers in the user's language.
 
   # --- SUMMARIZER / CONTEXT COMPRESSOR ---
+  - id: "qwen3-embedding-0.6b"
+    name: "Qwen3 Embedding 0.6B"
+    role: "embedder"
+    family: "qwen3"
+    hf_repo: "Qwen/Qwen3-Embedding-0.6B-GGUF"
+    filename: "Qwen3-Embedding-0.6B-Q8_0.gguf"
+    sha256: "06507c7b42688469c4e7298b0a1e16deff06caf291cf0a5b278c308249c3e439"
+    quantization: "Q8_0"
+    params_b: 0.6
+    # runs on the CPU (runtime/embedder.py): no VRAM, available during GPU turns
+    est_ram_gb: 0.9
+    est_vram_gb: 0.1
+    min_tier: 0
+    ctx_size: 8192
+    gpu_layers: 0
+
   - id: "llama-3.2-1b-summarizer"
     name: "Llama 3.2 1B Instruct"
     role: "summarizer"

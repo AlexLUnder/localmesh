@@ -75,6 +75,15 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 - **Italiano / English:** the UI follows the browser language and can be switched in *System & Models → Settings*. Model answers, your messages and code are never altered.
 - **Settings tab:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router. Everything is remembered, and so are the per-message tools in the composer's **+** menu (web search, Knowledge Base, Deep Think).
 
+## Embeddings and search by meaning
+
+`POST /v1/embeddings` (OpenAI format; `dimensions` shortens the vectors, `input_type: "query"` marks search
+queries) runs **Qwen3 Embedding 0.6B** on the CPU, so it never takes VRAM from the chat models and works
+while the GPU is busy with something else. Download it from System → Models (role *embedder*). With it, the
+knowledge base finds passages by meaning as well as by keyword ("come riavvio il server" finds "restart the
+service"); chunks indexed earlier get their vectors with **Prepare the rest** in the Knowledge Base panel
+(`POST /api/kb/embed`).
+
 ## Access tokens per device
 
 A server reachable from the network needs an access token (`~/.localmesh/token`, created on first start).
