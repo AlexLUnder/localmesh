@@ -25,7 +25,7 @@ import threading
 import time
 from pathlib import Path
 
-STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None}
+STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None, "text_encoder": None}
 LOCK = {"path": None, "owner": None}
 _render = threading.Lock()
 
@@ -33,7 +33,37 @@ NEGATIVE = ("blurry, low quality, distorted, deformed, extra limbs, watermark, t
             "overexposed, worst quality, jpeg artifacts, ugly, bad anatomy")
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        import psutil
+
+        return psutil.pid_exists(pid)
+    except ImportError:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+
+def _remove_stale_own_lock(path: str) -> None:
+    """A lock left by an earlier video worker that died (crash, kill) would block the GPU forever."""
+    try:
+        content = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    parts = content.split("-")
+    if content.startswith("localmesh-video-") and len(parts) > 2 and parts[2].isdigit() and not _pid_alive(int(parts[2])):
+        try:
+            if Path(path).read_text(encoding="utf-8").strip() == content:
+                Path(path).unlink()
+                print(f"removed a stale lock of a dead video worker: {content}", file=sys.stderr)
+        except OSError:
+            pass
+
+
 def take_lock(path: str) -> None:
+    _remove_stale_own_lock(path)
     owner = f"localmesh-video-{os.getpid()}-{secrets.token_hex(6)}-{int(time.time())}"
     deadline = time.time() + 120
     while True:
@@ -59,21 +89,36 @@ def release_lock() -> None:
         pass
 
 
+def _mem(tag: str) -> None:
+    try:
+        import torch
+
+        print(f"[mem] {tag}: allocated {torch.cuda.memory_allocated() / 2**30:.2f} GB, "
+              f"reserved {torch.cuda.memory_reserved() / 2**30:.2f} GB", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
 def load(model_dir: str) -> None:
+    """Transformer (bf16, ~10 GB) and VAE stay on the GPU; the ~11 GB text encoder stays on the CPU and only
+    encodes the prompt (the official recipe's t5_cpu). diffusers' enable_model_cpu_offload() was tried first:
+    on omen (32 GB RAM) it pushed the process to 115 GB of virtual memory and Windows killed it."""
     import torch
     from diffusers import AutoencoderKLWan, WanPipeline
 
+    # an allocation that does not fit raises OutOfMemoryError instead of spilling into system RAM (Windows
+    # "sysmem fallback" turned a 6 s step into minutes)
+    torch.cuda.set_per_process_memory_fraction(0.94)
     vae = AutoencoderKLWan.from_pretrained(model_dir, subfolder="vae", torch_dtype=torch.float32)
     pipe = WanPipeline.from_pretrained(model_dir, vae=vae, torch_dtype=torch.bfloat16)
-    # the text encoder alone is ~11 GB: components move to the GPU only while they run
-    pipe.enable_model_cpu_offload()
+    STATE["text_encoder"] = pipe.text_encoder
+    pipe.text_encoder = None  # so the pipeline runs on the GPU device; prompts are encoded separately
+    pipe.transformer.to("cuda")
+    pipe.vae.to("cuda")
+    if hasattr(pipe.vae, "enable_tiling"):
+        pipe.vae.enable_tiling()  # 73+ frames at 720p decoded in tiles, not all at once
+    _mem("loaded")
     STATE["pipe"] = pipe
-    try:
-        from diffusers import WanImageToVideoPipeline
-
-        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
-    except Exception as exc:  # image-to-video is optional
-        print(f"image-to-video not available: {exc}", file=sys.stderr)
     STATE["loaded"] = True
 
 
@@ -118,7 +163,7 @@ def main() -> None:
     @app.get("/health")
     def health() -> dict:
         return {"ok": True, "loaded": STATE["loaded"], "busy": STATE["busy"],
-                "progress": round(STATE["progress"], 3), "error": STATE["error"], "i2v": STATE["i2v"] is not None}
+                "progress": round(STATE["progress"], 3), "error": STATE["error"]}
 
     @app.post("/generate")
     def generate(req: GenerateRequest) -> Response:
@@ -138,18 +183,47 @@ def main() -> None:
                 STATE["progress"] = (step + 1) / req.steps
                 return kwargs
 
-            common = dict(prompt=req.prompt, negative_prompt=req.negative_prompt, height=req.height, width=req.width,
+            pipe = STATE["pipe"]
+            # the prompt is encoded on the GPU (on the CPU bf16 took ~4.5 min on omen): transformer and VAE step
+            # aside while the ~11 GB text encoder visits, then everything goes back (seconds of transfers)
+            te = STATE["text_encoder"]
+            pipe.vae.to("cpu")
+            pipe.transformer.to("cpu")  # 9.3 + 11.3 GB do not fit together on a 24 GB card
+            torch.cuda.empty_cache()
+            te.to("cuda")
+            _mem("text encoder on the GPU")
+            pipe.text_encoder = te
+            try:
+                with torch.no_grad():
+                    pe, npe = pipe.encode_prompt(prompt=req.prompt, negative_prompt=req.negative_prompt,
+                                                 do_classifier_free_guidance=req.guidance > 1.0, num_videos_per_prompt=1,
+                                                 max_sequence_length=512, device=torch.device("cuda"), dtype=torch.bfloat16)
+            finally:
+                pipe.text_encoder = None
+                te.to("cpu")
+                torch.cuda.empty_cache()
+                pipe.transformer.to("cuda")
+                pipe.vae.to("cuda")
+                _mem("back to transformer + VAE")
+            pe = pe.to("cuda")
+            npe = npe.to("cuda") if npe is not None else None
+            common = dict(prompt_embeds=pe, negative_prompt_embeds=npe, height=req.height, width=req.width,
                           num_frames=frames, num_inference_steps=req.steps, guidance_scale=req.guidance,
                           generator=gen, callback_on_step_end=on_step)
             if req.image_base64:
-                if STATE["i2v"] is None:
-                    raise HTTPException(status_code=400, detail="image-to-video is not available in this install")
+                if STATE["i2v"] is None:  # built on first use only: it is not needed for text-to-video
+                    try:
+                        from diffusers import WanImageToVideoPipeline
+
+                        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
+                    except Exception as exc:
+                        raise HTTPException(status_code=400, detail=f"image-to-video is not available: {exc}")
                 from PIL import Image
 
                 img = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB").resize((req.width, req.height))
                 out = STATE["i2v"](image=img, **common).frames[0]
             else:
-                out = STATE["pipe"](**common).frames[0]
+                out = pipe(**common).frames[0]
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "clip.mp4"
                 export_to_video(out, str(path), fps=req.fps)

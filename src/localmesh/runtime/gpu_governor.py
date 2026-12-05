@@ -498,21 +498,43 @@ class VideoTenant:
     def busy(self) -> bool:
         return bool(self._health().get("busy"))
 
+    def _kill_leftovers(self) -> None:
+        """Workers left by earlier attempts (a crash, a killed parent) would hold VRAM beside the new one."""
+        try:
+            import psutil
+        except ImportError:
+            return
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                cmd = " ".join(proc.info.get("cmdline") or [])
+                if "video_worker.py" in cmd and f"--port {self.port}" in cmd:
+                    proc.kill()
+            except (psutil.Error, OSError):
+                continue
+
     def prepare(self) -> None:
         if self.is_loaded():
             return
+        self._kill_leftovers()
+        self._clear_stale_lock()
         argv = [self.python, self.script, "--model", self.model_dir, "--port", str(self.port)]
         if self.lock_path:
             argv += ["--lock", self.lock_path]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        # its output goes to a file next to the model: a pipe nobody reads fills up with progress bars and blocks
+        from pathlib import Path
+
+        self.log_path = Path(self.model_dir).parent / "worker.log"
+        self._log = open(self.log_path, "ab")
+        env = {**__import__("os").environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+        self.proc = subprocess.Popen(argv, stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags, env=env)
         end = time.monotonic() + self.load_timeout_s
         while time.monotonic() < end:
             h = self._health()
             if h.get("loaded"):
                 return
             if h.get("error") or (self.proc.poll() is not None):
-                err = h.get("error") or (self.proc.stderr.read().decode(errors="replace")[-800:] if self.proc.stderr else "")
+                err = h.get("error") or self.log_tail()
                 self.last_error = err
                 self.release()
                 raise RuntimeError(f"the video worker did not start: {err}")
@@ -532,10 +554,35 @@ class VideoTenant:
                 self.proc.kill()
             self.proc = None
         _wait(lambda: not self._health(), 30.0, poll_s=1.0)
+        self._clear_stale_lock()
         time.sleep(2.0)
 
+    def _clear_stale_lock(self) -> None:
+        """A worker that crashed or was killed cannot remove its GPU lock: once it is gone, LocalMesh does."""
+        if not self.lock_path:
+            return
+        try:
+            from pathlib import Path
+
+            owner = Path(self.lock_path).read_text(encoding="utf-8").strip()
+            if owner.startswith("localmesh-video-") and (self.proc is None or self.proc.poll() is not None):
+                if not self._health():
+                    Path(self.lock_path).unlink()
+        except OSError:
+            pass
+
+    def log_tail(self, n: int = 1500) -> str:
+        try:
+            return self.log_path.read_bytes()[-n:].decode(errors="replace")
+        except (OSError, AttributeError):
+            return ""
+
     def generate(self, body: dict, timeout_s: float = 3600.0) -> bytes:
-        r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
+        try:
+            r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(f"the video worker stopped while rendering ({exc}); its log ends with: "
+                               f"{self.log_tail(600)}") from exc
         if r.status_code != 200:
             try:
                 detail = r.json().get("detail")
