@@ -142,3 +142,12 @@ def test_api_without_services_says_how_to_enable(tmp_path: Path) -> None:
     assert r.status_code == 404 and "--image-worker" in r.json()["error"]["message"]
     assert client.post("/v1/audio/speech", json={"input": "x"}).status_code == 404
     assert client.get("/health").json()["media"] == {"images": False, "speech": False, "video": False}
+
+
+def test_speech_models_are_probed_even_right_after_boot(fake: str, monkeypatch) -> None:
+    """time.monotonic() is near 0 on a just-booted machine: the first status must still ask Speaches."""
+    from localmesh.runtime import media as media_mod
+
+    monkeypatch.setattr(media_mod.time, "monotonic", lambda: 5.0)
+    s = media_mod.SpeechService(fake + "/v1")
+    assert s.status()["speech"] == "speaches-ai/Kokoro-82M-v1.0-ONNX-int8"
