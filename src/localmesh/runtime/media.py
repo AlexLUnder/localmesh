@@ -156,9 +156,13 @@ class SpeechService:
             return cached
         try:
             r = httpx.get(f"{self.url}/v1/models", headers=self._headers(), timeout=4.0)
-            data = r.json().get("data", []) if r.status_code == 200 else []
+            if r.status_code != 200:
+                raise ValueError(f"HTTP {r.status_code}")
+            data = r.json().get("data", [])
         except (httpx.HTTPError, ValueError):
-            data = []
+            # one slow or failed probe must not hide speech for a minute: keep the last good list and retry soon
+            self._models = (time.monotonic() - 55, cached)
+            return cached
         self._models = (time.monotonic(), data)
         return data
 
