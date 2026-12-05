@@ -112,6 +112,16 @@ def test_api_images_and_speech(fake: str, tmp_path: Path) -> None:
     assert r.status_code == 200, r.text
     assert base64.b64decode(r.json()["data"][0]["b64_json"]) == PNG and r.json()["size"] == "1200x800"
     assert _Fake.calls[-1][1]["steps"] == 10
+    # kept in the library with its chat, so the page can show it again after a reload
+    r = client.post("/v1/images/generations", json={"prompt": "a red boat", "session_id": "chat-1"})
+    lib_id = r.json()["data"][0]["localmesh_library_id"]
+    items = client.get("/api/library", params={"session_id": "chat-1"}).json()["items"]
+    assert [i["id"] for i in items] == [lib_id] and items[0]["kind"] == "image" and items[0]["prompt"] == "a red boat"
+    assert client.get(f"/api/library/{lib_id}/files/image.png").content == PNG
+    assert client.get(f"/api/library/{lib_id}/files/..%2Fmeta.json").status_code == 404
+    assert any(j["kind"] == "image" and j["status"] == "completed" for j in client.get("/api/jobs").json()["jobs"])
+    assert client.delete(f"/api/library/{lib_id}").status_code == 200
+    assert client.get(f"/api/library/{lib_id}").status_code == 404
 
     r = client.post("/v1/audio/speech", json={"input": "Ciao", "voice": "alloy", "model": "tts-1"})
     assert r.status_code == 200 and r.content == b"ID3fake-mp3" and r.headers["content-type"] == "audio/mpeg"

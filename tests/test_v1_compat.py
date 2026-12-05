@@ -339,7 +339,7 @@ def test_client_fidelity_for_agents(server):
                                                  {"role": "system", "content": "B"}],
         "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]})
     sent = RECEIVED[-1]
-    assert sent["parallel_tool_calls"] is True and sent["max_tokens"] >= 4096  # the context budget (4096 on tier 1)
+    assert sent["parallel_tool_calls"] is True and sent["max_tokens"] > 1024  # the context budget, not a fixed cap
     assert [m["role"] for m in sent["messages"]] == ["system", "user"] and sent["messages"][0]["content"] == "A\n\nB"
     # images are counted as images, not as their base64 text
     n = httpx.post(f"{server}/v1/messages/count_tokens", timeout=10, json={

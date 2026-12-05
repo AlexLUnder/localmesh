@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import queue
 import re
+import shutil
 import sys
 import threading
 import time
@@ -23,7 +24,7 @@ from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Un
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from localmesh import __version__
@@ -207,6 +208,8 @@ class VideoRequest(BaseModel):
 
 
 class CadJobRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")  # session_id: the chat the part belongs to (library)
+
     prompt: str = Field(default="", max_length=8000)
     code: Optional[str] = Field(default=None, max_length=60000)
     check_size: bool = True
@@ -3463,6 +3466,35 @@ def create_app(
         headers = {k: v for k, v in r.headers.items() if k.lower() in {"retry-after", "x-turn-wait"}}
         return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=headers)
 
+    # -- the media library: every image, video and part, kept on disk (see storage/library.py) ---
+    from localmesh.storage.library import LibraryError, MediaLibrary, media_type as _lib_media_type, sweep_old_dirs
+
+    library = MediaLibrary((db_path.parent / "library") if db_path is not None else (default_localmesh_dir() / "library"))
+    image_jobs: dict[str, dict] = {}  # images being generated now (synchronous requests), for /api/jobs
+
+    def _startup_sweep() -> None:
+        """Leftovers of earlier runs: agent workspaces (up to 200 MB each) and CAD folders nobody can reach any more."""
+        from localmesh.agent.workspace import default_workspaces_dir
+
+        try:
+            n = sweep_old_dirs(workspaces_dir or default_workspaces_dir(), max_age_s=7 * 86400)
+            n += sweep_old_dirs((db_path.parent / "cad") if db_path is not None else (default_localmesh_dir() / "cad"),
+                                max_age_s=86400)
+            n += library.prune()
+            if n:
+                _log.info("startup sweep removed %d old folders/items", n)
+        except Exception:
+            _log.exception("startup sweep failed")
+
+    threading.Thread(target=_startup_sweep, daemon=True, name="startup-sweep").start()
+
+    def _library_add(kind: str, prompt: str, files: dict, **kw) -> Optional[dict]:
+        try:
+            return library.add(kind, prompt, files, **kw)
+        except Exception:
+            _log.exception("could not store a %s in the media library", kind)
+            return None
+
     # -- video (Wan 2.2 TI2V-5B in LocalMesh's video worker, in governed GPU turns) -------------
     video_jobs: dict[str, dict] = {}
     video_dir = (db_path.parent / "videos") if db_path is not None else (default_localmesh_dir() / "videos")
@@ -3489,10 +3521,15 @@ def create_app(
             with gov.lease("video", timeout_s=3600):
                 job["_rendering"] = True
                 data = vt.generate(body)
-            video_dir.mkdir(parents=True, exist_ok=True)
-            (video_dir / f"{job['id']}.mp4").write_bytes(data)
+            # kept in the library under the job's id: the clip outlives a restart and the job list
+            stored = _library_add("video", job["prompt"], {"video.mp4": data}, item_id=job["id"],
+                                  session_id=job.get("session_id"),
+                                  extra={"seconds": job["seconds"], "size": job["size"]})
+            if stored is None:  # library unavailable: the old place
+                video_dir.mkdir(parents=True, exist_ok=True)
+                (video_dir / f"{job['id']}.mp4").write_bytes(data)
             job.update(status="completed", progress=100, completed_at=int(time.time()),
-                       render_s=round(time.perf_counter() - t0))
+                       render_s=round(time.perf_counter() - t0), library_id=job["id"] if stored else None)
             _record_media("wan2.2-ti2v-5b", "video", t0)
         except Exception as exc:
             job.update(status="failed", error={"message": str(exc)[:500]})
@@ -3525,7 +3562,7 @@ def create_app(
                 "seed": req.seed, "image_base64": req.input_reference_base64}
         job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
                "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
-               "prompt": req.prompt, "error": None}
+               "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}
         with _video_lock:
             video_jobs[job["id"]] = job
             while len(video_jobs) > 100:
@@ -3537,17 +3574,38 @@ def create_app(
     def list_videos() -> dict:
         return {"object": "list", "data": [_video_snapshot(j) for j in reversed(list(video_jobs.values()))]}
 
+    def _video_from_library(video_id: str) -> Optional[dict]:
+        """A finished clip from before a restart: rebuilt from its library item."""
+        try:
+            meta = library.get(video_id)
+        except LibraryError:
+            return None
+        if meta is None or meta.get("kind") != "video":
+            return None
+        ex = meta.get("extra") or {}
+        return {"id": video_id, "object": "video", "model": "wan2.2-ti2v-5b", "status": "completed", "progress": 100,
+                "created_at": int(meta.get("created", 0)), "seconds": ex.get("seconds"), "size": ex.get("size"),
+                "prompt": meta.get("prompt"), "error": None, "library_id": video_id}
+
     @app.get("/v1/videos/{video_id}")
     def get_video(video_id: str) -> Any:
         job = video_jobs.get(video_id)
         if job is None:
+            old = _video_from_library(video_id)
+            if old is not None:
+                return old
             return JSONResponse(status_code=404, content=openai_error(f"Video '{video_id}' not found.", status=404))
         return _video_snapshot(job)
 
     @app.get("/v1/videos/{video_id}/content")
     def video_content(video_id: str) -> Any:
-        job = video_jobs.get(video_id)
+        job = video_jobs.get(video_id) or _video_from_library(video_id)
         path = video_dir / f"{video_id}.mp4"
+        if job is not None and job.get("library_id"):
+            try:
+                path = library.file_path(video_id, "video.mp4")
+            except LibraryError:
+                pass
         if job is None or job["status"] != "completed" or not path.is_file():
             return JSONResponse(status_code=404, content=openai_error("The video is not ready.", status=404))
         return Response(content=path.read_bytes(), media_type="video/mp4",
@@ -3577,6 +3635,12 @@ def create_app(
             return _media_error(exc)
         steps = req.steps or {"low": 10, "high": 28, "hd": 28}.get((req.quality or "").lower(), 18)
         data = []
+        session_id = (req.model_extra or {}).get("session_id")
+        job = {"id": f"img_{uuid.uuid4().hex[:16]}", "kind": "image", "status": "running", "prompt": req.prompt,
+               "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id}
+        image_jobs[job["id"]] = job
+        while len(image_jobs) > 50:
+            image_jobs.pop(next(iter(image_jobs)))
         for i in range(req.n):
             t0 = time.perf_counter()
             try:
@@ -3586,18 +3650,26 @@ def create_app(
                                           seed=None if req.seed is None else req.seed + i,
                                           references_b64=req.reference_images_base64)
             except _gg.GpuBusy as exc:
+                job.update(status="failed", error=str(exc))
                 return _media_error(MediaError(503, str(exc), retry_after_s=60))
             except MediaError as exc:
+                job.update(status="failed", error=exc.message)
                 _record_media("flux", "image", t0, error=exc.message)
                 return _media_error(exc)
             _record_media("flux", "image", t0, wait_ms=max(0.0, out["waited_s"]) * 1000)
             b64 = base64.b64encode(out["png"]).decode("ascii")
             item: dict[str, Any] = {"revised_prompt": None}
+            stored = _library_add("image", req.prompt, {"image.png": out["png"]}, session_id=session_id,
+                                  extra={"width": width, "height": height, "steps": steps})
+            if stored is not None:
+                item["localmesh_library_id"] = stored["id"]  # kept: the client can show it again after a reload
+            job["done"] = i + 1
             if (req.response_format or "b64_json") == "url":
                 item["url"] = f"data:image/png;base64,{b64}"  # no file hosting here: a data URL
             else:
                 item["b64_json"] = b64
             data.append(item)
+        job["status"] = "completed"
         return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
 
     @app.post("/v1/audio/transcriptions")
@@ -3866,10 +3938,22 @@ def create_app(
         job = cad_mod.CadJob(job_id, req.prompt.strip(), cad_dir / job_id, max_rounds=req.max_rounds,
                              check_size=req.check_size, bin_dir=resolved_bin_dir, code=req.code)
         chat = None if (req.code and not req.prompt.strip()) else _agent_chat_for(job)
+        job.session_id = (req.model_extra or {}).get("session_id")
         cad_jobs[job_id] = job
         while len(cad_jobs) > 50:
-            cad_jobs.pop(next(iter(cad_jobs)))
-        threading.Thread(target=job.run, args=(chat,), daemon=True).start()
+            old = cad_jobs.pop(next(iter(cad_jobs)))
+            shutil.rmtree(old.out_dir, ignore_errors=True)  # its files are in the library
+
+        def _run_and_keep() -> None:
+            job.run(chat)
+            if job.status == "done" and job.files:
+                files = {n: job.out_dir / n for n in job.files if (job.out_dir / n).is_file()}
+                stored = _library_add("part", job.request or "OpenSCAD part", files, item_id=f"part_{job_id}",
+                                      session_id=getattr(job, "session_id", None),
+                                      extra={"report": job.report, "summary": getattr(job, "summary", "")})
+                job.library_id = stored["id"] if stored else None
+
+        threading.Thread(target=_run_and_keep, daemon=True).start()
         return job.snapshot()
 
     @app.get("/api/cad/jobs")
@@ -3901,6 +3985,74 @@ def create_app(
         nice = re.sub(r"[^a-z0-9]+", "-", (job.request or "part").lower())[:40].strip("-") or "part"
         return Response(content=data, media_type=_CAD_FILES[name],
                         headers={"Content-Disposition": f'attachment; filename="{nice}.{name.split(".")[1]}"'})
+
+    # -- library and jobs overview (the backend of the Activity and Library views) ----------------
+    @app.get("/api/library")
+    def library_list(kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
+                     before: Optional[float] = None) -> dict:
+        items = library.list(kind=kind, session_id=session_id, limit=limit, before=before)
+        return {"items": items, "next_before": items[-1]["created"] if len(items) >= max(1, limit) else None}
+
+    @app.get("/api/library/{item_id}")
+    def library_get(item_id: str) -> dict:
+        try:
+            meta = library.get(item_id)
+        except LibraryError:
+            meta = None
+        if meta is None:
+            raise HTTPException(status_code=404, detail="No such item.")
+        return meta
+
+    @app.get("/api/library/{item_id}/files/{name}")
+    def library_file(item_id: str, name: str) -> Response:
+        try:
+            path = library.file_path(item_id, name)
+        except LibraryError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path, media_type=_lib_media_type(name),
+                            headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.delete("/api/library/{item_id}")
+    def library_delete(item_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        try:
+            ok = library.delete(item_id)
+        except LibraryError:
+            ok = False
+        if not ok:
+            raise HTTPException(status_code=404, detail="No such item.")
+        return {"deleted": item_id}
+
+    @app.get("/api/jobs")
+    def jobs_overview() -> dict:
+        """Everything long-running in one list: images, videos, parts, agent runs, downloads, benchmark."""
+        out: list[dict] = []
+        for j in image_jobs.values():
+            out.append({"id": j["id"], "kind": "image", "status": j["status"], "title": j["prompt"][:120],
+                        "created_at": j["created_at"], "progress": round(100 * j["done"] / max(1, j["n"])),
+                        "session_id": j.get("session_id"), "error": j.get("error")})
+        for j in video_jobs.values():
+            snap = _video_snapshot(j)
+            status = {"queued": "queued", "in_progress": "running", "completed": "completed"}.get(snap["status"], snap["status"])
+            out.append({"id": snap["id"], "kind": "video", "status": status, "title": snap["prompt"][:120],
+                        "created_at": snap["created_at"], "progress": snap.get("progress", 0),
+                        "session_id": snap.get("session_id"), "library_id": snap.get("library_id"),
+                        "error": (snap.get("error") or {}).get("message") if snap.get("error") else None})
+        for j in cad_jobs.values():
+            snap = j.snapshot()
+            status = {"done": "completed", "pending": "queued"}.get(snap.get("status"), snap.get("status"))
+            out.append({"id": snap["id"], "kind": "part", "status": status, "title": (j.request or "part")[:120],
+                        "created_at": int(getattr(j, "started", 0) or 0) or None, "progress": None,
+                        "session_id": getattr(j, "session_id", None), "library_id": getattr(j, "library_id", None),
+                        "error": snap.get("error")})
+        for r in agent_runs.values():
+            out.append({"id": r.id, "kind": "agent", "status": {"done": "completed"}.get(r.status, r.status),
+                        "title": (getattr(r, "task", "") or "")[:120], "created_at": int(getattr(r, "started", 0) or 0),
+                        "progress": None, "error": getattr(r, "error", None) or None})
+        out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+        running = sum(1 for x in out if x["status"] in {"running", "queued", "pending"})
+        gpu = gov.status() if gov is not None else None
+        return {"jobs": out, "running": running, "gpu": gpu}
 
     def _agent_get(run_id: str) -> "AgentRun":
         run = agent_runs.get(run_id)
@@ -3937,6 +4089,9 @@ def create_app(
                 ws.discard()
                 raise
             agent_runs[run_id] = run
+            finished = [k for k, r in agent_runs.items() if r.status != "running"]
+            for k in finished[: max(0, len(agent_runs) - 50)]:  # bounded history (a run keeps its whole log)
+                agent_runs.pop(k, None)
         threading.Thread(target=run.run, daemon=True, name=f"agent-{run_id}").start()
         return run.snapshot()
 

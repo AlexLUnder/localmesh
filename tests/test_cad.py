@@ -135,6 +135,12 @@ def test_api_designs_a_part_and_serves_the_files(engine: Path, tmp_path: Path, m
     stl = client.get(f"/api/cad/jobs/{job_id}/files/part.stl")
     assert stl.status_code == 200 and cad.mesh_report(stl.content)["watertight"]
     assert 'filename="a-puck-20-mm-wide-10-mm-tall.stl"' in stl.headers["content-disposition"]
+    for _ in range(100):  # the finished part is also kept in the media library
+        items = client.get("/api/library", params={"kind": "part"}).json()["items"]
+        if items:
+            break
+        time.sleep(0.05)
+    assert items and items[0]["id"] == f"part_{job_id}" and "part.stl" in items[0]["files"]
     assert client.get(f"/api/cad/jobs/{job_id}/files/..%2Fdb.sqlite").status_code == 404
     # render-only: the user's own code, no model
     r = client.post("/api/cad/jobs", json={"code": "cube(12);"})

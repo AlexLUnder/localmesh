@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import platform
 import subprocess
+import time
 from enum import IntEnum
 from typing import Optional
 
@@ -496,8 +497,21 @@ class HardwareProfiler:
             "budget_gb": profile.safe_memory_budget_gb,
         }
 
+    _telemetry_cache: Optional[tuple[float, "LiveNodeTelemetry"]] = None
+
     @classmethod
     def live_telemetry(cls) -> LiveNodeTelemetry:
+        """Real-time CPU, RAM, disk and GPU metrics, cached for 2 s: /health is polled by the UI and by every peer,
+        and each uncached call spawned nvidia-smi."""
+        cached = cls._telemetry_cache
+        if cached is not None and time.monotonic() - cached[0] < 2.0:
+            return cached[1]
+        out = cls._live_telemetry_uncached()
+        cls._telemetry_cache = (time.monotonic(), out)
+        return out
+
+    @classmethod
+    def _live_telemetry_uncached(cls) -> LiveNodeTelemetry:
         """Collect lightweight real-time CPU, RAM, disk, and GPU metrics."""
         vm = psutil.virtual_memory()
         ram_total = round(vm.total / (1024**3), 2)
