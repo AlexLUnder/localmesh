@@ -48,9 +48,24 @@ def openscad_dir(bin_dir: Optional[Path] = None) -> Path:
     return (bin_dir or default_bin_dir()) / f"openscad-{OPENSCAD_VERSION}"
 
 
+def find_node() -> Optional[str]:
+    """Node.js: LOCALMESH_NODE, the PATH, or the newest nvm install (a systemd service does not load nvm)."""
+    import os
+
+    explicit = os.environ.get("LOCALMESH_NODE")
+    if explicit and Path(explicit).is_file():
+        return explicit
+    found = shutil.which("node")
+    if found:
+        return found
+    nvm = sorted((Path.home() / ".nvm" / "versions" / "node").glob("v*/bin/node"),
+                 key=lambda p: tuple(int(x) for x in re.findall(r"\d+", p.parent.parent.name)[:3]))
+    return str(nvm[-1]) if nvm else None
+
+
 def find_openscad(bin_dir: Optional[Path] = None) -> Optional[tuple[str, Path]]:
     """(node executable, openscad.js) when both are present."""
-    node = shutil.which("node")
+    node = find_node()
     js = openscad_dir(bin_dir) / "openscad.js"
     if node and js.is_file():
         return node, js
@@ -58,7 +73,7 @@ def find_openscad(bin_dir: Optional[Path] = None) -> Optional[tuple[str, Path]]:
 
 
 def cad_status(bin_dir: Optional[Path] = None) -> dict:
-    node = shutil.which("node")
+    node = find_node()
     js = openscad_dir(bin_dir) / "openscad.js"
     return {"available": bool(node and js.is_file()), "node": bool(node), "engine": js.is_file(),
             "version": OPENSCAD_VERSION, "hint": None if node else "Install Node.js (nodejs.org) to render parts."}
