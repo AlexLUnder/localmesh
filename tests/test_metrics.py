@@ -75,3 +75,64 @@ def test_old_rows_are_pruned_on_start(tmp_path: Path) -> None:
     with sqlite3.connect(path) as conn:
         conn.execute("UPDATE generations SET ts = '2020-01-01T00:00:00Z'")
     assert MetricsStore(path).summary(hours=24 * 365 * 20)["generations"] == 0
+
+
+# -- dashboard: series per model and slowdowns after an engine update -------------------------
+
+def test_speed_alert_after_engine_change(tmp_path) -> None:
+    from localmesh.storage.metrics import MetricsStore
+
+    builds = {"engine": "b100-aaa"}
+    store = MetricsStore(tmp_path / "m.db", engine_for=lambda model_id, source: builds["engine"])
+    for _ in range(6):
+        store.record(model_id="qwen", source="external", completion_tokens=100, tokens_per_second=150.0)
+    store.record(model_id="flux", role="image", source="external")  # not a generation: no engine asked
+    assert store.speed_alerts() == []
+    builds["engine"] = "b200-bbb"
+    for _ in range(4):
+        store.record(model_id="qwen", source="external", completion_tokens=100, tokens_per_second=90.0)
+    assert store.speed_alerts() == []  # too few samples on the new build yet
+    store.record(model_id="qwen", source="external", completion_tokens=100, tokens_per_second=90.0)
+    (alert,) = store.speed_alerts()
+    assert alert["engine_before"] == "b100-aaa" and alert["engine_after"] == "b200-bbb" and alert["drop_pct"] == 40
+    assert store.summary(hours=1)["models"][0]["engine"] == "b200-bbb"
+    # a faster build is not an alert
+    builds["engine"] = "b300-ccc"
+    for _ in range(5):
+        store.record(model_id="qwen", source="external", completion_tokens=100, tokens_per_second=95.0)
+    assert store.speed_alerts() == []
+
+
+def test_timeseries_buckets_and_old_db_migrates(tmp_path) -> None:
+    import sqlite3
+
+    from localmesh.storage.metrics import MetricsStore
+
+    db = tmp_path / "old.db"
+    with sqlite3.connect(db) as conn:  # a database from before the engine column
+        conn.execute("CREATE TABLE generations (id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL, model_id TEXT NOT NULL, "
+                     "role TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT 'local', prompt_tokens INTEGER NOT NULL DEFAULT 0, "
+                     "completion_tokens INTEGER NOT NULL DEFAULT 0, ttft_ms REAL NOT NULL DEFAULT 0, total_ms REAL NOT NULL DEFAULT 0, "
+                     "tokens_per_second REAL NOT NULL DEFAULT 0, load_ms REAL NOT NULL DEFAULT 0, wait_ms REAL NOT NULL DEFAULT 0, "
+                     "ok INTEGER NOT NULL DEFAULT 1, error TEXT NOT NULL DEFAULT '', notice TEXT NOT NULL DEFAULT '')")
+    store = MetricsStore(db)
+    store.record(model_id="a", tokens_per_second=10.0)
+    store.record(model_id="a", tokens_per_second=30.0)
+    store.record(model_id="a", ok=False, error="boom")
+    ts = store.timeseries(hours=24, buckets=24)
+    (series,) = ts["series"]
+    last = series["points"][-1]
+    assert len(series["points"]) == 24 and last == {**last, "n": 3, "errors": 1, "tps": 20.0}
+    assert all(p["tps"] is None for p in series["points"][:-1])
+
+
+def test_dashboard_endpoint(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    client.post("/v1/chat/completions", json={"model": "localmesh-coder", "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "x"}, {"role": "user", "content": "again"}]})
+    d = client.get("/api/metrics/dashboard?hours=24").json()
+    assert d["available"] and d["models"] and d["series"] and d["alerts"] == []
+    assert len(d["series"][0]["points"]) == 24

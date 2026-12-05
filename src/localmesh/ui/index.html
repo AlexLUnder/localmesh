@@ -271,6 +271,19 @@
             </div>
             <div id="customList" class="custom-list"></div>
           </details>
+          <details id="metricsCard" class="custom-card">
+            <summary>Speed and health</summary>
+            <div class="metrics-head">
+              <span class="custom-item-meta">Median speed of each model over time, errors, and slowdowns after an engine update.</span>
+              <select id="metricsRange" aria-label="Period">
+                <option value="24">24 h</option>
+                <option value="168">7 days</option>
+                <option value="720">30 days</option>
+              </select>
+            </div>
+            <div id="metricsAlerts"></div>
+            <div id="metricsBody" class="metrics-body"></div>
+          </details>
           <details id="deviceCard" class="custom-card">
             <summary>Devices and access</summary>
             <div class="custom-item-meta">Give each phone, computer or app its own access link: if one is lost, revoke it alone and the others keep working.</div>

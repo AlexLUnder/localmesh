@@ -98,6 +98,9 @@ with sync_playwright() as p:
     check(page.locator('.modal-tab-btn[data-tab="agent"]').count() == 1 and page.locator("#agentForm").count() == 1,
           "project agent tab present")
     check(page.locator("#deviceCard summary").count() == 1, "devices card present")
+    page.locator("#metricsCard summary").click()
+    page.wait_for_timeout(600)
+    check(page.locator("#metricsBody").inner_text().strip() != "", "speed and health dashboard loads")
     page.locator('.modal-tab-btn[data-tab="kb"]').click()
     page.wait_for_timeout(600)
     kb_status = page.locator("#kbStatus").inner_text()

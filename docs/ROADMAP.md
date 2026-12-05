@@ -119,7 +119,10 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 ## Phase 6: reliability
 
-- [ ] Dashboard on the Phase 1 metrics, with an alert when speed drops after an engine update.
+- [x] **Dashboard on the Phase 1 metrics, with an alert when speed drops after an engine update.** Each
+  generation records the engine build (llama-server `--version`, or `/props` build_info for an external
+  server); System → Speed and health charts median speed per model and flags a model whose median on the
+  current build is 15% or more below the previous build (≥5 generations each), also in `localmesh stats`.
 - [x] **Mesh failover mid-stream.** A peer whose stream ends without `[DONE]` or a finish reason raises
   `PeerStreamBroken` with the text that arrived; the pipeline tries up to two more peers, then this node,
   asking each to continue that text without repeating it. The user sees one uninterrupted answer and a note
