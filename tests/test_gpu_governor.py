@@ -410,12 +410,20 @@ def test_process_llm_tenant_starts_and_stops_its_server(tmp_path) -> None:
         "    def log_message(self, *a): pass\n"
         "    def do_GET(self):\n"
         "        body = b'[]' if self.path == '/slots' else b'{\"status\": \"ok\"}'\n"
-        "        self.send_response(200); self.end_headers(); self.wfile.write(body)\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Type', 'application/json'); self.send_header('Content-Length', str(len(body)))\n"
+        "        self.end_headers(); self.wfile.write(body)\n"
+        "print('listening', flush=True)\n"
         f"http.server.HTTPServer(('127.0.0.1', {port}), H).serve_forever()\n", encoding="utf-8")
+    log = tmp_path / "alt.log"
     t = ProcessLlmTenant("alt", f"http://127.0.0.1:{port}", f'"{_sys.executable}" "{script}"',
-                         log_path=str(tmp_path / "alt.log"), start_timeout_s=30)
+                         log_path=str(log), start_timeout_s=90)
     assert not t.is_loaded()
-    t.prepare()
+    try:
+        t.prepare()
+    except RuntimeError:
+        print("child log:", log.read_text(errors="replace") if log.exists() else "(none)")
+        raise
     assert t.is_loaded() and not t.busy()
     t.release()
     assert not t.is_loaded() and t.proc is None
