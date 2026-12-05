@@ -221,6 +221,7 @@
         <button class="seg-btn modal-tab-btn" data-tab="diag" type="button">Live Diagnostics &amp; VRAM</button>
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button">Mesh Network (Tailscale)</button>
         <button class="seg-btn modal-tab-btn" data-tab="kb" type="button">Knowledge Base</button>
+        <button class="seg-btn modal-tab-btn" data-tab="agent" type="button">Project agent</button>
         <button class="seg-btn modal-tab-btn" data-tab="connect" type="button">Connect Apps &amp; IDEs</button>
       </div>
       <div class="modal-body">
@@ -430,6 +431,32 @@
           <div id="kbStatus" style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">Loading…</div>
           <div id="kbSources" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow:auto;margin-bottom:10px;"></div>
           <button id="kbClearBtn" class="btn-ghost" type="button" style="color:var(--err);">Clear Knowledge Base</button>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="agent" style="display:none;">
+          <div class="agent-intro">
+            Give a task on a project folder of this machine ("add X", "fix the failing test"). The agent works on a
+            <strong>copy</strong>: it reads and edits files and runs tests in a sandbox without network, then shows the
+            changes. Your folder changes only when you press <strong>Apply</strong>.
+          </div>
+          <form id="agentForm" class="agent-form">
+            <input id="agentFolder" class="search-input" type="text" placeholder="Project folder (e.g. ~/progetti/app)" aria-label="Project folder" required>
+            <textarea id="agentTask" class="search-input" rows="3" placeholder="What should the agent do?" aria-label="Task" required></textarea>
+            <div class="agent-actions">
+              <button id="agentStartBtn" class="btn-pull" type="submit">Start</button>
+              <button id="agentCancelBtn" class="btn-ghost" type="button" hidden>Stop</button>
+              <span id="agentStatus" class="bench-status" role="status"></span>
+            </div>
+          </form>
+          <div id="agentSteps" class="agent-steps"></div>
+          <div id="agentResult" class="agent-result" hidden>
+            <div id="agentSummary" class="agent-summary"></div>
+            <pre id="agentDiff" class="agent-diff"></pre>
+            <div class="agent-actions">
+              <button id="agentApplyBtn" class="btn-pull" type="button">Apply to my folder</button>
+              <button id="agentDiscardBtn" class="btn-ghost" type="button">Discard</button>
+            </div>
+          </div>
         </div>
 
         <div class="modal-tab-panel" data-panel="connect" style="display:none;">

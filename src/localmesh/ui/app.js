@@ -422,6 +422,114 @@ function switchModalTab(tabName) {
     p.style.display = p.dataset.panel === tabName ? "block" : "none";
   });
   if (tabName === "kb") loadKnowledgeBase();
+  if (tabName === "agent") initAgentPanel();
+}
+
+// ---- Project agent panel: start a run, follow its steps, review the diff, apply or discard ----
+let agentRunId = null;
+let agentPoll = null;
+function agentStepText(e) {
+  if (e.kind === "start") return t("Started");
+  if (e.kind === "say") return e.text;
+  if (e.kind === "wait") return e.text;
+  if (e.kind === "tool") {
+    const a = e.args || {};
+    const what = a.command || a.path || "";
+    return `${e.name}${what ? " · " + what : ""}`;
+  }
+  if (e.kind === "finish") return t("Finished") + ": " + e.summary;
+  return e.reason || e.message || e.kind;
+}
+function renderAgentRun(run) {
+  const steps = document.getElementById("agentSteps");
+  const status = document.getElementById("agentStatus");
+  const result = document.getElementById("agentResult");
+  const running = run.status === "running" || run.status === "pending";
+  document.getElementById("agentStartBtn").disabled = running;
+  document.getElementById("agentCancelBtn").hidden = !running;
+  status.textContent = running
+    ? t(`Working... ${run.steps} actions, ${Math.round(run.elapsed_s)} s`)
+    : t(`Run ${run.status}`) + (run.error ? ` · ${run.error}` : "");
+  steps.innerHTML = "";
+  (run.events || []).forEach((e) => {
+    const row = document.createElement("details");
+    row.className = `agent-step agent-${e.kind}`;
+    const body = e.result ? `<pre>${escapeHtml(e.result)}</pre>` : "";
+    row.innerHTML = `<summary><span class="agent-t">${e.t}s</span> ${escapeHtml(agentStepText(e))}</summary>${body}`;
+    steps.appendChild(row);
+  });
+  steps.scrollTop = steps.scrollHeight;
+  const reviewable = ["done", "failed", "cancelled"].includes(run.status);
+  result.hidden = !reviewable && run.status !== "applied";
+  if (reviewable) {
+    const n = (run.changed || []).length;
+    document.getElementById("agentSummary").textContent =
+      (run.summary || run.error || "") + " · " + (n ? t(`${n} files changed`) : t("No files changed"));
+    document.getElementById("agentDiff").textContent = run.diff || "";
+    document.getElementById("agentApplyBtn").disabled = !n;
+  } else if (run.status === "applied") {
+    document.getElementById("agentSummary").textContent = t("Applied to your folder.");
+    document.getElementById("agentDiff").textContent = "";
+  }
+}
+async function pollAgentRun() {
+  if (!agentRunId) return;
+  try {
+    const res = await apiFetch(`/api/agent/runs/${agentRunId}`);
+    if (!res.ok) return;
+    const run = await res.json();
+    renderAgentRun(run);
+    if (run.status === "running" || run.status === "pending") agentPoll = setTimeout(pollAgentRun, 1500);
+  } catch (_) {
+    agentPoll = setTimeout(pollAgentRun, 3000);
+  }
+}
+function initAgentPanel() {
+  const form = document.getElementById("agentForm");
+  if (!form || form.dataset.wired) return;
+  form.dataset.wired = "1";
+  const post = (url, body) => apiFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const folder = document.getElementById("agentFolder").value.trim();
+    const task = document.getElementById("agentTask").value.trim();
+    if (!folder || !task) return;
+    const res = await post("/api/agent/runs", { folder, task });
+    const data = await res.json();
+    if (!res.ok) return showToast(data.detail || `HTTP ${res.status}`);
+    agentRunId = data.id;
+    clearTimeout(agentPoll);
+    renderAgentRun(data);
+    pollAgentRun();
+  });
+  document.getElementById("agentCancelBtn").addEventListener("click", () => agentRunId && post(`/api/agent/runs/${agentRunId}/cancel`));
+  document.getElementById("agentApplyBtn").addEventListener("click", async () => {
+    if (!agentRunId || !confirm(t("Copy the changed files into your folder?"))) return;
+    const res = await post(`/api/agent/runs/${agentRunId}/apply`);
+    const data = await res.json();
+    if (!res.ok) return showToast(data.detail || `HTTP ${res.status}`);
+    renderAgentRun(data);
+    showToast("Changes applied");
+  });
+  document.getElementById("agentDiscardBtn").addEventListener("click", async () => {
+    if (!agentRunId) return;
+    const res = await post(`/api/agent/runs/${agentRunId}/discard`);
+    if (res.ok) {
+      document.getElementById("agentResult").hidden = true;
+      document.getElementById("agentSteps").innerHTML = "";
+      document.getElementById("agentStatus").textContent = t("Discarded");
+      agentRunId = null;
+    }
+  });
+  // reopen the latest run after a reload
+  apiFetch("/api/agent/runs").then(async (res) => {
+    if (!res.ok) return;
+    const runs = (await res.json()).runs || [];
+    if (runs.length && !agentRunId && !["discarded"].includes(runs[0].status)) {
+      agentRunId = runs[0].id;
+      pollAgentRun();
+    }
+  }).catch(() => {});
 }
 
 // ---- Knowledge Base panel ----

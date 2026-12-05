@@ -114,6 +114,13 @@ class ChatCompletionRequest(BaseModel):
     stop: Optional[Union[str, list[str]]] = None
 
 
+class AgentRunRequest(BaseModel):
+    folder: str = Field(min_length=1)
+    task: str = Field(min_length=1, max_length=20000)
+    max_steps: int = Field(default=30, ge=1, le=100)
+    max_minutes: float = Field(default=30.0, gt=0, le=120)
+
+
 class EmbeddingsRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -689,6 +696,9 @@ def create_app(
     gpu_neighbors: Optional[list[str]] = None,
     devices_path: Optional[Path] = None,
     chat_priority: bool = False,
+    agent_model: str = "local",
+    agent_chat=None,
+    workspaces_dir: Optional[Path] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -2959,6 +2969,131 @@ def create_app(
         messages = anthropic_to_openai_messages(req.system, req.messages)
         text = json.dumps(messages, ensure_ascii=False) + json.dumps(req.tools or [], ensure_ascii=False)
         return {"input_tokens": estimate_tokens(text)}
+
+    # ------------------------------------------------------------------------------------------
+    # Agent loop (Phase 4): a model with native tool calls works on a sandboxed copy of a project
+    # ------------------------------------------------------------------------------------------
+    from localmesh.agent.runner import AgentRun
+    from localmesh.agent.workspace import Workspace, WorkspaceError
+
+    agent_runs: dict[str, AgentRun] = {}
+    agent_lock = threading.Lock()
+
+    def _agent_chat_local(run: "AgentRun"):
+        def chat(messages: list[dict], tools: list[dict]) -> dict:
+            _wait_for_external(SpecialistRole.CODER, run.cancel_event, lambda m: run._event("wait", text=m))
+            spec = _resolve_direct_model("localmesh-coder", False)
+            payload = _build_direct_payload(spec, messages, max_tokens=8192, temperature=0.3, tools=tools,
+                                            tool_choice="auto", stop=None, thinking=False, default_system=False)
+            return _direct_completion(spec, payload)
+        return chat
+
+    def _agent_chat_peer(run: "AgentRun", peer):
+        def chat(messages: list[dict], tools: list[dict]) -> dict:
+            body = {"model": "localmesh-coder", "messages": messages, "tools": tools, "tool_choice": "auto",
+                    "max_tokens": 8192, "temperature": 0.3}
+            deadline = time.time() + 1500
+            while True:
+                resp = _httpx.post(f"{peer.base_url}/v1/chat/completions", json=body, headers=peer.auth_headers(),
+                                   timeout=_gen_timeout)
+                if resp.status_code == 503 and time.time() < deadline:
+                    try:
+                        err = resp.json().get("error") or {}
+                    except ValueError:
+                        err = {}
+                    if err.get("type") == "gpu_turn":  # the peer's GPU is busy with another job: wait it out
+                        wait = min(120, int(err.get("retry_after_s") or 60))
+                        run._event("wait", text=f"{peer.name}: GPU in use by {err.get('holder', 'another job')}, retrying in {wait} s")
+                        if run.cancel_event.wait(wait):
+                            raise RuntimeError("cancelled")
+                        continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"{peer.name} answered HTTP {resp.status_code}: {_upstream_detail(resp.text)}")
+                return resp.json()
+        return chat
+
+    def _agent_chat_for(run: "AgentRun"):
+        if agent_chat is not None:
+            return agent_chat
+        if agent_model and agent_model != "local":
+            peer = next((p for p in mesh_coord.peers if p.name == agent_model), None)
+            if peer is None:
+                raise HTTPException(status_code=400, detail=f"--agent-model '{agent_model}' is not a paired mesh peer.")
+            return _agent_chat_peer(run, peer)
+        return _agent_chat_local(run)
+
+    def _agent_get(run_id: str) -> "AgentRun":
+        run = agent_runs.get(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="No such agent run.")
+        return run
+
+    @app.post("/api/agent/runs")
+    def agent_start(req: AgentRunRequest, request: Request = None) -> dict:
+        _require_admin(request)
+        from localmesh.runtime.code_exec import sandbox_status
+
+        if agent_chat is None and sandbox_status() != "bwrap":
+            raise HTTPException(status_code=400, detail="The agent runs commands only inside the Linux sandbox "
+                                "(bubblewrap), which this machine does not have. Run it on a Linux node.")
+        with agent_lock:
+            if any(r.status == "running" for r in agent_runs.values()):
+                raise HTTPException(status_code=409, detail="An agent run is already in progress.")
+            run_id = uuid.uuid4().hex[:12]
+            try:
+                ws = Workspace.create(Path(req.folder), run_id, workspaces_dir)
+            except (WorkspaceError, OSError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            run = AgentRun(task=req.task, workspace=ws, chat=lambda m, t: {}, max_steps=req.max_steps,
+                           max_seconds=req.max_minutes * 60, id=run_id)
+            try:
+                run.chat = _agent_chat_for(run)
+            except HTTPException:
+                ws.discard()
+                raise
+            agent_runs[run_id] = run
+        threading.Thread(target=run.run, daemon=True, name=f"agent-{run_id}").start()
+        return run.snapshot()
+
+    @app.get("/api/agent/runs")
+    def agent_list(request: Request = None) -> dict:
+        _require_admin(request)
+        runs = sorted(agent_runs.values(), key=lambda r: r.started, reverse=True)
+        return {"runs": [{k: v for k, v in r.snapshot().items() if k != "events"} for r in runs],
+                "model": agent_model or "local"}
+
+    @app.get("/api/agent/runs/{run_id}")
+    def agent_get(run_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        return _agent_get(run_id).snapshot(with_diff=True)
+
+    @app.post("/api/agent/runs/{run_id}/cancel")
+    def agent_cancel(run_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        run = _agent_get(run_id)
+        run.cancel_event.set()
+        return run.snapshot()
+
+    @app.post("/api/agent/runs/{run_id}/apply")
+    def agent_apply(run_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        run = _agent_get(run_id)
+        if run.status not in {"done", "failed", "cancelled"}:
+            raise HTTPException(status_code=409, detail=f"The run is {run.status}: apply it once it has stopped.")
+        applied = run.workspace.apply()
+        run.status = "applied"
+        run.workspace.discard()
+        return {**run.snapshot(), "applied": applied}
+
+    @app.post("/api/agent/runs/{run_id}/discard")
+    def agent_discard(run_id: str, request: Request = None) -> dict:
+        _require_admin(request)
+        run = _agent_get(run_id)
+        if run.status == "running":
+            raise HTTPException(status_code=409, detail="Cancel the run first.")
+        run.workspace.discard()
+        run.status = "discarded"
+        return run.snapshot()
 
     @app.exception_handler(RequestValidationError)
     async def _v1_validation_errors(request: Request, exc: RequestValidationError):

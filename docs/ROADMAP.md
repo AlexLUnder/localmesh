@@ -77,14 +77,20 @@ Done when: on a new machine, one button picks the models and shows the numbers b
 
 ## Phase 4: agent loop
 
-- [ ] Workspace mode: a project folder, tools to read, write, run and test, iterating until checks pass
-  (generalises the web-app test-and-fix loop).
-- [ ] Native tool calls instead of text tags capped at 3 calls per step.
-- [ ] Step and time limits, each step visible in the UI.
+- [x] **Workspace mode.** System → Project agent, or `POST /api/agent/runs {folder, task}`. The agent works on
+  a copy of the folder (`~/.localmesh/workspaces/<id>`) with tools to list, read, write and edit files and to
+  run commands; it iterates until it calls `finish`. The result is a diff against the original; **Apply**
+  copies the changed files back, **Discard** deletes the copy.
+- [x] **Native tool calls** (OpenAI `tools`), no text tags and no per-step cap.
+- [x] **Limits and visibility.** Step limit (default 30) and time limit (default 30 min); every step is shown
+  live in the panel with its output; Stop cancels.
+- [x] **Sandbox decision (2026-12-05, owner).** Commands run only in the Linux bubblewrap sandbox (no network,
+  read-only system, `$HOME` hidden, only the copy writable; the project's `.venv`/`node_modules` mounted
+  read-only). On minisforum the model is omen's Qwen4 through the mesh (`serve --agent-model omen`); a node
+  without the sandbox refuses agent runs.
 
 Done when: "add feature X to this repo" yields a diff that passes its tests.
 
-Open decision: sandbox on Windows (Linux has bubblewrap isolation; Windows does not).
 
 ## Phase 5: modalities and API surface
 

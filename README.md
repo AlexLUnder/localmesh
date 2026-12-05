@@ -75,6 +75,15 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 - **Italiano / English:** the UI follows the browser language and can be switched in *System & Models → Settings*. Model answers, your messages and code are never altered.
 - **Settings tab:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router. Everything is remembered, and so are the per-message tools in the composer's **+** menu (web search, Knowledge Base, Deep Think).
 
+## Project agent
+
+**System → Project agent**: give a task on a project folder ("add a --verbose flag", "make the failing test
+pass"). The agent works on a **copy** of the folder with native tool calls (list, read, write and edit files,
+run commands), runs the tests itself and stops when it is done, showing each step live. You review the diff and
+press **Apply** to copy the changed files into your folder, or **Discard**. Commands run only in the Linux
+bubblewrap sandbox: no network, read-only system, `$HOME` hidden, only the copy writable. A Linux node can use a
+stronger model on another node: `serve --agent-model <peer name>` (e.g. a GPU machine in the mesh).
+
 ## Embeddings and search by meaning
 
 `POST /v1/embeddings` (OpenAI format; `dimensions` shortens the vectors, `input_type: "query"` marks search
