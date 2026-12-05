@@ -303,6 +303,8 @@ def test_thinking_requests_get_the_thinking_sampling(tmp_path: Path, monkeypatch
     assert s["chat_template_kwargs"]["enable_thinking"] is True and s["temperature"] == 0.6 and s["top_p"] == 0.95
     s = sent("/v1/messages", msg)  # no thinking: the non-thinking profile and LocalMesh's low default
     assert s["chat_template_kwargs"]["enable_thinking"] is False and (s["temperature"], s["top_p"]) == (0.2, 0.8)
+    s = sent("/v1/chat/completions", {**msg, "reasoning_effort": "medium"})
+    assert s["reasoning_effort"] == "high"  # Qwen templates reject "medium" with a 400 (pi, OpenAI SDKs)
     s = sent("/v1/chat/completions", {**msg, "reasoning_effort": "high"})
     assert s["chat_template_kwargs"]["enable_thinking"] is True and (s["temperature"], s["top_p"]) == (1.0, 0.95)
     s = sent("/v1/chat/completions", msg)

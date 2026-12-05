@@ -268,7 +268,8 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 
-- [ ] `localmesh launch claude|codex|opencode|pi` (writes the client config, checks the endpoint).
+- [x] `localmesh launch claude|codex|opencode|pi` (2026-12-05): checks the node and model, configures and starts the agent; verified live against omen with Claude Code (wrote and ran a file), Codex and Pi.
+- [x] Claude Code's per-request billing header no longer breaks llama.cpp's prompt cache (22.7K-token turn: 4.4-5 s -> 0.8-1.4 s).
 - [ ] The GPU governor as a documented standalone component with an MCP interface.
 - [ ] Public agent-fidelity suite (thinking, tools, cache reuse) from the 2026-12-05 sweep; check the Claude Code
   attribution header's effect on llama.cpp prompt caching.

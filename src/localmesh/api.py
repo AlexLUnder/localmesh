@@ -2935,7 +2935,11 @@ def create_app(
         }
         effort = (extra or {}).get("reasoning_effort")
         if thinking and effort is not None and str(effort).strip().lower() not in _REASONING_OFF:
-            payload["reasoning_effort"] = effort
+            # Qwen-style templates accept only low / high / xhigh and answer 400 to OpenAI's usual "medium"
+            # (seen with pi and the OpenAI SDKs): map the common levels onto those three
+            e = str(effort).strip().lower()
+            payload["reasoning_effort"] = {"minimal": "low", "low": "low", "medium": "high", "high": "high",
+                                           "xhigh": "xhigh", "max": "xhigh"}.get(e, effort)
         if temperature is not None:
             payload["temperature"] = float(temperature)
         if tools:
