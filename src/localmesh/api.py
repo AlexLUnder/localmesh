@@ -907,7 +907,8 @@ def create_app(
             _tenants["flux"] = _gg.FluxTenant("flux", image_worker, token=image_worker_token)
         if video_python and video_model:
             _tenants["video"] = _gg.VideoTenant("video", video_python, video_model, lock_path=gpu_lock_path)
-        gov = _gg.GpuGovernor(_tenants, "llm", janitor=_gg.OllamaJanitor(gpu_ollama) if gpu_ollama else None)
+        gov = _gg.GpuGovernor(_tenants, "llm", janitor=_gg.OllamaJanitor(gpu_ollama) if gpu_ollama else None,
+                              lock_path=gpu_lock_path)
 
     class _GovernorGate:
         """Pool hook: a generation on the external chat model holds an "llm" lease for its whole run."""
@@ -2542,6 +2543,12 @@ def create_app(
         if not external_map:
             return None
         if gov is not None:
+            outsider = gov.foreign_lock()
+            if outsider:
+                label = next(iter(external_map.values())).label
+                who = outsider.split()[0][:40]
+                return _UpstreamError(503, f"The GPU is in use by another program ({who}), so {label} is paused.",
+                                      err_type="gpu_turn", extra={"holder": who, "model": label, "retry_after_s": 300})
             holder = gov.holder
             if holder != "llm" and holder is not None and gov.holder_busy():
                 # another job is working on the card: say so at once (the phone shows "Omen busy")

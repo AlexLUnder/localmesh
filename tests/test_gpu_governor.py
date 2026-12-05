@@ -281,3 +281,30 @@ def test_video_jobs_run_in_a_video_turn(tmp_path) -> None:
     assert client.post("/v1/videos", json={"prompt": "x", "seconds": "lots"}).status_code == 400
     plain = TestClient(create_app(mock=True, db_path=tmp_path / "db2.sqlite"))
     assert plain.post("/v1/videos", json={"prompt": "x"}).status_code == 404
+
+
+def test_a_foreign_gpu_lock_freezes_every_switch(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    gov, t, log, clock = make(lock_path=str(lock))
+    clock.t += 200
+    lock.write_text("dr-eggbot test-strata-qwen4 parte11")  # another app's test owns the card
+    t["llm"].loaded = False  # it stopped the chat model for its test
+    gov.holder = None
+    assert gov.foreign_lock().startswith("dr-eggbot")
+    with pytest.raises(GpuBusy):
+        gov.acquire("flux", timeout_s=0)
+    gov.tick()
+    assert log == [] and gov.holder is None  # nothing restarted under the other program
+    lock.write_text("living-table-123-abc")  # the governed image worker's own lock is not foreign
+    assert gov.foreign_lock() is None
+    lock.unlink()
+    gov.tick()
+    assert gov.holder == "llm" and log == ["prepare llm"]
+
+
+def test_windows_commands_lose_their_grouping_quotes() -> None:
+    from localmesh.runtime.gpu_governor import split_command
+
+    cmd = r'C:\Windows\System32\schtasks.exe /run /tn "\LivingTable\LT turn stop"'
+    assert split_command(cmd, windows=True) == [r"C:\Windows\System32\schtasks.exe", "/run", "/tn", r"\LivingTable\LT turn stop"]
+    assert split_command("systemctl --user stop 'my llm'", windows=False) == ["systemctl", "--user", "stop", "my llm"]
