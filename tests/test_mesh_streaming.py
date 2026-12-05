@@ -33,7 +33,7 @@ class _SlowPeer(BaseHTTPRequestHandler):
                 self.wfile.write(f"data: {json.dumps({'choices': [{'delta': {'content': f'tok{i} '}}]})}\n\n".encode())
                 self.wfile.flush()
                 time.sleep(0.05)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:  # BrokenPipe/ConnectionReset on POSIX, ConnectionAborted (WinError 10053) on Windows
             DISCONNECTED.set()
             return
         self.wfile.write(b"data: [DONE]\n\n")

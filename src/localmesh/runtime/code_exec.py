@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import tempfile
 from pathlib import Path
 from typing import Literal, Optional
@@ -359,6 +360,35 @@ def sandbox_status() -> str:
         return "bwrap" if _bwrap_command(Path(d), [sys.executable, "-I", "-c", "pass"]) else "none"
 
 
+_MPL_LOCK = threading.Lock()
+_MPL_READY: dict[str, bool] = {}
+
+
+def _matplotlib_cache_dir() -> Optional[Path]:
+    """A persistent matplotlib config/cache dir, warmed once outside the sandbox (no user code runs there).
+
+    Each run used a fresh temp MPLCONFIGDIR, so matplotlib rebuilt its font cache every time: seconds on Linux,
+    over 12 s (the run's whole time limit) on a cold macOS."""
+    from localmesh.runtime.downloader import default_localmesh_dir
+
+    d = default_localmesh_dir() / "cache" / "matplotlib"
+    key = str(d)
+    with _MPL_LOCK:
+        if key in _MPL_READY:
+            return d if _MPL_READY[key] else None
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            if not any(d.glob("fontlist-*.json")):
+                subprocess.run([sys.executable, "-I", "-c", "import matplotlib; matplotlib.use('Agg'); import matplotlib.font_manager"],
+                               env={**{k: v for k, v in os.environ.items() if k in ("PATH", "SYSTEMROOT", "LANG")},
+                                    "MPLCONFIGDIR": key, "MPLBACKEND": "Agg"},
+                               capture_output=True, timeout=180, check=False)
+            _MPL_READY[key] = any(d.glob("fontlist-*.json"))
+        except (OSError, subprocess.SubprocessError):
+            _MPL_READY[key] = False
+        return d if _MPL_READY[key] else None
+
+
 def execute_python_in_tempdir(
     code: str,
     *,
@@ -400,6 +430,9 @@ def execute_python_in_tempdir(
         try:
             # -I: isolated mode (ignore PYTHON* env vars and user site-packages)
             argv = [sys.executable, "-I", str(script_path)]
+            mpl_cache = _matplotlib_cache_dir() if uses_mpl else None
+            for f in (mpl_cache.glob("fontlist-*.json") if mpl_cache else []):
+                shutil.copy2(f, tmp_path / f.name)  # matplotlib finds its font cache: no rebuild in each run
             sandboxed = _bwrap_command(tmp_path, argv)
             env["MPLCONFIGDIR"] = str(tmp_path)
             proc = subprocess.run(

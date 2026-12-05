@@ -17,3 +17,16 @@ def _isolated_home(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     for var in ("LOCALMESH_MODELS_YAML", "LOCALMESH_TOKEN", "OLLAMA_MODELS", "LOCALMESH_MTP"):
         monkeypatch.delenv(var, raising=False)
+
+
+@pytest.fixture()
+def fixed_hardware(monkeypatch):
+    """A fixed machine (16 GB x86 Linux, no GPU) for tests whose budgets would otherwise depend on the CI runner
+    (macOS runners have 7 GB, so a Tier 1 budget there is smaller than on Linux)."""
+    from localmesh.hardware.profiler import HardwareProfiler
+
+    def _detect(cls=None, override_tier=None):
+        return HardwareProfiler.classify(os_name="Linux", cpu_arch="x86_64", cpu_cores_physical=8, cpu_cores_logical=16,
+                                         ram_total_gb=16.0, ram_available_gb=12.0, gpus=[], override_tier=override_tier)
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(_detect))
