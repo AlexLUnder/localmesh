@@ -1,0 +1,187 @@
+"""LocalMesh's video worker: Wan 2.2 TI2V-5B (diffusers) behind a tiny HTTP API.
+
+It runs in its own Python environment (torch + diffusers, see docs) and only while LocalMesh's GPU governor
+gives it the card: LocalMesh starts it, it loads the model and takes the shared GPU lock, renders the clips it
+is asked for, and exits on /unload so every byte of VRAM goes back. It imports nothing from LocalMesh.
+
+    python video_worker.py --model <Wan2.2-TI2V-5B-Diffusers dir> --port 11437 [--lock C:\\...\\gpu.lock]
+
+API (127.0.0.1 only):
+    GET  /health    {ok, loaded, busy, progress, error}
+    POST /generate  {prompt, negative_prompt?, image_base64?, width, height, num_frames, steps, guidance, seed?}
+                    -> video/mp4 (one clip; 409 while another renders)
+    POST /unload    exits the process (the VRAM is freed when it is gone)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import os
+import secrets
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None}
+LOCK = {"path": None, "owner": None}
+_render = threading.Lock()
+
+NEGATIVE = ("blurry, low quality, distorted, deformed, extra limbs, watermark, text, subtitles, static, "
+            "overexposed, worst quality, jpeg artifacts, ugly, bad anatomy")
+
+
+def take_lock(path: str) -> None:
+    owner = f"localmesh-video-{os.getpid()}-{secrets.token_hex(6)}-{int(time.time())}"
+    deadline = time.time() + 120
+    while True:
+        try:
+            with open(path, "x", encoding="utf-8") as fh:
+                fh.write(owner)
+            LOCK.update(path=path, owner=owner)
+            return
+        except FileExistsError:
+            if time.time() > deadline:
+                raise RuntimeError(f"the shared GPU lock {path} is held by someone else")
+            time.sleep(2)
+
+
+def release_lock() -> None:
+    p, owner = LOCK["path"], LOCK["owner"]
+    if not p:
+        return
+    try:
+        if Path(p).read_text(encoding="utf-8") == owner:
+            Path(p).unlink()
+    except OSError:
+        pass
+
+
+def load(model_dir: str) -> None:
+    import torch
+    from diffusers import AutoencoderKLWan, WanPipeline
+
+    vae = AutoencoderKLWan.from_pretrained(model_dir, subfolder="vae", torch_dtype=torch.float32)
+    pipe = WanPipeline.from_pretrained(model_dir, vae=vae, torch_dtype=torch.bfloat16)
+    # the text encoder alone is ~11 GB: components move to the GPU only while they run
+    pipe.enable_model_cpu_offload()
+    STATE["pipe"] = pipe
+    try:
+        from diffusers import WanImageToVideoPipeline
+
+        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
+    except Exception as exc:  # image-to-video is optional
+        print(f"image-to-video not available: {exc}", file=sys.stderr)
+    STATE["loaded"] = True
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--port", type=int, default=11437)
+    ap.add_argument("--lock", default="")
+    args = ap.parse_args()
+
+    import uvicorn
+    from fastapi import FastAPI, HTTPException
+    from fastapi.responses import Response
+    from pydantic import BaseModel, Field
+
+    class GenerateRequest(BaseModel):
+        prompt: str = Field(min_length=1, max_length=4000)
+        negative_prompt: str = NEGATIVE
+        image_base64: str | None = None
+        width: int = 1280
+        height: int = 704
+        num_frames: int = Field(default=121, ge=17, le=241)
+        steps: int = Field(default=40, ge=4, le=80)
+        guidance: float = Field(default=5.0, ge=0, le=12)
+        seed: int | None = None
+        fps: int = 24
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    def loader() -> None:
+        try:
+            if args.lock:
+                take_lock(args.lock)
+            load(args.model)
+        except Exception as exc:
+            STATE["error"] = f"{type(exc).__name__}: {exc}"
+            print(f"load failed: {STATE['error']}", file=sys.stderr)
+            release_lock()
+
+    threading.Thread(target=loader, daemon=True).start()
+
+    @app.get("/health")
+    def health() -> dict:
+        return {"ok": True, "loaded": STATE["loaded"], "busy": STATE["busy"],
+                "progress": round(STATE["progress"], 3), "error": STATE["error"], "i2v": STATE["i2v"] is not None}
+
+    @app.post("/generate")
+    def generate(req: GenerateRequest) -> Response:
+        if not STATE["loaded"]:
+            raise HTTPException(status_code=503, detail=STATE["error"] or "model still loading")
+        if not _render.acquire(blocking=False):
+            raise HTTPException(status_code=409, detail="a clip is already rendering")
+        import torch
+        from diffusers.utils import export_to_video
+
+        try:
+            STATE.update(busy=True, progress=0.0)
+            frames = req.num_frames - (req.num_frames - 1) % 4  # Wan needs 4k+1 frames
+            gen = torch.Generator("cpu").manual_seed(req.seed if req.seed is not None else secrets.randbelow(2**31))
+
+            def on_step(pipe, step, timestep, kwargs):
+                STATE["progress"] = (step + 1) / req.steps
+                return kwargs
+
+            common = dict(prompt=req.prompt, negative_prompt=req.negative_prompt, height=req.height, width=req.width,
+                          num_frames=frames, num_inference_steps=req.steps, guidance_scale=req.guidance,
+                          generator=gen, callback_on_step_end=on_step)
+            if req.image_base64:
+                if STATE["i2v"] is None:
+                    raise HTTPException(status_code=400, detail="image-to-video is not available in this install")
+                from PIL import Image
+
+                img = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB").resize((req.width, req.height))
+                out = STATE["i2v"](image=img, **common).frames[0]
+            else:
+                out = STATE["pipe"](**common).frames[0]
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "clip.mp4"
+                export_to_video(out, str(path), fps=req.fps)
+                data = path.read_bytes()
+            return Response(content=data, media_type="video/mp4")
+        finally:
+            STATE.update(busy=False, progress=1.0)
+            _render.release()
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    @app.post("/unload")
+    def unload() -> dict:
+        if STATE["busy"]:
+            raise HTTPException(status_code=409, detail="a clip is rendering")
+
+        def bye() -> None:
+            time.sleep(0.5)
+            release_lock()
+            os._exit(0)
+
+        threading.Thread(target=bye, daemon=True).start()
+        return {"ok": True, "unloaded": True}
+
+    try:
+        uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
+    finally:
+        release_lock()
+
+
+if __name__ == "__main__":
+    main()

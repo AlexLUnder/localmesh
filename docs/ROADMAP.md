@@ -139,5 +139,14 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] **Printable parts.** The coder model writes OpenSCAD, which the WebAssembly engine (pinned, SHA-256)
   renders on the CPU. The mesh is checked (closed solid, size, bed), errors go back to the model to fix, and
   the model confirms the measured size. Output: STL, 3MF, .scad and a rotatable preview in the web app.
-- [ ] **Video generation** behind the broker, the same way as images: a worker that takes the GPU in turns.
+- [x] **Video generation.** `/v1/videos` with Wan 2.2 TI2V-5B in LocalMesh's video worker, in governed GPU turns.
+
+## Phase 8: LocalMesh governs the GPU (decided by the owner on 2026-12-05)
+
+- [x] **Governor.** One queue for the chat model, images and video: leases, chat model first, nothing
+  interrupted, batches in one turn, idle turns end; idle Ollama models are unloaded. The image worker's own
+  turns are switched off. LocalMesh serves the worker's API at `/flux/*`, so the game keeps its code.
+- [ ] **Switch over on omen.** Turn off `FLUX_TURN_*` in `worker.cmd`, start LocalMesh with the governor and video,
+  then move the Living Table game to LocalMesh (`FLUX_HTTP_URL=…/flux`, heavy LLM = Qwen4 via `/v1`, chosen by
+  the owner over the Ollama 27B), and check the game's writing quality on Qwen4.
 

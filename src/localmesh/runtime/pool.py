@@ -77,6 +77,8 @@ class ModelPoolManager:
         self._pending_unload: set[str] = set()
         #: called with one dict per generation (success or failure); see storage.metrics.MetricsStore.record
         self.on_generation: Optional[Callable[..., None]] = None
+        #: GPU governor gate: acquire(model) -> True when it took a lease for the model's service; release(model_id)
+        self.gpu_gate = None
         # per-server request queue: weights key -> requests running / tickets waiting (FIFO)
         self._running: dict[str, int] = {}
         self._waiting: dict[str, list[object]] = {}
@@ -224,10 +226,18 @@ class ModelPoolManager:
             return self._acquire_locked(model)
 
     def _checkout(self, model: ModelSpec) -> float:
-        with self._cond:
-            _, load_ms = self._acquire_locked(model)
-            self._in_use[model.id] = self._in_use.get(model.id, 0) + 1
-            return load_ms
+        # the GPU governor (serve --gpu-governor) first makes sure the model's service holds the card
+        gate = self.gpu_gate
+        gated = bool(gate is not None and gate.acquire(model))
+        try:
+            with self._cond:
+                _, load_ms = self._acquire_locked(model)
+                self._in_use[model.id] = self._in_use.get(model.id, 0) + 1
+                return load_ms
+        except BaseException:
+            if gated:
+                gate.release(model.id)
+            raise
 
     def _release(self, model_id: str) -> None:
         with self._cond:
@@ -239,6 +249,8 @@ class ModelPoolManager:
                 if model_id in self._pending_unload:
                     self._drop_entry(model_id)
             self._cond.notify_all()
+        if self.gpu_gate is not None:
+            self.gpu_gate.release(model_id)
 
     @contextmanager
     def slot(

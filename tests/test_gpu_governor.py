@@ -1,0 +1,283 @@
+"""The GPU governor: one queue, the chat model first, nothing interrupted, batches kept together."""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import pytest
+
+from localmesh.runtime.gpu_governor import GpuBusy, GpuGovernor, OllamaJanitor
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class FakeTenant:
+    def __init__(self, name: str, log: list, loaded: bool = False) -> None:
+        self.name = name
+        self.log = log
+        self.loaded = loaded
+        self.self_busy = False
+
+    def is_loaded(self) -> bool:
+        return self.loaded
+
+    def busy(self) -> bool:
+        return self.self_busy
+
+    def release(self) -> None:
+        self.log.append(f"release {self.name}")
+        self.loaded = False
+
+    def prepare(self) -> None:
+        self.log.append(f"prepare {self.name}")
+        self.loaded = True
+
+
+def make(**kw):
+    log: list[str] = []
+    clock = Clock()
+    tenants = {"llm": FakeTenant("llm", log, loaded=True), "flux": FakeTenant("flux", log), "video": FakeTenant("video", log)}
+    gov = GpuGovernor(tenants, "llm", clock=clock, log=lambda m: None, background=False, **kw)
+    return gov, tenants, log, clock
+
+
+def test_starts_with_the_chat_model_and_switches_for_an_image() -> None:
+    gov, t, log, clock = make()
+    assert gov.holder == "llm"
+    with gov.lease("llm"):
+        pass
+    clock.t += 200  # chats are quiet and the minimum share is over
+    with gov.lease("flux"):
+        assert gov.holder == "flux" and log == ["release llm", "prepare flux"]
+    with gov.lease("llm"):  # the chat model takes the card back as soon as the image worker is idle
+        assert gov.holder == "llm"
+    assert log[-2:] == ["release flux", "prepare llm"] and gov.history[-1]["to"] == "llm"
+
+
+def test_a_working_holder_is_never_interrupted() -> None:
+    gov, t, log, clock = make()
+    clock.t += 200
+    got = threading.Event()
+    gov.acquire("llm")  # a chat in progress
+
+    def image():
+        with gov.lease("flux", timeout_s=None):
+            got.set()
+
+    th = threading.Thread(target=image, daemon=True)
+    th.start()
+    time.sleep(1.5)
+    assert not got.is_set() and gov.holder == "llm" and log == []  # waits for the chat
+    gov.release("llm")
+    assert got.wait(5) and log == ["release llm", "prepare flux"]
+    th.join(5)
+    # the service working by itself (e.g. a client that bypasses LocalMesh) also blocks a switch
+    t["flux"].self_busy = True
+    with pytest.raises(GpuBusy):
+        gov.acquire("llm", timeout_s=0)
+    t["flux"].self_busy = False
+
+
+def test_recent_chats_keep_the_card_for_the_minimum_share() -> None:
+    gov, t, log, clock = make(min_default_s=120, quiet_s=45)
+    with gov.lease("llm"):
+        pass  # a chat just now, right after the start (turn_started = now)
+    with pytest.raises(GpuBusy):
+        gov.acquire("flux", timeout_s=0)
+    clock.t += 50  # chats quiet for longer than quiet_s: images may go
+    with gov.lease("flux"):
+        assert gov.holder == "flux"
+
+
+def test_a_batch_finishes_before_the_chat_model_returns_but_not_forever() -> None:
+    gov, t, log, clock = make(max_turn_s=300)
+    clock.t += 200
+    gov.acquire("flux")
+    gov.release("flux")
+    gov.waiting["flux"] += 1  # another image of the batch is queued
+    with pytest.raises(GpuBusy):
+        gov.acquire("llm", timeout_s=0)  # the batch goes first
+    clock.t += 301  # the turn is over: the chat model's turn even with images queued
+    with gov.lease("llm"):
+        assert gov.holder == "llm"
+    gov.waiting["flux"] -= 1
+
+
+def test_idle_turn_goes_back_to_the_chat_model_and_nobody_is_recovered() -> None:
+    gov, t, log, clock = make(idle_release_s=60)
+    clock.t += 200
+    with gov.lease("video"):
+        pass
+    gov.tick()
+    assert gov.holder == "video"  # not idle long enough
+    clock.t += 61
+    gov.tick()
+    assert gov.holder == "llm" and log[-2:] == ["release video", "prepare llm"]
+    gov.holder = None  # e.g. after a failed switch
+    gov.tick()
+    assert gov.holder == "llm"
+
+
+def test_a_failed_switch_leaves_a_consistent_state() -> None:
+    gov, t, log, clock = make()
+    clock.t += 200
+
+    def boom():
+        raise RuntimeError("flux worker unreachable")
+
+    t["flux"].prepare = boom
+    with pytest.raises(RuntimeError):
+        gov.acquire("flux", timeout_s=5)
+    assert gov.switching is None and gov.holder is None and gov.history[-1]["ok"] is False
+    assert gov.waiting["flux"] == 0
+
+
+def test_ollama_janitor_unloads_idle_models_and_all_on_handover(monkeypatch) -> None:
+    import localmesh.runtime.gpu_governor as g
+
+    state = {"models": [{"name": "qwen4:35b-a3b", "size_vram": 16e9, "expires_at": "A"},
+                        {"name": "nomic-embed", "size_vram": 0, "expires_at": "Z"}]}
+    unloaded: list[str] = []
+
+    class R:
+        def __init__(self, data):
+            self.status_code, self._d = 200, data
+
+        def json(self):
+            return self._d
+
+    monkeypatch.setattr(g.httpx, "get", lambda url, timeout: R({"models": state["models"]}))
+    monkeypatch.setattr(g.httpx, "post", lambda url, json, timeout: unloaded.append(json["model"]) or R({}))
+    clock = Clock()
+    j = OllamaJanitor(["http://o:11434"], idle_s=120, clock=clock, log=lambda m: None)
+    j.free(everything=False)
+    clock.t += 100
+    state["models"][0]["expires_at"] = "B"  # used again: the idle clock restarts
+    j.free(everything=False)
+    clock.t += 100
+    j.free(everything=False)
+    assert unloaded == []
+    clock.t += 30
+    j.free(everything=False)
+    assert unloaded == ["qwen4:35b-a3b"]  # idle 130 s; the CPU-only model is left alone
+    j.free(everything=True)
+    assert unloaded == ["qwen4:35b-a3b", "qwen4:35b-a3b"]
+
+
+# -- through the API: images and the worker-compatible /flux endpoints wait for LocalMesh's turn ----------
+
+def test_api_images_and_flux_endpoints_follow_the_governor(tmp_path) -> None:
+    import base64
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    png = base64.b64encode(b"\x89PNG fake").decode()
+    renders: list[dict] = []
+
+    class Worker(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+
+        def do_GET(self):
+            self._send(200, {"ok": True, "busy": False, "warm": True})
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])) or b"{}")
+            if self.path == "/generate":
+                renders.append(body)
+                self._send(200, {"ok": True, "elapsed_sec": 1.0, "image_base64": png})
+            else:
+                self._send(200, {"ok": True, "unloaded": True})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Worker)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    log: list[str] = []
+    tenants = {"llm": FakeTenant("llm", log, loaded=True), "flux": FakeTenant("flux", log)}
+    gov = GpuGovernor(tenants, "llm", min_default_s=0, quiet_s=0, log=lambda m: None, background=False)
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", image_worker=url, governor=gov))
+    try:
+        r = client.post("/v1/images/generations", json={"prompt": "a fox", "size": "512x512"})
+        assert r.status_code == 200 and log == ["release llm", "prepare flux"] and gov.holder == "flux"
+        # the worker-compatible endpoint renders at once during a flux turn
+        r = client.post("/flux/generate", json={"prompt": "a cat", "width": 512, "height": 512})
+        assert r.status_code == 200 and r.json()["image_base64"] == png and renders[-1]["prompt"] == "a cat"
+        assert client.get("/flux/health").json()["turn"] == "flux"
+        # back to the chat model: /flux/generate answers 503 + Retry-After and prepares the turn
+        with gov.lease("llm"):
+            pass
+        assert gov.holder == "llm"
+        r = client.post("/flux/generate", json={"prompt": "a dog"})
+        assert r.status_code == 503 and r.headers["retry-after"] == "20" and r.headers["x-turn-wait"] == "preparing"
+        for _ in range(50):
+            if gov.holder == "flux":
+                break
+            time.sleep(0.05)
+        assert gov.holder == "flux"
+        assert client.post("/flux/generate", json={"prompt": "a dog"}).status_code == 200
+        st = client.get("/api/gpu").json()
+        assert st["governor"] and st["holder"] == "flux" and [h["to"] for h in st["history"]] == ["flux", "llm", "flux"]
+    finally:
+        srv.shutdown()
+
+
+def test_video_jobs_run_in_a_video_turn(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    log: list[str] = []
+
+    class FakeVideo(FakeTenant):
+        def __init__(self):
+            super().__init__("video", log)
+            self.bodies: list[dict] = []
+
+        def generate(self, body):
+            assert self.loaded  # only inside its turn
+            self.bodies.append(body)
+            return b"\x00\x00\x00\x18ftypmp42fake"
+
+        def progress(self):
+            return 0.5
+
+    video = FakeVideo()
+    tenants = {"llm": FakeTenant("llm", log, loaded=True), "video": video}
+    gov = GpuGovernor(tenants, "llm", min_default_s=0, quiet_s=0, log=lambda m: None, background=False)
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
+    assert client.get("/health").json()["media"]["video"] is True
+    r = client.post("/v1/videos", json={"prompt": "waves on a beach", "seconds": "3", "size": "720x1280", "quality": "fast"})
+    assert r.status_code == 200 and r.json()["status"] in {"queued", "in_progress"} and r.json()["size"] == "704x1280"
+    vid = r.json()["id"]
+    for _ in range(100):
+        snap = client.get(f"/v1/videos/{vid}").json()
+        if snap["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.05)
+    assert snap["status"] == "completed", snap
+    assert video.bodies[0]["num_frames"] == 73 and video.bodies[0]["steps"] == 20 and video.bodies[0]["width"] == 704
+    assert log == ["release llm", "prepare video"]
+    content = client.get(f"/v1/videos/{vid}/content")
+    assert content.status_code == 200 and content.headers["content-type"] == "video/mp4" and b"ftyp" in content.content
+    assert client.post("/v1/videos", json={"prompt": "x", "seconds": "lots"}).status_code == 400
+    plain = TestClient(create_app(mock=True, db_path=tmp_path / "db2.sqlite"))
+    assert plain.post("/v1/videos", json={"prompt": "x"}).status_code == 404

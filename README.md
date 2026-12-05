@@ -136,6 +136,53 @@ on the server. It renders a part in well under a second. Code that reads files f
 `use`, `surface`) is refused, and every render runs in an empty temporary folder with a time limit.
 `{"code": "..."}` without a prompt renders your own OpenSCAD code.
 
+## One referee for the GPU (`--gpu-governor`)
+
+When several services share one GPU (your chat model server, an image worker, video, Ollama), LocalMesh can
+decide who holds the card. Every job takes a lease, and a single queue switches the card between the services.
+It stops and starts the chat server with your commands, unloads the image model, and starts or closes the video
+worker.
+
+- **Work in progress is never interrupted.** A switch waits for the current holder's jobs to end and for the
+  service to be idle (llama-server's `/slots`, the image worker's GPU lock).
+- **The chat model comes first.** It takes the card back as soon as the other holder is idle. After a switch
+  back it keeps the card for 2 minutes while chats keep coming, so images and chats do not ping-pong. A batch of
+  images or videos runs in one turn, which lasts up to 5 minutes when chats are waiting.
+- **Idle turns end.** After 60 s with nothing to do, the card goes back to the chat model.
+- **Ollama is kept in check.** Models it left idle in VRAM for 2 minutes are unloaded, and all of them are
+  unloaded when the card changes hands. Ollama itself keeps running.
+- **Clients see a recognisable 503.** While another job is working, `/v1` answers the 503 `gpu_turn` described
+  above. When the holder is idle, the request waits about a minute for the switch and is answered.
+- **Apps that called the image worker directly keep working.** LocalMesh serves the worker's own API at
+  `/flux/health`, `/flux/generate` and `/flux/unload`, with the same 503 + Retry-After while it prepares a turn.
+  Point such an app at `http://<node>:8000/flux` and give it a device token.
+- `GET /api/gpu` shows the holder, the queue, the latest switches and what was unloaded from Ollama.
+
+Configuration (the image worker's own turns must be switched off):
+
+```bash
+LOCALMESH_GPU_GOVERNOR=1
+LOCALMESH_GPU_LLM_STOP_CMD='schtasks /run /tn "\LivingTable\LT turn stop"'
+LOCALMESH_GPU_LLM_START_CMD='schtasks /run /tn "\LivingTable\LT turn start"'
+LOCALMESH_GPU_OLLAMA=http://127.0.0.1:11434,http://127.0.0.1:11435
+LOCALMESH_GPU_LOCK=C:\path\to\gpu.lock            # the lock file shared with the image worker
+LOCALMESH_VIDEO_PYTHON=...\video\venv\Scripts\python.exe   # see Video below
+LOCALMESH_VIDEO_MODEL=...\video\Wan2.2-TI2V-5B-Diffusers
+localmesh serve --real --external qwen4-35b-a3b=http://127.0.0.1:11450 --image-worker http://<ip>:11436
+```
+
+### Video
+
+`POST /v1/videos {"prompt": "...", "seconds": "5", "size": "1280x720"}` creates a clip with **Wan 2.2 TI2V-5B**
+(Apache 2.0) in LocalMesh's video worker. The job is asynchronous: poll `GET /v1/videos/{id}` for its status and
+progress, then download `GET /v1/videos/{id}/content` (MP4). The clip is 720p at 24 fps, in 1280×704 or 704×1280.
+`input_reference_base64` starts the clip from an image. `quality` sets the number of steps: `fast` = 20, default
+30, `high` = 50.
+
+The worker runs only during its GPU turn. It loads the model, which takes a few minutes, holds the shared GPU
+lock, and exits when the turn ends. It runs in its own Python environment with torch, diffusers 0.36 and the
+34 GB model. In the web app: **+ → Create video**.
+
 ## Images and voice
 
 LocalMesh can broker two services that run beside it, so apps reach them with LocalMesh's token and OpenAI's
