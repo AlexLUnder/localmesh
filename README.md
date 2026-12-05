@@ -308,6 +308,7 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 - Dangerous actions (model deletion, KB indexing, MCP calls, agent runs) are refused for unauthenticated remote callers.
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
 - **Mesh pairing:** on node B open *Mesh → Pair PIN* (owner only); on node A enter B's URL + the PIN and click *Add Peer*. B creates a revocable `peer` token for A (listed with B's devices), and A uses it for every delegated call: B's main token never leaves B. The PIN expires after 2 minutes or 5 wrong attempts. Nodes paired before v0.5 still hold the main token: pair again to switch them to a peer token.
+- The llama.cpp engine LocalMesh downloads is pinned to a tested build and checked against the SHA-256 GitHub publishes; the previous engine is kept in `~/.localmesh/bin/previous`. `LOCALMESH_ENGINE_TAG=b13019` (or `latest`) picks another build.
 - A model server may stay silent for up to 10 minutes (reading a long prompt, or a whole non-streamed reply) before LocalMesh gives up. Slow CPU-only machines can raise it with `LOCALMESH_GEN_TIMEOUT=1800` (seconds).
 - The model catalog ships inside the package; override it with `~/.localmesh/models.yaml` or `LOCALMESH_MODELS_YAML`. External MCP servers can be configured in `~/.localmesh/mcp.yaml`.
 

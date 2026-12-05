@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import collections
+
 from collections import OrderedDict
 from contextlib import contextmanager
 import threading
@@ -71,7 +73,10 @@ class ModelPoolManager:
         self._loaded: OrderedDict[str, _PoolEntry] = OrderedDict()
         self._used_memory_gb: float = 0.0
         self._peak_memory_gb: float = 0.0
-        self._swap_events: list[SwapEvent] = []
+        self._swap_events: "collections.deque[SwapEvent]" = collections.deque(maxlen=200)  # recent loads only
+        self._swap_count = 0
+        self._swap_ms_total = 0.0
+        self._last_stats: Optional[PoolStats] = None
         self._cond = threading.Condition(threading.RLock())
         self._in_use: dict[str, int] = {}
         self._pending_unload: set[str] = set()
@@ -206,6 +211,8 @@ class ModelPoolManager:
         self._used_memory_gb = round(self._used_memory_gb + needed_gb, 3)
         self._peak_memory_gb = max(self._peak_memory_gb, self._used_memory_gb)
 
+        self._swap_count += 1
+        self._swap_ms_total += load_ms
         self._swap_events.append(
             SwapEvent(
                 loaded_model_id=model.id,
@@ -416,19 +423,29 @@ class ModelPoolManager:
         return result, load_ms
 
     def stats(self) -> PoolStats:
-        with self._cond:
+        """Current pool state. The lock is held during a model load (30-120 s): rather than block /health and
+        the diagnostics for that long (peers then think this node is offline), answer with the last snapshot."""
+        if not self._cond.acquire(timeout=0.25):
+            if self._last_stats is not None:
+                return self._last_stats
+            self._cond.acquire()
+        try:
             return self._stats_locked()
+        finally:
+            self._cond.release()
 
     def _stats_locked(self) -> PoolStats:
-        return PoolStats(
+        snap = PoolStats(
             loaded_model_ids=list(self._loaded.keys()),
             used_memory_gb=round(self._used_memory_gb, 2),
             peak_memory_gb=round(self._peak_memory_gb, 2),
             memory_budget_gb=self.memory_budget_gb,
-            swap_count=len(self._swap_events),
-            total_swap_time_ms=round(sum(e.load_time_ms for e in self._swap_events), 2),
+            swap_count=self._swap_count,
+            total_swap_time_ms=round(self._swap_ms_total, 2),
             events=list(self._swap_events),
         )
+        self._last_stats = snap
+        return snap
 
     def unload_all(self) -> None:
         """Unload idle models now; models serving a request are unloaded as soon as they are released."""

@@ -21,6 +21,14 @@ from localmesh.registry.catalog import ModelSpec
 
 
 LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
+LLAMA_CPP_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{tag}"
+#: the llama.cpp build LocalMesh is tested with (omen, 2026-12-05). Installs and updates use it unless
+#: LOCALMESH_ENGINE_TAG says otherwise ("latest" = the newest release, untested)
+LLAMA_CPP_TAG = "b12969"
+
+
+def engine_tag() -> str:
+    return (os.environ.get("LOCALMESH_ENGINE_TAG") or LLAMA_CPP_TAG).strip()
 
 ProgressCallback = Callable[[int, int], None]
 
@@ -201,7 +209,10 @@ def install_llama_server(
     force: bool = False,
     progress_callback: Optional[ProgressCallback] = None,
 ) -> EngineInstallResult:
-    """Download and extract the latest prebuilt llama-server into bin_dir."""
+    """Download and extract the pinned prebuilt llama-server (see LLAMA_CPP_TAG) into bin_dir.
+
+    Each archive is checked against the SHA-256 digest GitHub publishes for it; the previous engine is kept in
+    bin_dir/previous and restored if the new one does not unpack correctly."""
     target_dir = bin_dir or default_bin_dir()
     if not force:
         existing = find_llama_server(target_dir)
@@ -215,8 +226,10 @@ def install_llama_server(
     target_dir.mkdir(parents=True, exist_ok=True)
     headers = {"Accept": "application/vnd.github+json", "User-Agent": "localmesh/0.1"}
 
+    wanted = engine_tag()
+    url = LLAMA_CPP_RELEASES_API if wanted.lower() == "latest" else LLAMA_CPP_TAG_API.format(tag=wanted)
     with httpx.Client(timeout=60.0, follow_redirects=True, headers=headers) as client:
-        resp = client.get(LLAMA_CPP_RELEASES_API)
+        resp = client.get(url)
         resp.raise_for_status()
         releases = resp.json()
 
@@ -242,14 +255,33 @@ def install_llama_server(
             f"for {platform.system()}/{platform.machine()}."
         )
 
-    for asset in assets:
-        download_url = asset["browser_download_url"]
-        raw_bytes = _download_to_memory(download_url, progress_callback=progress_callback)
-        _extract_archive_flat(raw_bytes, target_dir, filename=str(asset.get("name", "")))
+    archives: list[tuple[dict, bytes]] = []
+    for asset in assets:  # everything downloaded and verified before anything is replaced
+        raw_bytes = _download_to_memory(asset["browser_download_url"], progress_callback=progress_callback)
+        digest = str(asset.get("digest") or "")
+        if digest.startswith("sha256:") and hashlib.sha256(raw_bytes).hexdigest() != digest.split(":", 1)[1].lower():
+            raise DownloadIntegrityError(f"{asset.get('name')} does not match the SHA-256 published by GitHub.")
+        archives.append((asset, raw_bytes))
 
-    binary = target_dir / binary_filename()
-    if not binary.exists():
-        raise RuntimeError(f"Extracted archive did not contain '{binary_filename()}' in {target_dir}.")
+    previous = target_dir / "previous"
+    old_binary = target_dir / binary_filename()
+    if old_binary.exists():  # keep the current engine (its files, not subfolders such as openscad-*) for rollback
+        shutil.rmtree(previous, ignore_errors=True)
+        previous.mkdir(parents=True)
+        for f in target_dir.iterdir():
+            if f.is_file():
+                shutil.copy2(f, previous / f.name)
+    try:
+        for asset, raw_bytes in archives:
+            _extract_archive_flat(raw_bytes, target_dir, filename=str(asset.get("name", "")))
+        binary = target_dir / binary_filename()
+        if not binary.exists():
+            raise RuntimeError(f"Extracted archive did not contain '{binary_filename()}' in {target_dir}.")
+    except Exception:
+        if previous.is_dir():
+            for f in previous.iterdir():
+                shutil.copy2(f, target_dir / f.name)
+        raise
 
     if platform.system().lower() != "windows":
         os.chmod(binary, 0o755)
