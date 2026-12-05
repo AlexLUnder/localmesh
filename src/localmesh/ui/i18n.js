@@ -13,6 +13,22 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- Project agent
+  "Project agent": "Agente sui progetti",
+  "Project folder (e.g. ~/progetti/app)": "Cartella del progetto (es. ~/progetti/app)",
+  "Project folder": "Cartella del progetto",
+  "What should the agent do?": "Cosa deve fare l'agente?",
+  "Task": "Compito",
+  "Start": "Avvia",
+  "Started": "Avviato",
+  "Finished": "Finito",
+  "Apply to my folder": "Applica alla mia cartella",
+  "Discard": "Scarta",
+  "Discarded": "Scartata",
+  "No files changed": "Nessun file modificato",
+  "Applied to your folder.": "Applicato alla tua cartella.",
+  "Copy the changed files into your folder?": "Copiare i file modificati nella tua cartella?",
+  "Changes applied": "Modifiche applicate",
   // ---- Shell, sidebar, top bar
   "LocalMesh — Local AI Workspace": "LocalMesh — Spazio AI locale",
   "New chat": "Nuova chat",
@@ -421,6 +437,10 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^Working\.\.\. (\d+) actions, (\d+) s$/, "Al lavoro... $1 azioni, $2 s"],
+  [/^Run (done|failed|cancelled|applied|discarded)(.*)$/s, (m, st, rest) => `Esecuzione ${{done: "finita", failed: "non riuscita", cancelled: "fermata", applied: "applicata", discarded: "scartata"}[st]}${rest}`],
+  [/^(\d+) files changed$/, "$1 file modificati"],
+  [/^Finished: (.*)$/s, "Finito: $1"],
   [/^(.*)waiting for the GPU to be free \((.+?) is using it(?:, (\d+) min so far)?\)$/s, (m, pre, who, mins) => `${pre}in attesa che la GPU si liberi (la sta usando ${who}${mins ? `, da ${mins} min` : ""})`],
   [/^(.*)waiting for the GPU to be free(.*)$/s, "$1in attesa che la GPU si liberi$2"],
   [/^In use now: (.+) \(measured on this machine: (\d+)\/(\d+) code tasks, against (\d+)\/(\d+) for (.+)\)$/s, "In uso ora: $1 (misurato su questa macchina: $2/$3 compiti di codice, contro $4/$5 di $6)"],

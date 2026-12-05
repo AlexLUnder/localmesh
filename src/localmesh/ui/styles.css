@@ -1759,3 +1759,20 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .app-error-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px; padding: 10px 12px; border-radius: 12px; border: 1px solid var(--warn); background: color-mix(in srgb, var(--warn) 12%, var(--surface-2)); font-size: 0.8rem; }
 .app-error-text { flex: 1 1 220px; line-height: 1.4; overflow-wrap: anywhere; }
 .app-error-bar .btn-pull { min-height: 40px; }
+
+/* Project agent panel */
+.agent-intro { font-size: 0.82rem; color: var(--muted); margin-bottom: 10px; }
+.agent-form { display: grid; gap: 8px; margin-bottom: 10px; }
+.agent-form textarea { resize: vertical; min-height: 64px; font: inherit; }
+.agent-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.agent-actions [hidden] { display: none; }
+.agent-steps { display: grid; gap: 4px; max-height: 300px; overflow: auto; margin-bottom: 10px; }
+.agent-step { font-size: 0.76rem; border: 1px solid var(--border); border-radius: 8px; padding: 4px 8px; background: var(--surface-2); }
+.agent-step summary { cursor: pointer; overflow-wrap: anywhere; min-height: 28px; display: flex; gap: 6px; align-items: center; }
+.agent-step pre, .agent-diff { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 0.72rem; max-height: 260px; overflow: auto; margin: 6px 0 0; }
+.agent-t { color: var(--muted); font-variant-numeric: tabular-nums; }
+.agent-finish { border-color: var(--ok, var(--border)); }
+.agent-error, .agent-limit { border-color: var(--err); }
+.agent-result[hidden] { display: none; }
+.agent-summary { font-size: 0.82rem; margin-bottom: 6px; overflow-wrap: anywhere; }
+.agent-diff { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 8px; max-height: 360px; }

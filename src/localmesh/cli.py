@@ -554,6 +554,13 @@ def serve(
     external_wait: float = typer.Option(
         1200.0, "--external-wait", help="Longest wait (seconds) for a paused --external server before falling back.",
     ),
+    agent_model: str = typer.Option(
+        "local",
+        "--agent-model",
+        envvar="LOCALMESH_AGENT_MODEL",
+        help="Model for the project agent: 'local' (this node's coder) or the name of a paired mesh peer whose coder "
+        "to use (e.g. a GPU node), while commands still run in this node's sandbox.",
+    ),
     chat_priority: bool = typer.Option(
         False,
         "--chat-priority",
@@ -617,6 +624,7 @@ def serve(
         external_wait_s=external_wait,
         gpu_neighbors=gpu_neighbor,
         chat_priority=chat_priority,
+        agent_model=agent_model,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 
