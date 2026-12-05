@@ -442,3 +442,17 @@ def test_explicit_only_models_are_never_picked_for_a_role(tmp_path) -> None:
     assert all(not m.explicit_only for m in reg.by_role(SpecialistRole.CODER))
     ids = [m["id"] for m in TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite")).get("/v1/models").json()["data"]]
     assert "qwen4-abliterated" not in ids  # listed only where LOCALMESH_GPU_ALT configures it
+
+
+def test_variant_switch_needs_an_alternate_model(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    log: list[str] = []
+    gov = GpuGovernor({"llm": FakeTenant("llm", log, loaded=True)}, "llm", log=lambda m: None, background=False)
+    c = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
+    assert c.get("/api/gpu").json()["variant"] == {"available": False, "default": "main"}
+    assert c.post("/api/gpu/variant", json={"default": "alt"}).status_code == 400
+    assert c.post("/api/gpu/variant", json={"default": "nope"}).status_code == 400
+    assert c.post("/api/gpu/variant", json={"default": "main"}).json() == {"default": "main"}

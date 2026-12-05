@@ -196,7 +196,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   code and tools) when a request names it and hands the card back when idle; `explicit_only` catalog entries
   are never picked for roles.
 - [x] Ollama-compatible API (`/api/tags`, `/api/chat`, `/api/show`, `/api/version`) on the direct path: Ollama-only apps go through the governor instead of loading a second model copy.
-- [ ] A global switch to make the alternate model the default for everyone.
+- [x] A switch to make the alternate model answer every API request for the main one (`LOCALMESH_GPU_ALT_DEFAULT`, `POST /api/gpu/variant`); the web app's multi-step chat keeps the main model.
 
 ## Phase 9: security hardening (plan A, started 2026-12-05 after the status review)
 
