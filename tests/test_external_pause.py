@@ -8,7 +8,6 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-import pytest
 
 from localmesh.hardware.profiler import HardwareProfiler
 from localmesh.orchestrator.pipeline import CollaborationPipeline

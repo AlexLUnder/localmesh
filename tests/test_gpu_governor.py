@@ -344,7 +344,6 @@ def test_video_worker_reads_the_request_body(tmp_path) -> None:
     import socket
     import subprocess
     import sys
-    from pathlib import Path
 
     import httpx
 

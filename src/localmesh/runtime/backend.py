@@ -11,7 +11,6 @@ import socket
 import subprocess
 import sys
 import weakref
-import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -720,8 +719,14 @@ class LlamaServerBackend(InferenceBackend):
     def _spawn_and_wait(
         self, cmd: list[str], model: ModelSpec, model_path: Path, port: int, server_cwd: Optional[str], t0: float
     ) -> subprocess.Popen:
-        """Start llama-server and wait for /health; raises _EarlyExit if the process dies while loading."""
-        stderr_file = tempfile.TemporaryFile(mode="w+b")
+        """Start llama-server and wait for /health; raises _EarlyExit if the process dies while loading.
+
+        Its output goes to ~/.localmesh/logs/engine-<model>.log for its whole life (the previous run's log is kept
+        as .1): a crash mid-generation (out of memory, CUDA error) is then diagnosable after the fact."""
+        from localmesh.logs import engine_log_path
+
+        log_path = engine_log_path(model.id)
+        stderr_file = open(log_path, "w+b")
         popen_kwargs: dict = {}
         if _PRCTL is not None:
             popen_kwargs["preexec_fn"] = _die_with_parent
@@ -755,13 +760,14 @@ class LlamaServerBackend(InferenceBackend):
                 if proc.poll() is not None:
                     err_tail = ""
                     try:
-                        stderr_file.seek(0)
-                        err_tail = stderr_file.read().decode("utf-8", errors="replace").strip()[-400:]
+                        stderr_file.flush()
+                        err_tail = log_path.read_bytes().decode("utf-8", errors="replace").strip()[-400:]
                     except Exception:
                         pass
                     finally:
                         stderr_file.close()
                     detail = f" — {err_tail}" if err_tail else ""
+                    detail += f" (full log: {log_path})"
                     raise _EarlyExit(
                         f"llama-server exited prematurely (code {proc.returncode}) for '{model.id}'{detail}"
                     )
@@ -775,7 +781,7 @@ class LlamaServerBackend(InferenceBackend):
                     pass
                 time.sleep(0.25)
 
-        stderr_file.close()
+        stderr_file.close()  # the child keeps its own handle: the log keeps growing while the server runs
 
         if not ready:
             proc.terminate()

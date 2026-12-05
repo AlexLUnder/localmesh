@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
 
 from localmesh.benchmark.model_bench import TASKS, BenchStore, ModelBenchResult, bench_model, check_answer, long_read_prompt
 from localmesh.hardware.profiler import HardwareProfiler
