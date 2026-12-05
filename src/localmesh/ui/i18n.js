@@ -13,6 +13,44 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- Phase C (2026-12-05): strings the UI audit found still in English
+  "Ask anything or drop a CSV, Excel, PDF or code file.": "Chiedi qualsiasi cosa o trascina un file CSV, Excel, PDF o di codice.",
+  "LocalMesh routes to the right specialist for your hardware, runs calculations and charts locally, and opens results in the Canvas on the right.":
+    "LocalMesh sceglie lo specialista giusto per il tuo hardware, fa calcoli e grafici in locale e apre i risultati nella Tela a destra.",
+  "Give a task on a project folder of this machine (\"add X\", \"fix the failing test\").":
+    "Dai un compito su una cartella di progetto di questa macchina (\"aggiungi X\", \"sistema il test che fallisce\").",
+  "The agent works on a copy: it reads and edits files and runs tests in a sandbox without network, then shows the changes.":
+    "L'agente lavora su una copia: legge e modifica i file ed esegue i test in una sandbox senza rete, poi mostra le modifiche.",
+  "Your folder changes only when you press Apply to my folder.": "La tua cartella cambia solo quando premi Applica alla mia cartella.",
+  "Apply": "Applica",
+  "A new version of LocalMesh is ready.": "È pronta una nuova versione di LocalMesh.",
+  "Reload": "Ricarica",
+  "Wireframe": "Fil di ferro",
+  "Copy failed": "Copia non riuscita",
+  "words": "parole",
+  "Drag to orbit · Scroll / pinch to zoom": "Trascina per ruotare · Rotellina / pizzica per lo zoom",
+  "Budget": "Budget",
+  "Live Throughput": "Velocità in tempo reale",
+  "Mode": "Modalità",
+  "Simulated": "Simulato",
+  "Swap:": "Cambio modello:",
+  "Gen:": "Gen.:",
+  "Combined RAM:": "RAM totale:",
+  "Combined VRAM:": "VRAM totale:",
+  "Loaded in local VRAM:": "Caricati nella VRAM locale:",
+  "Mesh memory:": "Memoria della rete:",
+  "Click": "Clicca",
+  "copy": "copia",
+  "local": "locale",
+  "[local]": "[locale]",
+  "Single-Node Auto-Tuned": "Nodo singolo, regolato in automatico",
+  "Up to date (audit)": "Aggiornato (verifica)",
+  "HTML Mini-App (Live Preview)": "Mini-app HTML (anteprima dal vivo)",
+  "LocalMesh Network Topology": "Topologia della rete LocalMesh",
+  "Off (build llama.cpp with GGML_RPC=ON)": "Spento (serve llama.cpp compilato con GGML_RPC=ON)",
+  "or add a Tailscale / Ollama / PAIR peer URL below.": "oppure aggiungi qui sotto l'indirizzo di un peer Tailscale / Ollama / PAIR.",
+  "Auto-tuned for fast local responses on this device. Connect a stronger GPU desktop via Scan LAN / Tailscale to offload heavy coding and reasoning to 27B+ models.":
+    "Regolato per risposte locali veloci su questo dispositivo. Collega un PC con una GPU più potente (Cerca in LAN / Tailscale) per affidargli codice e ragionamenti pesanti con modelli da 27B in su.",
   // ---- Project agent
   "Project agent": "Agente sui progetti",
   "Project folder (e.g. ~/progetti/app)": "Cartella del progetto (es. ~/progetti/app)",
@@ -505,6 +543,16 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^Canvas \((\d+)\)$/, "Tela ($1)"],
+  [/^Setup All \((\d+)\)$/, "Scarica tutti ($1)"],
+  [/^Shared GGUF with (.+)$/s, (m, rest) => `GGUF condiviso con ${rest.replace(" + Vision projector", " + proiettore visivo")}`],
+  [/^([\d.]+) GB free disk$/, "$1 GB liberi su disco"],
+  [/^(\d+)\/(\d+) online · Target: (.+)$/, (m, a, b, tg) => `${a}/${b} online · Destinazione: ${tg === "auto" ? "automatica" : tg}`],
+  [/^(.+) \(This Device\)$/, "$1 (questo dispositivo)"],
+  [/^Single-Node \(([\d.]+) GB\) → (.+)$/s, "Nodo singolo ($1 GB) → $2"],
+  [/^CPU ([\d.]+)% · ([\d.]+)\/([\d.]+) GB RAM · Loaded: (.+)$/s, "CPU $1% · $2/$3 GB RAM · Caricati: $4"],
+  [/^Handoff: (\d+) tok · History: (\d+) chars \((\d+) turns\) · Files: (\d+) chars · Output: (\d+) tok$/,
+    "Passaggio: $1 tok · Cronologia: $2 caratteri ($3 turni) · File: $4 caratteri · Risposta: $5 tok"],
   [/^Working\.\.\. (\d+) actions, (\d+) s$/, "Al lavoro... $1 azioni, $2 s"],
   [/^Run (done|failed|cancelled|applied|discarded)(.*)$/s, (m, st, rest) => `Esecuzione ${{done: "finita", failed: "non riuscita", cancelled: "fermata", applied: "applicata", discarded: "scartata"}[st]}${rest}`],
   [/^(\d+) files changed$/, "$1 file modificati"],

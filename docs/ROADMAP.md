@@ -234,11 +234,16 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 ## Phase 11: UI quick wins (plan C)
 
-- [ ] Italian everywhere (hero, agent, Control Center, code-block and viewer controls; key-based strings + CI check).
-- [ ] Restore the last chat on reload; back button closes overlays; restored messages keep their actions.
-- [ ] Image/video/part modes one-shot and mutually exclusive; Stop for CAD and benchmark; no canvas auto-open
-  on phones while streaming.
-- [ ] Light-theme contrast, message actions at full opacity, safe areas, "new version, reload" notice.
+- [x] Italian everywhere: hero and agent intro as whole sentences, ~40 Control Center/diagnostics strings and
+  patterns, code-block Copy, thought-process label and the Mermaid/3D viewer controls.
+- [ ] Key-based strings with a CI check for leftovers.
+- [x] The last chat comes back on reload (and its images, videos and parts from the library); the back button
+  closes settings, canvas and chat list; restored messages have the same actions as live ones.
+- [x] Image/video/part modes one-shot and mutually exclusive; Stop for printable parts; no canvas auto-open
+  on phones while streaming; mobile "Sistema" opens Models.
+- [ ] Stop for the benchmark.
+- [x] Light-theme contrast, message actions at full opacity (and 36 px on touch), safe areas, status bar
+  colour per theme, "new version, reload" banner.
 
 ## Phase 12: UI refresh (plan D)
 

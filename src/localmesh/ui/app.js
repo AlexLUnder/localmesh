@@ -194,6 +194,20 @@ function renderActiveModeChips() {
 [webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle, cadModeToggle, videoModeToggle].forEach((el) => {
   if (el) el.addEventListener("change", renderActiveModeChips);
 });
+// image / printable part / video are one choice at a time, and only for the next message: a later ordinary question
+// must not silently become another image or part job
+const ONE_SHOT_MODES = [imageModeToggle, cadModeToggle, videoModeToggle].filter(Boolean);
+ONE_SHOT_MODES.forEach((el) => {
+  el.addEventListener("change", () => {
+    if (!el.checked) return;
+    ONE_SHOT_MODES.forEach((o) => { if (o !== el) o.checked = false; });
+    renderActiveModeChips();
+  });
+});
+function consumeOneShotMode(el) {
+  el.checked = false;
+  renderActiveModeChips();
+}
 
 async function loadMediaStatus() {
   try {
@@ -374,6 +388,15 @@ async function sendCadPrompt(text) {
     }
     if (!res.ok) throw new Error(await errorMessage(res));
     let job = await res.json();
+    const stopBtn = document.createElement("button");  // a part can take minutes: it can be stopped
+    stopBtn.type = "button";
+    stopBtn.className = "msg-act-btn cad-stop-btn";
+    stopBtn.textContent = t("Stop");
+    stopBtn.addEventListener("click", async () => {
+      stopBtn.disabled = true;
+      try { await apiFetch(`/api/cad/jobs/${job.id}/cancel`, { method: "POST" }); } catch (_) {}
+    });
+    botEl.querySelector(".ribbon-row").appendChild(stopBtn);
     const labels = { think: "Writing the OpenSCAD file", problem: "Fixing what OpenSCAD reported", render: "Checking the size", wait: "Waiting for the GPU" };
     while (job.status === "pending" || job.status === "running") {
       await new Promise((r) => setTimeout(r, 1200));
@@ -616,6 +639,9 @@ function resolvedTheme(pref) {
 function applyTheme(pref) {
   const theme = resolvedTheme(pref);
   document.documentElement.setAttribute("data-theme", theme);
+  // the phone's status bar follows the theme (it was always green)
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#0b111a");
   themeToggleBtn.innerHTML = icon(theme === "light" ? "moon" : "sun", 16);
   const sel = document.getElementById("themeSelect");
   if (sel) sel.value = pref;
@@ -2400,25 +2426,101 @@ async function restoreSession(sid) {
   chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
   setEmptyState(data.messages.length ? "none" : "block");
 
+  // restored turns get the same message cards (and actions) as live ones
+  let lastPrompt = "";
   data.messages.forEach((m) => {
-    const el = document.createElement("div");
-    el.className = m.role === "user" ? "msg user" : "msg";
     if (m.role === "user") {
-      el.innerHTML = `<div class="msg-label">You</div><div class="user-text">${escapeHtml(m.content)}</div>`;
-    } else {
-      el.innerHTML = `<div class="msg-label">LocalMesh</div><div class="answer"></div>`;
-      const ans = el.querySelector(".answer");
-      ans.appendChild(renderMarkdown(m.content, showToast));
-      if (m.artifacts && m.artifacts.length) {
-        canvas.register(m.artifacts, false);
-        appendArtifactCards(ans, m.artifacts);
-      }
+      lastPrompt = m.content;
+      feedInner.appendChild(createUserMessage(m.content));
+      return;
     }
-    feedInner.appendChild(el);
+    const card = createBotMessageCard(lastPrompt);
+    card.botEl.querySelector(".status-ribbon")?.remove();
+    card.timeline.remove();
+    card.telemetryEl.remove();
+    card.answerEl.style.color = "";
+    card.answerEl.appendChild(renderMarkdown(m.content, showToast));
+    card.setFinal(m.content);
+    if (m.artifacts && m.artifacts.length) {
+      canvas.register(m.artifacts, false);
+      appendArtifactCards(card.answerEl, m.artifacts);
+    }
+    feedInner.appendChild(card.botEl);
   });
   appShell.classList.remove("mobile-drawer-open");
   renderSessions(sessionSearchEl.value);
-  showToast("Chat restored (files included)");
+  rememberSession(sid);
+  await restoreLibraryItems(sid);
+}
+
+// -- the last chat comes back after a reload; images, videos and parts of a chat come back from the library --
+const LAST_SESSION_KEY = "lm_last_session";
+function rememberSession(sid) {
+  try { localStorage.setItem(LAST_SESSION_KEY, sid || ""); } catch (_) {}
+}
+function lastSession() {
+  try { return localStorage.getItem(LAST_SESSION_KEY) || ""; } catch (_) { return ""; }
+}
+
+async function restoreLibraryItems(sid) {
+  let items = [];
+  try {
+    const res = await apiFetch(`/api/library?session_id=${encodeURIComponent(sid)}&limit=100`);
+    if (res.ok) items = (await res.json()).items || [];
+  } catch (_) { return; }
+  items.reverse().forEach((item) => feedInner.appendChild(renderLibraryItem(item)));
+  if (items.length) scrollFeedToBottom(true);
+}
+
+function renderLibraryItem(item) {
+  const el = document.createElement("div");
+  el.className = "msg";
+  const label = { image: t("Image"), video: t("Video"), part: t("Printable part") }[item.kind] || item.kind;
+  el.innerHTML = `<div class="msg-label"><span>LocalMesh · ${escapeHtml(label)}</span></div><div class="answer"><div class="lib-prompt"></div><div class="lib-media"></div></div>`;
+  el.querySelector(".lib-prompt").textContent = item.prompt || "";
+  const box = el.querySelector(".lib-media");
+  const fileUrl = (name) => `/api/library/${encodeURIComponent(item.id)}/files/${encodeURIComponent(name)}`;
+  const load = async (name) => URL.createObjectURL(await (await apiFetch(fileUrl(name))).blob());
+  if (item.kind === "image" && item.files.includes("image.png")) {
+    const img = document.createElement("img");
+    img.className = "gen-image";
+    img.alt = item.prompt || "";
+    load("image.png").then((u) => (img.src = u)).catch(() => {});
+    box.appendChild(img);
+  } else if (item.kind === "video" && item.files.includes("video.mp4")) {
+    const v = document.createElement("video");
+    v.controls = true;
+    v.playsInline = true;
+    v.className = "gen-video";
+    load("video.mp4").then((u) => (v.src = u)).catch(() => {});
+    box.appendChild(v);
+  } else {
+    for (const name of item.files) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "msg-act-btn";
+      b.textContent = `${t("Download")} ${name}`;
+      b.addEventListener("click", async () => {
+        const a = document.createElement("a");
+        a.href = await load(name);
+        a.download = name;
+        a.click();
+      });
+      box.appendChild(b);
+    }
+  }
+  return el;
+}
+
+function createUserMessage(text) {
+  const userEl = document.createElement("div");
+  userEl.className = "msg user";
+  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend" aria-label="Edit and resend">${icon("edit", 12)}<span class="lbl"> Edit</span></button></span></div><div class="user-text">${escapeHtml(text)}</div>`;
+  userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
+    promptInput.value = text;
+    promptInput.focus();
+  });
+  return userEl;
 }
 
 async function startNewChat(notify = true) {
@@ -2433,6 +2535,7 @@ async function startNewChat(notify = true) {
   setEmptyState("block");
   appShell.classList.remove("mobile-drawer-open");
   renderSessions(sessionSearchEl.value);
+  rememberSession("");
   if (notify) showToast("Started new chat");
 }
 newChatBtn.addEventListener("click", () => startNewChat(true));
@@ -2907,24 +3010,22 @@ canvas.onFixRequest = (prompt) => {
 async function sendPrompt(text) {
   if (!text.trim()) return;
   if (imageModeToggle && imageModeToggle.checked && media.images) {
+    consumeOneShotMode(imageModeToggle);
     return sendImagePrompt(text.trim());
   }
   if (cadModeToggle && cadModeToggle.checked) {
+    consumeOneShotMode(cadModeToggle);
     return sendCadPrompt(text.trim());
   }
   if (videoModeToggle && videoModeToggle.checked && media.video) {
+    consumeOneShotMode(videoModeToggle);
     return sendVideoPrompt(text.trim());
   }
   setEmptyState("none");
 
-  const userEl = document.createElement("div");
-  userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend" aria-label="Edit and resend">${icon("edit", 12)}<span class="lbl"> Edit</span></button></span></div><div class="user-text">${escapeHtml(text)}</div>`;
-  userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
-    promptInput.value = text;
-    promptInput.focus();
-  });
+  const userEl = createUserMessage(text);
   feedInner.appendChild(userEl);
+  rememberSession(sessionId);
   chatTranscript.push({ role: "user", content: text });
 
   const botEls = createBotMessageCard(text);
@@ -2934,7 +3035,9 @@ async function sendPrompt(text) {
   scrollFeedToBottom(true);
 
   const wantsVisual = /grafico|grafici|plot|chart|graph|draw|disegna|istogramma|histogram|mini-app|html|game|gioco|playable|giocabile|dashboard|widget|interactive|interattiv/i.test(text);
-  if (wantsVisual) canvas.showLoading("Preparing Canvas...");
+  // on a phone the canvas covers the chat: opening it before the answer exists hid the streaming text and Stop,
+  // so there it opens when an artifact arrives
+  if (wantsVisual && window.innerWidth > 900) canvas.showLoading("Preparing Canvas...");
 
   sseSuperseded = false;
   activeRunSid = sessionId;
@@ -3438,15 +3541,60 @@ if (mNavMesh) {
 if (mNavSystem) {
   mNavSystem.addEventListener("click", () => {
     appShell.classList.remove("mobile-drawer-open");
-    openModal("diag");
-    loadDiagnostics();
+    openModal("models");
     setMobileNavActive(mNavSystem);
   });
 }
 
+// Android back button / browser back: closes the open panel (settings, canvas, chat list) instead of leaving the app.
+// Any overlay that opens adds one history entry; closing it from the UI removes that entry again.
+(() => {
+  const isMobile = () => window.innerWidth <= 900;
+  const anyOverlay = () => systemModal.classList.contains("open")
+    || appShell.classList.contains("mobile-drawer-open")
+    || (isMobile() && appShell.classList.contains("canvas-open"));
+  let ignorePop = false;
+  let wasOpen = false;
+  const sync = () => {
+    const open = anyOverlay();
+    if (open && !wasOpen && !(history.state && history.state.lmOverlay)) history.pushState({ lmOverlay: true }, "");
+    if (!open && wasOpen && history.state && history.state.lmOverlay) { ignorePop = true; history.back(); }
+    wasOpen = open;
+  };
+  const mo = new MutationObserver(sync);
+  mo.observe(systemModal, { attributes: true, attributeFilter: ["class"] });
+  mo.observe(appShell, { attributes: true, attributeFilter: ["class"] });
+  window.addEventListener("popstate", () => {
+    if (ignorePop) { ignorePop = false; return; }
+    wasOpen = false;
+    if (systemModal.classList.contains("open")) closeModal();
+    else if (isMobile() && appShell.classList.contains("canvas-open")) { appShell.classList.remove("canvas-open"); setMobileNavActive(mNavChat); }
+    else if (appShell.classList.contains("mobile-drawer-open")) appShell.classList.remove("mobile-drawer-open");
+    if (anyOverlay()) { history.pushState({ lmOverlay: true }, ""); wasOpen = true; }
+  });
+})();
+
 // Register PWA Service Worker (installable on iOS & Android via Tailscale / LAN)
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch(() => {});
+  // an installed app kept running the old code after an update: say so, with a one-tap reload
+  let hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => {
+    if (!hadController) { hadController = true; return; }
+    if (document.getElementById("updateBanner")) return;
+    const bar = document.createElement("div");
+    bar.id = "updateBanner";
+    bar.className = "update-banner";
+    bar.setAttribute("role", "status");
+    bar.innerHTML = `<span>${escapeHtml(t("A new version of LocalMesh is ready."))}</span>`;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn-pull";
+    btn.textContent = t("Reload");
+    btn.addEventListener("click", () => location.reload());
+    bar.appendChild(btn);
+    document.body.appendChild(bar);
+  });
 }
 
 // On-Device WebGPU Engine Setup (Offline Mobile / Browser Mode)
@@ -3597,7 +3745,15 @@ loadSystemInfo().then(() => {
   resumeRunningDownloads();
   onboarding.maybeAutoOpen(lastSystemData);
 });
-loadSessions().then(() => resumePendingRunIfAny());
+loadSessions().then(async () => {
+  // a reload (or a reopened phone app) comes back to the chat it was on, unless a run is being resumed
+  const pending = (() => { try { return localStorage.getItem("lm_active_run_sid"); } catch (_) { return null; } })();
+  const last = lastSession();
+  if (!pending && last) {
+    try { await restoreSession(last); } catch (_) {}
+  }
+  resumePendingRunIfAny();
+});
 loadDiagnostics();
 // Poll telemetry only while the tab is visible (each poll also probes every mesh peer).
 setInterval(() => {
