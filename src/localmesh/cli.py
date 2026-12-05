@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from pathlib import Path
 from typing import Optional
 
@@ -568,6 +570,24 @@ def serve(
         help="When a chat waits for the GPU and a --gpu-neighbor holds it with its model loaded but idle (not "
         "rendering), ask that neighbour to unload (POST /unload) so the chat runs sooner. Never interrupts a render.",
     ),
+    image_worker: Optional[str] = typer.Option(
+        None,
+        "--image-worker",
+        envvar="LOCALMESH_IMAGE_WORKER",
+        help="URL of a FLUX image worker (POST /generate). Enables /v1/images/generations; LocalMesh waits while "
+        "the worker takes the GPU in turns with the chat model.",
+    ),
+    speech_url: Optional[str] = typer.Option(
+        None,
+        "--speech-url",
+        envvar="LOCALMESH_SPEECH_URL",
+        help="URL of a Speaches server, or of another LocalMesh that has one. Enables /v1/audio/transcriptions, "
+        "/v1/audio/speech and voice in the web app. Its key, if any: LOCALMESH_SPEECH_KEY.",
+    ),
+    speech_voice: Optional[str] = typer.Option(
+        None, "--speech-voice", envvar="LOCALMESH_SPEECH_VOICE",
+        help="Default voice for /v1/audio/speech (e.g. if_sara for Italian with Kokoro).",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     explicit_token = bool(token)
@@ -625,6 +645,11 @@ def serve(
         gpu_neighbors=gpu_neighbor,
         chat_priority=chat_priority,
         agent_model=agent_model,
+        image_worker=image_worker,
+        image_worker_token=os.environ.get("LOCALMESH_IMAGE_WORKER_TOKEN") or None,
+        speech_url=speech_url,
+        speech_api_key=os.environ.get("LOCALMESH_SPEECH_KEY") or None,
+        speech_voice=speech_voice,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

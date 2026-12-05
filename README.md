@@ -102,6 +102,25 @@ days, with its errors and the latest notices. When a model's median speed on the
 least 15% below the build before it, measured over 5 or more generations on each, the card and
 `localmesh stats` show an alert. This also catches an update of an external server LocalMesh does not manage.
 `GET /api/metrics/dashboard?hours=24` returns the same data.
+## Images and voice
+
+LocalMesh can broker two services that run beside it, so apps reach them with LocalMesh's token and OpenAI's
+formats:
+
+- **Images**: `serve --image-worker http://<gpu-node>:11436` points at a FLUX worker (`POST /generate`).
+  `POST /v1/images/generations` (`prompt`, `size`, `quality`, `seed`, `n` up to 4) returns `b64_json` PNGs.
+  The size is scaled to the worker's limits (at most 1280 px per side and 1280×768 in area, in multiples of 16):
+  `1024x1024` becomes 976×976 and `1536x1024` becomes 1200×800. When the worker must first take the GPU from the
+  chat model, LocalMesh waits and retries, for up to 15 minutes, so the client sees one slow request instead
+  of a refusal. In the web app: **+ → Create image**.
+- **Voice**: `serve --speech-url http://127.0.0.1:8000` points at a [Speaches](https://speaches.ai) server, or
+  at another LocalMesh that has one (its device token goes in `LOCALMESH_SPEECH_KEY`).
+  `POST /v1/audio/transcriptions` (Whisper) and `POST /v1/audio/speech` (Kokoro) are forwarded. OpenAI model
+  and voice names (`whisper-1`, `tts-1`, `alloy`) mean the installed model and the default voice
+  (`--speech-voice if_sara` for Italian). With a speech server, the web app's microphone and **Speak**
+  buttons use it instead of the browser's own speech services; on Chrome those send the audio to Google.
+
+`GET /api/media` shows whether each service is reachable; `/health` has `media: {images, speech}`.
 
 ## Access tokens per device
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import itertools
 import hmac
@@ -62,6 +63,7 @@ from localmesh.responses_api import (
     tool_choice_to_chat,
     tools_to_chat,
 )
+from localmesh.runtime.media import ImageWorker, MediaError, SpeechService, fit_size, parse_multipart
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
 from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
@@ -155,6 +157,31 @@ class ResponsesRequest(BaseModel):
     stream: bool = False
     store: bool = True
     metadata: Optional[dict[str, Any]] = None
+
+
+class ImagesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    prompt: str = Field(min_length=1, max_length=12000)
+    model: Optional[str] = None
+    n: int = Field(default=1, ge=1, le=4)
+    size: Optional[str] = None
+    quality: Optional[str] = None
+    response_format: Optional[str] = "b64_json"
+    seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
+    steps: Optional[int] = Field(default=None, ge=1, le=32)
+    guidance_scale: Optional[float] = Field(default=None, ge=0, le=8)
+    reference_images_base64: Optional[list[str]] = Field(default=None, max_length=3)
+
+
+class SpeechRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    input: str = Field(min_length=1, max_length=8000)
+    model: Optional[str] = None
+    voice: Optional[str] = None
+    response_format: Optional[str] = None
+    speed: Optional[float] = None
 
 
 class AgentRunRequest(BaseModel):
@@ -742,6 +769,11 @@ def create_app(
     agent_model: str = "local",
     agent_chat=None,
     workspaces_dir: Optional[Path] = None,
+    image_worker: Optional[str] = None,
+    image_worker_token: Optional[str] = None,
+    speech_url: Optional[str] = None,
+    speech_api_key: Optional[str] = None,
+    speech_voice: Optional[str] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -1390,6 +1422,8 @@ def create_app(
             "vram_free_gb": vram_free,
             # who holds the shared GPU: the external LLM's label, a neighbour's name (e.g. "flux"), or None
             "turn": (_gpu_status_payload() or {}).get("holder"),
+            # brokered services: /v1/images/generations (FLUX worker) and /v1/audio/* (Speaches)
+            "media": {"images": images is not None, "speech": speech is not None},
         }
 
     @app.get("/api/metrics/dashboard")
@@ -2373,6 +2407,10 @@ def create_app(
             data.append({"id": alias, "object": "model", "created": now, "owned_by": "localmesh"})
         for m in registry.models:
             data.append({"id": m.id, "object": "model", "created": now, "owned_by": m.hf_repo})
+        if speech is not None:  # lets another LocalMesh use this one as its speech server
+            for m in speech.models():
+                if m.get("task") in {"automatic-speech-recognition", "text-to-speech"}:
+                    data.append({"id": m["id"], "object": "model", "created": now, "owned_by": "speaches", "task": m["task"]})
         return {"object": "list", "data": data}
 
     # ------------------------------------------------------------------------------------------
@@ -3098,6 +3136,104 @@ def create_app(
         if not response_store.delete(resp_id):
             return JSONResponse(status_code=404, content=openai_error(f"Response '{resp_id}' not found.", status=404))
         return {"id": resp_id, "object": "response.deleted", "deleted": True}
+
+    # -- images and speech (brokered services, see runtime/media.py) ----------------------------
+    images = ImageWorker(image_worker, token=image_worker_token) if image_worker else None
+    speech = SpeechService(speech_url, api_key=speech_api_key, voice=speech_voice) if speech_url else None
+
+    def _media_error(exc: MediaError) -> JSONResponse:
+        headers = {"Retry-After": str(exc.retry_after_s)} if exc.retry_after_s else None
+        err_type = "gpu_busy" if exc.status == 503 and exc.retry_after_s else ("server_error" if exc.status >= 500 else "invalid_request_error")
+        return JSONResponse(status_code=exc.status, content=openai_error(exc.message, status=exc.status, err_type=err_type),
+                            headers=headers)
+
+    def _record_media(model_id: str, role: str, t0: float, *, error: str = "", wait_ms: float = 0.0) -> None:
+        if _record_metric is None:
+            return
+        _record_metric(model_id=model_id, role=role, source="external", prompt_tokens=0, completion_tokens=0,
+                       ttft_ms=0.0, total_ms=(time.perf_counter() - t0) * 1000, tokens_per_second=0.0,
+                       wait_ms=wait_ms, ok=not error, error=error)
+
+    @app.get("/api/media")
+    def media_status() -> dict:
+        out: dict[str, Any] = {"images": None, "speech": None}
+        if images is not None:
+            h = images.health()
+            out["images"] = {"url": images.url, "reachable": h is not None, "busy": bool(h and h.get("busy")),
+                             "turn": (h or {}).get("turn"), "last_error": images.last_error}
+        if speech is not None:
+            out["speech"] = speech.status()
+        return out
+
+    @app.post("/v1/images/generations")
+    def images_generations(req: ImagesRequest) -> Any:
+        """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min)."""
+        if images is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "No image worker is configured on this node (serve --image-worker URL).", status=404))
+        try:
+            width, height = fit_size(req.size)
+        except MediaError as exc:
+            return _media_error(exc)
+        steps = req.steps or {"low": 10, "high": 28, "hd": 28}.get((req.quality or "").lower(), 18)
+        data = []
+        for i in range(req.n):
+            t0 = time.perf_counter()
+            try:
+                out = images.generate(req.prompt, width=width, height=height, steps=steps,
+                                      guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
+                                      seed=None if req.seed is None else req.seed + i,
+                                      references_b64=req.reference_images_base64)
+            except MediaError as exc:
+                _record_media("flux", "image", t0, error=exc.message)
+                return _media_error(exc)
+            _record_media("flux", "image", t0, wait_ms=max(0.0, out["waited_s"]) * 1000)
+            b64 = base64.b64encode(out["png"]).decode("ascii")
+            item: dict[str, Any] = {"revised_prompt": None}
+            if (req.response_format or "b64_json") == "url":
+                item["url"] = f"data:image/png;base64,{b64}"  # no file hosting here: a data URL
+            else:
+                item["b64_json"] = b64
+            data.append(item)
+        return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
+
+    @app.post("/v1/audio/transcriptions")
+    async def audio_transcriptions(request: Request) -> Any:
+        """OpenAI speech-to-text, run by Speaches (Whisper on the CPU)."""
+        if speech is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "No speech server is configured on this node (serve --speech-url URL).", status=404))
+        body = await request.body()
+        if len(body) > 50 * 1024 * 1024:
+            return JSONResponse(status_code=413, content=openai_error("Audio larger than 50 MB.", status=413))
+        t0 = time.perf_counter()
+        try:
+            fields, files = parse_multipart(body, request.headers.get("content-type", ""))
+            audio = next((f for f in files if f[0] == "file"), None)
+            if audio is None:
+                raise MediaError(400, "Missing the 'file' field with the audio.")
+            resp = await asyncio.to_thread(speech.transcribe, audio[3], audio[1], audio[2], fields)
+        except MediaError as exc:
+            return _media_error(exc)
+        _record_media(fields.get("model") or "whisper", "transcription", t0,
+                      error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "application/json"))
+
+    @app.post("/v1/audio/speech")
+    def audio_speech(req: SpeechRequest) -> Any:
+        """OpenAI text-to-speech, run by Speaches (Kokoro on the CPU)."""
+        if speech is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "No speech server is configured on this node (serve --speech-url URL).", status=404))
+        t0 = time.perf_counter()
+        try:
+            resp = speech.speech(req.model_dump(exclude_none=True))
+        except MediaError as exc:
+            return _media_error(exc)
+        _record_media(req.model or "tts", "speech", t0, error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "audio/mpeg"))
 
     @app.post("/v1/embeddings")
     def embeddings(req: EmbeddingsRequest) -> Any:

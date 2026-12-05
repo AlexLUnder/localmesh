@@ -108,7 +108,11 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   after 10 idle minutes. The knowledge base stores a vector per chunk and merges keyword and meaning rankings;
   on a test set (Italian and English documents) it answered 4/4 questions against 1/4 for keywords alone.
   64 chunks embed in about 1 s on the minisforum CPU.
-- [ ] Images through the FLUX worker and speech through Speaches, both behind the broker; voice in the PWA.
+- [x] **Images through the FLUX worker and speech through Speaches.** `/v1/images/generations` waits through
+  the GPU turn (the worker's 503 + Retry-After) instead of failing; `/v1/audio/transcriptions` and
+  `/v1/audio/speech` go to Speaches (Whisper small and Kokoro, voice `if_sara`, on the minisforum CPU: about
+  3 s each way for a sentence). The web app dictates and reads aloud through the server and has a
+  "Create image" mode. A node without Speaches (omen) points `--speech-url` at the LocalMesh that has it.
 - [x] **`/v1/responses` and `/v1/completions`.** The Responses API (input items, function tools,
   `previous_response_id` from the last 200 responses in memory, typed stream events) is translated to the direct
   chat path; tested with the official `openai` SDK. `/v1/completions` sends a raw prompt to the model.
