@@ -1209,6 +1209,19 @@ function initDevices() {
       out.querySelector("button").addEventListener("click", async () => {
         try { await navigator.clipboard.writeText(data.link); showToast("Link copied"); } catch (_) { showToast("Select the link and copy it"); }
       });
+      // a QR code of the link: point the phone's camera at it instead of copying the link across devices
+      loadQrLib().then((qrcode) => {
+        const q = qrcode(0, "M");
+        q.addData(data.link);
+        q.make();
+        const box = document.createElement("div");
+        box.className = "device-qr";
+        box.innerHTML = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+        const cap = document.createElement("div");
+        cap.className = "custom-item-meta";
+        cap.textContent = t("Or scan it with the device's camera.");
+        out.append(cap, box);
+      }).catch(() => {});
       renderDeviceList({ enabled: true, devices: data.devices });
     } catch (err) {
       showToast("Could not create the link: " + (err.message || err));
@@ -1220,6 +1233,21 @@ function initDevices() {
   loadDevices();
 }
 
+let _qrLib = null;
+function loadQrLib() {  // vendored qrcode-generator 1.4.4 (MIT), loaded only when a link is created
+  if (!_qrLib) {
+    _qrLib = new Promise((resolve, reject) => {
+      if (window.qrcode) return resolve(window.qrcode);
+      const sc = document.createElement("script");
+      sc.src = "/assets/qrcode.js";
+      sc.onload = () => (window.qrcode ? resolve(window.qrcode) : reject(new Error("no qrcode")));
+      sc.onerror = reject;
+      document.head.appendChild(sc);
+    });
+  }
+  return _qrLib;
+}
+
 // Model benchmark: start a measurement of the usable models and show its progress; numbers land in the list.
 let benchPollTimer = null;
 function renderBenchJob(job) {
@@ -1227,6 +1255,8 @@ function renderBenchJob(job) {
   const status = document.getElementById("benchStatus");
   if (!btn || !status) return;
   btn.disabled = !!job.running;
+  const stop = document.getElementById("benchStopBtn");
+  if (stop) stop.hidden = !job.running;
   if (job.running) status.textContent = t(`Measuring model ${Math.min(job.done + 1, job.total)} of ${job.total}: ${job.progress}`);
   else if (job.error) status.textContent = t("Measurement failed: " + job.error);
   else if (job.total && job.done >= job.total) status.textContent = t("Measurement finished");
@@ -1262,6 +1292,13 @@ function initBenchButton() {
       showToast("Could not start the measurement: " + (err.message || err));
       btn.disabled = false;
     }
+  });
+  const stop = document.getElementById("benchStopBtn");
+  if (stop) stop.addEventListener("click", async () => {
+    stop.disabled = true;
+    try { await apiFetch("/api/bench/cancel", { method: "POST" }); } catch (_) {}
+    stop.disabled = false;
+    pollBench();
   });
   pollBench(); // a measurement started earlier (or from another device) keeps showing its progress
 }
