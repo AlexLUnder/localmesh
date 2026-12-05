@@ -434,3 +434,37 @@ def test_claude_code_billing_header_does_not_break_the_prompt_cache():
     assert a == b and a[0] == {"role": "system", "content": "You are a coding agent."}
     s = anthropic_to_openai_messages("x-anthropic-billing-header: cc_version=1.2.3;\nBe brief.", [{"role": "user", "content": "x"}])
     assert s[0]["content"] == "Be brief."
+
+
+def test_ollama_api_chat_tags_tools_images_and_think(server):
+    """Apps that only speak Ollama: same direct path (and GPU governor) as /v1."""
+    import httpx
+
+    tags = httpx.get(f"{server}/api/tags", timeout=10).json()["models"]
+    assert tags and all(t["name"].endswith(":latest") for t in tags)
+    RECEIVED.clear()
+    r = httpx.post(f"{server}/api/chat", timeout=30, json={
+        "model": "localmesh-coder:latest", "stream": False, "think": True, "options": {"num_predict": 99, "temperature": 0.3},
+        "messages": [{"role": "user", "content": "what is this?", "images": ["AAAA"]}]})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["done"] is True and d["message"]["content"] == "Hello from local" and d["message"]["thinking"] == "Let me think."
+    sent = RECEIVED[-1]
+    assert sent["max_tokens"] == 99 and sent["temperature"] == 0.3 and sent["chat_template_kwargs"]["enable_thinking"] is True
+    assert sent["messages"][-1]["content"][1]["image_url"]["url"] == "data:image/png;base64,AAAA"
+    # streaming NDJSON with a tool call, then the tool result goes back with a matching id
+    tools = [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "properties": {}}}}]
+    with httpx.stream("POST", f"{server}/api/chat", timeout=30, json={
+            "model": "localmesh-coder", "tools": tools, "messages": [{"role": "user", "content": "open main.py"}]}) as s:
+        lines = [json.loads(x) for x in s.iter_lines() if x.strip()]
+    assert lines[-1]["done"] is True
+    call = next(x["message"]["tool_calls"][0] for x in lines if x["message"].get("tool_calls"))
+    assert call["function"] == {"name": "read_file", "arguments": {"path": "main.py"}}
+    RECEIVED.clear()
+    httpx.post(f"{server}/api/chat", timeout=30, json={"model": "localmesh-coder", "stream": False, "tools": tools, "messages": [
+        {"role": "user", "content": "open main.py"},
+        {"role": "assistant", "content": "", "tool_calls": [call]},
+        {"role": "tool", "tool_name": "read_file", "content": "print(1)"}]})
+    msgs = RECEIVED[-1]["messages"]
+    assert msgs[-1]["role"] == "tool" and msgs[-1]["tool_call_id"] == msgs[-2]["tool_calls"][0]["id"]
+    assert json.loads(msgs[-2]["tool_calls"][0]["function"]["arguments"]) == {"path": "main.py"}
