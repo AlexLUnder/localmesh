@@ -48,9 +48,12 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
 - [ ] **Turn between two steps of one run.** Between steps the LLM slot is idle, so a turn can start mid-run;
   the run then waits for the turn to end (up to about 13 min) and continues. Fixing it means the image worker
   asking LocalMesh "is a run in progress?", which is a change in that project.
-- [ ] **Chat priority (optional policy).** When a chat request waits and FLUX is warm but not rendering,
-  LocalMesh could ask the worker to unload (`POST /unload`). Costs the image batch its warm model and starts
-  the worker's 10-minute cooldown. Owner's choice.
+- [x] **Chat priority.** `serve --chat-priority`: when a chat waits for the GPU and the image worker holds it
+  with its model loaded but idle, LocalMesh asks it to unload (`POST /unload`); the worker restarts the LLM
+  server and the chat runs (up to ~2.5 min wait) instead of waiting out the turn. A render in progress is
+  never interrupted. Cost: the next image batch reloads FLUX. Chosen by the owner on 2026-12-05.
+- [x] **Recognisable turn error on `/v1`.** While the LLM is paused for a turn, `/v1` answers 503
+  `type: gpu_turn` with the holder and `Retry-After`; `/health` reports `turn` (PR #33).
 
 ## Phase 3: auto-benchmark and model management
 
@@ -84,6 +87,11 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 Open decision: sandbox on Windows (Linux has bubblewrap isolation; Windows does not).
 
 ## Phase 5: modalities and API surface
+
+- [x] **Vision on the external Qwen4** (PR #33): the service runs with its projector (`--mmproj`, kept on the
+  CPU: in VRAM it overflowed the card and text speed fell from ~150 to ~55 tok/s); images for
+  `qwen4-35b-a3b` go to Qwen4 itself instead of loading the 27B beside it. `/v1` reasoning is off unless the
+  client asks (`reasoning_effort`, `think`, `chat_template_kwargs`), and comes back in `reasoning_content`.
 
 - [ ] `/v1/embeddings`, and semantic search in the knowledge base (keyword-only today).
 - [ ] Images through the FLUX worker and speech through Speaches, both behind the broker; voice in the PWA.
