@@ -77,6 +77,28 @@ _DIRECT_PASSTHROUGH = (
     "cache_prompt",
 )
 
+#: reasoning_effort values that turn the model's thinking phase off
+_REASONING_OFF = {"none", "off", "disabled", "false", "0"}
+#: length of a GPU neighbour's turn (the FLUX worker's default: 10 min per side), for Retry-After estimates
+_NEIGHBOR_TURN_S = 600
+
+
+def client_thinking(extra: Optional[dict[str, Any]]) -> Optional[bool]:
+    """Whether the client asked for the reasoning phase, or None when it did not say.
+
+    Accepted, in order: chat_template_kwargs.enable_thinking (llama-server), think (Ollama),
+    reasoning_effort (OpenAI: none/off -> off, low/medium/high/xhigh -> on)."""
+    extra = extra or {}
+    kwargs = extra.get("chat_template_kwargs")
+    if isinstance(kwargs, dict) and isinstance(kwargs.get("enable_thinking"), bool):
+        return kwargs["enable_thinking"]
+    if isinstance(extra.get("think"), bool):
+        return extra["think"]
+    effort = extra.get("reasoning_effort")
+    if effort is None:
+        return None
+    return str(effort).strip().lower() not in _REASONING_OFF
+
 
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
@@ -1024,11 +1046,13 @@ def create_app(
 
         from localmesh.runtime.local_import import model_files_present, model_version_status
 
+        from localmesh.runtime.external import external_for
+
         bench_results = bench_store.all()
         specialists = []
         for role, model in lineup.items():
-            ext = external_map.get(model.filename) if not model.mmproj_filename else None
-            served_by = ext.base_url if ext is not None and ext.healthy() else None
+            ext = external_for(model, external_map) if external_map else None
+            served_by = ext.base_url if ext is not None else None
             downloaded = bool(served_by) or model_files_present(resolved_models_dir, model)
             version_status = model_version_status(resolved_models_dir, model) if downloaded and not served_by else None
             # the model a request really uses now: the best downloaded one, or the one measured to be better here
@@ -1177,6 +1201,8 @@ def create_app(
             "queued_requests": sum(q["waiting"] for q in state["pool"].queue_depth().values()),
             "gpu_util_pct": gpu_util,
             "vram_free_gb": vram_free,
+            # who holds the shared GPU: the external LLM's label, a neighbour's name (e.g. "flux"), or None
+            "turn": (_gpu_status_payload() or {}).get("holder"),
         }
 
     @app.get("/api/metrics")
@@ -2173,10 +2199,65 @@ def create_app(
     _gen_timeout = _httpx.Timeout(connect=10.0, read=600.0, write=60.0, pool=10.0)
 
     class _UpstreamError(Exception):
-        def __init__(self, status: int, message: str) -> None:
+        def __init__(self, status: int, message: str, *, err_type: str = "", extra: Optional[dict] = None) -> None:
             super().__init__(message)
             self.status = status
             self.message = message
+            self.err_type = err_type
+            self.extra = extra or {}
+
+    def _named_spec(model_name: str):
+        """The catalog model a client named: an id ('qwen4-35b-a3b-coder') or a base id ('qwen4-35b-a3b',
+        resolved to its coder entry, else its first one). None for aliases and unknown names."""
+        try:
+            return registry.get(model_name)
+        except KeyError:
+            pass
+        from localmesh.runtime.external import _base_id
+
+        same = [m for m in registry.models if _base_id(m.id) == model_name.lower()]
+        if not same:
+            return None
+        return next((m for m in same if m.role == SpecialistRole.CODER), same[0])
+
+    def _gpu_turn(model_name: str, has_images: bool) -> Optional[_UpstreamError]:
+        """When the external server this request needs is paused for another job's GPU turn (e.g. Qwen4
+        stopped while FLUX renders): an error the client can recognise, instead of loading a local stand-in
+        into a GPU that is busy anyway."""
+        if not external_map:
+            return None
+        from localmesh.runtime.external import paused_server_for_role
+
+        named = _named_spec(model_name)
+        srv = None
+        if named is not None:
+            cand = external_map.get(named.filename)
+            srv = cand if cand is not None and cand.paused() else None
+        else:
+            role = SpecialistRole.VISION if has_images else _direct_role_aliases.get(model_name, SpecialistRole.CODER)
+            found = paused_server_for_role(role, registry, external_map)
+            srv = found[0] if found else None
+        if srv is None:
+            return None
+        status = _gpu_status_payload() or {}
+        holder = status.get("holder") if status.get("holder_kind") == "neighbor" else None
+        since = status.get("since_s")
+        retry = max(15, _NEIGHBOR_TURN_S - int(since)) if since is not None else 60
+        who = holder or "another job"
+        return _UpstreamError(
+            503,
+            f"The GPU is in use by {who}, so {srv.label} is paused. Retry in about {retry} s.",
+            err_type="gpu_turn",
+            extra={"holder": holder or "other", "model": srv.label, "retry_after_s": retry},
+        )
+
+    def _openai_upstream_response(exc: "_UpstreamError") -> JSONResponse:
+        if exc.err_type == "gpu_turn":
+            body = openai_error(exc.message, status=503, err_type="gpu_turn")
+            body["error"].update(exc.extra)
+            return JSONResponse(status_code=503, content=body,
+                                headers={"Retry-After": str(exc.extra.get("retry_after_s", 60))})
+        return JSONResponse(status_code=exc.status if exc.status < 500 else 502, content=openai_error(exc.message, status=exc.status))
 
     def _explain_upstream(status: int, detail: str) -> str:
         low = detail.lower()
@@ -2199,11 +2280,14 @@ def create_app(
 
     def _resolve_direct_model(model_name: str, has_images: bool):
         cur_profile = state["profile"]
-        spec = None
-        try:
-            spec = registry.get(model_name)
-        except KeyError:
-            spec = None
+        spec = _named_spec(model_name)
+        if spec is not None and has_images and not spec.mmproj_filename:
+            # images for a named model: its own vision entry when that one can run (e.g. Qwen4 with its projector)
+            avail = registry.availability
+            twin = next((m for m in registry.models if m.filename == spec.filename and m.role == SpecialistRole.VISION
+                         and (avail is None or avail(m))), None)
+            if twin is not None:
+                return twin
         if spec is None:
             role = _direct_role_aliases.get(model_name)
             if role is None:
@@ -2233,6 +2317,7 @@ def create_app(
         stop: Any,
         thinking: bool,
         extra: Optional[dict[str, Any]] = None,
+        default_system: bool = True,
     ) -> dict[str, Any]:
         msgs: list[dict[str, Any]] = []
         for m in messages:
@@ -2240,15 +2325,20 @@ def create_app(
             if mm.get("role") == "developer":
                 mm["role"] = "system"
             msgs.append(mm)
-        if not any(m.get("role") == "system" for m in msgs) and model_spec.system_prompt:
+        if default_system and not tools and not any(m.get("role") == "system" for m in msgs) and model_spec.system_prompt:
+            # the role's prompt only for LocalMesh's own aliases without tools: with a named model or tools the
+            # client owns the behaviour (Qwen4 with the coder prompt skipped tool calls 2 times in 6, 2026-12-05)
             msgs.insert(0, {"role": "system", "content": model_spec.system_prompt})
         payload: dict[str, Any] = {
             "model": model_spec.id,
             "messages": msgs,
             "max_tokens": int(max_tokens or 4096),
             # Qwen-style templates: no hidden <think> phase unless the client asked for reasoning
-            "chat_template_kwargs": {"enable_thinking": bool(thinking)},
+            "chat_template_kwargs": {**((extra or {}).get("chat_template_kwargs") or {}), "enable_thinking": bool(thinking)},
         }
+        effort = (extra or {}).get("reasoning_effort")
+        if thinking and effort is not None and str(effort).strip().lower() not in _REASONING_OFF:
+            payload["reasoning_effort"] = effort
         if temperature is not None:
             payload["temperature"] = float(temperature)
         if tools:
@@ -2294,6 +2384,17 @@ def create_app(
             tokens_per_second=round(tps, 2), load_ms=load_ms, ok=not error, error=error,
         )
 
+    def _raise_if_paused(model_spec) -> None:
+        """The external server went away because a GPU turn started: say so rather than reloading."""
+        srv = external_map.get(model_spec.filename) if external_map else None
+        if srv is None:
+            return
+        srv.healthy(fresh=True)  # the cached "healthy" predates the failure
+        if srv.paused():
+            err = _gpu_turn(model_spec.id, bool(model_spec.mmproj_filename))
+            if err is not None:
+                raise err
+
     def _direct_completion(model_spec, payload: dict[str, Any]) -> dict[str, Any]:
         """Non-streaming OpenAI chat completion against the local server hosting `model_spec`."""
         pool = state["pool"]
@@ -2320,6 +2421,7 @@ def create_app(
                     try:
                         resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
                     except _httpx.ConnectError:
+                        _raise_if_paused(model_spec)
                         pool.reload(model_spec)  # server died (sleep/OOM): reload once
                         base = pool.backend.openai_base_url(model_spec.id)
                         resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
@@ -2414,6 +2516,7 @@ def create_app(
                     except _httpx.ConnectError:
                         if attempt:
                             raise
+                        _raise_if_paused(model_spec)
                         pool.reload(model_spec)
                         base = pool.backend.openai_base_url(model_spec.id)
         finally:
@@ -2620,7 +2723,11 @@ def create_app(
                 },
             }
 
-        model_spec = _resolve_direct_model(req.model, _has_images(messages))
+        has_images = _has_images(messages)
+        turn = _gpu_turn(req.model, has_images)
+        if turn is not None:
+            return _openai_upstream_response(turn)
+        model_spec = _resolve_direct_model(req.model, has_images)
         payload = _build_direct_payload(
             model_spec,
             messages,
@@ -2629,8 +2736,10 @@ def create_app(
             tools=req.tools,
             tool_choice=req.tool_choice,
             stop=req.stop,
-            thinking=bool((req.model_extra or {}).get("reasoning_effort")),
+            # reasoning is off unless the client asks for it (reasoning_effort, think, chat_template_kwargs)
+            thinking=bool(client_thinking(req.model_extra)),
             extra=req.model_extra,
+            default_system=req.model in _direct_role_aliases or req.model == "localmesh-auto",
         )
         try:
             if req.stream:
@@ -2638,7 +2747,7 @@ def create_app(
                 return StreamingResponse(_openai_sse(chunks, req.model), media_type="text/event-stream", headers=_sse_headers)
             data = _direct_completion(model_spec, payload)
         except _UpstreamError as exc:
-            return JSONResponse(status_code=exc.status if exc.status < 500 else 502, content=openai_error(exc.message, status=exc.status))
+            return _openai_upstream_response(exc)
         except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
             return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
         data["model"] = req.model
@@ -2678,6 +2787,10 @@ def create_app(
             }
 
         messages = anthropic_to_openai_messages(req.system, req.messages)
+        turn = _gpu_turn(req.model, _has_images(messages))
+        if turn is not None:
+            return JSONResponse(status_code=503, content=anthropic_error(turn.message, err_type="overloaded_error"),
+                                headers={"Retry-After": str(turn.extra.get("retry_after_s", 60))})
         model_spec = _resolve_direct_model(req.model, _has_images(messages))
         thinking = bool(req.thinking and req.thinking.get("type") == "enabled")
         payload = _build_direct_payload(
