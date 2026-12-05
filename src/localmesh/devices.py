@@ -47,14 +47,17 @@ class DeviceTokens:
     def __init__(self, path: Optional[Path] = None) -> None:
         self.path = path or default_devices_path()
         self._lock = threading.Lock()
-        self._mtime: Optional[float] = None
+        self._mtime: Optional[tuple[int, int]] = None
         self._devices: list[dict] = []
         self._touched: dict[str, float] = {}
 
     # -- storage -------------------------------------------------------------------------------
     def _load(self) -> list[dict]:
         try:
-            mtime = self.path.stat().st_mtime
+            st = self.path.stat()
+            # nanoseconds and size: on Windows two writes in the same tick kept the same mtime, so another process
+            # (`localmesh devices revoke` while the server runs) left a revoked token working from the cache
+            mtime = (st.st_mtime_ns, st.st_size)
         except OSError:
             self._mtime, self._devices = None, []
             return self._devices
@@ -76,7 +79,8 @@ class DeviceTokens:
         tmp.replace(self.path)
         self._devices = devices
         try:
-            self._mtime = self.path.stat().st_mtime
+            st = self.path.stat()
+            self._mtime = (st.st_mtime_ns, st.st_size)
         except OSError:
             self._mtime = None
 
