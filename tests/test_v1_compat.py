@@ -56,12 +56,17 @@ class _FakeLlama(BaseHTTPRequestHandler):
                 self.wfile.write(_chunk({"tool_calls": [{"index": 0, "function": {"arguments": '"main.py"}'}}]}))
                 self.wfile.write(_chunk({}, "tool_calls", {"prompt_tokens": 50, "completion_tokens": 12}))
             else:
+                if (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
+                    for piece in ["Let me", " think."]:
+                        self.wfile.write(_chunk({"reasoning_content": piece}))
                 for piece in ["Hello", " from", " local"]:
                     self.wfile.write(_chunk({"content": piece}))
                 self.wfile.write(_chunk({}, "stop", {"prompt_tokens": 40, "completion_tokens": 3}))
             self.wfile.write(b"data: [DONE]\n\n")
             return
         msg: dict = {"role": "assistant", "content": "Hello from local"}
+        if (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
+            msg["reasoning_content"] = "Let me think."
         finish = "stop"
         if wants_tool:
             msg = {
@@ -163,6 +168,29 @@ def test_anthropic_streaming_tool_use_with_official_sdk(server):
     sent = RECEIVED[-1]
     assert sent["tools"][0]["function"]["name"] == "read_file"
     assert sent["messages"][0] == {"role": "system", "content": "You are a coding agent."}
+
+
+def test_reasoning_reaches_anthropic_clients_as_thinking_blocks(server):
+    """Claude Code asks for adaptive thinking: the model's reasoning streams as a thinking block (progress while it
+    reasons), and a thinking block sent back in the history returns to the model as its reasoning_content."""
+    anthropic = pytest.importorskip("anthropic")
+    client = anthropic.Anthropic(base_url=server, api_key="localmesh")
+    common = dict(model="claude-sonnet-4-5", max_tokens=256, messages=[{"role": "user", "content": "hello"}],
+                  extra_body={"thinking": {"type": "adaptive", "display": "omitted"}})
+    with client.messages.stream(**common) as stream:
+        final = stream.get_final_message()
+    assert [b.type for b in final.content] == ["thinking", "text"]
+    assert final.content[0].thinking == "Let me think." and final.content[0].signature
+    assert final.content[1].text == "Hello from local"
+    plain = client.messages.create(**common)
+    assert [b.type for b in plain.content] == ["thinking", "text"] and plain.content[0].thinking == "Let me think."
+    client.messages.create(model="claude-sonnet-4-5", max_tokens=64, messages=[
+        {"role": "user", "content": "hello"},
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "secret", "signature": "x"},
+                                          {"type": "text", "text": "hi"}]},
+        {"role": "user", "content": "again"}])
+    # the model's own earlier reasoning goes back as reasoning_content (the template decides what it keeps)
+    assert RECEIVED[-1]["messages"][1] == {"role": "assistant", "content": "hi", "reasoning_content": "secret"}
 
 
 def test_anthropic_tool_result_roundtrip_non_streaming(server):
@@ -282,3 +310,116 @@ def test_direct_mode_without_upstream_falls_back_to_backend(tmp_path):
         with c.stream("POST", "/v1/chat/completions", json={"model": "localmesh-coder", "stream": True, "messages": [{"role": "user", "content": "hi"}]}) as s:
             body = "".join(s.iter_text())
         assert body.rstrip().endswith("data: [DONE]")
+
+
+def test_client_fidelity_for_agents(server):
+    """Same family as the adaptive-thinking bug: what agents send must reach the model, what they read must be right."""
+    import httpx
+
+    png = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A" * 400_000}}
+    # an image inside a tool result reaches the model (as a user image right after the tool results)
+    RECEIVED.clear()
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json={
+        "model": "localmesh-coder", "max_tokens": 64, "tools": TOOLS_ANTHROPIC,
+        "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}, "top_k": 7,
+        "messages": [
+            {"role": "user", "content": "look at shot.png"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "read_file", "input": {"path": "shot.png"}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [png]}]},
+        ]})
+    assert r.status_code == 200, r.text
+    sent = RECEIVED[-1]
+    roles = [m["role"] for m in sent["messages"]]
+    assert roles[-2:] == ["tool", "user"] and sent["messages"][-1]["content"][1]["type"] == "image_url"
+    assert sent["parallel_tool_calls"] is False and sent["top_k"] == 7  # the client's choices win
+    # no limit from the client: the context budget; tools: several calls per turn allowed
+    RECEIVED.clear()
+    httpx.post(f"{server}/v1/chat/completions", timeout=30, json={
+        "model": "localmesh-coder", "messages": [{"role": "system", "content": "A"}, {"role": "user", "content": "hi"},
+                                                 {"role": "system", "content": "B"}],
+        "tools": [{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]})
+    sent = RECEIVED[-1]
+    assert sent["parallel_tool_calls"] is True and sent["max_tokens"] >= 4096  # the context budget (4096 on tier 1)
+    assert [m["role"] for m in sent["messages"]] == ["system", "user"] and sent["messages"][0]["content"] == "A\n\nB"
+    # images are counted as images, not as their base64 text
+    n = httpx.post(f"{server}/v1/messages/count_tokens", timeout=10, json={
+        "model": "x", "messages": [{"role": "user", "content": [png, {"type": "text", "text": "what is it?"}]}]}).json()
+    assert n["input_tokens"] < 2000
+    # the real prompt size reaches the client at the end of the stream
+    with httpx.stream("POST", f"{server}/v1/messages", timeout=30, json={
+            "model": "localmesh-coder", "max_tokens": 64, "stream": True, "messages": [{"role": "user", "content": "hi"}]}) as s:
+        body = "".join(s.iter_text())
+    delta = next(json.loads(line[6:]) for line in body.splitlines() if line.startswith("data: ") and '"message_delta"' in line)
+    assert delta["usage"]["input_tokens"] == 40
+
+
+def test_context_overflow_uses_the_shapes_clients_compact_on(server):
+    import httpx
+
+    r = httpx.post(f"{server}/v1/messages", timeout=10, json={
+        "model": "x", "max_tokens": 10, "messages": [{"role": "user", "content": "OVERFLOW"}]})
+    assert r.status_code == 400 and r.json()["error"]["message"].startswith("prompt is too long")
+    r = httpx.post(f"{server}/v1/chat/completions", timeout=10, json={
+        "model": "localmesh-coder", "messages": [{"role": "user", "content": "OVERFLOW"}]})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "context_length_exceeded"
+
+
+def test_a_tool_call_cut_by_the_token_limit_is_reported_as_cut():
+    from localmesh.compat import openai_to_anthropic_response
+
+    data = {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c", "type": "function", "function": {"name": "write", "arguments": '{"path": "a'}}]}, "finish_reason": "length"}]}
+    assert openai_to_anthropic_response(data, model="m")["stop_reason"] == "max_tokens"
+    tr = AnthropicStreamTranslator(model="m")
+    tr.feed({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "write", "arguments": "{"}}]}}]})
+    tr.feed({"choices": [{"delta": {}, "finish_reason": "length"}]})
+    assert '"stop_reason": "max_tokens"' in tr.finish()
+
+
+def _tiny_pdf(text: str) -> bytes:
+    """A one-page PDF with `text` (hand-built: no PDF writer needed)."""
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def test_stop_sequences_pdfs_and_rich_auto_requests(server):
+    import base64
+
+    import httpx
+
+    pytest.importorskip("pypdf")
+    # the stop sequence that fired is reported, streaming and not
+    body = {"model": "localmesh-coder", "max_tokens": 64, "stop_sequences": [" local", " from"],
+            "messages": [{"role": "user", "content": "hi"}]}
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json=body).json()
+    assert r["content"][0]["text"] == "Hello" and r["stop_reason"] == "stop_sequence" and r["stop_sequence"] == " from"
+    assert "stop" not in RECEIVED[-1]
+    with httpx.stream("POST", f"{server}/v1/messages", timeout=30, json={**body, "stream": True}) as s:
+        text = "".join(s.iter_text())
+    assert '"stop_sequence": " from"' in text and '"stop_reason": "stop_sequence"' in text and " local" not in text
+    # a PDF document reaches the model as its text; an image by file id is a clear 400, not silently dropped
+    pdf = base64.b64encode(_tiny_pdf("Invoice total 42 EUR")).decode()
+    RECEIVED.clear()
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json={"model": "localmesh-coder", "max_tokens": 32, "messages": [
+        {"role": "user", "content": [{"type": "document", "title": "invoice", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": pdf}}, {"type": "text", "text": "total?"}]}]})
+    assert r.status_code == 200 and "Invoice total 42 EUR" in json.dumps(RECEIVED[-1]["messages"])
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json={"model": "localmesh-coder", "max_tokens": 32, "messages": [
+        {"role": "user", "content": [{"type": "image", "source": {"type": "file", "file_id": "f1"}}]}]})
+    assert r.status_code == 400 and "file id" in r.json()["error"]["message"]
+    # localmesh-auto with a system prompt (an SDK default) goes to one model with the prompt, not the pipeline
+    RECEIVED.clear()
+    httpx.post(f"{server}/v1/chat/completions", timeout=30, json={"model": "localmesh-auto", "messages": [
+        {"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}]})
+    assert RECEIVED and RECEIVED[-1]["messages"][0] == {"role": "system", "content": "Answer in JSON."}

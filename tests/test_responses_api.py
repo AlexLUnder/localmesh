@@ -49,8 +49,49 @@ def test_input_items_become_chat_messages() -> None:
     assert msgs[3] == {"role": "tool", "tool_call_id": "call_1", "content": "18 C"}
     assert msgs[4]["content"] == "10:00"
     assert input_to_messages("ciao") == [{"role": "user", "content": "ciao"}]
+    assert input_to_messages([{"type": "web_search_call", "id": "ws"}, {"role": "user", "content": "x"}]) == [
+        {"role": "user", "content": "x"}]  # hosted tools ran elsewhere: skipped, not a 400
     with pytest.raises(ResponsesInputError):
-        input_to_messages([{"type": "computer_call"}])
+        input_to_messages([{"type": "bogus"}])
+
+
+def test_codex_freeform_and_shell_tools_round_trip() -> None:
+    from localmesh.responses_api import ResponsesStreamTranslator, chat_to_response, response_to_messages
+
+    grammar = 'start: "*** Begin Patch" LF hunk+ "*** End Patch"'
+    req_tools = [{"type": "custom", "name": "apply_patch", "description": "Edit files.",
+                  "format": {"type": "grammar", "syntax": "lark", "definition": grammar}}, {"type": "local_shell"}]
+    tools = tools_to_chat(req_tools)
+    assert [t["function"]["name"] for t in tools] == ["apply_patch", "local_shell"]
+    assert grammar in tools[0]["function"]["description"] and tools[0]["function"]["parameters"]["required"] == ["input"]
+    patch = "*** Begin Patch\n*** End Patch"
+    data = {"choices": [{"finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "c1", "type": "function", "function": {"name": "apply_patch", "arguments": json.dumps({"input": patch})}},
+        {"id": "c2", "type": "function", "function": {"name": "local_shell", "arguments": '{"command": ["ls"]}'}}]}}]}
+    resp = chat_to_response(data, resp_id="r", model="m", request={"tools": req_tools})
+    assert resp["output"][0] == {"type": "custom_tool_call", "id": resp["output"][0]["id"], "call_id": "c1",
+                                 "name": "apply_patch", "input": patch, "status": "completed"}
+    assert resp["output"][1]["type"] == "local_shell_call" and resp["output"][1]["action"]["command"] == ["ls"]
+    assert json.loads(response_to_messages(resp)[0]["tool_calls"][0]["function"]["arguments"]) == {"input": patch}
+    # the next request carries the calls and their outputs back
+    msgs = input_to_messages([
+        {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "patch it"}]},
+        {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": patch},
+        {"type": "custom_tool_call_output", "call_id": "c1", "output": "Done!"},
+        {"type": "local_shell_call", "call_id": "c2", "action": {"type": "exec", "command": ["ls"]}},
+        {"type": "local_shell_call_output", "call_id": "c2", "output": "a.py"},
+    ])
+    assert msgs[0]["reasoning_content"] == "patch it" and msgs[0]["tool_calls"][0]["function"]["name"] == "apply_patch"
+    assert [m["role"] for m in msgs] == ["assistant", "tool", "assistant", "tool"]
+    # streaming: the freeform call arrives as one custom_tool_call item
+    tr = ResponsesStreamTranslator(resp_id="r", model="m", request={"tools": req_tools})
+    args = json.dumps({"input": patch})
+    out = tr.start() + tr.feed({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c1", "function": {
+        "name": "apply_patch", "arguments": args[:10]}}]}}]})
+    out += tr.feed({"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": args[10:]}}]}, "finish_reason": "tool_calls"}]})
+    out += tr.finish()
+    assert "function_call_arguments" not in out and "response.custom_tool_call_input.done" in out
+    assert tr.resp["output"][0]["type"] == "custom_tool_call" and tr.resp["output"][0]["input"] == patch
 
 
 def test_tools_and_formats_translate() -> None:

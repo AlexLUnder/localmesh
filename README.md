@@ -279,6 +279,7 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 - Dangerous actions (Blender scripts, model deletion, app/engine update, KB indexing, MCP calls, peer management) are refused for unauthenticated remote callers.
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
 - **Mesh pairing:** on node B open *Mesh → Pair PIN*; on node A enter B's URL + the PIN and click *Add Peer*. A stores B's token and authenticates every delegated call. The PIN expires after 2 minutes or 5 wrong attempts.
+- A model server may stay silent for up to 10 minutes (reading a long prompt, or a whole non-streamed reply) before LocalMesh gives up. Slow CPU-only machines can raise it with `LOCALMESH_GEN_TIMEOUT=1800` (seconds).
 - The model catalog ships inside the package; override it with `~/.localmesh/models.yaml` or `LOCALMESH_MODELS_YAML`. External MCP servers can be configured in `~/.localmesh/mcp.yaml`.
 
 ## Multi-Node Mesh, Always-On Linux (`systemd`), and Docker

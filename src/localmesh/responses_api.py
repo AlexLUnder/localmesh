@@ -87,7 +87,13 @@ def input_to_messages(items: Any) -> list[dict[str, Any]]:
                 role = "system"
             if role not in {"user", "assistant", "system"}:
                 raise ResponsesInputError(f"Unknown message role '{role}'.")
-            messages.append({"role": role, "content": _content_to_chat(item.get("content"))})
+            content = _content_to_chat(item.get("content"))
+            last = messages[-1] if messages else None
+            if (role == "assistant" and last is not None and last["role"] == "assistant" and last.get("reasoning_content")
+                    and not last.get("content") and not last.get("tool_calls")):
+                last["content"] = content  # the answer that followed its reasoning item: one assistant turn
+            else:
+                messages.append({"role": role, "content": content})
         elif kind == "function_call":
             call = {"id": str(item.get("call_id") or item.get("id") or _new_id("call")), "type": "function",
                     "function": {"name": str(item.get("name") or ""), "arguments": str(item.get("arguments") or "{}")}}
@@ -96,20 +102,77 @@ def input_to_messages(items: Any) -> list[dict[str, Any]]:
                 last.setdefault("tool_calls", []).append(call)
             else:
                 messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
-        elif kind == "function_call_output":
-            messages.append({"role": "tool", "tool_call_id": str(item.get("call_id") or ""),
+        elif kind in {"custom_tool_call", "local_shell_call"}:
+            # Codex's freeform tools (apply_patch) and local shell: function calls for the model (see tools_to_chat)
+            if kind == "custom_tool_call":
+                name, args = str(item.get("name") or ""), json.dumps({"input": str(item.get("input") or "")}, ensure_ascii=False)
+            else:
+                action = item.get("action") or {}
+                name = LOCAL_SHELL
+                args = json.dumps({"command": action.get("command") or [], "workdir": action.get("working_directory"),
+                                   "timeout_ms": action.get("timeout_ms")}, ensure_ascii=False)
+            call = {"id": str(item.get("call_id") or item.get("id") or _new_id("call")), "type": "function",
+                    "function": {"name": name, "arguments": args}}
+            last = messages[-1] if messages else None
+            if last is not None and last["role"] == "assistant" and not isinstance(last.get("content"), list):
+                last.setdefault("tool_calls", []).append(call)
+            else:
+                messages.append({"role": "assistant", "content": "", "tool_calls": [call]})
+        elif kind in {"function_call_output", "custom_tool_call_output", "local_shell_call_output"}:
+            messages.append({"role": "tool", "tool_call_id": str(item.get("call_id") or item.get("id") or ""),
                              "content": _output_to_text(item.get("output"))})
-        elif kind in {"reasoning", "item_reference"}:
-            continue  # the model's own reasoning is not sent back; references point at stored items we inline
+        elif kind == "reasoning":
+            # the model's own reasoning goes back on the assistant turn it belongs to (Qwen-style templates keep
+            # it for the steps of the current turn)
+            text = "\n".join(str(p.get("text") or "") for p in (item.get("content") or []) if isinstance(p, dict)).strip()
+            if text:
+                messages.append({"role": "assistant", "content": "", "reasoning_content": text})
+        elif kind == "item_reference" or (isinstance(kind, str) and (kind.endswith("_call") or kind.endswith("_call_output")
+                                                                      or kind.startswith("mcp_"))):
+            continue  # references point at stored items we inline; hosted tools (web search, ...) ran elsewhere
         else:
             raise ResponsesInputError(f"Input items of type '{kind}' are not supported.")
     return messages
 
 
+LOCAL_SHELL = "local_shell"
+
+
+def special_tools(tools: Optional[list[Any]]) -> dict[str, str]:
+    """Names of the request's freeform tools: {"apply_patch": "custom", "local_shell": "local_shell"}."""
+    out: dict[str, str] = {}
+    for tool in tools or []:
+        if isinstance(tool, dict) and tool.get("type") == "custom" and tool.get("name"):
+            out[str(tool["name"])] = "custom"
+        elif isinstance(tool, dict) and tool.get("type") == "local_shell":
+            out[LOCAL_SHELL] = "local_shell"
+    return out
+
+
 def tools_to_chat(tools: Optional[list[Any]]) -> Optional[list[dict[str, Any]]]:
-    """Function tools as Chat Completions tools. Hosted tools (web_search, file_search, ...) do not exist here."""
+    """Function tools as Chat Completions tools. Codex's freeform `custom` tools (apply_patch) become a function
+    with one string argument, `local_shell` a function with a command; hosted tools (web_search, ...) do not
+    exist here."""
     out: list[dict[str, Any]] = []
     for tool in tools or []:
+        if isinstance(tool, dict) and tool.get("type") == "custom" and tool.get("name"):
+            desc = str(tool.get("description") or "")
+            fmt = tool.get("format") or {}
+            if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
+                desc += (f"\n\nThe input is free-form text that must follow this {fmt.get('syntax') or ''} grammar:\n"
+                         f"{fmt['definition']}")
+            out.append({"type": "function", "function": {
+                "name": str(tool["name"]), "description": desc.strip(),
+                "parameters": {"type": "object", "properties": {"input": {"type": "string", "description": "The raw input."}},
+                               "required": ["input"]}}})
+            continue
+        if isinstance(tool, dict) and tool.get("type") == "local_shell":
+            out.append({"type": "function", "function": {
+                "name": LOCAL_SHELL, "description": "Run a command on the user's machine.",
+                "parameters": {"type": "object", "properties": {
+                    "command": {"type": "array", "items": {"type": "string"}, "description": "argv, e.g. [\"ls\", \"-la\"]"},
+                    "workdir": {"type": "string"}, "timeout_ms": {"type": "integer"}}, "required": ["command"]}}})
+            continue
         if not isinstance(tool, dict) or tool.get("type") != "function":
             continue
         fn: dict[str, Any] = {"name": str(tool.get("name") or "")}
@@ -204,6 +267,40 @@ def output_text(resp: dict[str, Any]) -> str:
     )
 
 
+def call_item(call_id: str, name: str, arguments: str, kinds: dict[str, str], item_id: Optional[str] = None) -> dict[str, Any]:
+    """A model's function call as the Responses item the client expects for that tool."""
+    kind = kinds.get(name)
+    try:
+        args = json.loads(arguments or "{}")
+    except ValueError:
+        args = None
+    if kind == "custom":
+        text = args.get("input") if isinstance(args, dict) and isinstance(args.get("input"), str) else (arguments or "")
+        return {"type": "custom_tool_call", "id": item_id or _new_id("ctc"), "call_id": call_id, "name": name,
+                "input": text, "status": "completed"}
+    if kind == "local_shell" and isinstance(args, dict):
+        return {"type": "local_shell_call", "id": item_id or _new_id("lsh"), "call_id": call_id, "status": "completed",
+                "action": {"type": "exec", "command": list(args.get("command") or []), "working_directory": args.get("workdir"),
+                           "timeout_ms": args.get("timeout_ms"), "env": {}, "user": None}}
+    return {"type": "function_call", "id": item_id or _new_id("fc"), "call_id": call_id, "name": name,
+            "arguments": arguments or "{}", "status": "completed"}
+
+
+def _call_as_chat(item: dict[str, Any]) -> Optional[dict[str, Any]]:
+    if item.get("type") == "function_call":
+        name, args = item["name"], item["arguments"]
+    elif item.get("type") == "custom_tool_call":
+        name, args = item["name"], json.dumps({"input": item.get("input") or ""}, ensure_ascii=False)
+    elif item.get("type") == "local_shell_call":
+        a = item.get("action") or {}
+        name = LOCAL_SHELL
+        args = json.dumps({"command": a.get("command") or [], "workdir": a.get("working_directory"),
+                           "timeout_ms": a.get("timeout_ms")}, ensure_ascii=False)
+    else:
+        return None
+    return {"id": item["call_id"], "type": "function", "function": {"name": name, "arguments": args}}
+
+
 def chat_to_response(data: dict[str, Any], *, resp_id: str, model: str, request: dict[str, Any]) -> dict[str, Any]:
     """A non-streaming chat.completion as a Response object."""
     resp = base_response(resp_id, model, request, created=int(data.get("created") or time.time()))
@@ -216,11 +313,11 @@ def chat_to_response(data: dict[str, Any], *, resp_id: str, model: str, request:
     if msg.get("content"):
         resp["output"].append({"type": "message", "id": _new_id("msg"), "status": "completed", "role": "assistant",
                                "content": [{"type": "output_text", "text": str(msg["content"]), "annotations": []}]})
+    kinds = special_tools(request.get("tools"))
     for call in msg.get("tool_calls") or []:
         fn = call.get("function") or {}
-        resp["output"].append({"type": "function_call", "id": _new_id("fc"), "call_id": str(call.get("id") or _new_id("call")),
-                               "name": str(fn.get("name") or ""), "arguments": str(fn.get("arguments") or "{}"),
-                               "status": "completed"})
+        resp["output"].append(call_item(str(call.get("id") or _new_id("call")), str(fn.get("name") or ""),
+                                        str(fn.get("arguments") or "{}"), kinds))
     _finish(resp, choice.get("finish_reason"))
     resp["usage"] = _usage(data.get("usage"))
     resp["output_text"] = output_text(resp)
@@ -230,8 +327,7 @@ def chat_to_response(data: dict[str, Any], *, resp_id: str, model: str, request:
 def response_to_messages(resp: dict[str, Any]) -> list[dict[str, Any]]:
     """The Response's output as Chat Completions messages (to continue the conversation later)."""
     text = output_text(resp)
-    calls = [{"id": it["call_id"], "type": "function", "function": {"name": it["name"], "arguments": it["arguments"]}}
-             for it in resp.get("output", []) if it.get("type") == "function_call"]
+    calls = [c for c in (_call_as_chat(it) for it in resp.get("output", [])) if c is not None]
     if not text and not calls:
         return []
     msg: dict[str, Any] = {"role": "assistant", "content": text}
@@ -255,6 +351,7 @@ class ResponsesStreamTranslator:
         self.tool_items: dict[int, dict[str, Any]] = {}
         self.finish_reason: Optional[str] = None
         self.usage: Optional[dict[str, Any]] = None
+        self.kinds = special_tools(request.get("tools"))
 
     def _event(self, kind: str, **data: Any) -> str:
         payload = {"type": kind, "sequence_number": self.seq, **data}
@@ -281,6 +378,15 @@ class ResponsesStreamTranslator:
         elif item["type"] == "reasoning":
             text = item["content"][0]["text"]
             out += self._event("response.reasoning_text.done", item_id=item["id"], output_index=idx, content_index=0, text=text)
+        elif item["type"] == "function_call" and item.get("_special"):
+            # a freeform tool (apply_patch) or local shell: its arguments were collected quietly, the client gets the
+            # item in its own shape now
+            final = call_item(item["call_id"], item["name"], item["arguments"], self.kinds, item_id=item["id"])
+            self.resp["output"][idx] = final
+            out += self._event("response.output_item.added", output_index=idx, item={**final, "status": "in_progress"})
+            if final["type"] == "custom_tool_call":
+                out += self._event("response.custom_tool_call_input.done", item_id=final["id"], output_index=idx, input=final["input"])
+            return out + self._event("response.output_item.done", output_index=idx, item=final)
         elif item["type"] == "function_call":
             out += self._event("response.function_call_arguments.done", item_id=item["id"], output_index=idx, arguments=item["arguments"])
         item["status"] = "completed"
@@ -291,6 +397,8 @@ class ResponsesStreamTranslator:
         self.resp["output"].append(item)
         self.current = item
         idx = self._index(item)
+        if item.get("_special"):
+            return out  # announced when complete (see _close)
         shown = json.loads(json.dumps(item))
         out += self._event("response.output_item.added", output_index=idx, item=shown)
         if item["type"] == "message":
@@ -325,8 +433,11 @@ class ResponsesStreamTranslator:
                 fn = call.get("function") or {}
                 item = self.tool_items.get(key)
                 if item is None:
+                    name = str(fn.get("name") or "")
                     item = {"type": "function_call", "id": _new_id("fc"), "call_id": str(call.get("id") or _new_id("call")),
-                            "name": str(fn.get("name") or ""), "arguments": "", "status": "in_progress"}
+                            "name": name, "arguments": "", "status": "in_progress"}
+                    if name in self.kinds:
+                        item["_special"] = True
                     self.tool_items[key] = item
                     out += self._open(item)
                 elif self.current is not item:
@@ -334,6 +445,8 @@ class ResponsesStreamTranslator:
                 args = fn.get("arguments")
                 if args:
                     item["arguments"] += args
+                    if item.get("_special"):
+                        continue
                     out += self._event("response.function_call_arguments.delta", item_id=item["id"],
                                        output_index=self._index(item), delta=args)
             if choice.get("finish_reason"):
