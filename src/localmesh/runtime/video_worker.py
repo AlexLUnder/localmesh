@@ -232,8 +232,15 @@ def main() -> None:
         finally:
             STATE.update(busy=False, progress=1.0)
             _render.release()
+            # a failed render (out of memory) left ~2 GB referenced by the traceback and the prompt embeddings:
+            # drop them so the next clip starts with the same free memory as the first
+            pe = npe = out = common = None  # noqa: F841
             try:
+                import gc
+
+                gc.collect()
                 torch.cuda.empty_cache()
+                _mem("after render")
             except Exception:
                 pass
 

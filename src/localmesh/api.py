@@ -3578,10 +3578,16 @@ def create_app(
             return JSONResponse(status_code=404, content=openai_error(
                 "Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
                 "LOCALMESH_VIDEO_MODEL).", status=404))
+        # 720p clips longer than ~5 s run out of memory on a 24 GB card (measured on omen, 2026-12-05: 8 s and 10 s
+        # failed at the first denoising step), so the default ceiling is 5 s; a bigger GPU can raise it
+        max_secs = max(1, min(10, int(os.environ.get("LOCALMESH_VIDEO_MAX_SECONDS") or 5)))
         try:
-            secs = max(1, min(10, int(str(req.seconds).strip() or 5)))
+            secs = int(str(req.seconds).strip() or 5)
         except ValueError:
-            return JSONResponse(status_code=400, content=openai_error("seconds must be a number from 1 to 10."))
+            return JSONResponse(status_code=400, content=openai_error(f"seconds must be a number from 1 to {max_secs}."))
+        if not 1 <= secs <= max_secs:
+            return JSONResponse(status_code=400, content=openai_error(
+                f"Clips can last 1 to {max_secs} seconds on this node (longer 720p clips do not fit in its GPU memory)."))
         portrait = False
         if req.size:
             try:

@@ -242,6 +242,10 @@ Measured on an RTX 4090 for a 3-second 720p clip:
 - 20 steps take about 2 minutes, at 5.7 s per step with a 15.5 GB peak;
 - decoding takes 45 s.
 
+Clips last 1 to 5 seconds: at 720p, 8 and 10 seconds ran out of memory on the 24 GB card at the first denoising
+step (Wan computes a per-token timestep embedding in float32 that grows with the number of frames). A larger GPU
+can raise the ceiling with `LOCALMESH_VIDEO_MAX_SECONDS` (at most 10).
+
 The transformer and the VAE stay on the GPU. The text encoder (11 GB) visits the card only to encode the
 prompt, and a CUDA memory cap makes the worker fail cleanly instead of spilling into system RAM.
 
