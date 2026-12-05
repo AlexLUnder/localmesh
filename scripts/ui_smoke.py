@@ -95,6 +95,7 @@ with sync_playwright() as p:
     check(page.locator("#systemModal.open").count() == 1, "control center opens")
     check(page.locator("#customModelCard summary").count() == 1 and page.locator("#benchRunBtn").count() == 1,
           "add-a-model card and Measure models button present")
+    check(page.locator("#deviceCard summary").count() == 1, "devices card present")
     page.locator('.modal-tab-btn[data-tab="kb"]').click()
     page.wait_for_timeout(600)
     kb_status = page.locator("#kbStatus").inner_text()

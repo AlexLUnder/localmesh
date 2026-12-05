@@ -165,6 +165,19 @@ const IT = {
   "Auto by Tier (balanced)": "Automatico per tier (bilanciato)",
   "Extended (up to 128K on Tier 2 · long docs & chats)": "Esteso (fino a 128K su Tier 2 · documenti e chat lunghe)",
   "GPU busy with other apps": "GPU occupata da altre app",
+  "Devices and access": "Dispositivi e accesso",
+  "Give each phone, computer or app its own access link: if one is lost, revoke it alone and the others keep working.": "Dai a ogni telefono, computer o app il suo link di accesso: se ne perdi uno, lo revochi da solo e gli altri continuano a funzionare.",
+  "Device name, e.g. Phone": "Nome del dispositivo, es. Telefono",
+  "Device name": "Nome del dispositivo",
+  "Create access link": "Crea link di accesso",
+  "Revoke": "Revoca",
+  "last used": "ultimo uso",
+  "never used": "mai usato",
+  "Revoke this device? Its link stops working at once.": "Revocare questo dispositivo? Il suo link smette subito di funzionare.",
+  "Could not revoke the device": "Impossibile revocare il dispositivo",
+  "Open this link on the device. It is shown only now.": "Apri questo link sul dispositivo. Viene mostrato solo ora.",
+  "Link copied": "Link copiato",
+  "Select the link and copy it": "Seleziona il link e copialo",
   "Add a model from Hugging Face": "Aggiungi un modello da Hugging Face",
   "owner/repository or a link to a .gguf file": "proprietario/repository oppure il link a un file .gguf",
   "Hugging Face repository or file link": "Repository di Hugging Face o link al file",
@@ -421,6 +434,8 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^Could not create the link: (.+)$/s, "Impossibile creare il link: $1"],
+  [/^(.*)asked (.+?) to free the GPU, waiting for the model to restart$/s, "$1chiesto a $2 di liberare la GPU, attendo che il modello riparta"],
   [/^(.*)waiting for the GPU to be free \((.+?) is using it(?:, (\d+) min so far)?\)$/s, (m, pre, who, mins) => `${pre}in attesa che la GPU si liberi (la sta usando ${who}${mins ? `, da ${mins} min` : ""})`],
   [/^(.*)waiting for the GPU to be free(.*)$/s, "$1in attesa che la GPU si liberi$2"],
   [/^In use now: (.+) \(measured on this machine: (\d+)\/(\d+) code tasks, against (\d+)\/(\d+) for (.+)\)$/s, "In uso ora: $1 (misurato su questa macchina: $2/$3 compiti di codice, contro $4/$5 di $6)"],

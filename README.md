@@ -75,6 +75,14 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 - **Italiano / English:** the UI follows the browser language and can be switched in *System & Models → Settings*. Model answers, your messages and code are never altered.
 - **Settings tab:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router. Everything is remembered, and so are the per-message tools in the composer's **+** menu (web search, Knowledge Base, Deep Think).
 
+## Access tokens per device
+
+A server reachable from the network needs an access token (`~/.localmesh/token`, created on first start).
+Instead of sharing that one, give each phone, computer or app its own: **System → Devices and access →
+Create access link**, or `localmesh devices add "Phone"`. The link (or token) is shown once. Revoke a lost
+device alone from the same card or with `localmesh devices revoke <id>`; every other device keeps working.
+Device tokens can use everything except managing devices, which needs the main token.
+
 ## Use with Claude Code, Cline, Cursor, Continue
 
 `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) run in two modes:
