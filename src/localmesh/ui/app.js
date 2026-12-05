@@ -33,6 +33,8 @@ const onDeviceToggle = document.getElementById("onDeviceToggle");
 const imageModeToggle = document.getElementById("imageModeToggle");
 const imageModeLabel = document.getElementById("imageModeLabel");
 const cadModeToggle = document.getElementById("cadModeToggle");
+const videoModeToggle = document.getElementById("videoModeToggle");
+const videoModeLabel = document.getElementById("videoModeLabel");
 // brokered services on the server (GET /api/media): FLUX images and Speaches voice
 const media = { images: false, speech: false };
 const onDeviceLabel = document.getElementById("onDeviceLabel");
@@ -173,6 +175,7 @@ function renderActiveModeChips() {
     { el: useKbToggle, label: "KB" },
     { el: imageModeToggle, label: "Image" },
     { el: cadModeToggle, label: "3D print" },
+    { el: videoModeToggle, label: "Video" },
   ];
   activeModeChips.innerHTML = "";
   defs.forEach(({ el, label }) => {
@@ -188,7 +191,7 @@ function renderActiveModeChips() {
     activeModeChips.appendChild(chip);
   });
 }
-[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle, cadModeToggle].forEach((el) => {
+[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle, cadModeToggle, videoModeToggle].forEach((el) => {
   if (el) el.addEventListener("change", renderActiveModeChips);
 });
 
@@ -201,6 +204,8 @@ async function loadMediaStatus() {
     media.speech = Boolean(data.speech && data.speech.transcription);
     media.tts = Boolean(data.speech && data.speech.speech);
     if (imageModeLabel) imageModeLabel.style.display = media.images ? "" : "none";
+    media.video = Boolean(data.video);
+    if (videoModeLabel) videoModeLabel.style.display = media.video ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
   } catch (_) {}
 }
@@ -405,6 +410,52 @@ async function sendCadPrompt(text) {
     mountPartViewer(answer.querySelector(".part-view"), parseStl(stl));
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Part not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
+  } finally {
+    ribbon.remove();
+    scrollFeedToBottom(true);
+  }
+}
+
+/** A short clip from the server's video worker (Wan 2.2). Minutes, not seconds: progress is shown live. */
+async function sendVideoPrompt(text) {
+  setEmptyState("none");
+  const userEl = document.createElement("div");
+  userEl.className = "msg user";
+  userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div class="user-text">${icon("zap", 13)} ${escapeHtml(text)}</div>`;
+  feedInner.appendChild(userEl);
+  const botEl = document.createElement("div");
+  botEl.className = "msg";
+  botEl.innerHTML = `<div class="msg-label"><span>LocalMesh</span></div>
+    <div class="status-ribbon"><div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">${escapeHtml(t("Video queued…"))}</span></div><div class="shimmer-bar"></div></div>
+    <div class="answer"></div>`;
+  feedInner.appendChild(botEl);
+  scrollFeedToBottom(true);
+  const ribbon = botEl.querySelector(".status-ribbon");
+  const ribbonText = botEl.querySelector(".ribbon-text");
+  const answer = botEl.querySelector(".answer");
+  const t0 = performance.now();
+  try {
+    const res = await apiFetch("/v1/videos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, seconds: "5" }) });
+    if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error?.message || m; } catch (_) {} throw new Error(m); }
+    let job = await res.json();
+    while (job.status === "queued" || job.status === "in_progress") {
+      await new Promise((r) => setTimeout(r, 3000));
+      const r = await apiFetch(`/v1/videos/${job.id}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      job = await r.json();
+      const mins = Math.floor((performance.now() - t0) / 60000);
+      ribbonText.textContent = job.status === "queued" ? t("Video queued…")
+        : job.progress > 0 ? `${t("Rendering the video")} · ${job.progress}% · ${mins} min`
+        : `${t("Preparing the GPU and loading the video model (a few minutes)…")} · ${mins} min`;
+    }
+    if (job.status !== "completed") throw new Error(job.error?.message || job.status);
+    const blob = await (await apiFetch(`/v1/videos/${job.id}/content`)).blob();
+    const url = URL.createObjectURL(blob);
+    const secs = Math.round((performance.now() - t0) / 1000);
+    answer.innerHTML = `<video class="gen-image" controls playsinline loop src="${url}"></video>
+      <div class="gen-image-meta">${escapeHtml(job.size)} · ${job.seconds} s · ${t("ready in")} ${Math.floor(secs / 60)} min ${secs % 60} s · <a href="${url}" download="localmesh-video.mp4">${escapeHtml(t("Download"))}</a></div>`;
+  } catch (err) {
+    answer.innerHTML = `<div class="error-text">${escapeHtml(t("Video not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
   } finally {
     ribbon.remove();
     scrollFeedToBottom(true);
@@ -2860,6 +2911,9 @@ async function sendPrompt(text) {
   }
   if (cadModeToggle && cadModeToggle.checked) {
     return sendCadPrompt(text.trim());
+  }
+  if (videoModeToggle && videoModeToggle.checked && media.video) {
+    return sendVideoPrompt(text.trim());
   }
   setEmptyState("none");
 

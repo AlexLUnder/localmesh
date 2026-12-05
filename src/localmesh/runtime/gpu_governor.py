@@ -1,0 +1,513 @@
+"""LocalMesh governs the GPU: one queue decides which service holds the card.
+
+A GPU shared by several services (the chat model, an image worker, a video model, Ollama) needs one referee.
+Before this module each service ran its own turns (the image worker stopped the chat model when it had
+work), and LocalMesh could only wait. Now LocalMesh is the referee:
+
+* every job asks for a **lease** on a tenant ("llm", "flux", "video"); leases of the tenant that holds the
+  GPU run at once, others wait while the governor switches: the current holder releases the card (the chat
+  server is stopped, the image model unloaded, the video worker closed) and the next one is prepared;
+* a holder that is working is never interrupted: a switch waits for its active leases to end and for the
+  service itself to be idle (the chat server's /slots, the image worker's GPU lock);
+* the default tenant (the chat model) comes first: it gets the card back as soon as another holder is idle,
+  and after a switch back it keeps the card for `min_default_s` while chats keep coming, so images and
+  chats do not ping-pong; a batch of images or videos runs in one turn, up to `max_turn_s` when chats wait;
+* when nothing asks for a non-default holder for `idle_release_s`, the card goes back to the chat model;
+* Ollama is not a tenant (it loads models by itself) but is kept in check: models it left idle in VRAM are
+  unloaded, and all of them when the card changes hands.
+
+Tenants are small objects with four methods (`is_loaded`, `busy`, `release`, `prepare`) so the policy is
+tested with fakes and the real services live in their own classes below.
+"""
+
+from __future__ import annotations
+
+import shlex
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from typing import Callable, Iterator, Optional, Protocol
+
+import httpx
+
+
+class Tenant(Protocol):
+    name: str
+
+    def is_loaded(self) -> bool: ...  # holds VRAM now
+    def busy(self) -> bool: ...  # working on something LocalMesh did not lease (must not be stopped)
+    def release(self) -> None: ...  # free the card; blocks until it is free
+    def prepare(self) -> None: ...  # make the service ready on the card; blocks until it is
+
+
+class GpuBusy(RuntimeError):
+    """The lease could not be had in time (or was cancelled)."""
+
+
+class GpuGovernor:
+    def __init__(
+        self,
+        tenants: dict[str, Tenant],
+        default: str,
+        *,
+        min_default_s: float = 120.0,
+        quiet_s: float = 45.0,
+        max_turn_s: float = 300.0,
+        idle_release_s: float = 60.0,
+        janitor: Optional["OllamaJanitor"] = None,
+        clock: Callable[[], float] = time.monotonic,
+        log: Callable[[str], None] = lambda m: print(f"[LocalMesh GPU] {m}", file=sys.stderr),
+        background: bool = True,
+    ) -> None:
+        if default not in tenants:
+            raise ValueError(f"default tenant '{default}' is not configured")
+        self.tenants = tenants
+        self.default = default
+        self.min_default_s = min_default_s
+        self.quiet_s = quiet_s
+        self.max_turn_s = max_turn_s
+        self.idle_release_s = idle_release_s
+        self.janitor = janitor
+        self.clock = clock
+        self.log = log
+        self._cv = threading.Condition()
+        self.active = {n: 0 for n in tenants}
+        self.waiting = {n: 0 for n in tenants}
+        now = clock()
+        self.last_used = {n: now for n in tenants}
+        self.switching: Optional[tuple[str, str]] = None  # (from, to) while a switch runs
+        self.turn_started = now
+        self.holder: Optional[str] = self._detect_holder()
+        self.history: list[dict] = []  # recent switches, for the UI
+        self._stop = threading.Event()
+        if background:
+            threading.Thread(target=self._loop, name="gpu-governor", daemon=True).start()
+
+    # -- state ---------------------------------------------------------------------------------
+    def _detect_holder(self) -> Optional[str]:
+        try:
+            if self.tenants[self.default].is_loaded():
+                return self.default
+            for name, t in self.tenants.items():
+                if name != self.default and t.is_loaded():
+                    return name
+        except Exception as exc:  # a probe failed: decide on the first lease
+            self.log(f"could not tell who holds the GPU: {exc}")
+        return None
+
+    def status(self) -> dict:
+        with self._cv:
+            now = self.clock()
+            return {
+                "holder": self.holder,
+                "switching": list(self.switching) if self.switching else None,
+                "active": dict(self.active),
+                "waiting": dict(self.waiting),
+                "held_for_s": round(now - self.turn_started),
+                "history": self.history[-10:],
+            }
+
+    def holder_busy(self) -> bool:
+        """The current holder is working (leased or by itself): a newcomer would wait for it to finish."""
+        with self._cv:
+            holder = self.holder
+            if holder is None or self.switching:
+                return bool(self.switching)
+            if self.active.get(holder):
+                return True
+        try:
+            return self.tenants[holder].busy()
+        except Exception:
+            return False
+
+    # -- policy --------------------------------------------------------------------------------
+    def _may_switch_to(self, name: str) -> bool:
+        """Called with the lock held, when `name` waits and the holder is someone else."""
+        holder = self.holder
+        if holder is None:
+            return True
+        if self.active[holder]:
+            return False
+        now = self.clock()
+        if name == self.default:
+            # the chat model comes first, but a batch of the holder's own jobs may finish (up to max_turn_s)
+            return not (self.waiting[holder] and now - self.turn_started < self.max_turn_s)
+        if holder == self.default:
+            recent_chat = now - self.last_used[self.default] < self.quiet_s
+            if recent_chat and now - self.turn_started < self.min_default_s:
+                return False  # just switched back and chats keep coming: let them have the card
+        return True
+
+    def _must_drain(self, name: str) -> bool:
+        """New leases of the holder wait (so it drains) when others have waited a full turn."""
+        if name != self.holder:
+            return False
+        others = any(self.waiting[n] for n in self.tenants if n != name)
+        return others and self.clock() - self.turn_started >= self.max_turn_s
+
+    # -- leases --------------------------------------------------------------------------------
+    @contextmanager
+    def lease(self, name: str, *, cancel: Optional[threading.Event] = None, timeout_s: Optional[float] = None,
+              notify: Optional[Callable[[str], None]] = None) -> Iterator[None]:
+        self.acquire(name, cancel=cancel, timeout_s=timeout_s, notify=notify)
+        try:
+            yield
+        finally:
+            self.release(name)
+
+    def acquire(self, name: str, *, cancel: Optional[threading.Event] = None, timeout_s: Optional[float] = None,
+                notify: Optional[Callable[[str], None]] = None) -> None:
+        if name not in self.tenants:
+            raise KeyError(f"unknown GPU tenant '{name}'")
+        deadline = None if timeout_s is None else self.clock() + timeout_s
+        told = False
+        with self._cv:
+            self.waiting[name] += 1
+        try:
+            while True:
+                switch_from: Optional[str] = None
+                with self._cv:
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            raise GpuBusy("cancelled")
+                        if deadline is not None and self.clock() >= deadline:
+                            raise GpuBusy(f"the GPU stayed with {self.holder} for {timeout_s:.0f} s")
+                        if self.switching is None and self.holder == name and not self._must_drain(name):
+                            self.active[name] += 1
+                            self.last_used[name] = self.clock()
+                            return
+                        if self.switching is None and self.holder != name and self._may_switch_to(name) \
+                                and not self._holder_busy_unlocked():
+                            switch_from = self.holder
+                            self.switching = (switch_from or "", name)
+                            break
+                        if notify is not None and not told:
+                            told = True
+                            notify(f"waiting for the GPU ({self.holder or 'nobody'} has it)")
+                        self._cv.wait(1.0)
+                self._switch(switch_from, name, notify)
+        finally:
+            with self._cv:
+                self.waiting[name] -= 1
+                self._cv.notify_all()
+
+    def _holder_busy_unlocked(self) -> bool:
+        holder = self.holder
+        if holder is None:
+            return False
+        try:
+            return self.tenants[holder].busy()
+        except Exception:
+            return False
+
+    def release(self, name: str) -> None:
+        with self._cv:
+            self.active[name] = max(0, self.active[name] - 1)
+            self.last_used[name] = self.clock()
+            self._cv.notify_all()
+
+    def _switch(self, frm: Optional[str], to: str, notify: Optional[Callable[[str], None]] = None) -> None:
+        """Runs without the lock; `self.switching` keeps everybody else out."""
+        t0 = self.clock()
+        ok = False
+        try:
+            if notify is not None:
+                notify(f"switching the GPU from {frm or 'nobody'} to {to}")
+            self.log(f"switch {frm or '-'} -> {to}")
+            if frm:
+                self.tenants[frm].release()
+            if self.janitor is not None:
+                self.janitor.free(everything=True)
+            self.tenants[to].prepare()
+            ok = True
+        finally:
+            with self._cv:
+                if ok:
+                    self.holder = to
+                    self.turn_started = self.clock()
+                    self.last_used[to] = self.turn_started
+                else:
+                    self.holder = self._detect_holder()
+                self.history.append({"from": frm, "to": to, "ok": ok, "seconds": round(self.clock() - t0, 1),
+                                     "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                del self.history[:-50]
+                self.switching = None
+                self._cv.notify_all()
+
+    # -- background ----------------------------------------------------------------------------
+    def tick(self) -> None:
+        """Give the card back to the default tenant after an idle non-default turn; keep Ollama in check."""
+        go = None
+        with self._cv:
+            h = self.holder
+            if (self.switching is None and h is not None and h != self.default and not self.active[h]
+                    and not any(self.waiting.values()) and self.clock() - self.last_used[h] >= self.idle_release_s
+                    and not self._holder_busy_unlocked()):
+                go = h
+                self.switching = (h, self.default)
+            elif self.switching is None and h is None and not any(self.waiting.values()):
+                go = ""  # nobody holds it (e.g. a failed switch): bring the default back
+                self.switching = ("", self.default)
+        if go is not None:
+            try:
+                self._switch(go or None, self.default)
+            except Exception as exc:
+                self.log(f"could not give the GPU back to {self.default}: {exc}")
+        if self.janitor is not None:
+            try:
+                self.janitor.free(everything=False)
+            except Exception as exc:
+                self.log(f"Ollama check failed: {exc}")
+
+    def _loop(self) -> None:
+        while not self._stop.wait(5.0):
+            try:
+                self.tick()
+            except Exception as exc:
+                self.log(f"tick failed: {exc}")
+
+    def close(self) -> None:
+        self._stop.set()
+
+
+# --------------------------------------------------------------------------------------------
+# Ollama: not a tenant, kept in check
+# --------------------------------------------------------------------------------------------
+
+
+class OllamaJanitor:
+    """Unloads models Ollama left idle in VRAM (and all of them when the card changes hands).
+
+    Ollama moves a model's `expires_at` forward on every use, so an `expires_at` that has not changed for
+    `idle_s` means nobody used the model in that time.
+    """
+
+    def __init__(self, urls: list[str], *, idle_s: float = 120.0, clock: Callable[[], float] = time.monotonic,
+                 log: Callable[[str], None] = lambda m: print(f"[LocalMesh GPU] {m}", file=sys.stderr)) -> None:
+        self.urls = [u.rstrip("/") for u in urls if u]
+        self.idle_s = idle_s
+        self.clock = clock
+        self.log = log
+        self._seen: dict[tuple[str, str], tuple[str, float]] = {}  # (url, model) -> (expires_at, first seen)
+        self.unloaded: list[dict] = []
+
+    def _ps(self, url: str) -> list[dict]:
+        try:
+            r = httpx.get(f"{url}/api/ps", timeout=3.0)
+            return r.json().get("models", []) if r.status_code == 200 else []
+        except (httpx.HTTPError, ValueError):
+            return []
+
+    def _unload(self, url: str, model: str, why: str) -> None:
+        try:
+            httpx.post(f"{url}/api/generate", json={"model": model, "keep_alive": 0}, timeout=30.0)
+            self.log(f"unloaded Ollama model {model} at {url} ({why})")
+            self.unloaded.append({"url": url, "model": model, "why": why, "at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+            del self.unloaded[:-50]
+        except httpx.HTTPError as exc:
+            self.log(f"could not unload Ollama model {model} at {url}: {exc}")
+
+    def loaded(self) -> list[dict]:
+        return [{"url": u, "model": m.get("name"), "vram_gb": round((m.get("size_vram") or 0) / 1e9, 1)}
+                for u in self.urls for m in self._ps(u)]
+
+    def free(self, *, everything: bool) -> None:
+        now = self.clock()
+        alive = set()
+        for url in self.urls:
+            for m in self._ps(url):
+                name = str(m.get("name") or "")
+                if not name or not (m.get("size_vram") or 0):
+                    continue  # CPU-only models do not take VRAM
+                key = (url, name)
+                alive.add(key)
+                expires = str(m.get("expires_at") or "")
+                prev = self._seen.get(key)
+                if prev is None or prev[0] != expires:
+                    self._seen[key] = (expires, now)
+                    prev = self._seen[key]
+                if everything:
+                    self._unload(url, name, "the GPU changes hands")
+                elif now - prev[1] >= self.idle_s:
+                    self._unload(url, name, f"idle for {int(now - prev[1])} s")
+        for key in list(self._seen):
+            if key not in alive:
+                self._seen.pop(key, None)
+
+
+# --------------------------------------------------------------------------------------------
+# Real tenants
+# --------------------------------------------------------------------------------------------
+
+
+def _run_command(cmd: str, timeout_s: float = 60.0) -> None:
+    argv = shlex.split(cmd, posix=not sys.platform.startswith("win"))
+    subprocess.run(argv, check=False, capture_output=True, timeout=timeout_s)
+
+
+def _wait(cond: Callable[[], bool], timeout_s: float, poll_s: float = 2.0) -> bool:
+    end = time.monotonic() + timeout_s
+    while time.monotonic() < end:
+        try:
+            if cond():
+                return True
+        except Exception:
+            pass
+        time.sleep(poll_s)
+    return False
+
+
+class ExternalLlmTenant:
+    """A llama-server LocalMesh does not own (e.g. the user's Qwen4), stopped and started by commands."""
+
+    def __init__(self, name: str, base_url: str, *, stop_cmd: str, start_cmd: str, stop_timeout_s: float = 90.0,
+                 start_timeout_s: float = 300.0) -> None:
+        self.name = name
+        self.base_url = base_url.rstrip("/").removesuffix("/v1")
+        self.stop_cmd = stop_cmd
+        self.start_cmd = start_cmd
+        self.stop_timeout_s = stop_timeout_s
+        self.start_timeout_s = start_timeout_s
+
+    def is_loaded(self) -> bool:
+        try:
+            return httpx.get(f"{self.base_url}/health", timeout=2.0).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def busy(self) -> bool:
+        try:
+            r = httpx.get(f"{self.base_url}/slots", timeout=2.0)
+            return r.status_code == 200 and any(s.get("is_processing") for s in r.json())
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return False
+
+    def release(self) -> None:
+        _run_command(self.stop_cmd)
+        if not _wait(lambda: not self.is_loaded(), self.stop_timeout_s):
+            raise RuntimeError(f"{self.name} did not stop within {self.stop_timeout_s:.0f} s")
+        time.sleep(3.0)  # let the driver hand the VRAM back
+
+    def prepare(self) -> None:
+        if self.is_loaded():
+            return
+        _run_command(self.start_cmd)
+        if not _wait(self.is_loaded, self.start_timeout_s, poll_s=3.0):
+            raise RuntimeError(f"{self.name} did not come back within {self.start_timeout_s:.0f} s")
+
+
+class FluxTenant:
+    """The FLUX image worker with its own turns switched off: LocalMesh frees the card, the worker renders."""
+
+    def __init__(self, name: str, url: str, *, token: Optional[str] = None) -> None:
+        self.name = name
+        self.url = url.rstrip("/").removesuffix("/health")
+        self.headers = {"Authorization": f"Bearer {token}"} if token else {}
+
+    def _health(self) -> dict:
+        try:
+            r = httpx.get(f"{self.url}/health", headers=self.headers, timeout=3.0)
+            return r.json() if r.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            return {}
+
+    def is_loaded(self) -> bool:
+        return bool(self._health().get("warm"))
+
+    def busy(self) -> bool:
+        return bool(self._health().get("busy"))  # the shared GPU lock exists: a render is running
+
+    def release(self) -> None:
+        def unloaded() -> bool:
+            r = httpx.post(f"{self.url}/unload", headers=self.headers, timeout=30.0)
+            return r.status_code == 200
+        if not _wait(unloaded, 300.0, poll_s=3.0):
+            raise RuntimeError("the image worker kept the GPU (a render did not finish within 5 min)")
+        time.sleep(2.0)
+
+    def prepare(self) -> None:
+        return None  # the worker loads FLUX on its first /generate
+
+
+class VideoTenant:
+    """LocalMesh's video worker (runtime/video_worker.py in its own Python environment): started when it gets
+    the card, closed when it gives it back, so the VRAM is free for the others."""
+
+    def __init__(self, name: str, python: str, model_dir: str, *, port: int = 11437, lock_path: Optional[str] = None,
+                 load_timeout_s: float = 900.0) -> None:
+        from pathlib import Path
+
+        self.name = name
+        self.python = python
+        self.model_dir = model_dir
+        self.port = port
+        self.lock_path = lock_path
+        self.load_timeout_s = load_timeout_s
+        self.url = f"http://127.0.0.1:{port}"
+        self.script = str(Path(__file__).with_name("video_worker.py"))
+        self.proc: Optional[subprocess.Popen] = None
+        self.last_error = ""
+
+    def _health(self) -> dict:
+        try:
+            r = httpx.get(f"{self.url}/health", timeout=2.0)
+            return r.json() if r.status_code == 200 else {}
+        except (httpx.HTTPError, ValueError):
+            return {}
+
+    def is_loaded(self) -> bool:
+        return bool(self._health().get("loaded"))
+
+    def busy(self) -> bool:
+        return bool(self._health().get("busy"))
+
+    def prepare(self) -> None:
+        if self.is_loaded():
+            return
+        argv = [self.python, self.script, "--model", self.model_dir, "--port", str(self.port)]
+        if self.lock_path:
+            argv += ["--lock", self.lock_path]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=flags)
+        end = time.monotonic() + self.load_timeout_s
+        while time.monotonic() < end:
+            h = self._health()
+            if h.get("loaded"):
+                return
+            if h.get("error") or (self.proc.poll() is not None):
+                err = h.get("error") or (self.proc.stderr.read().decode(errors="replace")[-800:] if self.proc.stderr else "")
+                self.last_error = err
+                self.release()
+                raise RuntimeError(f"the video worker did not start: {err}")
+            time.sleep(3.0)
+        self.release()
+        raise RuntimeError(f"the video model did not load within {self.load_timeout_s:.0f} s")
+
+    def release(self) -> None:
+        try:
+            httpx.post(f"{self.url}/unload", timeout=10.0)
+        except httpx.HTTPError:
+            pass
+        if self.proc is not None:
+            try:
+                self.proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.proc = None
+        _wait(lambda: not self._health(), 30.0, poll_s=1.0)
+        time.sleep(2.0)
+
+    def generate(self, body: dict, timeout_s: float = 3600.0) -> bytes:
+        r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
+        if r.status_code != 200:
+            try:
+                detail = r.json().get("detail")
+            except ValueError:
+                detail = r.text[:300]
+            raise RuntimeError(f"video worker HTTP {r.status_code}: {detail}")
+        return r.content
+
+    def progress(self) -> float:
+        return float(self._health().get("progress") or 0.0)

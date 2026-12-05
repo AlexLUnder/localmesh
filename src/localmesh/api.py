@@ -185,6 +185,18 @@ class SpeechRequest(BaseModel):
     speed: Optional[float] = None
 
 
+class VideoRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    prompt: str = Field(min_length=1, max_length=4000)
+    model: Optional[str] = None
+    seconds: Union[int, str] = 5
+    size: Optional[str] = None
+    quality: Optional[str] = None
+    seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
+    input_reference_base64: Optional[str] = None
+
+
 class CadJobRequest(BaseModel):
     prompt: str = Field(default="", max_length=8000)
     code: Optional[str] = Field(default=None, max_length=60000)
@@ -782,6 +794,14 @@ def create_app(
     speech_url: Optional[str] = None,
     speech_api_key: Optional[str] = None,
     speech_voice: Optional[str] = None,
+    gpu_governor: bool = False,
+    gpu_llm_stop_cmd: Optional[str] = None,
+    gpu_llm_start_cmd: Optional[str] = None,
+    gpu_ollama: Optional[list[str]] = None,
+    governor=None,
+    video_python: Optional[str] = None,
+    video_model: Optional[str] = None,
+    gpu_lock_path: Optional[str] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -872,9 +892,58 @@ def create_app(
     def _gpu_status_payload() -> Optional[dict]:
         return _gpu_status(external_map.values(), gpu_neighbor_list)
 
+    # -- GPU governor (serve --gpu-governor): LocalMesh decides who holds the card ---------------
+    from localmesh.runtime import gpu_governor as _gg
+
+    gov = governor
+    if gov is None and gpu_governor and not mock:
+        if not external_map or not (gpu_llm_stop_cmd and gpu_llm_start_cmd):
+            raise ValueError("--gpu-governor needs --external (the chat model server) and the commands that stop "
+                             "and start it (LOCALMESH_GPU_LLM_STOP_CMD / LOCALMESH_GPU_LLM_START_CMD).")
+        _srv = next(iter(external_map.values()))
+        _tenants: dict[str, Any] = {"llm": _gg.ExternalLlmTenant(_srv.label, _srv.base_url, stop_cmd=gpu_llm_stop_cmd,
+                                                                start_cmd=gpu_llm_start_cmd)}
+        if image_worker:
+            _tenants["flux"] = _gg.FluxTenant("flux", image_worker, token=image_worker_token)
+        if video_python and video_model:
+            _tenants["video"] = _gg.VideoTenant("video", video_python, video_model, lock_path=gpu_lock_path)
+        gov = _gg.GpuGovernor(_tenants, "llm", janitor=_gg.OllamaJanitor(gpu_ollama) if gpu_ollama else None)
+
+    class _GovernorGate:
+        """Pool hook: a generation on the external chat model holds an "llm" lease for its whole run."""
+
+        def _tenant(self, model) -> Optional[str]:
+            return "llm" if gov is not None and model is not None and model.filename in external_map else None
+
+        def acquire(self, model) -> bool:
+            if self._tenant(model) is None:
+                return False
+            gov.acquire("llm")
+            return True
+
+        def release(self, model_id: str) -> None:
+            try:
+                model = registry.get(model_id)
+            except KeyError:
+                return
+            if self._tenant(model) is not None:
+                gov.release("llm")
+
+    _governor_gate = _GovernorGate() if gov is not None else None
+
+    def _governor_bring_llm(notify=None, cancel=None) -> None:
+        """Make sure the chat model holds the card before a model is picked (it may be stopped for a turn)."""
+        if gov is None or gov.holder == "llm" and not gov.switching:
+            return
+        gov.acquire("llm", cancel=cancel, notify=notify)
+        gov.release("llm")
+
     def _wait_for_external(role, cancel_event, notify) -> None:
         """Hold a step while the external server for its role is paused (e.g. Qwen4 stopped for a FLUX turn)."""
         if not external_map:
+            return
+        if gov is not None:
+            _governor_bring_llm(notify, cancel_event)
             return
         from localmesh.runtime.external import paused_server_for_role
 
@@ -899,7 +968,7 @@ def create_app(
 
     def _claim_gpu_for_chat() -> Optional[str]:
         """Chat priority (serve --chat-priority): free a neighbour that holds the GPU warm but idle."""
-        if not chat_priority or not gpu_neighbor_list:
+        if not chat_priority or not gpu_neighbor_list or gov is not None:
             return None
         from localmesh.runtime.gpu_status import claim_gpu_for_chat
 
@@ -1019,6 +1088,7 @@ def create_app(
     def _new_pool(pool_profile) -> ModelPoolManager:
         pool = ModelPoolManager(backend, pool_profile)
         pool.on_generation = _record_metric
+        pool.gpu_gate = _governor_gate
         return pool
 
     state: dict = {
@@ -1431,7 +1501,8 @@ def create_app(
             # who holds the shared GPU: the external LLM's label, a neighbour's name (e.g. "flux"), or None
             "turn": (_gpu_status_payload() or {}).get("holder"),
             # brokered services: /v1/images/generations (FLUX worker) and /v1/audio/* (Speaches)
-            "media": {"images": images is not None, "speech": speech is not None},
+            "media": {"images": images is not None, "speech": speech is not None,
+                      "video": gov is not None and "video" in gov.tenants},
         }
 
     @app.get("/api/metrics/dashboard")
@@ -2470,6 +2541,19 @@ def create_app(
         into a GPU that is busy anyway."""
         if not external_map:
             return None
+        if gov is not None:
+            holder = gov.holder
+            if holder != "llm" and holder is not None and gov.holder_busy():
+                # another job is working on the card: say so at once (the phone shows "Omen busy")
+                retry = 300 if holder == "video" else 60
+                label = next(iter(external_map.values())).label
+                return _UpstreamError(503, f"The GPU is in use by {holder}, so {label} is paused. Retry in about {retry} s.",
+                                      err_type="gpu_turn", extra={"holder": holder, "model": label, "retry_after_s": retry})
+            try:
+                _governor_bring_llm()  # idle holder: switch now (about a minute) and serve the request
+            except _gg.GpuBusy as exc:
+                return _UpstreamError(503, str(exc), err_type="gpu_turn", extra={"holder": gov.holder or "other", "retry_after_s": 60})
+            return None
         from localmesh.runtime.external import paused_server_for_role
 
         named = _named_spec(model_name)
@@ -3162,6 +3246,172 @@ def create_app(
                        ttft_ms=0.0, total_ms=(time.perf_counter() - t0) * 1000, tokens_per_second=0.0,
                        wait_ms=wait_ms, ok=not error, error=error)
 
+    from contextlib import nullcontext as _nullcontext
+
+    def _flux_lease():
+        """With the governor the image worker renders only in a flux turn LocalMesh prepared."""
+        if gov is not None and "flux" in gov.tenants:
+            return gov.lease("flux", timeout_s=900)
+        return _nullcontext()
+
+    @app.get("/api/gpu")
+    def gpu_governor_status() -> dict:
+        if gov is None:
+            return {"governor": False}
+        out = {"governor": True, **gov.status()}
+        if gov.janitor is not None:
+            out["ollama"] = {"loaded": gov.janitor.loaded(), "unloaded": gov.janitor.unloaded[-10:]}
+        return out
+
+    # -- the image worker's own API, served by LocalMesh: apps that talked to the worker directly (the Living
+    #    Table game) point FLUX_HTTP_URL here and keep their code, while LocalMesh decides the turns --------
+    def _flux_turn_label() -> str:
+        if gov is None:
+            return "idle"
+        st = gov.status()
+        sw = st["switching"]
+        if sw:
+            return "preparing" if sw[1] == "flux" else "restoring"
+        return "flux" if st["holder"] == "flux" else "idle"
+
+    @app.get("/flux/health")
+    def flux_health() -> Any:
+        if images is None:
+            return JSONResponse(status_code=503, content={"detail": "no image worker configured"})
+        h = images.health()
+        if h is None:
+            return JSONResponse(status_code=503, content={"detail": "worker not ready"})
+        return {**h, "turn": _flux_turn_label(), "governed_by": "localmesh" if gov is not None else None}
+
+    @app.post("/flux/unload")
+    def flux_unload() -> Any:
+        if images is None:
+            return JSONResponse(status_code=503, content={"detail": "no image worker configured"})
+        r = _httpx.post(f"{images.url}/unload", headers=images._headers(), timeout=30.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+
+    @app.post("/flux/generate")
+    async def flux_generate(request: Request) -> Any:
+        """The worker's /generate. Outside a flux turn: 503 + Retry-After at once while LocalMesh prepares the
+        turn in the background (the protocol the worker itself used, so callers' retry loops keep working)."""
+        if images is None:
+            return JSONResponse(status_code=503, content={"detail": "no image worker configured"})
+        body = await request.body()
+        if gov is not None and "flux" in gov.tenants and (gov.holder != "flux" or gov.switching):
+            def prepare() -> None:
+                try:
+                    with gov.lease("flux", timeout_s=900):
+                        pass  # the turn stays with flux until it has been idle for a while
+                except Exception as exc:
+                    print(f"[LocalMesh GPU] flux turn not prepared: {exc}", file=sys.stderr)
+            if not gov.waiting.get("flux"):
+                threading.Thread(target=prepare, daemon=True).start()
+            return JSONResponse(status_code=503, content={"detail": "LLM server turn in progress, retry later"},
+                                headers={"Retry-After": "20", "X-Turn-Wait": "preparing"})
+
+        def forward() -> _httpx.Response:
+            with _flux_lease():
+                return _httpx.post(f"{images.url}/generate", content=body, headers={**images._headers(),
+                                   "Content-Type": "application/json"}, timeout=600.0)
+        try:
+            r = await asyncio.to_thread(forward)
+        except _gg.GpuBusy as exc:
+            return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "30"})
+        except _httpx.HTTPError as exc:
+            return JSONResponse(status_code=503, content={"detail": f"image worker unreachable: {exc}"})
+        headers = {k: v for k, v in r.headers.items() if k.lower() in {"retry-after", "x-turn-wait"}}
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=headers)
+
+    # -- video (Wan 2.2 TI2V-5B in LocalMesh's video worker, in governed GPU turns) -------------
+    video_jobs: dict[str, dict] = {}
+    video_dir = (db_path.parent / "videos") if db_path is not None else (default_localmesh_dir() / "videos")
+    _video_lock = threading.Lock()
+
+    def _video_tenant():
+        return gov.tenants.get("video") if gov is not None else None
+
+    def _video_snapshot(job: dict) -> dict:
+        out = {k: v for k, v in job.items() if not k.startswith("_")}
+        if job["status"] == "in_progress" and job.get("_rendering"):
+            vt = _video_tenant()
+            try:
+                out["progress"] = round(100 * vt.progress()) if vt is not None else 0
+            except Exception:
+                pass
+        return out
+
+    def _run_video(job: dict, body: dict) -> None:
+        vt = _video_tenant()
+        t0 = time.perf_counter()
+        try:
+            job["status"] = "in_progress"
+            with gov.lease("video", timeout_s=3600):
+                job["_rendering"] = True
+                data = vt.generate(body)
+            video_dir.mkdir(parents=True, exist_ok=True)
+            (video_dir / f"{job['id']}.mp4").write_bytes(data)
+            job.update(status="completed", progress=100, completed_at=int(time.time()),
+                       render_s=round(time.perf_counter() - t0))
+            _record_media("wan2.2-ti2v-5b", "video", t0)
+        except Exception as exc:
+            job.update(status="failed", error={"message": str(exc)[:500]})
+            _record_media("wan2.2-ti2v-5b", "video", t0, error=str(exc)[:200])
+        finally:
+            job["_rendering"] = False
+
+    @app.post("/v1/videos")
+    def create_video(req: VideoRequest) -> Any:
+        """A clip from a prompt (and optionally a first image), rendered when LocalMesh gives video the GPU.
+        Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content."""
+        if _video_tenant() is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
+                "LOCALMESH_VIDEO_MODEL).", status=404))
+        try:
+            secs = max(1, min(10, int(str(req.seconds).strip() or 5)))
+        except ValueError:
+            return JSONResponse(status_code=400, content=openai_error("seconds must be a number from 1 to 10."))
+        portrait = False
+        if req.size:
+            try:
+                w, h = (int(x) for x in req.size.lower().split("x"))
+                portrait = h > w
+            except ValueError:
+                return JSONResponse(status_code=400, content=openai_error("size must look like 1280x720."))
+        width, height = (704, 1280) if portrait else (1280, 704)  # the model's native 720p sizes
+        steps = {"low": 20, "fast": 20, "high": 50}.get((req.quality or "").lower(), 30)
+        body = {"prompt": req.prompt, "width": width, "height": height, "num_frames": 24 * secs + 1, "steps": steps,
+                "seed": req.seed, "image_base64": req.input_reference_base64}
+        job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
+               "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
+               "prompt": req.prompt, "error": None}
+        with _video_lock:
+            video_jobs[job["id"]] = job
+            while len(video_jobs) > 100:
+                video_jobs.pop(next(iter(video_jobs)))
+        threading.Thread(target=_run_video, args=(job, body), daemon=True).start()
+        return _video_snapshot(job)
+
+    @app.get("/v1/videos")
+    def list_videos() -> dict:
+        return {"object": "list", "data": [_video_snapshot(j) for j in reversed(list(video_jobs.values()))]}
+
+    @app.get("/v1/videos/{video_id}")
+    def get_video(video_id: str) -> Any:
+        job = video_jobs.get(video_id)
+        if job is None:
+            return JSONResponse(status_code=404, content=openai_error(f"Video '{video_id}' not found.", status=404))
+        return _video_snapshot(job)
+
+    @app.get("/v1/videos/{video_id}/content")
+    def video_content(video_id: str) -> Any:
+        job = video_jobs.get(video_id)
+        path = video_dir / f"{video_id}.mp4"
+        if job is None or job["status"] != "completed" or not path.is_file():
+            return JSONResponse(status_code=404, content=openai_error("The video is not ready.", status=404))
+        return Response(content=path.read_bytes(), media_type="video/mp4",
+                        headers={"Content-Disposition": f'attachment; filename="{video_id}.mp4"'})
+
     @app.get("/api/media")
     def media_status() -> dict:
         out: dict[str, Any] = {"images": None, "speech": None}
@@ -3171,6 +3421,7 @@ def create_app(
                              "turn": (h or {}).get("turn"), "last_error": images.last_error}
         if speech is not None:
             out["speech"] = speech.status()
+        out["video"] = {"model": "wan2.2-ti2v-5b"} if _video_tenant() is not None else None
         return out
 
     @app.post("/v1/images/generations")
@@ -3188,10 +3439,13 @@ def create_app(
         for i in range(req.n):
             t0 = time.perf_counter()
             try:
-                out = images.generate(req.prompt, width=width, height=height, steps=steps,
-                                      guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
-                                      seed=None if req.seed is None else req.seed + i,
-                                      references_b64=req.reference_images_base64)
+                with _flux_lease():
+                    out = images.generate(req.prompt, width=width, height=height, steps=steps,
+                                          guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
+                                          seed=None if req.seed is None else req.seed + i,
+                                          references_b64=req.reference_images_base64)
+            except _gg.GpuBusy as exc:
+                return _media_error(MediaError(503, str(exc), retry_after_s=60))
             except MediaError as exc:
                 _record_media("flux", "image", t0, error=exc.message)
                 return _media_error(exc)

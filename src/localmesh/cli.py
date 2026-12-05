@@ -588,6 +588,13 @@ def serve(
         None, "--speech-voice", envvar="LOCALMESH_SPEECH_VOICE",
         help="Default voice for /v1/audio/speech (e.g. if_sara for Italian with Kokoro).",
     ),
+    gpu_governor: bool = typer.Option(
+        False, "--gpu-governor", envvar="LOCALMESH_GPU_GOVERNOR",
+        help="LocalMesh decides who holds the GPU: one queue for the --external chat model, the --image-worker and "
+        "video; it stops and starts the chat server with LOCALMESH_GPU_LLM_STOP_CMD / LOCALMESH_GPU_LLM_START_CMD "
+        "and unloads idle Ollama models (LOCALMESH_GPU_OLLAMA, comma-separated URLs). The image worker's own turns "
+        "must be switched off.",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     explicit_token = bool(token)
@@ -650,6 +657,13 @@ def serve(
         speech_url=speech_url,
         speech_api_key=os.environ.get("LOCALMESH_SPEECH_KEY") or None,
         speech_voice=speech_voice,
+        gpu_governor=gpu_governor,
+        gpu_llm_stop_cmd=os.environ.get("LOCALMESH_GPU_LLM_STOP_CMD") or None,
+        gpu_llm_start_cmd=os.environ.get("LOCALMESH_GPU_LLM_START_CMD") or None,
+        gpu_ollama=[u.strip() for u in os.environ.get("LOCALMESH_GPU_OLLAMA", "").split(",") if u.strip()] or None,
+        video_python=os.environ.get("LOCALMESH_VIDEO_PYTHON") or None,
+        video_model=os.environ.get("LOCALMESH_VIDEO_MODEL") or None,
+        gpu_lock_path=os.environ.get("LOCALMESH_GPU_LOCK") or None,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 
