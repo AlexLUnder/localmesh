@@ -125,6 +125,35 @@ def test_idle_turn_goes_back_to_the_chat_model_and_nobody_is_recovered() -> None
     assert gov.holder == "llm"
 
 
+def test_images_in_bursts_keep_the_card_longer_but_a_chat_still_takes_it() -> None:
+    gov, t, log, clock = make(idle_release_s=60, max_idle_release_s=240, burst_window_s=600)
+    clock.t += 200
+
+    def image_then_idle(idle: float) -> None:
+        with gov.lease("flux"):
+            pass
+        clock.t += idle
+        gov.tick()
+
+    image_then_idle(61)
+    assert gov.holder == "llm"  # first turn: the usual idle wait
+    assert gov.status()["idle_release_s"] is None
+    clock.t += 50  # another image soon after (chats quiet): it came back within the burst window
+    image_then_idle(61)
+    assert gov.holder == "flux" and gov.idle_release_for("flux") == 120
+    clock.t += 60
+    gov.tick()
+    assert gov.holder == "llm"
+    clock.t += 50
+    image_then_idle(200)
+    assert gov.holder == "flux" and gov.idle_release_for("flux") == 240  # capped
+    with gov.lease("llm"):  # a chat does not wait for the longer hold
+        assert gov.holder == "llm"
+    clock.t += 601  # a quiet stretch: the next image turn starts from the usual wait again
+    image_then_idle(61)
+    assert gov.holder == "llm" and gov.streak["flux"] == 0
+
+
 def test_a_failed_switch_leaves_a_consistent_state() -> None:
     gov, t, log, clock = make()
     clock.t += 200
