@@ -106,3 +106,14 @@ def test_sandbox_hides_the_environment_and_the_session_bus(monkeypatch) -> None:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=30).stdout
     assert "SECRET-IN-ENV" not in out and "dbus" not in out and "user" not in out.split()
     assert os.environ["LOCALMESH_TOKEN"] == "SECRET-IN-ENV"
+
+
+def test_api_scope_reaches_the_ollama_endpoints(tmp_path: Path) -> None:
+    store = DeviceTokens(tmp_path / "devices.json")
+    _, app_tok = store.add("Bridge", "api")
+    c = TestClient(_app(tmp_path))
+    h = {"Authorization": f"Bearer {app_tok}"}
+    assert c.get("/api/tags", headers=h).status_code == 200
+    assert c.get("/api/version", headers=h).status_code == 200
+    assert c.get("/api/sessions", headers=h).status_code == 403
+    assert c.get("/api/tags").status_code == 401

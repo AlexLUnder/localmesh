@@ -289,6 +289,14 @@ Each device token has a **scope**:
 
 `localmesh devices add "Game" --scope api`, or change an existing one with `localmesh devices scope <id> --scope api`.
 
+## Ollama-compatible API
+
+Apps that only speak Ollama can point at LocalMesh (`http://<node>:8000`) instead of an Ollama server:
+`GET /api/tags`, `POST /api/chat` (NDJSON streaming by default, `tools`, `images`, `think`, `options`, `format`),
+`POST /api/show` and `GET /api/version`. Requests take the same path as `/v1` (and wait for the GPU governor like
+any chat), so a model is never loaded twice on the card. A GPU turn answers the same 503 `gpu_turn` with
+`retry_after_s`. Device tokens with the `api` scope may call these four endpoints.
+
 ## Use with Claude Code, Cline, Cursor, Continue
 
 `/v1/chat/completions` (OpenAI) and `/v1/messages` (Anthropic) run in two modes:

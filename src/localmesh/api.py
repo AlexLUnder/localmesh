@@ -746,14 +746,17 @@ def _is_public_path(path: str) -> bool:
     return path in _PUBLIC_PATHS or path.startswith("/assets/")
 
 
+_OLLAMA_PATHS = {"/api/tags", "/api/chat", "/api/show", "/api/version"}
+
+
 def _scope_allows(scope: str, method: str, path: str) -> bool:
     """What a device token of each scope may call (see localmesh.devices.SCOPES)."""
     if scope == "full":
         return True
     if path.startswith("/v1/") or path == "/v1":
         return True  # the model APIs: every scope
-    if scope == "api":
-        return path.startswith("/flux/")
+    if scope == "api":  # the model APIs: OpenAI (/v1), the image worker (/flux), Ollama's chat endpoints
+        return path.startswith("/flux/") or path in _OLLAMA_PATHS
     if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs
         return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender"}) or (
             method == "POST" and path == "/api/tools/blender/run")
@@ -2606,6 +2609,88 @@ def create_app(
                 "X-Accel-Buffering": "no",
             },
         )
+
+    # -- Ollama's API on top of the direct path (apps that only speak Ollama go through the governor too) ---
+    from localmesh import ollama_api as _oll
+
+    def _ollama_names() -> list[tuple[str, Any]]:
+        from localmesh.runtime.external import _base_id
+
+        seen: dict[str, Any] = {}
+        for m in registry.models:
+            if m.filename in external_map and (not m.explicit_only or m.filename in alt_filenames):
+                seen.setdefault(m.id if m.explicit_only else _base_id(m.id), m)
+        if not seen:  # no external server here: the role aliases still work
+            for alias, role in _direct_role_aliases.items():
+                try:
+                    seen[alias] = registry.select_best_model(role, state["profile"], prefer_available=True)
+                except (RuntimeError, ValueError):
+                    continue
+        return list(seen.items())
+
+    @app.get("/api/version")
+    def ollama_version() -> dict:
+        return {"version": "0.40.0", "localmesh": __version__}
+
+    @app.get("/api/tags")
+    def ollama_tags() -> dict:
+        return {"models": [_oll.tag_entry(f"{name}:latest", spec) for name, spec in _ollama_names()]}
+
+    @app.post("/api/show")
+    def ollama_show(body: dict) -> Any:
+        name = _oll.strip_tag(str(body.get("model") or body.get("name") or ""))
+        spec = _named_spec(name) or dict(_ollama_names()).get(name)
+        if spec is None:
+            return JSONResponse(status_code=404, content={"error": f"model '{name}' not found"})
+        ctx = spec.ctx_size
+        srv = external_map.get(spec.filename)
+        if srv is not None:
+            try:
+                ctx = srv.ctx_size() or ctx
+            except Exception:
+                pass
+        entry = _oll.tag_entry(name, spec)
+        return {"details": entry["details"], "model_info": {"general.architecture": spec.family, f"{spec.family}.context_length": ctx},
+                "capabilities": ["completion", "tools"] + (["vision"] if spec.mmproj_filename else []) + ["thinking"]}
+
+    @app.post("/api/chat")
+    def ollama_chat(body: dict) -> Any:
+        """Ollama /api/chat: NDJSON stream by default, tools, images, think; same 503 gpu_turn as /v1."""
+        t0 = time.perf_counter()
+        name = str(body.get("model") or "")
+        model_name = _oll.strip_tag(name) or "localmesh-coder"
+        messages = _oll.messages_to_openai(body.get("messages") or [])
+        if not messages:
+            return JSONResponse(status_code=400, content={"error": "messages is required"})
+        has_images = _has_images(messages)
+        turn = _gpu_turn(model_name, has_images)
+        if turn is not None:
+            return _openai_upstream_response(turn)
+        model_spec = _resolve_direct_model(model_name, has_images)
+        thinking, effort = _oll.think_setting(body.get("think"))
+        extra, max_tokens, temperature, stop = _oll.options_to_extra(body.get("options"), body.get("format"))
+        if effort:
+            extra["reasoning_effort"] = effort
+        payload = _build_direct_payload(model_spec, messages, max_tokens=max_tokens, temperature=temperature,
+                                        tools=body.get("tools") or None, tool_choice=None, stop=stop,
+                                        thinking=bool(thinking), extra=extra, default_system=False, default_temperature=0.2)
+        try:
+            if body.get("stream", True):
+                chunks = _open_stream(_direct_stream(model_spec, payload))
+
+                def lines() -> Iterator[str]:
+                    try:
+                        yield from _oll.chat_stream(chunks, name or model_name, t0)
+                    except _UpstreamError as exc:
+                        yield json.dumps({"error": exc.message}) + "\n"
+
+                return StreamingResponse(lines(), media_type="application/x-ndjson")
+            data = _direct_completion(model_spec, payload)
+        except _UpstreamError as exc:
+            return _openai_upstream_response(exc)
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content={"error": str(exc)})
+        return _oll.chat_response(data, name or model_name, t0)
 
     @app.get("/v1/models")
     def list_models() -> dict:
