@@ -522,6 +522,44 @@ class ProcessLlmTenant:
         time.sleep(3.0)  # let the driver hand the VRAM back
 
 
+class OllamaTenant:
+    """Ollama, for models LocalMesh forwards to it (apps that pick an Ollama model through LocalMesh's Ollama API).
+
+    Ollama loads a model by itself when a request arrives, so preparing is nothing; giving the card back unloads
+    every model it holds (keep_alive 0) and waits until its VRAM is free."""
+
+    def __init__(self, name: str, url: str, *, release_timeout_s: float = 60.0) -> None:
+        self.name = name
+        self.url = url.rstrip("/")
+        self.release_timeout_s = release_timeout_s
+
+    def _ps(self) -> list[dict]:
+        try:
+            r = httpx.get(f"{self.url}/api/ps", timeout=3.0)
+            return r.json().get("models", []) if r.status_code == 200 else []
+        except (httpx.HTTPError, ValueError):
+            return []
+
+    def is_loaded(self) -> bool:
+        return bool(self._ps())
+
+    def busy(self) -> bool:
+        return False  # requests through LocalMesh hold leases; Ollama itself does not report work in progress
+
+    def prepare(self) -> None:
+        return None
+
+    def release(self) -> None:
+        for m in self._ps():
+            try:
+                httpx.post(f"{self.url}/api/generate", json={"model": m.get("name"), "keep_alive": 0}, timeout=30.0)
+            except httpx.HTTPError:
+                pass
+        if not _wait(lambda: not self._ps(), self.release_timeout_s, poll_s=1.0):
+            raise RuntimeError(f"Ollama at {self.url} still holds models after unloading them")
+        time.sleep(2.0)
+
+
 class FluxTenant:
     """The FLUX image worker with its own turns switched off: LocalMesh frees the card, the worker renders."""
 

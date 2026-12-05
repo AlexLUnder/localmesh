@@ -746,7 +746,8 @@ def _is_public_path(path: str) -> bool:
     return path in _PUBLIC_PATHS or path.startswith("/assets/")
 
 
-_OLLAMA_PATHS = {"/api/tags", "/api/chat", "/api/show", "/api/version"}
+_OLLAMA_PATHS = {"/api/tags", "/api/chat", "/api/show", "/api/version", "/api/generate", "/api/embed", "/api/ps",
+                 "/api/pull", "/api/delete"}
 
 
 def _scope_allows(scope: str, method: str, path: str) -> bool:
@@ -971,6 +972,9 @@ def create_app(
             for _fname, _srv2 in _alt_map.items():
                 external_map.setdefault(_fname, _srv2)
                 alt_filenames.add(_fname)
+        if gpu_ollama:
+            # models apps pick on Ollama, forwarded by LocalMesh's Ollama API, take the card like any other job
+            _tenants["ollama"] = _gg.OllamaTenant("ollama", gpu_ollama[0])
         gov = _gg.GpuGovernor(_tenants, "llm", janitor=_gg.OllamaJanitor(gpu_ollama) if gpu_ollama else None,
                               lock_path=gpu_lock_path)
 
@@ -1607,6 +1611,7 @@ def create_app(
             # who holds the shared GPU: the external LLM's label, a neighbour's name (e.g. "flux"), or None
             "turn": (_gpu_status_payload() or {}).get("holder"),
             # brokered services: /v1/images/generations (FLUX worker) and /v1/audio/* (Speaches)
+            "variant": {"available": bool(alt_filenames), "default": "alt" if alt_default["on"] and alt_filenames else "main"},
             "media": {"images": images is not None, "speech": speech is not None,
                       "video": gov is not None and "video" in gov.tenants},
         }
@@ -2635,12 +2640,104 @@ def create_app(
     def ollama_version() -> dict:
         return {"version": "0.40.0", "localmesh": __version__}
 
+    #: the Ollama server whose models LocalMesh forwards (the first LOCALMESH_GPU_OLLAMA URL, or LOCALMESH_OLLAMA_URL)
+    ollama_upstream = (os.environ.get("LOCALMESH_OLLAMA_URL") or (gpu_ollama[0] if gpu_ollama else "") or "").rstrip("/")
+
+    def _is_localmesh_model(name: str) -> bool:
+        base = _oll.strip_tag(name)
+        return any(base == n for n, _ in _ollama_names()) or not ollama_upstream
+
+    def _ollama_lease_error() -> Optional[JSONResponse]:
+        """Same rules as a chat: another program's GPU lock or a working holder answer 503 gpu_turn at once."""
+        if gov is None or "ollama" not in gov.tenants:
+            return None
+        outsider = gov.foreign_lock()
+        if outsider:
+            return _openai_upstream_response(_UpstreamError(503, "The GPU is in use by another program.", err_type="gpu_turn",
+                                                            extra={"holder": outsider.split()[0][:40], "retry_after_s": 300}))
+        if gov.holder not in (None, "ollama") and gov.holder_busy():
+            retry = 300 if gov.holder == "video" else 30 if gov.holder in ("llm", "llm-alt") else 60
+            return _openai_upstream_response(_UpstreamError(503, f"The GPU is in use by {gov.holder}. Retry in about {retry} s.",
+                                                            err_type="gpu_turn", extra={"holder": gov.holder, "retry_after_s": retry}))
+        return None
+
+    def _ollama_forward(method: str, path: str, body: Optional[dict], *, gpu: bool, stream: bool) -> Any:
+        """Pass a request to Ollama unchanged; GPU work first takes an 'ollama' lease from the governor."""
+        if not ollama_upstream:
+            return JSONResponse(status_code=404, content={"error": "no Ollama server is configured on this node"})
+        leased = False
+        if gpu and gov is not None and "ollama" in gov.tenants:
+            err = _ollama_lease_error()
+            if err is not None:
+                return err
+            gov.acquire("ollama", timeout_s=900)
+            leased = True
+
+        def done() -> None:
+            if leased:
+                gov.release("ollama")
+
+        url = f"{ollama_upstream}{path}"
+        try:
+            if stream:
+                client = _httpx.Client(timeout=_gen_timeout)
+                req = client.build_request(method, url, json=body)
+                resp = client.send(req, stream=True)
+
+                def relay() -> Iterator[bytes]:
+                    try:
+                        yield from resp.iter_raw()
+                    finally:
+                        resp.close()
+                        client.close()
+                        done()
+
+                return StreamingResponse(relay(), status_code=resp.status_code,
+                                         media_type=resp.headers.get("content-type", "application/x-ndjson"))
+            r = _httpx.request(method, url, json=body, timeout=_gen_timeout)
+            done()
+            return Response(content=r.content, status_code=r.status_code, media_type=r.headers.get("content-type", "application/json"))
+        except _httpx.HTTPError as exc:
+            done()
+            return JSONResponse(status_code=502, content={"error": f"Ollama at {ollama_upstream} is not reachable: {exc}"})
+
     @app.get("/api/tags")
     def ollama_tags() -> dict:
-        return {"models": [_oll.tag_entry(f"{name}:latest", spec) for name, spec in _ollama_names()]}
+        models = [_oll.tag_entry(f"{name}:latest", spec) for name, spec in _ollama_names()]
+        if ollama_upstream:  # plus Ollama's own models, forwarded through the governor
+            try:
+                theirs = _httpx.get(f"{ollama_upstream}/api/tags", timeout=5.0).json().get("models", [])
+                mine = {m["name"] for m in models}
+                models += [m for m in theirs if m.get("name") not in mine]
+            except (_httpx.HTTPError, ValueError):
+                pass
+        return {"models": models}
+
+    @app.get("/api/ps")
+    def ollama_ps() -> Any:
+        return _ollama_forward("GET", "/api/ps", None, gpu=False, stream=False)
+
+    @app.post("/api/pull")
+    def ollama_pull(body: dict, request: Request = None) -> Any:
+        return _ollama_forward("POST", "/api/pull", body, gpu=False, stream=bool(body.get("stream", True)))
+
+    @app.delete("/api/delete")
+    def ollama_delete(body: dict, request: Request = None) -> Any:
+        return _ollama_forward("DELETE", "/api/delete", body, gpu=False, stream=False)
+
+    @app.post("/api/generate")
+    def ollama_generate(body: dict) -> Any:
+        unload_only = str(body.get("keep_alive")) in {"0", "0s"} and not body.get("prompt")
+        return _ollama_forward("POST", "/api/generate", body, gpu=not unload_only, stream=bool(body.get("stream", True)) and not unload_only)
+
+    @app.post("/api/embed")
+    def ollama_embed(body: dict) -> Any:
+        return _ollama_forward("POST", "/api/embed", body, gpu=True, stream=False)
 
     @app.post("/api/show")
     def ollama_show(body: dict) -> Any:
+        if not _is_localmesh_model(str(body.get("model") or body.get("name") or "")):
+            return _ollama_forward("POST", "/api/show", body, gpu=False, stream=False)
         name = _oll.strip_tag(str(body.get("model") or body.get("name") or ""))
         spec = _named_spec(name) or dict(_ollama_names()).get(name)
         if spec is None:
@@ -2661,6 +2758,8 @@ def create_app(
         """Ollama /api/chat: NDJSON stream by default, tools, images, think; same 503 gpu_turn as /v1."""
         t0 = time.perf_counter()
         name = str(body.get("model") or "")
+        if name and not _is_localmesh_model(name):  # an Ollama model: forwarded unchanged, through the governor
+            return _ollama_forward("POST", "/api/chat", body, gpu=True, stream=bool(body.get("stream", True)))
         model_name = _oll.strip_tag(name) or "localmesh-coder"
         messages = _oll.messages_to_openai(body.get("messages") or [])
         if not messages:
