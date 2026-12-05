@@ -1748,6 +1748,10 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .custom-files .nofit { color: var(--muted); }
 .custom-roles { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-top: 8px; }
 .custom-roles[hidden] { display: none; }
+.device-new { margin-top: 8px; display: grid; gap: 6px; }
+.device-new[hidden], #deviceCard[hidden] { display: none; }
+.device-link { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.device-link code { flex: 1 1 220px; min-width: 0; overflow-wrap: anywhere; padding: 6px 8px; border-radius: 8px; background: var(--surface); border: 1px solid var(--border); font-size: 0.74rem; }
 .custom-list { display: grid; gap: 6px; margin-top: 10px; }
 .custom-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 8px; border-radius: 10px; background: var(--surface); border: 1px solid var(--border); }
 .custom-item-name { flex: 1 1 200px; overflow-wrap: anywhere; }

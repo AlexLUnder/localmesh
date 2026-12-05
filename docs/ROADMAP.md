@@ -101,4 +101,7 @@ Open decision: sandbox on Windows (Linux has bubblewrap isolation; Windows does 
 
 - [ ] Dashboard on the Phase 1 metrics, with an alert when speed drops after an engine update.
 - [ ] Mesh failover mid-stream.
-- [ ] One token per device with revocation (today: one shared token).
+- [x] **One token per device, revocable alone.** "Devices and access" in the system panel, `localmesh devices
+  add|list|revoke`, or `/api/devices` (owner only: the main token; behind a local proxy such as `tailscale
+  serve` the main token is required even from 127.0.0.1). Only a hash of each token is stored
+  (`~/.localmesh/devices.json`); the main token keeps working for the owner and mesh peers.
