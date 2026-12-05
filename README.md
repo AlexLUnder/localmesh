@@ -6,6 +6,25 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 
 ---
 
+## Highlights (v0.4.0)
+
+- **Shares the GPU with your other AI services.** LocalMesh can use a llama-server you already run
+  (`--external`), wait while an image worker holds the GPU instead of falling back to a small model, show who
+  holds it, and give chats priority over an idle image model (`--chat-priority`).
+- **More of the OpenAI and Anthropic APIs.** `/v1/responses`, `/v1/completions`, `/v1/embeddings`,
+  `/v1/images/generations` and `/v1/audio/*` are new, alongside `/v1/chat/completions` and `/v1/messages`.
+  Tool calls stream, reasoning is off unless asked for, and a GPU turn returns a 503 that clients can recognise.
+- **Project agent.** It works on a copy of a folder with native tool calls, runs its tests in the bubblewrap
+  sandbox, and shows you the diff; nothing in your folder changes until you press Apply.
+- **Search by meaning.** Qwen3 Embedding runs on the CPU, and the knowledge base merges keyword and meaning
+  rankings.
+- **Images and voice.** Images come from a FLUX worker. Dictation and reading aloud go through Speaches
+  (Whisper and Kokoro), so no audio is sent to the browser vendor.
+- **Measured, not guessed.** Each model's speed is recorded per engine build, a dashboard flags slowdowns
+  after an engine update, and a model benchmark picks what runs best on each machine.
+- **Reliability.** Each device has its own revocable token. If a mesh peer drops mid-answer, another node
+  continues it.
+
 ## Highlights (v0.3.0)
 
 - **Modern UI v3 + Casual | Pro Mode**: Crisp offline Lucide-style vector SVG icons, animated **SVG Radial Gauges** (CPU, RAM, VRAM, GPU Compute), **Live Throughput (`tok/s`) Sparkline**, **Animated Mesh Topology Graph**, and 1-click **Casual** (clean everyday chat) vs **Pro** (telemetry, Deep Think, KB, Pipeline Override) switch.
