@@ -221,6 +221,9 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [ ] Pinned, digest-checked llama.cpp engine with rollback; updates follow tags; version shows the commit.
 - [x] CI: ruff (pyflakes + bugbear), Windows/macOS and Python 3.11–3.13 matrix; tag builds run the tests.
 - [ ] A type check on the protocol modules (compat, responses_api, pool).
+- [ ] Make the Windows and macOS CI jobs pass, then blocking. First run (2026-12-05): Windows - OpenSCAD WASM
+  render produces no STL in CI (works on omen), nvm path test assumes `/`, a socket-close test; macOS - budget
+  and context assertions depend on the runner's RAM, code-exec timeouts at 12 s.
 
 ## Phase 11: UI quick wins (plan C)
 
