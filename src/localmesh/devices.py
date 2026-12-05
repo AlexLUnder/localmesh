@@ -121,7 +121,8 @@ class DeviceTokens:
             if found is None:
                 return None
             now = time.monotonic()
-            if now - self._touched.get(found["id"], 0.0) >= _TOUCH_EVERY_S:
+            last = self._touched.get(found["id"])
+            if last is None or now - last >= _TOUCH_EVERY_S:  # monotonic time can be < 60 s on a fresh machine
                 self._touched[found["id"]] = now
                 found["last_used"] = _now()
                 try:
