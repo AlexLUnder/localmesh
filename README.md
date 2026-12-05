@@ -121,6 +121,21 @@ days, with its errors and the latest notices. When a model's median speed on the
 least 15% below the build before it, measured over 5 or more generations on each, the card and
 `localmesh stats` show an alert. This also catches an update of an external server LocalMesh does not manage.
 `GET /api/metrics/dashboard?hours=24` returns the same data.
+## Printable parts (3D printing)
+
+**+ → Printable part** in the web app, or `POST /api/cad/jobs {"prompt": "..."}`. Describe a part ("a wall hook for
+a 12 mm rail, two M4 screw holes") and the coder model writes an **OpenSCAD** file. LocalMesh renders it, checks
+the mesh (closed solid, size, volume, base at z = 0, fits a 220 × 220 × 250 mm bed) and sends any errors back to
+the model to fix. It then shows the model the measured size so the model can confirm it or correct it. You get
+a 3D preview you can rotate, **STL**, **3MF** and the editable `.scad` file, with the main dimensions as variables
+at the top.
+
+The engine is OpenSCAD's WebAssembly build for Node.js: one 15 MB file, pinned and checked by SHA-256, the same on
+Linux and Windows, with no OpenGL needed. It installs on first use, or with `POST /api/cad/install`, and needs Node
+on the server. It renders a part in well under a second. Code that reads files from disk (`import`, `include`,
+`use`, `surface`) is refused, and every render runs in an empty temporary folder with a time limit.
+`{"code": "..."}` without a prompt renders your own OpenSCAD code.
+
 ## Images and voice
 
 LocalMesh can broker two services that run beside it, so apps reach them with LocalMesh's token and OpenAI's

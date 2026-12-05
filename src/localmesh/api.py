@@ -12,6 +12,7 @@ import ipaddress
 import json
 from pathlib import Path
 import queue
+import re
 import sys
 import threading
 import time
@@ -66,7 +67,7 @@ from localmesh.responses_api import (
 from localmesh.runtime.media import ImageWorker, MediaError, SpeechService, fit_size, parse_multipart
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
-from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
+from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_localmesh_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
 from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
@@ -182,6 +183,13 @@ class SpeechRequest(BaseModel):
     voice: Optional[str] = None
     response_format: Optional[str] = None
     speed: Optional[float] = None
+
+
+class CadJobRequest(BaseModel):
+    prompt: str = Field(default="", max_length=8000)
+    code: Optional[str] = Field(default=None, max_length=60000)
+    check_size: bool = True
+    max_rounds: int = Field(default=5, ge=1, le=10)
 
 
 class AgentRunRequest(BaseModel):
@@ -3359,8 +3367,9 @@ def create_app(
 
     def _agent_chat_peer(run: "AgentRun", peer):
         def chat(messages: list[dict], tools: list[dict]) -> dict:
-            body = {"model": "localmesh-coder", "messages": messages, "tools": tools, "tool_choice": "auto",
-                    "max_tokens": 8192, "temperature": 0.3}
+            body = {"model": "localmesh-coder", "messages": messages, "max_tokens": 8192, "temperature": 0.3}
+            if tools:
+                body.update(tools=tools, tool_choice="auto")
             deadline = time.time() + 1500
             while True:
                 resp = _httpx.post(f"{peer.base_url}/v1/chat/completions", json=body, headers=peer.auth_headers(),
@@ -3390,6 +3399,83 @@ def create_app(
                 raise HTTPException(status_code=400, detail=f"--agent-model '{agent_model}' is not a paired mesh peer.")
             return _agent_chat_peer(run, peer)
         return _agent_chat_local(run)
+
+    # ------------------------------------------------------------------------------------------
+    # Printable parts: the agent's model writes OpenSCAD, rendered and checked here (runtime/cad.py)
+    # ------------------------------------------------------------------------------------------
+    from localmesh.runtime import cad as cad_mod
+
+    cad_jobs: dict[str, Any] = {}
+    cad_dir = (db_path.parent / "cad") if db_path is not None else (default_localmesh_dir() / "cad")
+    _CAD_FILES = {"part.scad": "text/plain; charset=utf-8", "part.stl": "model/stl", "part.3mf": "model/3mf"}
+
+    @app.get("/api/cad/status")
+    def cad_status() -> dict:
+        return {**cad_mod.cad_status(resolved_bin_dir), "running": any(j.status == "running" for j in cad_jobs.values())}
+
+    @app.post("/api/cad/install")
+    def cad_install(request: Request = None) -> dict:
+        _require_admin(request)
+        try:
+            path = cad_mod.install_openscad(resolved_bin_dir)
+        except (cad_mod.CadError, _httpx.HTTPError, OSError) as exc:
+            raise HTTPException(status_code=502, detail=f"OpenSCAD not installed: {exc}") from exc
+        return {**cad_mod.cad_status(resolved_bin_dir), "path": str(path)}
+
+    @app.post("/api/cad/jobs")
+    def cad_start(req: CadJobRequest) -> dict:
+        if not req.prompt.strip() and not (req.code or "").strip():
+            raise HTTPException(status_code=400, detail="Describe the part, or send OpenSCAD code to render.")
+        if not cad_mod.find_openscad(resolved_bin_dir):
+            st = cad_mod.cad_status(resolved_bin_dir)
+            raise HTTPException(status_code=400, detail=st["hint"] or "OpenSCAD is not installed on this node: "
+                                "install it from System → Printable parts (POST /api/cad/install).")
+        if req.code:
+            try:
+                cad_mod.check_source(req.code)
+            except cad_mod.CadError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if any(j.status == "running" for j in cad_jobs.values()):
+            raise HTTPException(status_code=409, detail="A part is already being designed: wait for it or cancel it.")
+        job_id = uuid.uuid4().hex[:12]
+        job = cad_mod.CadJob(job_id, req.prompt.strip(), cad_dir / job_id, max_rounds=req.max_rounds,
+                             check_size=req.check_size, bin_dir=resolved_bin_dir, code=req.code)
+        chat = None if (req.code and not req.prompt.strip()) else _agent_chat_for(job)
+        cad_jobs[job_id] = job
+        while len(cad_jobs) > 50:
+            cad_jobs.pop(next(iter(cad_jobs)))
+        threading.Thread(target=job.run, args=(chat,), daemon=True).start()
+        return job.snapshot()
+
+    @app.get("/api/cad/jobs")
+    def cad_list() -> dict:
+        return {"jobs": [j.snapshot() for j in reversed(list(cad_jobs.values()))]}
+
+    def _cad_get(job_id: str):
+        job = cad_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="No such part job.")
+        return job
+
+    @app.get("/api/cad/jobs/{job_id}")
+    def cad_get(job_id: str) -> dict:
+        return _cad_get(job_id).snapshot(with_code=True)
+
+    @app.post("/api/cad/jobs/{job_id}/cancel")
+    def cad_cancel(job_id: str) -> dict:
+        job = _cad_get(job_id)
+        job.cancel_event.set()
+        return job.snapshot()
+
+    @app.get("/api/cad/jobs/{job_id}/files/{name}")
+    def cad_file(job_id: str, name: str) -> Response:
+        job = _cad_get(job_id)
+        if name not in _CAD_FILES or name not in job.files:
+            raise HTTPException(status_code=404, detail="No such file for this part.")
+        data = (job.out_dir / name).read_bytes()
+        nice = re.sub(r"[^a-z0-9]+", "-", (job.request or "part").lower())[:40].strip("-") or "part"
+        return Response(content=data, media_type=_CAD_FILES[name],
+                        headers={"Content-Disposition": f'attachment; filename="{nice}.{name.split(".")[1]}"'})
 
     def _agent_get(run_id: str) -> "AgentRun":
         run = agent_runs.get(run_id)
