@@ -6,6 +6,27 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 
 ---
 
+## Highlights (v0.5.0)
+
+- **LocalMesh governs the GPU.** One queue decides whether the chat model, the image worker or the video model
+  holds the card (`--gpu-governor`): nothing is interrupted, chats come first, images in bursts keep the card,
+  idle Ollama models are unloaded, and another program's GPU lock freezes every switch.
+- **Video, printable parts and a media library.** `/v1/videos` renders clips with Wan 2.2 TI2V-5B; the coder
+  writes OpenSCAD that is rendered, checked and exported as STL/3MF. Every image, video and part is kept in
+  `~/.localmesh/library` and comes back in its chat after a reload; `/api/jobs` lists what is running.
+- **Agents get what they ask for.** Claude Code's adaptive thinking turns reasoning on with the model's
+  thinking sampling, and the reasoning streams as thinking blocks; tool-result images, PDFs, stop sequences,
+  parallel tool calls, context-overflow errors that trigger compaction, and Codex's `apply_patch` /
+  `local_shell` tools all translate correctly.
+- **Security hardening.** Every route needs the token except the app shell; device tokens have scopes
+  (`full`, `api`, `peer`); pairing hands out revocable peer tokens instead of the main token; the sandbox hides
+  the environment, `/run` and every home; Blender is opt-in (`--allow-blender`); tokens stay out of logs.
+- **Reliability.** Logs in `~/.localmesh/logs` (one per model server), `/health` never blocks on a model
+  load, the llama.cpp engine is pinned and checked against GitHub's SHA-256, desktop bundles carry the model
+  catalog and are smoke-tested before publishing, and `/api/system` names the exact build.
+- **A friendlier app.** Italian throughout, the last chat comes back after a reload, the back button closes
+  panels, one-shot image/video/part modes, better contrast and a "new version" notice.
+
 ## Highlights (v0.4.0)
 
 - **Shares the GPU with your other AI services.** LocalMesh can use a llama-server you already run
