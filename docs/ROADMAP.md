@@ -24,6 +24,12 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 - [x] **Sampling defaults: measured, not changed.** Tested on Qwen4 (omen) with the generic defaults
   (`repeat_penalty 1.15`, `presence_penalty 0.25`) against none: 30/30 function tasks each, and the same games
   passed and failed in both. No evidence to change them. Not yet measured on the 27B or smaller models.
+- [x] **Thinking sampling (2026-12-05).** Claude Code through LocalMesh looped on Qwen4 without closing a task
+  that Pi and OpenCode (straight to llama-server) solved. Two causes: Claude Code asks for reasoning with
+  `thinking: {"type": "adaptive"}`, which LocalMesh did not recognise (reasoning stayed off), and requests
+  without a temperature got LocalMesh's 0.2 plus the model's non-thinking top_p 0.8. Now `adaptive` turns
+  reasoning on, and a thinking request gets the model's `sampling_thinking` (Qwen4: 1.0 / top_p 0.95 / top_k 20,
+  the same flags as the owner's llama-server). Values the client sends always win.
 - [x] **Conversation prompts: measured, no speed work needed.** First-token time over a 5-turn chat on omen
   stays between 0.14 and 0.65 s, so cache reuse would save well under a second. Open question, moved to
   Phase 4: the model sees a summary of earlier answers, not the answers, which limits follow-up quality.
