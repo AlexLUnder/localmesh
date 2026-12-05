@@ -57,6 +57,8 @@ class GpuGovernor:
         max_turn_s: float = 300.0,
         idle_release_s: float = 60.0,
         janitor: Optional["OllamaJanitor"] = None,
+        lock_path: Optional[str] = None,
+        own_lock_prefixes: tuple[str, ...] = ("living-table-", "localmesh-"),
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None] = lambda m: print(f"[LocalMesh GPU] {m}", file=sys.stderr),
         background: bool = True,
@@ -70,6 +72,8 @@ class GpuGovernor:
         self.max_turn_s = max_turn_s
         self.idle_release_s = idle_release_s
         self.janitor = janitor
+        self.lock_path = lock_path
+        self.own_lock_prefixes = own_lock_prefixes
         self.clock = clock
         self.log = log
         self._cv = threading.Condition()
@@ -86,6 +90,20 @@ class GpuGovernor:
             threading.Thread(target=self._loop, name="gpu-governor", daemon=True).start()
 
     # -- state ---------------------------------------------------------------------------------
+    def foreign_lock(self) -> Optional[str]:
+        """Who holds the shared GPU lock when it is a program LocalMesh does not govern (e.g. a test of another
+        app), else None. While it is held nobody is started or stopped: the card is that program's."""
+        if not self.lock_path:
+            return None
+        try:
+            with open(self.lock_path, encoding="utf-8", errors="replace") as fh:
+                owner = fh.read().strip()
+        except OSError:
+            return None
+        if owner.startswith(self.own_lock_prefixes):
+            return None  # the image worker's per-render lock or LocalMesh's video worker: governed tenants
+        return owner or "another program"
+
     def _detect_holder(self) -> Optional[str]:
         try:
             if self.tenants[self.default].is_loaded():
@@ -102,6 +120,7 @@ class GpuGovernor:
             now = self.clock()
             return {
                 "holder": self.holder,
+                "foreign_lock": self.foreign_lock(),
                 "switching": list(self.switching) if self.switching else None,
                 "active": dict(self.active),
                 "waiting": dict(self.waiting),
@@ -125,6 +144,8 @@ class GpuGovernor:
     # -- policy --------------------------------------------------------------------------------
     def _may_switch_to(self, name: str) -> bool:
         """Called with the lock held, when `name` waits and the holder is someone else."""
+        if self.foreign_lock():
+            return False  # another program owns the card: start or stop nothing until it lets go
         holder = self.holder
         if holder is None:
             return True
@@ -239,6 +260,8 @@ class GpuGovernor:
     # -- background ----------------------------------------------------------------------------
     def tick(self) -> None:
         """Give the card back to the default tenant after an idle non-default turn; keep Ollama in check."""
+        if self.foreign_lock():
+            return  # another program owns the card (and its own lock): leave everything as it is
         go = None
         with self._cv:
             h = self.holder
@@ -342,9 +365,21 @@ class OllamaJanitor:
 # --------------------------------------------------------------------------------------------
 
 
+def split_command(cmd: str, *, windows: Optional[bool] = None) -> list[str]:
+    """A command line as argv. On Windows backslashes are path separators (non-POSIX split), and the quotes
+    that group a task name like "\\LivingTable\\LT turn stop" must not reach the program."""
+    win = sys.platform.startswith("win") if windows is None else windows
+    argv = shlex.split(cmd, posix=not win)
+    if win:
+        argv = [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a for a in argv]
+    return argv
+
+
 def _run_command(cmd: str, timeout_s: float = 60.0) -> None:
-    argv = shlex.split(cmd, posix=not sys.platform.startswith("win"))
-    subprocess.run(argv, check=False, capture_output=True, timeout=timeout_s)
+    res = subprocess.run(split_command(cmd), check=False, capture_output=True, timeout=timeout_s)
+    if res.returncode != 0:
+        out = (res.stdout or b"").decode(errors="replace") + (res.stderr or b"").decode(errors="replace")
+        raise RuntimeError(f"command failed ({res.returncode}): {cmd} :: {out.strip()[:300]}")
 
 
 def _wait(cond: Callable[[], bool], timeout_s: float, poll_s: float = 2.0) -> bool:
