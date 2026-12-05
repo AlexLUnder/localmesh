@@ -83,6 +83,7 @@ const IT = {
   "Attach file or image": "Allega file o immagine",
   "CSV, PDF, Image": "CSV, PDF, immagine",
   "Voice dictation": "Dettatura vocale",
+  "On your model server": "Sul tuo server dei modelli",
   "Create video": "Crea video",
   "Turn the message into a short video clip (Wan 2.2 on the GPU node)": "Trasforma il messaggio in una breve clip video (Wan 2.2 sul nodo con la GPU)",
   "Video": "Video",
