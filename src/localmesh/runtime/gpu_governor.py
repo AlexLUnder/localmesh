@@ -538,7 +538,22 @@ class VideoTenant:
                 self.proc.kill()
             self.proc = None
         _wait(lambda: not self._health(), 30.0, poll_s=1.0)
+        self._clear_stale_lock()
         time.sleep(2.0)
+
+    def _clear_stale_lock(self) -> None:
+        """A worker that crashed or was killed cannot remove its GPU lock: once it is gone, LocalMesh does."""
+        if not self.lock_path:
+            return
+        try:
+            from pathlib import Path
+
+            owner = Path(self.lock_path).read_text(encoding="utf-8").strip()
+            if owner.startswith("localmesh-video-") and (self.proc is None or self.proc.poll() is not None):
+                if not self._health():
+                    Path(self.lock_path).unlink()
+        except OSError:
+            pass
 
     def log_tail(self, n: int = 1500) -> str:
         try:
