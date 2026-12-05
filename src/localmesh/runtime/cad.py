@@ -168,8 +168,14 @@ def render(code: str, *, formats: tuple[str, ...] = ("stl", "3mf"), timeout_s: f
             return RenderResult(False, log=log[-4000:], errors=errors, warnings=warnings)
         report = mesh_report(files["stl"], bed_mm=bed_mm)
         if not report["watertight"]:
-            errors.append(f"The mesh is not closed: {report['open_edges']} edges are not shared by exactly two "
-                          "triangles, so slicers may fail. Avoid zero-thickness walls and coincident faces.")
+            errors.append(f"The mesh has holes: {report['open_edges']} edges belong to a single triangle, so slicers "
+                          "may fail. Avoid zero-thickness walls and faces that only touch.")
+        if abs(report["min_z"]) > 0.01:
+            errors.append(f"The lowest point is at z = {report['min_z']} mm, so the part does not rest on the bed: "
+                          f"translate it by {-report['min_z']} mm in Z so its base is at z = 0.")
+        if report["shared_edges"] and report["watertight"]:
+            warnings.append(f"{report['shared_edges']} edges are shared by bodies that touch only along an edge: "
+                            "printable, but merging them with a small overlap is sturdier.")
         return RenderResult(not errors, files=files, log=log[-4000:], errors=errors, warnings=warnings, report=report)
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -222,13 +228,17 @@ def mesh_report(data: bytes, *, bed_mm: tuple[float, float, float] = DEFAULT_BED
         for e in ((ka, kb), (kb, kc), (kc, ka)):
             k = e if e[0] <= e[1] else (e[1], e[0])
             edges[k] = edges.get(k, 0) + 1
-    open_edges = sum(1 for n in edges.values() if n != 2)
+    # an edge used by an odd number of triangles is a hole; 4, 6, ... means bodies touching along an edge
+    # (valid for slicers, and what Manifold can output for parts that meet at an edge)
+    open_edges = sum(1 for n in edges.values() if n % 2)
+    shared_edges = sum(1 for n in edges.values() if n > 2 and n % 2 == 0)
     dims = sorted(size[:2])
     bed = sorted(bed_mm[:2])
     return {
         "triangles": len(tris),
         "watertight": open_edges == 0,
         "open_edges": open_edges,
+        "shared_edges": shared_edges,
         "size_mm": size,
         "volume_cm3": round(abs(volume) / 1000.0, 2),
         "area_cm2": round(area / 100.0, 2),
@@ -368,7 +378,7 @@ class CadJob:
                         continue
                     messages.append({"role": "assistant", "content": text})
                     tail = text.split("```")[-1].strip()
-                    if tail:
+                    if tail and not self.summary:  # the first description is about the part, later ones about fixes
                         self.summary = tail[:500]
                 try:
                     result = render(code, bin_dir=self.bin_dir)

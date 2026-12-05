@@ -36,6 +36,9 @@ def test_mesh_report_measures_a_closed_cube() -> None:
     assert r["fits_bed"] and r["min_z"] == 0
     opened = cad.mesh_report(_binary_stl(CUBE_STL_TRIS[:-1]))
     assert not opened["watertight"] and opened["open_edges"] == 3
+    shifted = [tuple((x + 10, y + 10, z) for x, y, z in t) for t in CUBE_STL_TRIS]  # touches the first along an edge
+    touching = cad.mesh_report(_binary_stl(CUBE_STL_TRIS + shifted))
+    assert touching["watertight"] and touching["shared_edges"] == 1
     ascii_stl = "solid x\n" + "".join(
         "facet normal 0 0 0\nouter loop\n" + "".join(f"vertex {p[0]} {p[1]} {p[2]}\n" for p in t) + "endloop\nendfacet\n"
         for t in CUBE_STL_TRIS) + "endsolid x\n"
