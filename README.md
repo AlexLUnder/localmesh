@@ -106,6 +106,9 @@ Direct-mode details:
   ```
 
   `/health` reports who holds the GPU in `turn`: the external model's name, a neighbour's name, or `null`.
+  With `serve --chat-priority`, a request that finds a neighbour holding the GPU with its model loaded but
+  idle asks it to unload first, waits for the model server to restart and is then answered; a neighbour that
+  is rendering is left alone and the 503 above applies.
 
 ```bash
 # Claude Code — set Context to Extended (64K) in System & Models first: agent prompts are ~20K tokens

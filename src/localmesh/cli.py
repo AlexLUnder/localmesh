@@ -554,6 +554,13 @@ def serve(
     external_wait: float = typer.Option(
         1200.0, "--external-wait", help="Longest wait (seconds) for a paused --external server before falling back.",
     ),
+    chat_priority: bool = typer.Option(
+        False,
+        "--chat-priority",
+        envvar="LOCALMESH_CHAT_PRIORITY",
+        help="When a chat waits for the GPU and a --gpu-neighbor holds it with its model loaded but idle (not "
+        "rendering), ask that neighbour to unload (POST /unload) so the chat runs sooner. Never interrupts a render.",
+    ),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
     explicit_token = bool(token)
@@ -609,6 +616,7 @@ def serve(
         external_pause_file=external_pause,
         external_wait_s=external_wait,
         gpu_neighbors=gpu_neighbor,
+        chat_priority=chat_priority,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

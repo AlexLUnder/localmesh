@@ -677,6 +677,7 @@ def create_app(
     external_wait_s: float = 1200.0,
     gpu_neighbors: Optional[list[str]] = None,
     devices_path: Optional[Path] = None,
+    chat_priority: bool = False,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -782,8 +783,26 @@ def create_app(
         if status.get("holder_kind") == "neighbor" and status.get("holder"):
             mins = (status.get("since_s") or 0) // 60
             who = f" ({status['holder']} is using it" + (f", {mins} min so far)" if mins else ")")
-        notify(f"{model.id} · waiting for the GPU to be free{who}")
+        freed = _claim_gpu_for_chat()
+        if freed:
+            notify(f"{model.id} · asked {freed} to free the GPU, waiting for the model to restart")
+        else:
+            notify(f"{model.id} · waiting for the GPU to be free{who}")
         srv.wait_until_ready(external_wait_s, cancel_event)
+
+    #: after a neighbour unloaded for a chat, longest wait for the LLM server to be back (restart ~30-60 s)
+    _CLAIM_WAIT_S = 150.0
+
+    def _claim_gpu_for_chat() -> Optional[str]:
+        """Chat priority (serve --chat-priority): free a neighbour that holds the GPU warm but idle."""
+        if not chat_priority or not gpu_neighbor_list:
+            return None
+        from localmesh.runtime.gpu_status import claim_gpu_for_chat
+
+        name = claim_gpu_for_chat(gpu_neighbor_list)
+        if name and _record_metric is not None:
+            _record_metric(model_id=name, role="gpu-neighbor", source="neighbor", notice=f"chat priority: asked {name} to unload")
+        return name
 
     use_mlx = (
         not mock
@@ -2299,6 +2318,8 @@ def create_app(
             srv = found[0] if found else None
         if srv is None:
             return None
+        if _claim_gpu_for_chat() and srv.wait_until_ready(_CLAIM_WAIT_S):
+            return None  # the neighbour unloaded and the model is back: serve the request
         status = _gpu_status_payload() or {}
         holder = status.get("holder") if status.get("holder_kind") == "neighbor" else None
         since = status.get("since_s")
