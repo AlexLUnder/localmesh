@@ -96,6 +96,9 @@ def load(model_dir: str) -> None:
     import torch
     from diffusers import AutoencoderKLWan, WanPipeline
 
+    # an allocation that does not fit raises OutOfMemoryError instead of spilling into system RAM (Windows
+    # "sysmem fallback" turned a 6 s step into minutes)
+    torch.cuda.set_per_process_memory_fraction(0.94)
     vae = AutoencoderKLWan.from_pretrained(model_dir, subfolder="vae", torch_dtype=torch.float32)
     pipe = WanPipeline.from_pretrained(model_dir, vae=vae, torch_dtype=torch.bfloat16)
     STATE["text_encoder"] = pipe.text_encoder
@@ -176,14 +179,22 @@ def main() -> None:
                 return kwargs
 
             pipe = STATE["pipe"]
-            pipe.text_encoder = STATE["text_encoder"]  # on the CPU, just for the prompt
+            # the prompt is encoded on the GPU (on the CPU bf16 took ~4.5 min on omen): the VAE steps aside while
+            # the ~11 GB text encoder visits, then everything goes back (a few seconds of transfers)
+            te = STATE["text_encoder"]
+            pipe.vae.to("cpu")
+            te.to("cuda")
+            pipe.text_encoder = te
             try:
                 with torch.no_grad():
                     pe, npe = pipe.encode_prompt(prompt=req.prompt, negative_prompt=req.negative_prompt,
                                                  do_classifier_free_guidance=req.guidance > 1.0, num_videos_per_prompt=1,
-                                                 max_sequence_length=512, device=torch.device("cpu"), dtype=torch.bfloat16)
+                                                 max_sequence_length=512, device=torch.device("cuda"), dtype=torch.bfloat16)
             finally:
                 pipe.text_encoder = None
+                te.to("cpu")
+                torch.cuda.empty_cache()
+                pipe.vae.to("cuda")
             pe = pe.to("cuda")
             npe = npe.to("cuda") if npe is not None else None
             common = dict(prompt_embeds=pe, negative_prompt_embeds=npe, height=req.height, width=req.width,

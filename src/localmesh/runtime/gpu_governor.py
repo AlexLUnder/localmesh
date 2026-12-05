@@ -498,9 +498,25 @@ class VideoTenant:
     def busy(self) -> bool:
         return bool(self._health().get("busy"))
 
+    def _kill_leftovers(self) -> None:
+        """Workers left by earlier attempts (a crash, a killed parent) would hold VRAM beside the new one."""
+        try:
+            import psutil
+        except ImportError:
+            return
+        for proc in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                cmd = " ".join(proc.info.get("cmdline") or [])
+                if "video_worker.py" in cmd and f"--port {self.port}" in cmd:
+                    proc.kill()
+            except (psutil.Error, OSError):
+                continue
+
     def prepare(self) -> None:
         if self.is_loaded():
             return
+        self._kill_leftovers()
+        self._clear_stale_lock()
         argv = [self.python, self.script, "--model", self.model_dir, "--port", str(self.port)]
         if self.lock_path:
             argv += ["--lock", self.lock_path]
