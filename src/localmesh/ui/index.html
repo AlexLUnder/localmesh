@@ -44,6 +44,10 @@
         </div>
         <button id="newChatBtn" class="btn-new-chat" type="button"><span data-ico="plus" data-ico-size="15"></span> New chat</button>
         <input id="sessionSearch" class="search-input" type="search" placeholder="Search conversations..." />
+        <nav class="hub-nav" aria-label="Activity and Library">
+          <button class="hub-nav-btn" type="button" data-hub="activity"><span data-ico="activity" data-ico-size="15"></span><span>Activity</span><span class="hub-badge" data-activity-badge hidden></span></button>
+          <button class="hub-nav-btn" type="button" data-hub="library"><span data-ico="grid" data-ico-size="15"></span><span>Library</span></button>
+        </nav>
       </div>
 
       <div class="sidebar-label">Conversation History</div>
@@ -494,11 +498,20 @@
     </div>
   </div>
 
+  <!-- Activity / Library panel -->
+  <section id="hubPanel" class="hub-panel" role="dialog" aria-modal="false" aria-labelledby="hubTitle">
+    <header class="hub-head">
+      <h2 id="hubTitle" class="hub-title"></h2>
+      <button id="hubCloseBtn" class="btn-ghost btn-icon" type="button" title="Close" aria-label="Close"><span data-ico="x" data-ico-size="16"></span></button>
+    </header>
+    <div id="hubBody" class="hub-body"></div>
+  </section>
+
   <!-- Mobile Bottom Navigation Bar (PWA) -->
   <nav class="mobile-nav" aria-label="Mobile Navigation">
     <button id="mNavChat" class="mobile-nav-btn active" type="button"><span class="ico" data-ico="chat" data-ico-size="18"></span><span>Chat</span></button>
-    <button id="mNavCanvas" class="mobile-nav-btn" type="button"><span class="ico" data-ico="panel" data-ico-size="18"></span><span>Canvas</span></button>
-    <button id="mNavMesh" class="mobile-nav-btn" type="button"><span class="ico" data-ico="network" data-ico-size="18"></span><span>Mesh</span></button>
+    <button class="mobile-nav-btn" type="button" data-hub="activity"><span class="ico" data-ico="activity" data-ico-size="18"></span><span>Activity</span><span class="hub-badge" data-activity-badge hidden></span></button>
+    <button class="mobile-nav-btn" type="button" data-hub="library"><span class="ico" data-ico="grid" data-ico-size="18"></span><span>Library</span></button>
     <button id="mNavSystem" class="mobile-nav-btn" type="button"><span class="ico" data-ico="cpu" data-ico-size="18"></span><span>System</span></button>
   </nav>
 

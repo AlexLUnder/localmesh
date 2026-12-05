@@ -249,9 +249,13 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 ## Phase 12: UI refresh (plan D)
 
-- [ ] Tokens and base components; four destinations (Chat, Activity, Library, Settings); Activity = jobs
-  centre; Library = gallery of images, videos, parts, apps; Settings split; agent and knowledge base as tools;
-  proper markdown and code highlighting; command palette.
+- [x] Activity and Library (2026-12-05): a panel over the chat, from the sidebar and the phone's bottom nav
+  (Chat · Activity · Library · System). Activity lists images, videos, parts and agent runs with progress,
+  Stop, "open chat" and who holds the GPU, refreshed every 3 s while open, with a badge of running jobs.
+  Library is a gallery of the media library with kind filters, thumbnails, a lightbox, download, delete and
+  "open chat". The back button closes it.
+- [ ] Tokens and base components; Settings split into pages; agent and knowledge base as tools; proper
+  markdown and code highlighting; command palette.
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 

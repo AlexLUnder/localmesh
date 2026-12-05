@@ -405,6 +405,7 @@ _ALLOWED_UI_ASSETS = {
     "visuals.js": "application/javascript; charset=utf-8",
     "icons.js": "application/javascript; charset=utf-8",
     "ondevice.js": "application/javascript; charset=utf-8",
+    "hub.js": "application/javascript; charset=utf-8",
     "icon.svg": "image/svg+xml",
     "icon-192.png": "image/png",
     "icon-512.png": "image/png",

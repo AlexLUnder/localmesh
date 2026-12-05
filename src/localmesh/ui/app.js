@@ -5,6 +5,7 @@ import { ARTIFACT_ICONS, CanvasController, copyText, escapeHtml, renderMarkdown 
 import { hydrateIcons, icon } from "/assets/icons.js";
 import { ONDEVICE_MODELS, OnDeviceEngine } from "/assets/ondevice.js";
 import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/visuals.js";
+import { initHub } from "/assets/hub.js";
 
 const ROLE_FRIENDLY = {
   router: "Selecting specialists...",
@@ -734,6 +735,7 @@ mobileBackdrop.addEventListener("click", () => appShell.classList.remove("mobile
 // System & Models Modal
 let modalReturnFocus = null;
 function openModal(tabName = "models") {
+  if (document.getElementById("hubPanel")?.classList.contains("open")) document.getElementById("hubCloseBtn").click();
   modalReturnFocus = document.activeElement;
   systemModal.classList.add("open");
   switchModalTab(tabName);
@@ -3517,6 +3519,7 @@ function setMobileNavActive(activeBtn) {
 }
 if (mNavChat) {
   mNavChat.addEventListener("click", () => {
+    if (document.getElementById("hubPanel").classList.contains("open")) document.getElementById("hubCloseBtn").click();
     closeModal();
     appShell.classList.remove("canvas-open", "mobile-drawer-open");
     setMobileNavActive(mNavChat);
@@ -3550,7 +3553,8 @@ if (mNavSystem) {
 // Any overlay that opens adds one history entry; closing it from the UI removes that entry again.
 (() => {
   const isMobile = () => window.innerWidth <= 900;
-  const anyOverlay = () => systemModal.classList.contains("open")
+  const hubPanel = document.getElementById("hubPanel");
+  const anyOverlay = () => systemModal.classList.contains("open") || hubPanel.classList.contains("open")
     || appShell.classList.contains("mobile-drawer-open")
     || (isMobile() && appShell.classList.contains("canvas-open"));
   let ignorePop = false;
@@ -3564,15 +3568,27 @@ if (mNavSystem) {
   const mo = new MutationObserver(sync);
   mo.observe(systemModal, { attributes: true, attributeFilter: ["class"] });
   mo.observe(appShell, { attributes: true, attributeFilter: ["class"] });
+  mo.observe(hubPanel, { attributes: true, attributeFilter: ["class"] });
   window.addEventListener("popstate", () => {
     if (ignorePop) { ignorePop = false; return; }
     wasOpen = false;
-    if (systemModal.classList.contains("open")) closeModal();
+    if (hubPanel.classList.contains("open")) document.getElementById("hubCloseBtn").click();
+    else if (systemModal.classList.contains("open")) closeModal();
     else if (isMobile() && appShell.classList.contains("canvas-open")) { appShell.classList.remove("canvas-open"); setMobileNavActive(mNavChat); }
     else if (appShell.classList.contains("mobile-drawer-open")) appShell.classList.remove("mobile-drawer-open");
     if (anyOverlay()) { history.pushState({ lmOverlay: true }, ""); wasOpen = true; }
   });
 })();
+
+// Activity (jobs) and Library (everything made), in a panel over the chat
+const hub = initHub({
+  openChat: (sid) => restoreSession(sid),
+  showToast,
+  onOpenChange: (open) => {
+    if (open) { closeModal(); appShell.classList.remove("mobile-drawer-open"); setMobileNavActive(null); }
+    if (!open) setMobileNavActive(mNavChat);
+  },
+});
 
 // Register PWA Service Worker (installable on iOS & Android via Tailscale / LAN)
 if ("serviceWorker" in navigator) {
