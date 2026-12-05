@@ -423,3 +423,14 @@ def test_stop_sequences_pdfs_and_rich_auto_requests(server):
     httpx.post(f"{server}/v1/chat/completions", timeout=30, json={"model": "localmesh-auto", "messages": [
         {"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}]})
     assert RECEIVED and RECEIVED[-1]["messages"][0] == {"role": "system", "content": "Answer in JSON."}
+
+
+def test_claude_code_billing_header_does_not_break_the_prompt_cache():
+    """Claude Code's first system block changes on every request: dropped, so the prompt prefix stays stable."""
+    a = anthropic_to_openai_messages([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.332.9a2; cc_entrypoint=cli;"},
+                                      {"type": "text", "text": "You are a coding agent."}], [{"role": "user", "content": "hi"}])
+    b = anthropic_to_openai_messages([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.332.ef6; cc_entrypoint=cli;"},
+                                      {"type": "text", "text": "You are a coding agent."}], [{"role": "user", "content": "hi"}])
+    assert a == b and a[0] == {"role": "system", "content": "You are a coding agent."}
+    s = anthropic_to_openai_messages("x-anthropic-billing-header: cc_version=1.2.3;\nBe brief.", [{"role": "user", "content": "x"}])
+    assert s[0]["content"] == "Be brief."

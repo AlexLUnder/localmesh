@@ -144,10 +144,26 @@ def _user_parts_to_content(parts: list[dict[str, Any]]) -> Any:
     return parts
 
 
+#: Claude Code puts "x-anthropic-billing-header: cc_version=2.1.332.<random>; ..." as the FIRST system block of
+#: every request. It changes each time, so the prompt prefix changed at its very start and llama.cpp re-read the
+#: whole conversation every turn (22K tokens: ~4.5 s per turn on omen instead of a fraction of a second).
+_BILLING_HEADER = "x-anthropic-billing-header:"
+
+
+def _strip_billing_header(system: Any) -> Any:
+    if isinstance(system, str):
+        lines = system.split("\n")
+        return "\n".join(line for line in lines if not line.strip().lower().startswith(_BILLING_HEADER))
+    if isinstance(system, list):
+        return [b for b in system
+                if not (isinstance(b, dict) and str(b.get("text") or "").strip().lower().startswith(_BILLING_HEADER))]
+    return system
+
+
 def anthropic_to_openai_messages(system: Any, messages: Iterable[Any]) -> list[dict[str, Any]]:
     """Translate Anthropic system + messages (incl. tool_use / tool_result / images) to OpenAI messages."""
     out: list[dict[str, Any]] = []
-    sys_text = flatten_text(system)
+    sys_text = flatten_text(_strip_billing_header(system))
     if sys_text:
         out.append({"role": "system", "content": sys_text})
 
