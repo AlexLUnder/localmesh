@@ -759,6 +759,85 @@ function renderDeviceList(data) {
     list.appendChild(row);
   });
 }
+// -- Speed and health dashboard (/api/metrics/dashboard) -------------------------------------
+function speedChart(points, hours) {
+  // one model, one series: median tok/s per time slice; gaps where nothing ran; errors as ticks below
+  const W = 300, H = 64, padB = 10;
+  const vals = points.map((p) => p.tps).filter((v) => v != null);
+  if (!vals.length) return `<div class="metrics-empty">${escapeHtml(t("No speed measured in this period"))}</div>`;
+  const max = Math.max(...vals) * 1.15 || 1;
+  const step = W / points.length;
+  const x = (i) => i * step + step / 2;
+  const y = (v) => (H - padB) - (v / max) * (H - padB - 4);
+  let path = "", pen = false;
+  points.forEach((p, i) => {
+    if (p.tps == null) { pen = false; return; }
+    path += `${pen ? "L" : "M"}${x(i).toFixed(1)},${y(p.tps).toFixed(1)}`;
+    pen = true;
+  });
+  const dots = points.map((p, i) => (p.tps == null ? "" : `<circle cx="${x(i).toFixed(1)}" cy="${y(p.tps).toFixed(1)}" r="2.5" class="mx-dot"/>`)).join("");
+  const errs = points.map((p, i) => (p.errors ? `<rect x="${(x(i) - 2).toFixed(1)}" y="${H - 6}" width="4" height="6" rx="1" class="mx-err"/>` : "")).join("");
+  const fmt = (iso) => {
+    const d = new Date(iso);
+    return hours > 48 ? d.toLocaleDateString([], { day: "numeric", month: "short" }) + " " + d.toLocaleTimeString([], { hour: "2-digit" })
+      : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  };
+  const hits = points.map((p, i) => {
+    const tip = `${fmt(p.t)} · ${p.n} ${t("runs")}${p.tps != null ? ` · ${p.tps} tok/s` : ""}${p.errors ? ` · ${p.errors} ${t("errors")}` : ""}`;
+    return `<rect x="${(i * step).toFixed(1)}" y="0" width="${step.toFixed(1)}" height="${H}" class="mx-hit"><title>${escapeHtml(tip)}</title></rect>`;
+  }).join("");
+  return `<svg class="mx-chart" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="${escapeHtml(t("Speed over time"))}">
+    <line x1="0" y1="${H - padB}" x2="${W}" y2="${H - padB}" class="mx-axis"/>
+    <path d="${path}" class="mx-line"/>${dots}${errs}${hits}</svg>
+    <div class="mx-scale"><span>${escapeHtml(fmt(points[0].t))}</span><span>${t("peak")} ${Math.max(...vals)} tok/s</span><span>${t("now")}</span></div>`;
+}
+
+async function loadMetricsDashboard() {
+  const body = document.getElementById("metricsBody");
+  const alerts = document.getElementById("metricsAlerts");
+  const range = document.getElementById("metricsRange");
+  if (!body) return;
+  const hours = Number(range?.value || 24);
+  try {
+    const res = await apiFetch(`/api/metrics/dashboard?hours=${hours}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    alerts.innerHTML = (d.alerts || []).map((a) => `<div class="step-notice">⚠ <strong>${escapeHtml(a.model_id)}</strong> ${escapeHtml(t("is slower since the engine changed"))}:
+      ${a.tps_before} → ${a.tps_after} tok/s (−${a.drop_pct}%), ${escapeHtml(a.engine_before)} → ${escapeHtml(a.engine_after)}</div>`).join("");
+    if (!d.available || !d.models.length) {
+      body.innerHTML = `<div class="metrics-empty">${escapeHtml(t("Nothing recorded in this period yet."))}</div>`;
+      return;
+    }
+    const series = new Map((d.series || []).map((s) => [`${s.model_id}|${s.source}`, s.points]));
+    const rows = d.models.filter((m) => !["notice", "neighbor"].includes(m.source)).map((m) => {
+      const pts = series.get(`${m.model_id}|${m.source}`) || [];
+      const isMedia = m.tokens_per_second_median === 0 && !pts.some((p) => p.tps != null);
+      return `<div class="mx-row">
+        <div class="mx-title"><strong>${escapeHtml(m.model_id)}</strong> <span class="custom-item-meta">${escapeHtml(m.source)}${m.engine ? " · " + escapeHtml(m.engine) : ""}</span></div>
+        <div class="mx-stats">
+          <span><b>${m.generations}</b> ${t("runs")}</span>
+          ${m.errors ? `<span class="mx-bad"><b>${m.errors}</b> ${t("errors")}</span>` : ""}
+          ${isMedia ? "" : `<span><b>${m.tokens_per_second_median}</b> tok/s</span><span><b>${Math.round(m.ttft_ms_median)}</b> ms ${t("first token")}</span>`}
+          ${m.wait_ms_median ? `<span><b>${Math.round(m.wait_ms_median / 1000)}</b> s ${t("waiting")}</span>` : ""}
+        </div>
+        ${isMedia || !pts.length ? "" : speedChart(pts, hours)}
+      </div>`;
+    }).join("");
+    const problems = (d.problems || []).slice(-8).reverse().map((p) =>
+      `<li><span class="custom-item-meta">${escapeHtml(new Date(p.ts).toLocaleString())}</span> ${escapeHtml(p.model_id)}: ${escapeHtml(p.error || p.notice)}</li>`).join("");
+    body.innerHTML = rows + (problems ? `<div class="mx-problems"><strong>${t("Latest errors and notices")}</strong><ul>${problems}</ul></div>` : "");
+  } catch (err) {
+    body.innerHTML = `<div class="metrics-empty">${escapeHtml(t("Could not load the metrics:"))} ${escapeHtml(err.message || String(err))}</div>`;
+  }
+}
+function initMetricsDashboard() {
+  const card = document.getElementById("metricsCard");
+  if (!card || card.dataset.wired) return card && card.open && loadMetricsDashboard();
+  card.dataset.wired = "1";
+  card.addEventListener("toggle", () => { if (card.open) loadMetricsDashboard(); });
+  document.getElementById("metricsRange")?.addEventListener("change", loadMetricsDashboard);
+}
+
 async function loadDevices() {
   const card = document.getElementById("deviceCard");
   try {
@@ -950,6 +1029,7 @@ function applySystemData(data) {
   initBenchButton();
   initCustomModels();
   initDevices();
+  initMetricsDashboard();
 
   const list = document.getElementById("specialistList");
   list.innerHTML = "";

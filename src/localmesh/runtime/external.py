@@ -49,6 +49,7 @@ class ExternalServer:
         self._loading = False
         self._ctx: Optional[int] = None
         self._vision: Optional[bool] = None
+        self._build: Optional[str] = None
 
     def healthy(self, *, fresh: bool = False) -> bool:
         """GET /health, cached a few seconds (selection asks on every request)."""
@@ -71,6 +72,7 @@ class ExternalServer:
                 # restarted: re-read its context and modalities (the last ones are kept while it is paused)
                 self._ctx = None
                 self._vision = None
+                self._build = None  # the user may have updated the engine while it was down
         return ok
 
     def paused(self) -> bool:
@@ -139,6 +141,18 @@ class ExternalServer:
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
             return False
         return self._vision
+
+
+    def build_info(self) -> str:
+        """The server's engine build (/props build_info, e.g. "b6870-3f9e2a1"); "" when unknown."""
+        if self._build is not None:
+            return self._build
+        try:
+            props = httpx.get(f"{self.base_url}/props", timeout=3.0).json()
+            self._build = str(props.get("build_info") or "")
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            return ""
+        return self._build
 
 
 class _ExternalProcess:

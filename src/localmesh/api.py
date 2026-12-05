@@ -926,9 +926,44 @@ def create_app(
     active_jobs_lock = threading.Lock()
     from localmesh.storage.metrics import MetricsStore
 
+    _local_engine: dict[str, Any] = {"key": None, "build": ""}
+
+    def _engine_for(model_id: str, source: str) -> str:
+        """The engine build that served a generation, so a slowdown after an engine update can be spotted."""
+        if source == "external":
+            try:
+                spec = registry.get(model_id)
+            except KeyError:
+                return ""
+            srv = external_map.get(spec.filename) if external_map else None
+            return srv.build_info() if srv is not None else ""
+        if source != "local":
+            return ""
+        binary = find_llama_server(resolved_bin_dir)
+        if binary is None:
+            return ""
+        try:
+            key = (str(binary), Path(binary).stat().st_mtime)
+        except OSError:
+            return ""
+        if _local_engine["key"] != key:
+            import re
+            import subprocess
+
+            build = ""
+            try:
+                res = subprocess.run([str(binary), "--version"], capture_output=True, text=True, timeout=15)
+                m = re.search(r"version:\s*(\d+)\s*\(([0-9a-f]+)\)", (res.stdout or "") + (res.stderr or ""))
+                build = f"b{m.group(1)}-{m.group(2)}" if m else ""
+            except (OSError, subprocess.SubprocessError):
+                build = ""
+            _local_engine.update(key=key, build=build)
+        return _local_engine["build"]
+
     metrics: Optional[MetricsStore] = None
     try:
-        metrics = MetricsStore((db_path.parent / "metrics.db") if db_path is not None else None)
+        metrics = MetricsStore((db_path.parent / "metrics.db") if db_path is not None else None,
+                               engine_for=None if mock else _engine_for)
     except Exception:
         metrics = None  # read-only home: run without metrics
     _record_metric = metrics.record if metrics is not None else None
@@ -1356,6 +1391,17 @@ def create_app(
             # who holds the shared GPU: the external LLM's label, a neighbour's name (e.g. "flux"), or None
             "turn": (_gpu_status_payload() or {}).get("holder"),
         }
+
+    @app.get("/api/metrics/dashboard")
+    def metrics_dashboard(hours: float = 24.0) -> dict:
+        """Everything the dashboard draws: per-model summary, speed over time, and slowdowns after engine updates."""
+        hours = max(1.0, min(hours, 24.0 * 30))
+        if metrics is None:
+            return {"available": False, "hours": hours, "models": [], "series": [], "alerts": [], "problems": []}
+        summary = metrics.summary(hours=hours)
+        ts = metrics.timeseries(hours=hours, buckets=24)
+        return {**summary, "available": True, "series": ts["series"], "start": ts["start"],
+                "alerts": metrics.speed_alerts()}
 
     @app.get("/api/metrics")
     def metrics_summary(hours: float = 24.0) -> dict:

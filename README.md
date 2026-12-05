@@ -93,6 +93,16 @@ knowledge base finds passages by meaning as well as by keyword ("come riavvio il
 service"); chunks indexed earlier get their vectors with **Prepare the rest** in the Knowledge Base panel
 (`POST /api/kb/embed`).
 
+## Speed and health
+
+Every generation is logged in `~/.localmesh/metrics.db` with the model, its speed, how long it waited, any error,
+and the **engine build** that served it: the installed llama-server's version, or `build_info` from an external
+server's `/props`. **System → Speed and health** charts each model's median speed over 24 hours, 7 days or 30
+days, with its errors and the latest notices. When a model's median speed on the current engine build is at
+least 15% below the build before it, measured over 5 or more generations on each, the card and
+`localmesh stats` show an alert. This also catches an update of an external server LocalMesh does not manage.
+`GET /api/metrics/dashboard?hours=24` returns the same data.
+
 ## Access tokens per device
 
 A server reachable from the network needs an access token (`~/.localmesh/token`, created on first start).

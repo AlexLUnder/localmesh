@@ -833,7 +833,12 @@ def stats_cmd(
     """Show per-model speed, waits, errors and notices recorded by `localmesh serve`."""
     from localmesh.storage.metrics import MetricsStore
 
-    data = MetricsStore().summary(hours=hours)
+    store = MetricsStore()
+    data = store.summary(hours=hours)
+    for a in store.speed_alerts():
+        console.print(f"[bold red]Slower after an engine update:[/bold red] {a['model_id']} ({a['source']}) "
+                      f"{a['tps_before']:g} -> {a['tps_after']:g} tok/s (-{a['drop_pct']}%), "
+                      f"{a['engine_before']} -> {a['engine_after']} since {a['since']}")
     if not data["generations"]:
         console.print(f"No generations recorded in the last {hours:g} h.")
         return
