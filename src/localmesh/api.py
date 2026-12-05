@@ -11,6 +11,7 @@ import ipaddress
 import json
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 from urllib.parse import urlparse
@@ -3034,8 +3035,13 @@ def create_app(
         from localmesh.runtime.code_exec import sandbox_status
 
         if agent_chat is None and sandbox_status() != "bwrap":
+            import shutil as _sh
+
+            hint = ("bubblewrap is installed but cannot create namespaces here: if LocalMesh runs as a systemd user "
+                    "service, remove PrivateTmp=true from its unit." if _sh.which("bwrap") and sys.platform.startswith("linux")
+                    else "this machine does not have it. Run the agent on a Linux node.")
             raise HTTPException(status_code=400, detail="The agent runs commands only inside the Linux sandbox "
-                                "(bubblewrap), which this machine does not have. Run it on a Linux node.")
+                                f"(bubblewrap): {hint}")
         with agent_lock:
             if any(r.status == "running" for r in agent_runs.values()):
                 raise HTTPException(status_code=409, detail="An agent run is already in progress.")

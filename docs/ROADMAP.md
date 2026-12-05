@@ -8,6 +8,8 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 - [x] Nightly test with a real (tiny) model (`.github/workflows/nightly.yml`, `scripts/real_model_smoke.py`):
   engine start, generation, streaming, slot count and structured output.
 - [ ] Find the one flaky test (failed once in about 12 local runs, never in CI).
+- [x] Agent verified live (2026-12-05): on minisforum with omen's Qwen4 it fixed a failing test and added a
+  function with 5 tests in 20 s and 11 steps; the original folder changed only on Apply.
 - [x] Confirmed on omen (2026-12-04) with the real turn commands: while the LLM service was stopped the request
   showed "waiting for the GPU", did not fall back to a small model, and resumed on Qwen4 when it came back.
 
@@ -71,7 +73,10 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
   repository name or file link, the list of its GGUF files with size and whether each fits, one or more roles.
   Saved in `~/.localmesh/custom_models.yaml` as opt-in entries (never suggested, used once downloaded); they
   download, run, are measured and selected like bundled models. Public repositories only; split files work.
-- [ ] Sweep MTP draft size, cache quantisation and context per model.
+- [x] **Settings sweep on Qwen4 (omen, 2026-12-05).** Generation speed with the phone app's sampling, thinking
+  off, median of 4 replies: MTP draft 2 = 89.5 tok/s (kept), 1 = 93.5 (within noise), 3 = 76, 4 = 69; KV cache
+  q8_0 = same speed and 0.6 GB less; 128K context fits (q8_0: 23.4 GB of 24.5) at the same speed. No change made:
+  nothing beat the current setting by 5%. 128K with q8_0 is available if longer agent sessions need it.
 
 Done when: on a new machine, one button picks the models and shows the numbers behind the choice.
 
