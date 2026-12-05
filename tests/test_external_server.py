@@ -244,3 +244,18 @@ def test_a_remote_external_server_reserves_nothing_here() -> None:
     servers = {"Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": srv}
     assert local_reservation_gb(servers, reg, {"127.0.0.1", "localhost"}) == 0.0
     assert local_reservation_gb(servers, reg, {"10.9.8.7"}) == 20.5
+
+
+def test_wizard_shows_the_external_model_even_while_it_is_paused(tmp_path: Path, monkeypatch) -> None:
+    """omen 2026-12-05: with Qwen4 paused for another app's GPU turn, the wizard offered 4B downloads."""
+    from fastapi.testclient import TestClient
+
+    from localmesh import api as api_mod
+
+    monkeypatch.setattr(HardwareProfiler, "detect", classmethod(_free_4090))
+    monkeypatch.setattr(backend_mod, "terminate_orphan_servers", lambda *a, **k: [])
+    app = api_mod.create_app(db_path=tmp_path / "a.sqlite", mock=False, models_dir=tmp_path / "models",
+                             bin_dir=tmp_path / "bin", external_servers=["qwen4-35b-a3b=http://127.0.0.1:9"])
+    specs = {s["role"]: s for s in TestClient(app).get("/api/system").json()["specialists"]}
+    for role in ("coder", "reasoner", "writer"):
+        assert specs[role]["model_id"].startswith("qwen4-35b-a3b") and specs[role]["served_by"] and specs[role]["downloaded"]

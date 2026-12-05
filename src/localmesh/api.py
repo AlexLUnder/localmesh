@@ -1348,8 +1348,21 @@ def create_app(
 
         bench_results = bench_store.all()
         specialists = []
-        for role, model in lineup.items():
-            ext = external_for(model, external_map) if external_map else None
+        for role, model in list(lineup.items()):
+            # a role your own model server covers (--external) is shown as that model even while it is paused
+            # for a GPU turn: suggesting a small download because the GPU looks full would be wrong
+            configured = next((m for m in registry.by_role(role) if external_map and m.filename in external_map
+                               and (not m.mmproj_filename or external_map[m.filename].vision(cached_only=True))), None)
+            if configured is not None:
+                model = configured
+            else:
+                try:  # otherwise what is already on disk beats a download suggestion sized to the free VRAM
+                    model = registry.select_best_model(role, cur_profile, prefer_available=True)
+                except (RuntimeError, ValueError):
+                    pass
+            lineup[role] = model
+            ext = external_map.get(model.filename) if configured is not None else (
+                external_for(model, external_map) if external_map else None)
             served_by = ext.base_url if ext is not None else None
             downloaded = bool(served_by) or model_files_present(resolved_models_dir, model)
             version_status = model_version_status(resolved_models_dir, model) if downloaded and not served_by else None

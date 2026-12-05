@@ -41,6 +41,7 @@ function downloadUnits(specialists) {
     unit.names.add(s.name);
     unit.download_gb = Math.max(unit.download_gb, Number(s.download_gb) || 0);
     unit.downloaded = unit.downloaded && s.downloaded;
+    if (s.served_by) unit.served_by = s.served_by;
     unit.essential = unit.essential || s.essential;
     // prefer the model that also brings the vision projector, so one download satisfies every role
     if (s.has_mmproj && !unit.has_mmproj) {
@@ -141,7 +142,8 @@ export function createOnboarding({ getSystemData, reloadSystem, onSendExample, t
     const rows = units
       .map((u, i) => {
         const checked = !u.downloaded && u.essential ? "checked" : "";
-        const status = u.downloaded ? `<span class="wiz-ok">${escapeHtml(t("Already installed"))}</span>` : `~${u.download_gb} GB`;
+        const status = u.served_by ? `<span class="wiz-ok">${escapeHtml(t("On your model server"))}</span>`
+          : u.downloaded ? `<span class="wiz-ok">${escapeHtml(t("Already installed"))}</span>` : `~${u.download_gb} GB`;
         return `
           <label class="wiz-model ${u.downloaded ? "is-done" : ""}">
             <input type="checkbox" data-unit="${i}" ${checked} ${u.downloaded ? "disabled" : ""} />
