@@ -374,3 +374,52 @@ def test_a_tool_call_cut_by_the_token_limit_is_reported_as_cut():
     tr.feed({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "c", "function": {"name": "write", "arguments": "{"}}]}}]})
     tr.feed({"choices": [{"delta": {}, "finish_reason": "length"}]})
     assert '"stop_reason": "max_tokens"' in tr.finish()
+
+
+def _tiny_pdf(text: str) -> bytes:
+    """A one-page PDF with `text` (hand-built: no PDF writer needed)."""
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode()
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>", b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+            b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    out, offsets = bytearray(b"%PDF-1.4\n"), []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+def test_stop_sequences_pdfs_and_rich_auto_requests(server):
+    import base64
+
+    import httpx
+
+    pytest.importorskip("pypdf")
+    # the stop sequence that fired is reported, streaming and not
+    body = {"model": "localmesh-coder", "max_tokens": 64, "stop_sequences": [" local", " from"],
+            "messages": [{"role": "user", "content": "hi"}]}
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json=body).json()
+    assert r["content"][0]["text"] == "Hello" and r["stop_reason"] == "stop_sequence" and r["stop_sequence"] == " from"
+    assert "stop" not in RECEIVED[-1]
+    with httpx.stream("POST", f"{server}/v1/messages", timeout=30, json={**body, "stream": True}) as s:
+        text = "".join(s.iter_text())
+    assert '"stop_sequence": " from"' in text and '"stop_reason": "stop_sequence"' in text and " local" not in text
+    # a PDF document reaches the model as its text; an image by file id is a clear 400, not silently dropped
+    pdf = base64.b64encode(_tiny_pdf("Invoice total 42 EUR")).decode()
+    RECEIVED.clear()
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json={"model": "localmesh-coder", "max_tokens": 32, "messages": [
+        {"role": "user", "content": [{"type": "document", "title": "invoice", "source": {
+            "type": "base64", "media_type": "application/pdf", "data": pdf}}, {"type": "text", "text": "total?"}]}]})
+    assert r.status_code == 200 and "Invoice total 42 EUR" in json.dumps(RECEIVED[-1]["messages"])
+    r = httpx.post(f"{server}/v1/messages", timeout=30, json={"model": "localmesh-coder", "max_tokens": 32, "messages": [
+        {"role": "user", "content": [{"type": "image", "source": {"type": "file", "file_id": "f1"}}]}]})
+    assert r.status_code == 400 and "file id" in r.json()["error"]["message"]
+    # localmesh-auto with a system prompt (an SDK default) goes to one model with the prompt, not the pipeline
+    RECEIVED.clear()
+    httpx.post(f"{server}/v1/chat/completions", timeout=30, json={"model": "localmesh-auto", "messages": [
+        {"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}]})
+    assert RECEIVED and RECEIVED[-1]["messages"][0] == {"role": "system", "content": "Answer in JSON."}

@@ -34,6 +34,9 @@ from localmesh.compat import (
     anthropic_to_openai_messages,
     anthropic_tool_choice_to_openai,
     anthropic_tools_to_openai,
+    UnsupportedContent,
+    aggregate_chunks,
+    apply_stop_sequences,
     estimate_message_tokens,
     estimate_tokens,
     flatten_text,
@@ -2628,12 +2631,15 @@ def create_app(
             )
         return detail or f"llama-server HTTP {status}"
 
-    def _wants_pipeline(model_name: str, roles: list[str], has_tools: bool) -> bool:
+    def _wants_pipeline(model_name: str, roles: list[str], has_tools: bool, needs_direct: bool = False) -> bool:
+        """The multi-step pipeline only for a plain one-turn question to localmesh-auto. A request with a system
+        prompt, images, a JSON format, sampling, stop words or a reasoning switch wants one model to follow it
+        exactly (the pipeline would drop them), so it goes the direct way."""
         if has_tools:
             return False
         if model_name.startswith("role:"):
             return True  # legacy single-specialist path (used by mesh delegation)
-        if model_name != "localmesh-auto":
+        if model_name != "localmesh-auto" or needs_direct:
             return False
         turns = [r for r in roles if r not in {"system", "developer"}]
         return turns == ["user"]
@@ -3078,7 +3084,13 @@ def create_app(
         roles = [m["role"] for m in messages]
         max_tokens = req.max_completion_tokens or req.max_tokens
 
-        if _wants_pipeline(req.model, roles, bool(req.tools)):
+        extra_keys = set(req.model_extra or {})
+        needs_direct = (
+            any(m["role"] in {"system", "developer"} and flatten_text(m.get("content")) for m in messages)
+            or _has_images(messages) or req.temperature is not None or bool(req.stop)
+            or client_thinking(req.model_extra) is not None or bool(extra_keys & set(_DIRECT_PASSTHROUGH))
+        )
+        if _wants_pipeline(req.model, roles, bool(req.tools), needs_direct):
             user_messages = [flatten_text(m.get("content")) for m in messages if m["role"] == "user"]
             prompt = user_messages[-1] if user_messages else ""
             if not prompt.strip():
@@ -3584,7 +3596,10 @@ def create_app(
         """Anthropic Messages API (Claude Code compatible): tools, tool_use/tool_result, images, SSE streaming."""
         roles = [m.role for m in req.messages]
 
-        if _wants_pipeline(req.model, roles, bool(req.tools)):
+        needs_direct = bool(req.system or req.thinking or req.stop_sequences or req.temperature is not None
+                            or any(isinstance(m.content, list) and any(isinstance(b, dict) and b.get("type") == "image"
+                                                                      for b in m.content) for m in req.messages))
+        if _wants_pipeline(req.model, roles, bool(req.tools), needs_direct):
             user_text = flatten_text(req.messages[-1].content) if req.messages else ""
             if not user_text:
                 return JSONResponse(status_code=400, content=anthropic_error("At least one non-empty user message is required."))
@@ -3612,7 +3627,10 @@ def create_app(
                 },
             }
 
-        messages = anthropic_to_openai_messages(req.system, req.messages)
+        try:
+            messages = anthropic_to_openai_messages(req.system, req.messages)
+        except UnsupportedContent as exc:
+            return JSONResponse(status_code=400, content=anthropic_error(str(exc)))
         turn = _gpu_turn(req.model, _has_images(messages))
         if turn is not None:
             return JSONResponse(status_code=503, content=anthropic_error(turn.message, err_type="overloaded_error"),
@@ -3632,7 +3650,7 @@ def create_app(
             temperature=req.temperature,
             tools=anthropic_tools_to_openai(req.tools),
             tool_choice=anthropic_tool_choice_to_openai(req.tool_choice),
-            stop=req.stop_sequences,
+            stop=None,  # matched by LocalMesh (apply_stop_sequences), so the reply can say which one fired
             thinking=thinking,
             extra=extra,
             default_system=req.model in _direct_role_aliases or req.model == "localmesh-auto",
@@ -3641,15 +3659,21 @@ def create_app(
         parallel = anthropic_parallel_tools(req.tool_choice)
         if parallel is not None and "tools" in payload:
             payload["parallel_tool_calls"] = parallel
+        stops = [st for st in (req.stop_sequences or []) if st]
         try:
             if req.stream:
                 chunks = _open_stream(_direct_stream(model_spec, payload))
+                if stops:
+                    chunks = apply_stop_sequences(chunks, stops)
                 return StreamingResponse(
                     _anthropic_sse(chunks, req.model, estimate_message_tokens(messages, payload.get("tools"))),
                     media_type="text/event-stream",
                     headers=_sse_headers,
                 )
-            data = _direct_completion(model_spec, payload)
+            if stops:  # streamed internally so generation ends at the stop sequence
+                data = aggregate_chunks(apply_stop_sequences(_open_stream(_direct_stream(model_spec, payload)), stops))
+            else:
+                data = _direct_completion(model_spec, payload)
         except _UpstreamError as exc:
             status = exc.status if exc.status < 500 else 502
             message = exc.message
@@ -3662,9 +3686,12 @@ def create_app(
         return openai_to_anthropic_response(data, model=req.model)
 
     @app.post("/v1/messages/count_tokens")
-    def anthropic_count_tokens(req: AnthropicCountTokensRequest) -> dict:
+    def anthropic_count_tokens(req: AnthropicCountTokensRequest) -> Any:
         """Approximate token count (Claude Code calls this to manage its context window)."""
-        messages = anthropic_to_openai_messages(req.system, req.messages)
+        try:
+            messages = anthropic_to_openai_messages(req.system, req.messages)
+        except UnsupportedContent as exc:
+            return JSONResponse(status_code=400, content=anthropic_error(str(exc)))
         return {"input_tokens": estimate_message_tokens(messages, req.tools or [])}
 
     # ------------------------------------------------------------------------------------------

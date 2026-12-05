@@ -48,9 +48,13 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   - no 0.2 default temperature while any model thinks; LocalMesh's own reasoner uses the thinking sampling;
   - both spellings of llama-server's reasoning field (`reasoning_content`, `reasoning`);
   - `LOCALMESH_GEN_TIMEOUT` for slow machines.
-- [ ] **Still open from the sweep.** `localmesh-auto` with one user turn goes to the multi-step pipeline and drops
-  the system message, images and `response_format` on `/v1/chat/completions`; Codex's freeform `custom` tools
-  (`apply_patch`) are not translated; stop sequences are not reported back; PDF documents are dropped silently.
+- [x] **The rest of the sweep.** `localmesh-auto` goes to the multi-step pipeline only for a plain one-turn
+  question: a system prompt, images, a JSON format, sampling, stop words or a reasoning switch go to one model
+  that follows them. Codex's freeform `custom` tools (`apply_patch`, with their grammar in the description) and
+  `local_shell` are translated both ways, streaming included; hosted-tool items (web search, ...) in the history
+  are skipped instead of failing, and reasoning items return to the model. Anthropic stop sequences are matched
+  by LocalMesh, so the reply names the one that fired (llama-server does not say). PDF documents reach the model
+  as their text; a block LocalMesh cannot read (a scanned PDF, a file id) is a 400 that names it.
 - [x] **Conversation prompts: measured, no speed work needed.** First-token time over a 5-turn chat on omen
   stays between 0.14 and 0.65 s, so cache reuse would save well under a second. Open question, moved to
   Phase 4: the model sees a summary of earlier answers, not the answers, which limits follow-up quality.
