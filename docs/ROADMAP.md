@@ -109,7 +109,9 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   on a test set (Italian and English documents) it answered 4/4 questions against 1/4 for keywords alone.
   64 chunks embed in about 1 s on the minisforum CPU.
 - [ ] Images through the FLUX worker and speech through Speaches, both behind the broker; voice in the PWA.
-- [ ] `/v1/completions` and `/v1/responses`.
+- [x] **`/v1/responses` and `/v1/completions`.** The Responses API (input items, function tools,
+  `previous_response_id` from the last 200 responses in memory, typed stream events) is translated to the direct
+  chat path; tested with the official `openai` SDK. `/v1/completions` sends a raw prompt to the model.
 
 ## Phase 6: reliability
 
