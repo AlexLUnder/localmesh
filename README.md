@@ -179,6 +179,14 @@ progress, then download `GET /v1/videos/{id}/content` (MP4). The clip is 720p at
 `input_reference_base64` starts the clip from an image. `quality` sets the number of steps: `fast` = 20, default
 30, `high` = 50.
 
+Measured on an RTX 4090 for a 3-second 720p clip:
+- the GPU switch and model load take about 4 minutes;
+- 20 steps take about 2 minutes, at 5.7 s per step with a 15.5 GB peak;
+- decoding takes 45 s.
+
+The transformer and the VAE stay on the GPU. The text encoder (11 GB) visits the card only to encode the
+prompt, and a CUDA memory cap makes the worker fail cleanly instead of spilling into system RAM.
+
 The worker runs only during its GPU turn. It loads the model, which takes a few minutes, holds the shared GPU
 lock, and exits when the turn ends. It runs in its own Python environment with torch, diffusers 0.36 and the
 34 GB model. In the web app: **+ → Create video**.
