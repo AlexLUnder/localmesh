@@ -192,6 +192,11 @@ localmesh app --real --tier 0 --peer http://<GPU_NODE_TAILSCALE_IP>:8000
 ```
 Open `http://<GPU_NODE_TAILSCALE_IP>:8000` on your phone (iOS Safari / Android Chrome) and tap **Add to Home Screen** to install the Mobile PWA.
 
+**If a peer drops mid-answer** (network loss, sleep, crash), the part already streamed stays on screen and the
+next peer, or this node when no other peer is left, continues from where it stopped instead of starting
+over. It gets the text so far and is asked to carry on without repeating it, and the step notes which node
+took over. A peer that fails before its first token is simply replaced, as before.
+
 ### Always-On Service on Linux (`systemd`)
 ```bash
 LOCALMESH_PEER="http://<GPU_NODE_TAILSCALE_IP>:8000" bash scripts/install_systemd.sh
