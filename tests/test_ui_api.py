@@ -169,7 +169,7 @@ def test_optional_bearer_token_auth_protects_api(tmp_path: Path) -> None:
             _make_req("/api/system", query=b"token=secret-token-123"),
             "secret-token-123",
         )
-        is True
+        is False  # no ?token= on API routes: URLs end up in access logs and browser history
     )
 
     # Ensure app builds cleanly with auth_token middleware attached

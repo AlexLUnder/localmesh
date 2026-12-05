@@ -46,9 +46,13 @@ class PairingSession(BaseModel):
 class PairingManager:
     """Issues and validates short-lived 6-digit PINs for secure peer onboarding."""
 
-    def __init__(self, *, node_name: Optional[str] = None, auth_token: Optional[str] = None, ttl_s: float = 120.0) -> None:
+    def __init__(self, *, node_name: Optional[str] = None, auth_token: Optional[str] = None, ttl_s: float = 120.0,
+                 issue_token=None) -> None:
         self.node_name = node_name or platform.node() or "localmesh-node"
         self.auth_token = auth_token
+        #: mints the joining node's own token (LocalMesh: a revocable peer-scoped device token); without it the
+        #: main token is handed out, as before
+        self.issue_token = issue_token
         self.ttl_s = ttl_s
         self._lock = threading.Lock()
         self._active: Optional[PairingSession] = None
@@ -68,7 +72,7 @@ class PairingManager:
             self._failed_attempts = 0
         return session
 
-    def confirm_pin(self, pin: str) -> Optional[dict]:
+    def confirm_pin(self, pin: str, joiner: Optional[str] = None) -> Optional[dict]:
         """Validate a 6-digit PIN once and return node identity + optional Bearer token."""
         cleaned = pin.strip()
         with self._lock:
@@ -83,10 +87,11 @@ class PairingManager:
                 return None
             node_name = self._active.node_name
             self._active = None
+        token = self.issue_token(joiner) if self.issue_token is not None else self.auth_token
         return {
             "paired": True,
             "node_name": node_name,
-            "token": self.auth_token,
+            "token": token,
         }
 
 

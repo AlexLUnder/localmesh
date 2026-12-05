@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 
 from pathlib import Path
 from typing import Optional
@@ -57,6 +58,11 @@ def _print_access(host: str, port: int, token: Optional[str], explicit: bool) ->
         return
     shown_host = browse_host_for(host)
     origin = "explicit --token / LOCALMESH_TOKEN" if explicit else f"auto-generated, stored in {default_token_path()}"
+    if not sys.stdout.isatty() and os.environ.get("LOCALMESH_SHOW_TOKEN", "").lower() not in {"1", "true", "yes"}:
+        # a service (systemd, scheduled task, docker): its output ends up in logs, so no token there
+        console.print(f"[bold]Access token[/bold] ({origin}): not printed in logs. Run `localmesh link` in a "
+                      "terminal for the one-tap login link.")
+        return
     console.print(
         f"[bold]Access token[/bold] ({origin}): [cyan]{token}[/cyan]\n"
         f"Open on phone/other PCs: [cyan]http://<this-machine-ip-or-tailscale-name>:{port}/?token={token}[/cyan]\n"
@@ -563,6 +569,13 @@ def serve(
         help="Model for the project agent: 'local' (this node's coder) or the name of a paired mesh peer whose coder "
         "to use (e.g. a GPU node), while commands still run in this node's sandbox.",
     ),
+    allow_blender: bool = typer.Option(
+        False,
+        "--allow-blender",
+        envvar="LOCALMESH_ALLOW_BLENDER",
+        help="Let this node run model-written Blender scripts (3D scenes). Blender runs arbitrary Python as your "
+        "user, with no sandbox on Windows and macOS: off by default.",
+    ),
     chat_priority: bool = typer.Option(
         False,
         "--chat-priority",
@@ -651,6 +664,7 @@ def serve(
         external_wait_s=external_wait,
         gpu_neighbors=gpu_neighbor,
         chat_priority=chat_priority,
+        allow_blender=allow_blender,
         agent_model=agent_model,
         image_worker=image_worker,
         image_worker_token=os.environ.get("LOCALMESH_IMAGE_WORKER_TOKEN") or None,
@@ -895,12 +909,34 @@ def stats_cmd(
         console.print(f"[yellow]{pr['ts']}[/yellow] {pr['model_id']}: {pr['error'] or pr['notice']}")
 
 
+@app.command(name="link")
+def link_cmd(
+    port: int = typer.Option(8000, "--port", help="The port LocalMesh listens on."),
+) -> None:
+    """Print the one-tap login link of this node (with its access token). Run it in a terminal: services do not
+    print the token in their logs."""
+    token = (os.environ.get("LOCALMESH_TOKEN") or "").strip()
+    if not token:
+        try:
+            token = default_token_path().read_text(encoding="utf-8").strip()
+        except OSError:
+            token = ""
+    if not token:
+        console.print("This node has no access token (it listens on this machine only, or runs with --no-auth).")
+        raise typer.Exit(1)
+    console.print(f"Open on phone/other PCs: [cyan]http://<this-machine-ip-or-tailscale-name>:{port}/?token={token}[/cyan]",
+                  soft_wrap=True)
+    console.print("Better: give each device its own revocable token with `localmesh devices add \"Phone\"`.")
+
+
 @app.command(name="devices")
 def devices_cmd(
-    action: str = typer.Argument("list", help="list | add | revoke"),
-    value: Optional[str] = typer.Argument(None, help="add: the device name; revoke: its id (from list)"),
+    action: str = typer.Argument("list", help="list | add | scope | revoke"),
+    value: Optional[str] = typer.Argument(None, help="add: the device name; scope/revoke: its id (from list)"),
+    scope: str = typer.Option("full", "--scope", help="full (a phone or laptop: everything but devices, pairing, "
+                              "peers and updates) | api (only /v1 and /flux, for an app such as a game) | peer"),
 ) -> None:
-    """One access token per device: list them, add one (the token is shown once) or revoke one.
+    """One access token per device: list them, add one (the token is shown once), change its scope or revoke it.
     Changes apply to a running server at once (it re-reads ~/.localmesh/devices.json)."""
     from localmesh.devices import DeviceTokens
 
@@ -911,26 +947,34 @@ def devices_cmd(
             console.print("No device tokens yet. Add one with: localmesh devices add \"Phone\"")
             return
         table = Table(title="Device tokens")
-        for col in ("Id", "Name", "Created", "Last used"):
+        for col in ("Id", "Name", "Scope", "Created", "Last used"):
             table.add_column(col)
         for d in devices:
-            table.add_row(d["id"], d["name"], d["created"], d.get("last_used") or "never")
+            table.add_row(d["id"], d["name"], d.get("scope", "full"), d["created"], d.get("last_used") or "never")
         console.print(table)
     elif action == "add":
         if not value:
             raise typer.BadParameter("Give the device a name: localmesh devices add \"Phone\"")
         try:
-            device, token = store.add(value)
+            device, token = store.add(value, scope)
         except ValueError as exc:
             raise typer.BadParameter(str(exc)) from exc
         console.print(f"Added [bold]{device['name']}[/bold] (id {device['id']}). Its token, shown only now:")
         print(token)
+    elif action == "scope":
+        try:
+            ok = bool(value) and store.set_scope(value, scope)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        if not ok:
+            raise typer.BadParameter("Give the id of an existing device (see: localmesh devices list).")
+        console.print(f"{value} now has scope {scope}.")
     elif action == "revoke":
         if not value or not store.revoke(value):
             raise typer.BadParameter("Give the id of an existing device (see: localmesh devices list).")
         console.print(f"Revoked {value}: that token no longer works.")
     else:
-        raise typer.BadParameter("Use list, add or revoke.")
+        raise typer.BadParameter("Use list, add, scope or revoke.")
 
 
 @app.command(name="verify-models")

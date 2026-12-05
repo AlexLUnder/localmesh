@@ -226,7 +226,8 @@ def test_pin_pairing_and_dynamic_mesh_api(tmp_path) -> None:
     pair_start = routes["/api/mesh/pair/start"]()
     pair_ok = routes["/api/mesh/pair/confirm"](PairConfirmRequest(pin=pair_start["pin"]))
     assert pair_ok["paired"] is True
-    assert pair_ok["token"] == "mesh-secret"
+    # the joining node gets its own revocable peer token, never the owner's main token
+    assert pair_ok["token"].startswith("lmd_") and pair_ok["token"] != "mesh-secret"
 
     added = routes["/api/mesh/peers"](
         AddMeshPeerRequest(name="test-peer", url="http://127.0.0.1:19998", engine="localmesh", tier=2)

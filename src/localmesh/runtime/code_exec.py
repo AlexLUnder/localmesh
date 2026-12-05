@@ -317,15 +317,26 @@ def _bwrap_command(
         "--die-with-parent",
         "--unshare-all",  # network, IPC, PID, UTS, cgroup, user namespaces
         "--new-session",
+        # the server's environment holds its access token and API keys: start from nothing
+        "--clearenv",
+        "--setenv", "PATH", os.environ.get("PATH") or "/usr/local/bin:/usr/bin:/bin",
+        "--setenv", "LANG", os.environ.get("LANG") or "C.UTF-8",
         "--ro-bind", "/", "/",
         "--dev", "/dev",
         "--proc", "/proc",
         "--tmpfs", "/tmp",
+        # /run holds the session D-Bus and systemd sockets: through them a command could start a process
+        # outside the sandbox (systemd-run --user), with network and the real $HOME
+        "--tmpfs", "/run",
     ]
-    if home and home != "/":
+    for hidden in ("/home", "/root"):  # other users' homes too, not only ours
+        if os.path.isdir(hidden):
+            cmd += ["--tmpfs", hidden]
+    if home and home != "/" and not home.startswith(("/home/", "/root")):
         cmd += ["--tmpfs", home]  # hides ~/.ssh, browser profiles, tokens...
     for root in [*_python_install_roots(), *(extra_ro or [])]:
-        if root and os.path.isdir(root) and root.startswith(("/tmp", home)) and root != home:
+        # interpreters that live under a hidden directory are shown again, read-only
+        if root and os.path.isdir(root) and root.startswith(("/tmp", "/home/", "/root/", home)) and root != home:
             cmd += ["--ro-bind", root, root]
     work = str(tmp_path)
     cmd += ["--bind", work, work, "--chdir", work, "--setenv", "HOME", work, "--setenv", "TMPDIR", work]

@@ -26,6 +26,9 @@ from localmesh.runtime.downloader import default_localmesh_dir
 _TOUCH_EVERY_S = 60.0
 _NAME_RE = re.compile(r"^[\w .,'()+-]{1,60}$", re.UNICODE)
 TOKEN_PREFIX = "lmd_"
+#: what a device token may do. full: everything but the owner's actions (devices, pairing, peers, updates);
+#: api: only the model APIs (/v1, /flux), for apps such as a game; peer: what another LocalMesh node needs
+SCOPES = ("full", "api", "peer")
 
 
 def default_devices_path() -> Path:
@@ -82,16 +85,19 @@ class DeviceTokens:
         """Devices without their token hash, newest first."""
         with self._lock:
             devices = list(self._load())
-        out = [{k: v for k, v in d.items() if k != "token_sha256"} for d in devices]
+        out = [{"scope": "full", **{k: v for k, v in d.items() if k != "token_sha256"}} for d in devices]
         return sorted(out, key=lambda d: d.get("created", ""), reverse=True)
 
-    def add(self, name: str) -> tuple[dict, str]:
+    def add(self, name: str, scope: str = "full") -> tuple[dict, str]:
         """Create a device; returns (device, token). The token is not stored and cannot be shown again."""
         name = " ".join((name or "").split())
         if not _NAME_RE.match(name):
             raise ValueError("Give the device a name of 1 to 60 letters, digits or spaces.")
+        if scope not in SCOPES:
+            raise ValueError(f"Unknown scope '{scope}': use one of {', '.join(SCOPES)}.")
         token = TOKEN_PREFIX + secrets.token_urlsafe(24)
-        device = {"id": secrets.token_hex(4), "name": name, "created": _now(), "last_used": None, "token_sha256": _hash(token)}
+        device = {"id": secrets.token_hex(4), "name": name, "scope": scope, "created": _now(), "last_used": None,
+                  "token_sha256": _hash(token)}
         with self._lock:
             devices = list(self._load())
             if any(d["name"].lower() == name.lower() for d in devices):
@@ -99,6 +105,18 @@ class DeviceTokens:
             devices.append(device)
             self._save(devices)
         return {k: v for k, v in device.items() if k != "token_sha256"}, token
+
+    def set_scope(self, device_id: str, scope: str) -> bool:
+        if scope not in SCOPES:
+            raise ValueError(f"Unknown scope '{scope}': use one of {', '.join(SCOPES)}.")
+        with self._lock:
+            devices = list(self._load())
+            found = next((d for d in devices if d.get("id") == device_id), None)
+            if found is None:
+                return False
+            found["scope"] = scope
+            self._save(devices)
+        return True
 
     def revoke(self, device_id: str) -> bool:
         with self._lock:
@@ -129,4 +147,4 @@ class DeviceTokens:
                     self._save(list(devices))
                 except OSError:
                     pass
-            return {k: v for k, v in found.items() if k != "token_sha256"}
+            return {"scope": "full", **{k: v for k, v in found.items() if k != "token_sha256"}}

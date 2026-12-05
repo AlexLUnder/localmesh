@@ -220,7 +220,15 @@ A server reachable from the network needs an access token (`~/.localmesh/token`,
 Instead of sharing that one, give each phone, computer or app its own: **System → Devices and access →
 Create access link**, or `localmesh devices add "Phone"`. The link (or token) is shown once. Revoke a lost
 device alone from the same card or with `localmesh devices revoke <id>`; every other device keeps working.
-Device tokens can use everything except managing devices, which needs the main token.
+Each device token has a **scope**:
+
+| Scope | For | Can use |
+|---|---|---|
+| `full` (default) | your phone or laptop | everything except the owner's actions: devices, pairing, peers, app and engine updates |
+| `api` | an app such as a game or an agent | only the model APIs (`/v1/*`, `/flux/*`) |
+| `peer` | another LocalMesh node (created by PIN pairing) | the model APIs, status, diagnostics and delegated Blender runs |
+
+`localmesh devices add "Game" --scope api`, or change an existing one with `localmesh devices scope <id> --scope api`.
 
 ## Use with Claude Code, Cline, Cursor, Continue
 
@@ -274,11 +282,15 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 ## Security & Access Tokens
 
 - Binding to `127.0.0.1` (default) needs no token: only this machine can connect.
-- Binding to the network (`--host 0.0.0.0`) **always requires an access token**. Pass `--token` / `LOCALMESH_TOKEN`, or LocalMesh generates one in `~/.localmesh/token` (mode `0600`) and prints a one-tap login link `http://<host>:8000/?token=…` — open it once per device (the PWA remembers it). `--no-auth` restores the old open behaviour on fully trusted networks.
-- Generated Python (`--allow-code-exec`) and Blender scripts run inside a `bubblewrap` sandbox on Linux when available (no network, read-only filesystem, hidden `$HOME`); results report `isolation`.
-- Dangerous actions (Blender scripts, model deletion, app/engine update, KB indexing, MCP calls, peer management) are refused for unauthenticated remote callers.
+- Binding to the network (`--host 0.0.0.0`) **always requires an access token**. Pass `--token` / `LOCALMESH_TOKEN`, or LocalMesh generates one in `~/.localmesh/token` (mode `0600`). In a terminal it prints a one-tap login link `http://<host>:8000/?token=…` — open it once per device (the PWA remembers it). As a service (systemd, scheduled task, Docker) it does not print the token into logs: run `localmesh link` for the link (or set `LOCALMESH_SHOW_TOKEN=1`). Access logs never show tokens. `--no-auth` restores the old open behaviour on fully trusted networks.
+- **Default deny:** with a token, every route needs it except the app shell (`/`, `/assets/*`, `/manifest.json`, `/sw.js`), `/health` and PIN pairing confirm. That includes `/flux/*`, `/mcp` and `/docs`. Tokens go in a header (`Authorization: Bearer`, `X-LocalMesh-Token` or `x-api-key`); `?token=` works only on the login link.
+- The owner's actions (device tokens, pairing, peers, app and engine updates) need the main token or this machine; device tokens cannot do them (see the scopes above).
+- Behind a local reverse proxy (`tailscale serve`, nginx) requests are not trusted as "this machine": a server without a token refuses dangerous actions to proxied clients.
+- Generated Python (`--allow-code-exec`) and the project agent run inside a `bubblewrap` sandbox on Linux when available: no network, read-only filesystem, every home directory and `/run` (D-Bus, systemd sockets) hidden, and an empty environment (the server's token and keys are not passed on); results report `isolation`.
+- **Blender** runs arbitrary Python as your user (no sandbox on Windows and macOS), so it is off unless the node starts with `--allow-blender` (`LOCALMESH_ALLOW_BLENDER=1`). A node without it is skipped by peers looking for Blender.
+- Dangerous actions (model deletion, KB indexing, MCP calls, agent runs) are refused for unauthenticated remote callers.
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
-- **Mesh pairing:** on node B open *Mesh → Pair PIN*; on node A enter B's URL + the PIN and click *Add Peer*. A stores B's token and authenticates every delegated call. The PIN expires after 2 minutes or 5 wrong attempts.
+- **Mesh pairing:** on node B open *Mesh → Pair PIN* (owner only); on node A enter B's URL + the PIN and click *Add Peer*. B creates a revocable `peer` token for A (listed with B's devices), and A uses it for every delegated call: B's main token never leaves B. The PIN expires after 2 minutes or 5 wrong attempts. Nodes paired before v0.5 still hold the main token: pair again to switch them to a peer token.
 - A model server may stay silent for up to 10 minutes (reading a long prompt, or a whole non-streamed reply) before LocalMesh gives up. Slow CPU-only machines can raise it with `LOCALMESH_GEN_TIMEOUT=1800` (seconds).
 - The model catalog ships inside the package; override it with `~/.localmesh/models.yaml` or `LOCALMESH_MODELS_YAML`. External MCP servers can be configured in `~/.localmesh/mcp.yaml`.
 
