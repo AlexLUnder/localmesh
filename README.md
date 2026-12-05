@@ -148,7 +148,10 @@ worker.
 - **The chat model comes first.** It takes the card back as soon as the other holder is idle. After a switch
   back it keeps the card for 2 minutes while chats keep coming, so images and chats do not ping-pong. A batch of
   images or videos runs in one turn, which lasts up to 5 minutes when chats are waiting.
-- **Idle turns end.** After 60 s with nothing to do, the card goes back to the chat model.
+- **Idle turns end.** After 60 s with nothing to do, the card goes back to the chat model. When images come
+  one at a time a few minutes apart, each new turn of the same service doubles that wait (2, 4, then at most
+  8 minutes), because handing the card back costs a chat model restart that the next image would wait out.
+  A chat still takes the card at once. After 10 quiet minutes the wait is 60 s again.
 - **Ollama is kept in check.** Models it left idle in VRAM for 2 minutes are unloaded, and all of them are
   unloaded when the card changes hands. Ollama itself keeps running.
 - **Clients see a recognisable 503.** While another job is working, `/v1` answers the 503 `gpu_turn` described

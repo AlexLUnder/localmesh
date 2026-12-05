@@ -13,6 +13,9 @@ work), and LocalMesh could only wait. Now LocalMesh is the referee:
   and after a switch back it keeps the card for `min_default_s` while chats keep coming, so images and
   chats do not ping-pong; a batch of images or videos runs in one turn, up to `max_turn_s` when chats wait;
 * when nothing asks for a non-default holder for `idle_release_s`, the card goes back to the chat model;
+  when the same holder comes back soon after its last turn (images asked one at a time, a few seconds or
+  minutes apart), that wait doubles each time, up to `max_idle_release_s`: handing the card back costs a
+  minute of chat model restart that the next image would wait out. A chat still takes the card at once;
 * Ollama is not a tenant (it loads models by itself) but is kept in check: models it left idle in VRAM are
   unloaded, and all of them when the card changes hands.
 
@@ -56,6 +59,8 @@ class GpuGovernor:
         quiet_s: float = 45.0,
         max_turn_s: float = 300.0,
         idle_release_s: float = 60.0,
+        max_idle_release_s: float = 480.0,
+        burst_window_s: float = 600.0,
         janitor: Optional["OllamaJanitor"] = None,
         lock_path: Optional[str] = None,
         own_lock_prefixes: tuple[str, ...] = ("living-table-", "localmesh-"),
@@ -71,6 +76,8 @@ class GpuGovernor:
         self.quiet_s = quiet_s
         self.max_turn_s = max_turn_s
         self.idle_release_s = idle_release_s
+        self.max_idle_release_s = max(idle_release_s, max_idle_release_s)
+        self.burst_window_s = burst_window_s
         self.janitor = janitor
         self.lock_path = lock_path
         self.own_lock_prefixes = own_lock_prefixes
@@ -83,6 +90,8 @@ class GpuGovernor:
         self.last_used = {n: now for n in tenants}
         self.switching: Optional[tuple[str, str]] = None  # (from, to) while a switch runs
         self.turn_started = now
+        self.turn_ended: dict[str, float] = {}  # when each tenant last lost the card
+        self.streak = {n: 0 for n in tenants}  # turns of a tenant that came back soon after the previous one
         self.holder: Optional[str] = self._detect_holder()
         self.history: list[dict] = []  # recent switches, for the UI
         self._stop = threading.Event()
@@ -125,6 +134,8 @@ class GpuGovernor:
                 "active": dict(self.active),
                 "waiting": dict(self.waiting),
                 "held_for_s": round(now - self.turn_started),
+                "idle_release_s": (round(self.idle_release_for(self.holder))
+                                   if self.holder and self.holder != self.default else None),
                 "history": self.history[-10:],
             }
 
@@ -140,6 +151,10 @@ class GpuGovernor:
             return self.tenants[holder].busy()
         except Exception:
             return False
+
+    def idle_release_for(self, name: str) -> float:
+        """How long an idle non-default holder keeps the card: longer while its jobs come in bursts."""
+        return min(self.idle_release_s * 2 ** self.streak.get(name, 0), self.max_idle_release_s)
 
     # -- policy --------------------------------------------------------------------------------
     def _may_switch_to(self, name: str) -> bool:
@@ -246,8 +261,14 @@ class GpuGovernor:
         finally:
             with self._cv:
                 if ok:
+                    now = self.clock()
+                    if frm:
+                        self.turn_ended[frm] = now
+                    if to != self.default:
+                        back_soon = now - self.turn_ended.get(to, float("-inf")) < self.burst_window_s
+                        self.streak[to] = self.streak[to] + 1 if back_soon else 0
                     self.holder = to
-                    self.turn_started = self.clock()
+                    self.turn_started = now
                     self.last_used[to] = self.turn_started
                 else:
                     self.holder = self._detect_holder()
@@ -266,7 +287,7 @@ class GpuGovernor:
         with self._cv:
             h = self.holder
             if (self.switching is None and h is not None and h != self.default and not self.active[h]
-                    and not any(self.waiting.values()) and self.clock() - self.last_used[h] >= self.idle_release_s
+                    and not any(self.waiting.values()) and self.clock() - self.last_used[h] >= self.idle_release_for(h)
                     and not self._holder_busy_unlocked()):
                 go = h
                 self.switching = (h, self.default)

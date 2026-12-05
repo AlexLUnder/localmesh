@@ -50,8 +50,9 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
 - [x] **A reply in progress is not cut by a turn.** Already guaranteed by the image worker (it polls the LLM
   server's `/slots`).
 - [ ] **Turn between two steps of one run.** Between steps the LLM slot is idle, so a turn can start mid-run;
-  the run then waits for the turn to end (up to about 13 min) and continues. Fixing it means the image worker
-  asking LocalMesh "is a run in progress?", which is a change in that project.
+  the run then waits for the turn to end and continues. Since Phase 8 the governor makes this rare (the chat
+  model keeps the card 2 minutes while chats keep coming, a switch needs 45 s without chats, and a waiting chat
+  ends an idle image turn at once); closing it fully means the game telling LocalMesh that a run is in progress.
 - [x] **Chat priority.** `serve --chat-priority`: when a chat waits for the GPU and the image worker holds it
   with its model loaded but idle, LocalMesh asks it to unload (`POST /unload`); the worker restarts the LLM
   server and the chat runs (up to ~2.5 min wait) instead of waiting out the turn. A render in progress is
@@ -146,7 +147,15 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] **Governor.** One queue for the chat model, images and video: leases, chat model first, nothing
   interrupted, batches in one turn, idle turns end; idle Ollama models are unloaded. The image worker's own
   turns are switched off. LocalMesh serves the worker's API at `/flux/*`, so the game keeps its code.
-- [ ] **Switch over on omen.** Turn off `FLUX_TURN_*` in `worker.cmd`, start LocalMesh with the governor and video,
-  then move the Living Table game to LocalMesh (`FLUX_HTTP_URL=…/flux`, heavy LLM = Qwen4 via `/v1`, chosen by
-  the owner over the Ollama 27B), and check the game's writing quality on Qwen4.
+- [x] **Switch over on omen (2026-12-05).** `FLUX_TURN_*` is off in `worker.cmd`; LocalMesh runs with the governor
+  and video; the Living Table game uses LocalMesh (`FLUX_HTTP_URL=…/flux`, heavy LLM = Qwen4 via `/v1`, chosen by
+  the owner over the Ollama 27B). Measured switches: chat model to images 10 s, back 58-90 s; to video 100-160 s,
+  back 60-80 s.
+- [ ] **The game's writing quality on Qwen4.** Judged by the owner while playing; the Ollama 27B is the fallback.
+- [x] **Images in bursts.** On omen, images asked a minute apart made the card go back to the chat model after
+  each one (idle release), so every next image waited for a ~60 s chat model restart. Now a service that gets
+  the card back within 10 minutes of its last turn keeps it twice as long when idle (60 s, 2, 4, up to 8 min);
+  a chat still takes the card at once.
+- [ ] **Keep video loaded between clips** the same way (about 4 of a clip's 9.5 minutes are the switch and the
+  model load), if clips are made in series.
 
