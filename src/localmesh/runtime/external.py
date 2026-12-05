@@ -238,7 +238,7 @@ def local_reservation_gb(servers: dict[str, ExternalServer], registry: ModelRegi
     LocalMesh measured 22 GB "free", then loaded a 26B model beside it and both slowed down."""
     total = 0.0
     seen: set[int] = set()
-    for filename, srv in servers.items():
+    for srv in servers.values():
         if id(srv) in seen:
             continue
         seen.add(id(srv))

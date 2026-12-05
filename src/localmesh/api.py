@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import base64
 import itertools
 import hmac
@@ -50,7 +51,7 @@ from localmesh.mcp.client import MCPClientManager
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh.advisor import recommend_mesh_setup
 from localmesh.mesh.coordinator import HOP_HEADER, MeshCoordinator, MeshPeer, is_self_url, local_addresses
-from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers, discover_lan_peers
+from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager, discover_all_peers
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
 from localmesh.orchestrator.handoff import StepResult
@@ -97,6 +98,8 @@ _DIRECT_PASSTHROUGH = (
     "frequency_penalty", "repeat_penalty", "logit_bias", "logprobs", "top_logprobs", "parallel_tool_calls",
     "cache_prompt",
 )
+
+_log = logging.getLogger("localmesh.api")
 
 #: reasoning_effort values that turn the model's thinking phase off
 _REASONING_OFF = {"none", "off", "disabled", "false", "0"}
@@ -591,7 +594,7 @@ def iter_pipeline_sse(
                         artifacts=ui_artifacts_dicts,
                     )
                 except Exception:
-                    pass
+                    _log.exception("could not save the chat turn to the session store")
 
             _update_run_state(
                 {
@@ -630,7 +633,7 @@ def iter_pipeline_sse(
                 try:
                     on_finished()
                 except Exception:
-                    pass
+                    _log.exception("a run's on_finished callback failed")
             event_queue.put(None)
 
     thread = threading.Thread(target=worker, daemon=True)
@@ -846,7 +849,6 @@ def create_app(
     registry = ModelRegistry.load_default()
     resolved_models_dir = models_dir or default_models_dir()
     if not mock:
-        from localmesh.runtime.local_import import resolve_model_file as _resolve_model_file
 
         from localmesh.runtime.local_import import model_files_present as _model_files_present
 
@@ -1050,7 +1052,7 @@ def create_app(
         try:
             mesh_coord.load_state(mesh_state_path)
         except Exception:
-            pass
+            _log.exception("could not load the mesh state")
     # Drop peers that are actually this node (saved by older versions after a LAN scan).
     _mine = local_addresses()
     _self_peers = [p.name for p in mesh_coord.peers if is_self_url(p.base_url, advertise_port, addresses=_mine)]
@@ -1060,7 +1062,7 @@ def create_app(
         try:
             mesh_coord.save_state(mesh_state_path)
         except Exception:
-            pass
+            _log.exception("could not save the mesh state")
     mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
     def _issue_peer_token(joiner: Optional[str]) -> Optional[str]:
         """A paired node gets its own revocable token with the peer scope, never the owner's main token."""
@@ -1593,7 +1595,9 @@ def create_app(
 
     @app.get("/api/system")
     def system_info() -> dict:
-        return _build_system_payload()
+        from localmesh import build_info
+
+        return {**_build_system_payload(), "build": build_info()}
 
     @app.post("/api/models/import-local")
     def import_local_models() -> dict:
@@ -2015,7 +2019,7 @@ def create_app(
         try:
             coord.save_state(mesh_state_path)
         except Exception:
-            pass
+            _log.exception("could not save the mesh state")
         health_res = coord.probe_peer(peer_obj)
         return {"status": "ok", "peer": health_res.model_dump()}
 
@@ -2027,7 +2031,7 @@ def create_app(
         try:
             coord.save_state(mesh_state_path)
         except Exception:
-            pass
+            _log.exception("could not save the mesh state")
         return {"status": "ok", "preferred_node": pref}
 
     @app.get("/api/mesh/rpc")
@@ -2069,7 +2073,7 @@ def create_app(
             try:
                 coord.save_state(mesh_state_path)
             except Exception:
-                pass
+                _log.exception("could not save the mesh state")
         return {"status": "ok", "removed": removed, "preferred_node": coord.preferred_node}
 
     @app.post("/api/mesh/pair/start")
@@ -2119,7 +2123,7 @@ def create_app(
         try:
             coord.save_state(mesh_state_path)
         except Exception:
-            pass
+            _log.exception("could not save the mesh state")
         health_res = coord.probe_peer(peer_obj)
         return {"status": "ok", "peer": health_res.model_dump(), "authenticated": bool(peer_obj.api_key)}
 
@@ -2396,7 +2400,7 @@ def create_app(
             try:
                 store.save_session_file(req.session_id, doc_name, extracted_text)
             except Exception:
-                pass
+                _log.exception("could not save the uploaded document")
         artifact = UIArtifact(
             id=f"file-{uuid.uuid4().hex[:8]}",
             title=req.filename,
@@ -2421,7 +2425,7 @@ def create_app(
             try:
                 store.save_session_file(req.session_id, req.filename, req.content)
             except Exception:
-                pass
+                _log.exception("could not save the uploaded file")
         is_csv = req.filename.lower().endswith(".csv")
         artifact = UIArtifact(
             id=f"file-{uuid.uuid4().hex[:8]}",
@@ -2523,7 +2527,12 @@ def create_app(
         with active_jobs_lock:
             state["active_jobs"] += 1
 
+        cleaned = threading.Event()
+
         def _cleanup() -> None:
+            if cleaned.is_set():
+                return
+            cleaned.set()
             with active_jobs_lock:
                 state["active_jobs"] = max(0, state["active_jobs"] - 1)
             if req.session_id and active_cancels.get(req.session_id) is cancel_ev:
@@ -2531,20 +2540,35 @@ def create_app(
 
         # re-read per run: the external server may have come back (or gone) since startup
         budget = _context_budget_for(state["profile"], state["context_preset"]) if external_map else state["context_budget"]
+
+        def _guarded() -> Iterator[str]:
+            """A run that fails before its worker starts (bad role, web search, KB) must not stay "running" and
+            keep the job counter up forever (that blocked rewind and the external-model reservation)."""
+            try:
+                yield from iter_pipeline_sse(
+                    state["pipeline"],
+                    req,
+                    memory=memory,
+                    store=store,
+                    kb=kb,
+                    token_budget=budget.handoff_token_budget,
+                    default_max_tokens=budget.max_output_tokens,
+                    cancel_event=cancel_ev,
+                    on_finished=_cleanup,
+                    run_state=run_entry,
+                    run_state_lock=active_runs_lock,
+                )
+            except Exception as exc:
+                detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
+                _log.warning("run for session %s failed before it started: %s", req.session_id, detail)
+                if run_entry is not None:
+                    with active_runs_lock:
+                        run_entry.update(status="error", error=str(detail))
+                _cleanup()
+                yield _format_sse("error", {"message": str(detail)})
+
         return StreamingResponse(
-            iter_pipeline_sse(
-                state["pipeline"],
-                req,
-                memory=memory,
-                store=store,
-                kb=kb,
-                token_budget=budget.handoff_token_budget,
-                default_max_tokens=budget.max_output_tokens,
-                cancel_event=cancel_ev,
-                on_finished=_cleanup,
-                run_state=run_entry,
-                run_state_lock=active_runs_lock,
-            ),
+            _guarded(),
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",

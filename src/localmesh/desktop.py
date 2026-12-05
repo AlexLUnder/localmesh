@@ -41,6 +41,9 @@ def launch_desktop_app(
     open_browser: bool = True,
 ) -> None:
     """Start the local server and open the Web UI automatically in the default browser."""
+    from localmesh.logs import setup_logging
+
+    setup_logging()
     actual_port = find_open_port(preferred=port, host=host)
     browse_host = "127.0.0.1" if host in {"0.0.0.0", "::"} else host
     url = f"http://{browse_host}:{actual_port}"
@@ -68,4 +71,8 @@ def launch_desktop_app(
 
 
 if __name__ == "__main__":
-    launch_desktop_app()
+    import os
+
+    # LOCALMESH_NO_BROWSER / LOCALMESH_PORT: the release job starts the bundle headless to smoke-test it
+    launch_desktop_app(open_browser=os.environ.get("LOCALMESH_NO_BROWSER") != "1",
+                       port=int(os.environ.get("LOCALMESH_PORT") or 8000))

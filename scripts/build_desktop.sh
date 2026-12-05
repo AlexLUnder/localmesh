@@ -19,6 +19,7 @@ fi
   --name LocalMesh \
   --add-data "config:config" \
   --add-data "src/localmesh/ui:localmesh/ui" \
+  --add-data "src/localmesh/data:localmesh/data" \
   src/localmesh/desktop.py
 
 echo ""

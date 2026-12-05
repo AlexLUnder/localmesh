@@ -415,7 +415,7 @@ def pull(
         ) as progress:
             task_id = progress.add_task(f"Downloading {model.id}", total=None)
 
-            def _model_cb(done: int, total: int) -> None:
+            def _model_cb(done: int, total: int, task_id=task_id) -> None:
                 if total > 0:
                     progress.update(task_id, total=total, completed=done)
 
@@ -608,8 +608,14 @@ def serve(
         "and unloads idle Ollama models (LOCALMESH_GPU_OLLAMA, comma-separated URLs). The image worker's own turns "
         "must be switched off.",
     ),
+    log_level: str = typer.Option("info", "--log-level", envvar="LOCALMESH_LOG_LEVEL",
+                                  help="debug | info | warning | error. Logs also go to ~/.localmesh/logs/."),
 ) -> None:
     """Start the Consumer Web UI and local OpenAI-compatible server (/v1/chat/completions)."""
+    from localmesh.logs import setup_logging
+
+    log_file = setup_logging(log_level)
+    console.print(f"Logs: {log_file}")
     explicit_token = bool(token)
     token = resolve_access_token(host, token, allow_no_token=no_auth)
     mesh: Optional[MeshCoordinator] = None
@@ -1048,8 +1054,10 @@ def tray(
     no_auth: bool = typer.Option(False, "--no-auth", help=_NO_AUTH_HELP),
 ) -> None:
     """Launch LocalMesh in the desktop System Tray (Windows, macOS, Linux)."""
+    from localmesh.logs import setup_logging
     from localmesh.tray import run_tray_app
 
+    setup_logging()
     explicit_token = bool(token)
     token = resolve_access_token(host, token, allow_no_token=no_auth)
     _print_access(host, port, token, explicit_token)

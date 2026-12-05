@@ -121,6 +121,14 @@ days, with its errors and the latest notices. When a model's median speed on the
 least 15% below the build before it, measured over 5 or more generations on each, the card and
 `localmesh stats` show an alert. This also catches an update of an external server LocalMesh does not manage.
 `GET /api/metrics/dashboard?hours=24` returns the same data.
+## Logs and diagnosis
+
+LocalMesh writes its log to `~/.localmesh/logs/localmesh.log` (rotated at 5 MB, 5 files kept) and each model
+server's own output to `~/.localmesh/logs/engine-<model>.log` for its whole life, with the previous run kept as
+`.log.1`: after a crash mid-answer (out of memory, a CUDA error) the reason is there. Set the detail with
+`localmesh serve --log-level debug` or `LOCALMESH_LOG_LEVEL`. `GET /api/system` reports the exact build
+(`build.label`, e.g. `0.4.0+bb6fa1a`), which is what to quote in a bug report.
+
 ## Printable parts (3D printing)
 
 **+ → Printable part** in the web app, or `POST /api/cad/jobs {"prompt": "..."}`. Describe a part ("a wall hook for

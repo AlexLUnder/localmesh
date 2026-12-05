@@ -430,7 +430,6 @@ def test_auto_continuation_triggers_on_unclosed_code_fence_even_with_stop_reason
 
 def test_tier1_tight_headroom_keeps_4k_plus_and_stream_continuation_survives_400(tmp_path: Path, monkeypatch) -> None:
     """Guardrail: Tier 1 tight headroom never clamps to 2048, and streaming continuation never discards pass-1 output on HTTP 400."""
-    import json
     import httpx
     from localmesh.runtime.backend import _RunningServer
 

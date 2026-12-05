@@ -211,15 +211,19 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 ## Phase 10: reliability and release (plan B)
 
-- [ ] Logging (`--log-level`, rotating `~/.localmesh/logs/`, per-model engine logs; no swallowed exceptions).
+- [x] Logging (`--log-level`, rotating `~/.localmesh/logs/`, per-model engine logs that outlive the load; the
+  swallowed exceptions in the API now log). The build (`version+commit`) is in `/api/system`.
 - [ ] One job manager for benchmark, downloads, image, video, CAD and agent runs: bounded history, cancel,
   persisted results (media survive a reload), disk cleanup and a startup sweep.
-- [ ] Fix the stuck `active_jobs` counter when a streamed run fails before its worker starts.
+- [x] Fix the stuck `active_jobs` counter when a streamed run fails before its worker starts.
 - [ ] Model loads outside the pool lock; cached telemetry so `/health` never blocks.
-- [ ] Desktop bundles: include `localmesh/data` (the catalog) and smoke-test the bundle before publishing.
+- [x] Desktop bundles: include `localmesh/data` (the catalog) and smoke-test the bundle before publishing.
 - [ ] Pinned, digest-checked llama.cpp engine with rollback; updates follow tags; version shows the commit.
-- [ ] CI: ruff, a type check on the protocol modules, Windows/macOS and Python 3.11–3.13 matrix; tag builds
-  run the tests.
+- [x] CI: ruff (pyflakes + bugbear), Windows/macOS and Python 3.11–3.13 matrix; tag builds run the tests.
+- [ ] A type check on the protocol modules (compat, responses_api, pool).
+- [ ] Make the Windows and macOS CI jobs pass, then blocking. First run (2026-12-05): Windows - OpenSCAD WASM
+  render produces no STL in CI (works on omen), nvm path test assumes `/`, a socket-close test; macOS - budget
+  and context assertions depend on the runner's RAM, code-exec timeouts at 12 s.
 
 ## Phase 11: UI quick wins (plan C)
 

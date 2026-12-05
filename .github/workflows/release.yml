@@ -10,7 +10,21 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run the test suite before building anything
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev,data]"
+          pytest -q
+
   build:
+    needs: test
     strategy:
       fail-fast: false
       matrix:
@@ -38,14 +52,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --clean --name LocalMesh --add-data "config;config" --add-data "src/localmesh/ui;localmesh/ui" src/localmesh/desktop.py
+          pyinstaller --noconfirm --clean --name LocalMesh --add-data "config;config" --add-data "src/localmesh/ui;localmesh/ui" --add-data "src/localmesh/data;localmesh/data" src/localmesh/desktop.py
           Compress-Archive -Path dist/LocalMesh/* -DestinationPath LocalMesh-windows-x64.zip
 
       - name: Build macOS bundle
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --noconfirm --clean --name LocalMesh --add-data "config:config" --add-data "src/localmesh/ui:localmesh/ui" src/localmesh/desktop.py
+          pyinstaller --noconfirm --clean --name LocalMesh --add-data "config:config" --add-data "src/localmesh/ui:localmesh/ui" --add-data "src/localmesh/data:localmesh/data" src/localmesh/desktop.py
           tar -czf LocalMesh-macos-arm64.tar.gz -C dist LocalMesh
+
+      - name: Smoke-test the bundle (starts, loads the catalog, answers)
+        shell: bash
+        env:
+          LOCALMESH_NO_BROWSER: "1"
+          LOCALMESH_PORT: "8799"
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then BIN=dist/LocalMesh/LocalMesh.exe; else BIN=dist/LocalMesh/LocalMesh; fi
+          "$BIN" > bundle.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 90); do curl -sf http://127.0.0.1:8799/health > /dev/null && break; sleep 2; done
+          curl -sf http://127.0.0.1:8799/api/system | python -c "import json,sys; d=json.load(sys.stdin); assert d.get('specialists'), d; print('catalog ok:', len(d['specialists']), 'specialists')" || { cat bundle.log; kill $PID; exit 1; }
+          kill $PID || true
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
