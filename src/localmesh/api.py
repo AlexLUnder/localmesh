@@ -51,6 +51,17 @@ from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
 from localmesh.orchestrator.web_search import format_search_context, search_web_local
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.responses_api import (
+    ResponsesInputError,
+    ResponsesStreamTranslator,
+    ResponseStore,
+    chat_to_response,
+    input_to_messages,
+    response_to_messages,
+    text_format_to_chat,
+    tool_choice_to_chat,
+    tools_to_chat,
+)
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
 from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_models_dir, download_model, find_llama_server, find_rpc_server, install_llama_server
@@ -113,6 +124,37 @@ class ChatCompletionRequest(BaseModel):
     tools: Optional[list[dict[str, Any]]] = None
     tool_choice: Optional[Union[str, dict[str, Any]]] = None
     stop: Optional[Union[str, list[str]]] = None
+
+
+class CompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "localmesh-coder"
+    prompt: Union[str, list[Any]]
+    max_tokens: Optional[int] = 256
+    temperature: Optional[float] = None
+    stream: bool = False
+    stop: Optional[Union[str, list[str]]] = None
+
+
+class ResponsesRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    model: str = "localmesh-coder"
+    input: Union[str, list[Any]]
+    instructions: Optional[str] = None
+    previous_response_id: Optional[str] = None
+    tools: Optional[list[Any]] = None
+    tool_choice: Optional[Union[str, dict[str, Any]]] = None
+    parallel_tool_calls: Optional[bool] = None
+    max_output_tokens: Optional[int] = None
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
+    reasoning: Optional[dict[str, Any]] = None
+    text: Optional[dict[str, Any]] = None
+    stream: bool = False
+    store: bool = True
+    metadata: Optional[dict[str, Any]] = None
 
 
 class AgentRunRequest(BaseModel):
@@ -2469,6 +2511,9 @@ def create_app(
         return payload
 
     def _mock_direct_text(model_spec, payload: dict[str, Any]) -> tuple[str, int]:
+        if "prompt" in payload:  # /v1/completions
+            gen = state["pool"].backend.generate(model_spec, "", str(payload["prompt"]), max_tokens=int(payload.get("max_tokens") or 512))
+            return gen.content, gen.completion_tokens
         msgs = payload["messages"]
         system = "\n".join(flatten_text(m.get("content")) for m in msgs if m.get("role") == "system")
         last_user = next((flatten_text(m.get("content")) for m in reversed(msgs) if m.get("role") == "user"), "")
@@ -2507,8 +2552,11 @@ def create_app(
             if err is not None:
                 raise err
 
-    def _direct_completion(model_spec, payload: dict[str, Any]) -> dict[str, Any]:
-        """Non-streaming OpenAI chat completion against the local server hosting `model_spec`."""
+    def _payload_input(payload: dict[str, Any]) -> str:
+        return json.dumps(payload["messages"]) if "messages" in payload else str(payload.get("prompt") or "")
+
+    def _direct_completion(model_spec, payload: dict[str, Any], endpoint: str = "chat/completions") -> dict[str, Any]:
+        """Non-streaming OpenAI chat (or text) completion against the local server hosting `model_spec`."""
         pool = state["pool"]
         with active_jobs_lock:
             state["active_jobs"] += 1
@@ -2518,8 +2566,14 @@ def create_app(
                 base = pool.backend.openai_base_url(model_spec.id)
                 if base is None:
                     text, n_out = _mock_direct_text(model_spec, payload)
-                    n_in = estimate_tokens(json.dumps(payload["messages"]))
+                    n_in = estimate_tokens(_payload_input(payload))
                     _record_direct(model_spec, t0, usage={"prompt_tokens": n_in, "completion_tokens": n_out}, load_ms=load_ms)
+                    if endpoint == "completions":
+                        return {
+                            "id": f"cmpl-{uuid.uuid4().hex[:12]}", "object": "text_completion", "created": int(time.time()),
+                            "model": model_spec.id, "choices": [{"index": 0, "text": text, "finish_reason": "stop", "logprobs": None}],
+                            "usage": {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out},
+                        }
                     return {
                         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
                         "object": "chat.completion",
@@ -2531,12 +2585,12 @@ def create_app(
                 body = {**payload, "stream": False}
                 with pool.slot(model_spec):  # FIFO with chat runs when the server's slots are all busy
                     try:
-                        resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                        resp = _httpx.post(f"{base}/{endpoint}", json=body, timeout=_gen_timeout)
                     except _httpx.ConnectError:
                         _raise_if_paused(model_spec)
                         pool.reload(model_spec)  # server died (sleep/OOM): reload once
                         base = pool.backend.openai_base_url(model_spec.id)
-                        resp = _httpx.post(f"{base}/chat/completions", json=body, timeout=_gen_timeout)
+                        resp = _httpx.post(f"{base}/{endpoint}", json=body, timeout=_gen_timeout)
                 if resp.status_code >= 400:
                     detail = _explain_upstream(resp.status_code, _upstream_detail(resp.text))
                     _record_direct(model_spec, t0, load_ms=load_ms, error=f"HTTP {resp.status_code}: {detail}")
@@ -2560,7 +2614,7 @@ def create_app(
 
     _OPENED = object()
 
-    def _direct_stream(model_spec, payload: dict[str, Any]) -> Iterator[Any]:
+    def _direct_stream(model_spec, payload: dict[str, Any], endpoint: str = "chat/completions") -> Iterator[Any]:
         """Yield `_OPENED` once the upstream accepted the request, then OpenAI chunk dicts.
 
         Holds a pool lease for the whole stream; closing the generator (client disconnect) closes the
@@ -2579,13 +2633,15 @@ def create_app(
                     seen["opened"] = True
                     yield _OPENED
                     text, n_out = _mock_direct_text(model_spec, payload)
-                    seen["usage"] = {"prompt_tokens": estimate_tokens(json.dumps(payload["messages"])), "completion_tokens": n_out}
+                    seen["usage"] = {"prompt_tokens": estimate_tokens(_payload_input(payload)), "completion_tokens": n_out}
                     for i, word in enumerate(text.split(" ")):
-                        yield {"choices": [{"index": 0, "delta": {"content": word if i == 0 else " " + word}}]}
-                    yield {
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": {"prompt_tokens": estimate_tokens(json.dumps(payload["messages"])), "completion_tokens": n_out},
-                    }
+                        piece = word if i == 0 else " " + word
+                        if endpoint == "completions":
+                            yield {"choices": [{"index": 0, "text": piece, "finish_reason": None}]}
+                        else:
+                            yield {"choices": [{"index": 0, "delta": {"content": piece}}]}
+                    end = {"index": 0, "finish_reason": "stop", **({"text": ""} if endpoint == "completions" else {"delta": {}})}
+                    yield {"choices": [end], "usage": dict(seen["usage"])}
                     return
                 body = {**payload, "stream": True, "stream_options": {"include_usage": True}}
                 seen["slot"] = pool.slot(model_spec)  # FIFO with chat runs when the server's slots are all busy
@@ -2593,7 +2649,7 @@ def create_app(
                 for attempt in (0, 1):
                     try:
                         with _httpx.Client(timeout=_gen_timeout) as client:
-                            with client.stream("POST", f"{base}/chat/completions", json=body) as resp:
+                            with client.stream("POST", f"{base}/{endpoint}", json=body) as resp:
                                 if resp.status_code >= 400:
                                     raw = resp.read().decode("utf-8", errors="replace")
                                     detail = _explain_upstream(resp.status_code, _upstream_detail(raw))
@@ -2756,13 +2812,13 @@ def create_app(
                 },
             }
 
-    def _openai_sse(chunks: Iterator[dict[str, Any]], model_name: str) -> Iterator[str]:
-        cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    def _openai_sse(chunks: Iterator[dict[str, Any]], model_name: str, object_name: str = "chat.completion.chunk") -> Iterator[str]:
+        cid = f"{'cmpl' if object_name == 'text_completion' else 'chatcmpl'}-{uuid.uuid4().hex[:12]}"
         created = int(time.time())
         try:
             for chunk in chunks:
                 chunk.setdefault("id", cid)
-                chunk["object"] = "chat.completion.chunk"
+                chunk["object"] = object_name
                 chunk.setdefault("created", created)
                 chunk["model"] = model_name
                 yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
@@ -2866,6 +2922,136 @@ def create_app(
             return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
         data["model"] = req.model
         return data
+
+    @app.post("/v1/completions")
+    def text_completions(req: CompletionRequest) -> Any:
+        """Legacy text completion (a raw prompt, no chat template): code completion in editors, FIM-less tools."""
+        prompt = req.prompt
+        if isinstance(prompt, list):
+            if len(prompt) != 1 or not isinstance(prompt[0], str):
+                return JSONResponse(status_code=400, content=openai_error("Send one prompt string per request."))
+            prompt = prompt[0]
+        turn = _gpu_turn(req.model, False)
+        if turn is not None:
+            return _openai_upstream_response(turn)
+        model_spec = _resolve_direct_model(req.model, False)
+        payload: dict[str, Any] = {"model": model_spec.id, "prompt": prompt, "max_tokens": int(req.max_tokens or 256)}
+        if req.temperature is not None:
+            payload["temperature"] = float(req.temperature)
+        if req.stop:
+            payload["stop"] = req.stop
+        extra = req.model_extra or {}
+        for key in _DIRECT_PASSTHROUGH:
+            if extra.get(key) is not None:
+                payload[key] = extra[key]
+        for key, value in model_spec.sampling.items():
+            payload.setdefault(key, int(value) if key == "top_k" else value)
+        try:
+            if req.stream:
+                chunks = _open_stream(_direct_stream(model_spec, payload, endpoint="completions"))
+                return StreamingResponse(_openai_sse(chunks, req.model, object_name="text_completion"),
+                                         media_type="text/event-stream", headers=_sse_headers)
+            data = _direct_completion(model_spec, payload, endpoint="completions")
+        except _UpstreamError as exc:
+            return _openai_upstream_response(exc)
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
+        data["model"] = req.model
+        return data
+
+    response_store = ResponseStore()
+
+    @app.post("/v1/responses")
+    def create_response(req: ResponsesRequest) -> Any:
+        """OpenAI Responses API (Agents SDK, Codex CLI): input items, function tools, previous_response_id, typed events."""
+        request = req.model_dump(exclude_none=True)
+        try:
+            conversation: list[dict[str, Any]] = []
+            if req.previous_response_id:
+                prev = response_store.get(req.previous_response_id)
+                if prev is None:
+                    return JSONResponse(status_code=404, content=openai_error(
+                        f"Response '{req.previous_response_id}' not found: LocalMesh keeps the last 200 responses in "
+                        "memory only (a restart forgets them). Send the whole conversation as input instead.", status=404))
+                conversation = list(prev[1])
+            conversation += input_to_messages(req.input)
+        except ResponsesInputError as exc:
+            return JSONResponse(status_code=400, content=openai_error(str(exc)))
+        messages = ([{"role": "system", "content": req.instructions}] if req.instructions else []) + conversation
+        has_images = _has_images(messages)
+        turn = _gpu_turn(req.model, has_images)
+        if turn is not None:
+            return _openai_upstream_response(turn)
+        model_spec = _resolve_direct_model(req.model, has_images)
+        extra: dict[str, Any] = dict(req.model_extra or {})
+        if req.top_p is not None:
+            extra["top_p"] = req.top_p
+        if req.parallel_tool_calls is not None:
+            extra["parallel_tool_calls"] = req.parallel_tool_calls
+        response_format = text_format_to_chat(req.text)
+        if response_format:
+            extra["response_format"] = response_format
+        effort = (req.reasoning or {}).get("effort")
+        if effort:
+            extra["reasoning_effort"] = effort
+        payload = _build_direct_payload(
+            model_spec,
+            messages,
+            max_tokens=req.max_output_tokens,
+            temperature=req.temperature,
+            tools=tools_to_chat(req.tools),
+            tool_choice=tool_choice_to_chat(req.tool_choice),
+            stop=None,
+            thinking=bool(client_thinking(extra)),
+            extra=extra,
+            default_system=req.model in _direct_role_aliases or req.model == "localmesh-auto",
+        )
+        resp_id = f"resp_{uuid.uuid4().hex[:24]}"
+        try:
+            if req.stream:
+                chunks = _open_stream(_direct_stream(model_spec, payload))
+
+                def events() -> Iterator[str]:
+                    tr = ResponsesStreamTranslator(resp_id=resp_id, model=req.model, request=request)
+                    yield tr.start()
+                    try:
+                        for chunk in chunks:
+                            out = tr.feed(chunk)
+                            if out:
+                                yield out
+                    except _UpstreamError as exc:
+                        yield tr.fail(exc.message, code=exc.err_type or "server_error")
+                        return
+                    except Exception as exc:
+                        yield tr.fail(str(exc))
+                        return
+                    yield tr.finish()
+                    if req.store:
+                        response_store.put(tr.resp, conversation + response_to_messages(tr.resp))
+
+                return StreamingResponse(events(), media_type="text/event-stream", headers=_sse_headers)
+            data = _direct_completion(model_spec, payload)
+        except _UpstreamError as exc:
+            return _openai_upstream_response(exc)
+        except (FileNotFoundError, TimeoutError, RuntimeError) as exc:
+            return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
+        resp = chat_to_response(data, resp_id=resp_id, model=req.model, request=request)
+        if req.store:
+            response_store.put(resp, conversation + response_to_messages(resp))
+        return resp
+
+    @app.get("/v1/responses/{resp_id}")
+    def get_response(resp_id: str) -> Any:
+        found = response_store.get(resp_id)
+        if found is None:
+            return JSONResponse(status_code=404, content=openai_error(f"Response '{resp_id}' not found.", status=404))
+        return found[0]
+
+    @app.delete("/v1/responses/{resp_id}")
+    def delete_response(resp_id: str) -> Any:
+        if not response_store.delete(resp_id):
+            return JSONResponse(status_code=404, content=openai_error(f"Response '{resp_id}' not found.", status=404))
+        return {"id": resp_id, "object": "response.deleted", "deleted": True}
 
     @app.post("/v1/embeddings")
     def embeddings(req: EmbeddingsRequest) -> Any:

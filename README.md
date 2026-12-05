@@ -128,6 +128,18 @@ Direct-mode details:
   idle asks it to unload first, waits for the model server to restart and is then answered; a neighbour that
   is rendering is left alone and the 503 above applies.
 
+Two more OpenAI endpoints use the same direct mode:
+
+- **`POST /v1/responses`** (Responses API, for the OpenAI Agents SDK, Codex CLI and `client.responses.create`).
+  It accepts typed input items, `instructions`, function tools, `function_call_output`, `text.format` (JSON
+  schema) and `reasoning.effort`, and streams typed events (`response.output_text.delta`,
+  `response.function_call_arguments.delta`, `response.completed`, and so on). `previous_response_id` continues
+  a conversation from the last 200 responses, which are kept in memory only, so after a restart the client must
+  send the whole input. Hosted tools such as `web_search` and `file_search` are dropped: only function tools
+  exist here. `GET` and `DELETE /v1/responses/{id}` read and remove a stored response.
+- **`POST /v1/completions`**: legacy text completion of a raw prompt, without a chat template. Takes one prompt
+  per request.
+
 ```bash
 # Claude Code — set Context to Extended (64K) in System & Models first: agent prompts are ~20K tokens
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
