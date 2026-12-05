@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import io
 import math
+import os
 import re
 import shutil
 import struct
@@ -145,6 +146,26 @@ def _parse_log(log: str) -> tuple[list[str], list[str]]:
     return errors, warnings
 
 
+#: Windows: the OpenSCAD WASM build's raw filesystem (NODERAWFS) expects POSIX paths and crashed at start-up
+#: ("UnhandledPromiseRejection", even for --version). Presenting the working directory without its drive letter
+#: ("C:\\a\\b" -> "/a/b") works: Node resolves such paths on the current drive.
+_WINDOWS_SHIM = """const real = process.cwd();
+const posix = real.replace(/^[A-Za-z]:/, "").replace(/\\\\/g, "/") || "/";
+process.cwd = () => posix;
+const js = process.argv[2];
+process.argv.splice(1, 1);
+require(js);
+"""
+
+
+def _engine_argv(node: str, js: Path, work: Path) -> list[str]:
+    if os.name != "nt":
+        return [node, str(js)]
+    shim = work / "_win_shim.js"
+    shim.write_text(_WINDOWS_SHIM, encoding="utf-8")
+    return [node, str(shim), str(js)]
+
+
 def render(code: str, *, formats: tuple[str, ...] = ("stl", "3mf"), timeout_s: float = 90.0,
            bin_dir: Optional[Path] = None, bed_mm: tuple[float, float, float] = DEFAULT_BED_MM) -> RenderResult:
     """Render OpenSCAD code to the given formats (the first must be stl) and check the mesh."""
@@ -161,7 +182,7 @@ def render(code: str, *, formats: tuple[str, ...] = ("stl", "3mf"), timeout_s: f
         for fmt in formats:
             out = f"part.{fmt}"
             try:
-                res = subprocess.run([node, str(js), "--backend=manifold", "-o", out, "part.scad"], cwd=work,
+                res = subprocess.run([*_engine_argv(node, js, work), "--backend=manifold", "-o", out, "part.scad"], cwd=work,
                                      capture_output=True, text=True, timeout=timeout_s, check=False)
             except subprocess.TimeoutExpired:
                 return RenderResult(False, log=log, errors=[f"Rendering took longer than {timeout_s:.0f} s: lower $fn "

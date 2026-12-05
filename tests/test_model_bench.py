@@ -215,7 +215,7 @@ def test_a_failing_model_is_reported_not_raised() -> None:
     assert "out of memory" in res.error and res.tasks_passed == 0
 
 
-def test_api_runs_a_measurement_in_the_background_and_shows_it_on_the_specialist(tmp_path: Path) -> None:
+def test_api_runs_a_measurement_in_the_background_and_shows_it_on_the_specialist(tmp_path: Path, fixed_hardware) -> None:
     import time
 
     from fastapi.testclient import TestClient

@@ -228,9 +228,11 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [ ] App updates follow release tags instead of `main`.
 - [x] CI: ruff (pyflakes + bugbear), Windows/macOS and Python 3.11–3.13 matrix; tag builds run the tests.
 - [ ] A type check on the protocol modules (compat, responses_api, pool).
-- [ ] Make the Windows and macOS CI jobs pass, then blocking. First run (2026-12-05): Windows - OpenSCAD WASM
-  render produces no STL in CI (works on omen), nvm path test assumes `/`, a socket-close test; macOS - budget
-  and context assertions depend on the runner's RAM, code-exec timeouts at 12 s.
+- [x] Windows and macOS CI failures fixed (2026-12-05). Two were real bugs: printable parts never rendered on
+  Windows (the OpenSCAD WASM build's raw filesystem crashed on drive-letter paths, even for `--version`; a
+  small shim presents the work dir as a POSIX path), and every matplotlib chart rebuilt the font cache (over the
+  12 s limit on a cold macOS; now warmed once in `~/.localmesh/cache/matplotlib`). The rest were tests tied to
+  the runner (RAM-dependent budgets, `/` in paths, the Windows socket-abort error).
 
 ## Phase 11: UI quick wins (plan C)
 

@@ -106,7 +106,7 @@ def test_sse_stream_run_emits_ordered_events() -> None:
     assert done_payload["swap_count"] == 2
 
 
-def test_live_tier_switch_and_mesh_endpoint(tmp_path: Path) -> None:
+def test_live_tier_switch_and_mesh_endpoint(tmp_path: Path, fixed_hardware) -> None:
     app = create_app(
         mock=True,
         override_tier=HardwareTier.TIER_0_ULTRALIGHT,
