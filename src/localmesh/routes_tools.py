@@ -1,0 +1,404 @@
+"""Agent runs, printable parts, media library, jobs overview, MCP and knowledge-base routes (moved out of api.create_app; registered by register(app, ctx))."""
+
+# no `from __future__ import annotations`: FastAPI must resolve the route signatures at runtime
+
+import re
+import shutil
+import sys
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import HTTPException, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest
+from localmesh.compat import anthropic_error, openai_error
+from localmesh.mcp.server import LocalMeshMCPServer
+from localmesh.registry.catalog import SpecialistRole
+from localmesh.runtime.downloader import default_localmesh_dir
+
+
+def register(app, ctx) -> None:
+    # ------------------------------------------------------------------------------------------
+    # Agent loop (Phase 4): a model with native tool calls works on a sandboxed copy of a project
+    # ------------------------------------------------------------------------------------------
+    from localmesh.agent.runner import AgentRun
+    from localmesh.agent.workspace import Workspace, WorkspaceError
+
+    agent_runs: dict[str, AgentRun] = {}
+    agent_lock = threading.Lock()
+
+    def _agent_chat_local(run: "AgentRun"):
+        def chat(messages: list[dict], tools: list[dict]) -> dict:
+            ctx._wait_for_external(SpecialistRole.CODER, run.cancel_event, lambda m: run._event("wait", text=m))
+            spec = ctx._resolve_direct_model("localmesh-coder", False)
+            payload = ctx._build_direct_payload(spec, messages, max_tokens=8192, temperature=0.3, tools=tools,
+                                            tool_choice="auto", stop=None, thinking=False, default_system=False)
+            return ctx._direct_completion(spec, payload)
+        return chat
+
+    def _agent_chat_peer(run: "AgentRun", peer):
+        def chat(messages: list[dict], tools: list[dict]) -> dict:
+            body = {"model": "localmesh-coder", "messages": messages, "max_tokens": 8192, "temperature": 0.3}
+            if tools:
+                body.update(tools=tools, tool_choice="auto")
+            deadline = time.time() + 1500
+            while True:
+                resp = ctx._httpx.post(f"{peer.base_url}/v1/chat/completions", json=body, headers=peer.auth_headers(),
+                                   timeout=ctx._gen_timeout)
+                if resp.status_code == 503 and time.time() < deadline:
+                    try:
+                        err = resp.json().get("error") or {}
+                    except ValueError:
+                        err = {}
+                    if err.get("type") == "gpu_turn":  # the peer's GPU is busy with another job: wait it out
+                        wait = min(120, int(err.get("retry_after_s") or 60))
+                        run._event("wait", text=f"{peer.name}: GPU in use by {err.get('holder', 'another job')}, retrying in {wait} s")
+                        if run.cancel_event.wait(wait):
+                            raise RuntimeError("cancelled")
+                        continue
+                if resp.status_code >= 400:
+                    raise RuntimeError(f"{peer.name} answered HTTP {resp.status_code}: {ctx._upstream_detail(resp.text)}")
+                return resp.json()
+        return chat
+
+    def _agent_chat_for(run: "AgentRun"):
+        if ctx.agent_chat is not None:
+            return ctx.agent_chat
+        if ctx.agent_model and ctx.agent_model != "local":
+            peer = next((p for p in ctx.mesh_coord.peers if p.name == ctx.agent_model), None)
+            if peer is None:
+                raise HTTPException(status_code=400, detail=f"--agent-model '{ctx.agent_model}' is not a paired mesh peer.")
+            return _agent_chat_peer(run, peer)
+        return _agent_chat_local(run)
+
+    # ------------------------------------------------------------------------------------------
+    # Printable parts: the agent's model writes OpenSCAD, rendered and checked here (runtime/cad.py)
+    # ------------------------------------------------------------------------------------------
+    from localmesh.runtime import cad as cad_mod
+
+    cad_jobs: dict[str, Any] = {}
+    cad_dir = (ctx.db_path.parent / "cad") if ctx.db_path is not None else (default_localmesh_dir() / "cad")
+    _CAD_FILES = {"part.scad": "text/plain; charset=utf-8", "part.stl": "model/stl", "part.3mf": "model/3mf"}
+
+    @app.get("/api/cad/status")
+    def cad_status() -> dict:
+        return {**cad_mod.cad_status(ctx.resolved_bin_dir), "running": any(j.status == "running" for j in cad_jobs.values())}
+
+    @app.post("/api/cad/install")
+    def cad_install(request: Request = None) -> dict:
+        ctx._require_admin(request)
+        try:
+            path = cad_mod.install_openscad(ctx.resolved_bin_dir)
+        except (cad_mod.CadError, ctx._httpx.HTTPError, OSError) as exc:
+            raise HTTPException(status_code=502, detail=f"OpenSCAD not installed: {exc}") from exc
+        return {**cad_mod.cad_status(ctx.resolved_bin_dir), "path": str(path)}
+
+    @app.post("/api/cad/jobs")
+    def cad_start(req: CadJobRequest) -> dict:
+        if not req.prompt.strip() and not (req.code or "").strip():
+            raise HTTPException(status_code=400, detail="Describe the part, or send OpenSCAD code to render.")
+        if not cad_mod.find_openscad(ctx.resolved_bin_dir):
+            st = cad_mod.cad_status(ctx.resolved_bin_dir)
+            raise HTTPException(status_code=400, detail=st["hint"] or "OpenSCAD is not installed on this node: "
+                                "install it from System → Printable parts (POST /api/cad/install).")
+        if req.code:
+            try:
+                cad_mod.check_source(req.code)
+            except cad_mod.CadError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if any(j.status == "running" for j in cad_jobs.values()):
+            raise HTTPException(status_code=409, detail="A part is already being designed: wait for it or cancel it.")
+        job_id = uuid.uuid4().hex[:12]
+        job = cad_mod.CadJob(job_id, req.prompt.strip(), cad_dir / job_id, max_rounds=req.max_rounds,
+                             check_size=req.check_size, bin_dir=ctx.resolved_bin_dir, code=req.code)
+        chat = None if (req.code and not req.prompt.strip()) else _agent_chat_for(job)
+        job.session_id = (req.model_extra or {}).get("session_id")
+        cad_jobs[job_id] = job
+        while len(cad_jobs) > 50:
+            old = cad_jobs.pop(next(iter(cad_jobs)))
+            shutil.rmtree(old.out_dir, ignore_errors=True)  # its files are in the library
+
+        def _run_and_keep() -> None:
+            job.run(chat)
+            if job.status == "done" and job.files:
+                files = {n: job.out_dir / n for n in job.files if (job.out_dir / n).is_file()}
+                stored = ctx._library_add("part", job.request or "OpenSCAD part", files, item_id=f"part_{job_id}",
+                                      session_id=getattr(job, "session_id", None),
+                                      extra={"report": job.report, "summary": getattr(job, "summary", "")})
+                job.library_id = stored["id"] if stored else None
+
+        threading.Thread(target=_run_and_keep, daemon=True).start()
+        return job.snapshot()
+
+    @app.get("/api/cad/jobs")
+    def cad_list() -> dict:
+        return {"jobs": [j.snapshot() for j in reversed(list(cad_jobs.values()))]}
+
+    def _cad_get(job_id: str):
+        job = cad_jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="No such part job.")
+        return job
+
+    @app.get("/api/cad/jobs/{job_id}")
+    def cad_get(job_id: str) -> dict:
+        return _cad_get(job_id).snapshot(with_code=True)
+
+    @app.post("/api/cad/jobs/{job_id}/cancel")
+    def cad_cancel(job_id: str) -> dict:
+        job = _cad_get(job_id)
+        job.cancel_event.set()
+        return job.snapshot()
+
+    @app.get("/api/cad/jobs/{job_id}/files/{name}")
+    def cad_file(job_id: str, name: str) -> Response:
+        job = _cad_get(job_id)
+        if name not in _CAD_FILES or name not in job.files:
+            raise HTTPException(status_code=404, detail="No such file for this part.")
+        data = (job.out_dir / name).read_bytes()
+        nice = re.sub(r"[^a-z0-9]+", "-", (job.request or "part").lower())[:40].strip("-") or "part"
+        return Response(content=data, media_type=_CAD_FILES[name],
+                        headers={"Content-Disposition": f'attachment; filename="{nice}.{name.split(".")[1]}"'})
+
+    # -- library and jobs overview (the backend of the Activity and Library views) ----------------
+    @app.get("/api/library")
+    def library_list(kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
+                     before: Optional[float] = None) -> dict:
+        items = ctx.library.list(kind=kind, session_id=session_id, limit=limit, before=before)
+        return {"items": items, "next_before": items[-1]["created"] if len(items) >= max(1, limit) else None}
+
+    @app.get("/api/library/{item_id}")
+    def library_get(item_id: str) -> dict:
+        try:
+            meta = ctx.library.get(item_id)
+        except ctx.LibraryError:
+            meta = None
+        if meta is None:
+            raise HTTPException(status_code=404, detail="No such item.")
+        return meta
+
+    @app.get("/api/library/{item_id}/files/{name}")
+    def library_file(item_id: str, name: str) -> Response:
+        try:
+            path = ctx.library.file_path(item_id, name)
+        except ctx.LibraryError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return FileResponse(path, media_type=ctx._lib_media_type(name),
+                            headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.delete("/api/library/{item_id}")
+    def library_delete(item_id: str, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        try:
+            ok = ctx.library.delete(item_id)
+        except ctx.LibraryError:
+            ok = False
+        if not ok:
+            raise HTTPException(status_code=404, detail="No such item.")
+        return {"deleted": item_id}
+
+    @app.get("/api/jobs")
+    def jobs_overview() -> dict:
+        """Everything long-running in one list: images, videos, parts, agent runs, downloads, benchmark."""
+        out: list[dict] = []
+        for j in ctx.image_jobs.values():
+            out.append({"id": j["id"], "kind": "image", "status": j["status"], "title": j["prompt"][:120],
+                        "created_at": j["created_at"], "progress": round(100 * j["done"] / max(1, j["n"])),
+                        "session_id": j.get("session_id"), "error": j.get("error")})
+        for j in ctx.video_jobs.values():
+            snap = ctx._video_snapshot(j)
+            status = {"queued": "queued", "in_progress": "running", "completed": "completed"}.get(snap["status"], snap["status"])
+            out.append({"id": snap["id"], "kind": "video", "status": status, "title": snap["prompt"][:120],
+                        "created_at": snap["created_at"], "progress": snap.get("progress", 0),
+                        "session_id": snap.get("session_id"), "library_id": snap.get("library_id"),
+                        "error": (snap.get("error") or {}).get("message") if snap.get("error") else None})
+        for j in cad_jobs.values():
+            snap = j.snapshot()
+            status = {"done": "completed", "pending": "queued"}.get(snap.get("status"), snap.get("status"))
+            out.append({"id": snap["id"], "kind": "part", "status": status, "title": (j.request or "part")[:120],
+                        "created_at": int(getattr(j, "started", 0) or 0) or None, "progress": None,
+                        "session_id": getattr(j, "session_id", None), "library_id": getattr(j, "library_id", None),
+                        "error": snap.get("error")})
+        for r in agent_runs.values():
+            out.append({"id": r.id, "kind": "agent", "status": {"done": "completed"}.get(r.status, r.status),
+                        "title": (getattr(r, "task", "") or "")[:120], "created_at": int(getattr(r, "started", 0) or 0),
+                        "progress": None, "error": getattr(r, "error", None) or None})
+        out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
+        running = sum(1 for x in out if x["status"] in {"running", "queued", "pending"})
+        gpu = ctx.gov.status() if ctx.gov is not None else None
+        return {"jobs": out, "running": running, "gpu": gpu}
+
+    def _agent_get(run_id: str) -> "AgentRun":
+        run = agent_runs.get(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="No such agent run.")
+        return run
+
+    @app.post("/api/agent/runs")
+    def agent_start(req: AgentRunRequest, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        from localmesh.runtime.code_exec import sandbox_status
+
+        if ctx.agent_chat is None and sandbox_status() != "bwrap":
+            import shutil as _sh
+
+            hint = ("bubblewrap is installed but cannot create namespaces here: if LocalMesh runs as a systemd user "
+                    "service, remove PrivateTmp=true from its unit." if _sh.which("bwrap") and sys.platform.startswith("linux")
+                    else "this machine does not have it. Run the agent on a Linux node.")
+            raise HTTPException(status_code=400, detail="The agent runs commands only inside the Linux sandbox "
+                                f"(bubblewrap): {hint}")
+        with agent_lock:
+            if any(r.status == "running" for r in agent_runs.values()):
+                raise HTTPException(status_code=409, detail="An agent run is already in progress.")
+            run_id = uuid.uuid4().hex[:12]
+            try:
+                ws = Workspace.create(Path(req.folder), run_id, ctx.workspaces_dir)
+            except (WorkspaceError, OSError) as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            run = AgentRun(task=req.task, workspace=ws, chat=lambda m, t: {}, max_steps=req.max_steps,
+                           max_seconds=req.max_minutes * 60, id=run_id)
+            try:
+                run.chat = _agent_chat_for(run)
+            except HTTPException:
+                ws.discard()
+                raise
+            agent_runs[run_id] = run
+            finished = [k for k, r in agent_runs.items() if r.status != "running"]
+            for k in finished[: max(0, len(agent_runs) - 50)]:  # bounded history (a run keeps its whole log)
+                agent_runs.pop(k, None)
+        threading.Thread(target=run.run, daemon=True, name=f"agent-{run_id}").start()
+        return run.snapshot()
+
+    @app.get("/api/agent/runs")
+    def agent_list(request: Request = None) -> dict:
+        ctx._require_admin(request)
+        runs = sorted(agent_runs.values(), key=lambda r: r.started, reverse=True)
+        return {"runs": [{k: v for k, v in r.snapshot().items() if k != "events"} for r in runs],
+                "model": ctx.agent_model or "local"}
+
+    @app.get("/api/agent/runs/{run_id}")
+    def agent_get(run_id: str, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        return _agent_get(run_id).snapshot(with_diff=True)
+
+    @app.post("/api/agent/runs/{run_id}/cancel")
+    def agent_cancel(run_id: str, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        run = _agent_get(run_id)
+        run.cancel_event.set()
+        return run.snapshot()
+
+    @app.post("/api/agent/runs/{run_id}/apply")
+    def agent_apply(run_id: str, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        run = _agent_get(run_id)
+        if run.status not in {"done", "failed", "cancelled"}:
+            raise HTTPException(status_code=409, detail=f"The run is {run.status}: apply it once it has stopped.")
+        applied = run.workspace.apply()
+        run.status = "applied"
+        run.workspace.discard()
+        return {**run.snapshot(), "applied": applied}
+
+    @app.post("/api/agent/runs/{run_id}/discard")
+    def agent_discard(run_id: str, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        run = _agent_get(run_id)
+        if run.status == "running":
+            raise HTTPException(status_code=409, detail="Cancel the run first.")
+        run.workspace.discard()
+        run.status = "discarded"
+        return run.snapshot()
+
+    @app.exception_handler(RequestValidationError)
+    async def _v1_validation_errors(request: Request, exc: RequestValidationError):
+        """Return OpenAI / Anthropic-shaped errors to SDK clients instead of FastAPI's 422 detail list."""
+        path = request.url.path
+        first = exc.errors()[0] if exc.errors() else {}
+        loc = ".".join(str(x) for x in first.get("loc", []) if x != "body")
+        msg = f"{loc}: {first.get('msg', 'invalid request')}" if loc else str(first.get("msg", "invalid request"))
+        if path.startswith("/v1/messages"):
+            return JSONResponse(status_code=400, content=anthropic_error(msg))
+        if path.startswith("/v1/"):
+            return JSONResponse(status_code=400, content=openai_error(msg))
+        from fastapi.exception_handlers import request_validation_exception_handler
+
+        return await request_validation_exception_handler(request, exc)
+
+    @app.post("/mcp")
+    def mcp_http_endpoint(payload: dict[str, Any]) -> Response:
+        """Streamable HTTP JSON-RPC 2.0 MCP Server endpoint exposing LocalMesh tools."""
+        mcp_server = LocalMeshMCPServer(
+            pipeline=ctx.state["pipeline"],
+            profile=ctx.state["profile"],
+            pool=ctx.state["pool"],
+            mesh=ctx.state["mesh"],
+        )
+        resp = mcp_server.handle_message(payload)
+        if resp is None:
+            return Response(status_code=202)
+        return JSONResponse(content=resp)
+
+    @app.get("/api/mcp/tools")
+    def mcp_list_external_tools() -> dict:
+        """List external MCP servers configured in config/mcp.yaml and their discovered tools."""
+        return {
+            "servers": [s.name for s in ctx.mcp_mgr.servers],
+            "tools": [t.model_dump() for t in ctx.mcp_mgr.list_tools()],
+        }
+
+    @app.post("/api/mcp/call")
+    def mcp_call_external_tool(req: MCPToolCallRequest, request: Request = None) -> dict:
+        """Invoke a tool on a configured external MCP server."""
+        ctx._require_admin(request)
+        try:
+            res = ctx.mcp_mgr.call_tool(req.server, req.tool, req.arguments)
+            return {"status": "ok", "result": res}
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.get("/api/kb/status")
+    def kb_status() -> dict:
+        if ctx.kb is None:
+            return {"files": 0, "chunks": 0, "sources": []}
+        return ctx.kb.status()
+
+    @app.post("/api/kb/index")
+    def kb_index_folder(req: KBIndexRequest, request: Request = None) -> dict:
+        ctx._require_admin(request)
+        if ctx.kb is None:
+            raise HTTPException(status_code=503, detail="Knowledge Base storage unavailable.")
+        try:
+            stats = ctx.kb.index_folder(Path(req.path))
+            return {"status": "ok", **stats}
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/kb/embed")
+    def kb_embed_missing(request: Request = None) -> dict:
+        """Vectors for chunks indexed before the embedder was downloaded (search by meaning for them too)."""
+        ctx._require_admin(request)
+        if ctx.kb is None:
+            raise HTTPException(status_code=503, detail="Knowledge Base storage unavailable.")
+        if ctx.embedder is None or not ctx.embedder.available():
+            raise HTTPException(status_code=400, detail="Download the embedding model first (System -> Models).")
+        try:
+            added = ctx.kb.embed_missing()
+        except ctx.EmbedderUnavailable as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"status": "ok", "embedded": added, **ctx.kb.status()}
+
+    @app.post("/api/kb/clear")
+    def kb_clear(request: Request = None) -> dict:
+        ctx._require_admin(request)
+        if ctx.kb is not None:
+            ctx.kb.clear()
+        return {"status": "ok"}
