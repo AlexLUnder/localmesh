@@ -82,6 +82,23 @@ irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 - **Direct mode** (model `localmesh-coder`, any non-`localmesh-auto` name, tools, or multi-turn history): the full conversation, tool definitions and streaming go to one local model through llama-server. Tool calls, `tool_use`/`tool_result` blocks, images and SSE events follow the official formats (tested with the `anthropic` and `openai` SDKs). Errors use the native error envelopes.
 - **Pipeline mode** (`localmesh-auto`, a single user message, no tools): the multi-specialist router/hand-off pipeline; `stream: true` streams the final specialist.
 
+Direct-mode details:
+
+- **Model names.** A catalog id (`qwen4-35b-a3b-coder`) or a base id (`qwen4-35b-a3b`, which means its coder entry) runs that model. If the request carries images, it goes to the same model's vision entry when one can run, for example Qwen4 started with `--mmproj`. LocalMesh adds its role system prompt only for the `localmesh-*` aliases, and only when the request has no tools. For any other name, the conversation is sent unchanged.
+- **Reasoning.** The model's thinking phase is **off** unless the client asks for it, in any of these ways:
+  - `reasoning_effort` (`none`/`off` turn it off; `low`, `medium`, `high` and `xhigh` turn it on and are forwarded);
+  - `think: true` (Ollama style);
+  - `chat_template_kwargs: {"enable_thinking": true}`.
+
+  The reasoning comes back in `message.reasoning_content`, or in `delta.reasoning_content` when streaming, never in `content`.
+- **GPU turns.** Sometimes the external model server is stopped on purpose while another job uses the GPU (`serve --external-pause`). During that time a request for it gets HTTP 503 with a `Retry-After` header and this body:
+
+  ```json
+  {"error": {"type": "gpu_turn", "holder": "flux", "model": "qwen4-35b-a3b", "retry_after_s": 420}}
+  ```
+
+  `/health` reports who holds the GPU in `turn`: the external model's name, a neighbour's name, or `null`.
+
 ```bash
 # Claude Code — set Context to Extended (64K) in System & Models first: agent prompts are ~20K tokens
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"

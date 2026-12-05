@@ -48,6 +48,7 @@ class ExternalServer:
         self._health: tuple[float, bool] = (0.0, False)
         self._loading = False
         self._ctx: Optional[int] = None
+        self._vision: Optional[bool] = None
 
     def healthy(self, *, fresh: bool = False) -> bool:
         """GET /health, cached a few seconds (selection asks on every request)."""
@@ -67,7 +68,9 @@ class ExternalServer:
             self._health = (time.monotonic(), ok)
             self._loading = loading
             if ok and not was_ok:
-                self._ctx = None  # restarted: re-read its context (the last one is kept while it is paused)
+                # restarted: re-read its context and modalities (the last ones are kept while it is paused)
+                self._ctx = None
+                self._vision = None
         return ok
 
     def paused(self) -> bool:
@@ -125,6 +128,19 @@ class ExternalServer:
         return self._ctx
 
 
+    def vision(self, *, cached_only: bool = False) -> bool:
+        """True when the server accepts images (started with --mmproj: /props reports modalities.vision).
+        With cached_only, the last known answer is used without asking (the server may be paused)."""
+        if self._vision is not None or cached_only:
+            return bool(self._vision)
+        try:
+            props = httpx.get(f"{self.base_url}/props", timeout=3.0).json()
+            self._vision = bool((props.get("modalities") or {}).get("vision"))
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+            return False
+        return self._vision
+
+
 class _ExternalProcess:
     """Stands in for a Popen: 'alive' while the endpoint is healthy; LocalMesh never kills it."""
 
@@ -177,20 +193,25 @@ def parse_external_specs(values: Iterable[str], registry: ModelRegistry, *,
 
 
 def external_for(model: ModelSpec, servers: dict[str, ExternalServer]) -> Optional[ExternalServer]:
-    """The healthy external server for this model's GGUF (vision projector models are never external)."""
-    if model.mmproj_filename:
-        return None
+    """The healthy external server for this model's GGUF. A vision model (one with a projector) is served
+    externally only when that server was started with its projector and accepts images."""
     srv = servers.get(model.filename)
-    return srv if srv is not None and srv.healthy() else None
+    if srv is None or not srv.healthy():
+        return None
+    if model.mmproj_filename and not srv.vision():
+        return None
+    return srv
 
 
 def paused_server_for_role(role, registry: ModelRegistry, servers: dict[str, ExternalServer]) -> Optional[tuple[ExternalServer, ModelSpec]]:
     """The paused external server that would serve this role, with the model it serves for it."""
     for model in registry.models:
-        if model.role != role or model.mmproj_filename:
+        if model.role != role:
             continue
         srv = servers.get(model.filename)
-        if srv is not None and srv.paused():
+        if srv is None or (model.mmproj_filename and not srv.vision(cached_only=True)):
+            continue
+        if srv.paused():
             return srv, model
     return None
 
@@ -211,5 +232,7 @@ def local_reservation_gb(servers: dict[str, ExternalServer], registry: ModelRegi
         if host not in local_hosts or not (srv.healthy() or srv.paused()):
             continue
         names = {f for f, s in servers.items() if s is srv}
-        total += max((m.est_vram_gb for m in registry.models if m.filename in names), default=0.0)
+        vision = srv.vision(cached_only=True)  # the projector's memory only when the server loaded one
+        total += max((m.est_vram_gb for m in registry.models
+                      if m.filename in names and (vision or not m.mmproj_filename)), default=0.0)
     return round(total, 2)
