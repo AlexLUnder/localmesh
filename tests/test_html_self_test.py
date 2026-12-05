@@ -141,6 +141,7 @@ def test_smoke_test_runs_the_app_presses_play_and_blocks_local_network(monkeypat
     err = smoke_test_html(on_play, settle_ms=300, play_ms=300)
     assert err and "undefinedThing" in err
     import threading
+    import uuid
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     hits: list[str] = []
@@ -158,11 +159,14 @@ def test_smoke_test_runs_the_app_presses_play_and_blocks_local_network(monkeypat
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     try:
         port = srv.server_address[1]
+        # unique paths: other local tools probe any new listening port with GET / (moshi-hook did, which made
+        # this test fail about 1 run in 15), so only the requests the page itself makes count
+        tag = uuid.uuid4().hex
         probe = ("<!DOCTYPE html><html><head></head><body><script>"
-                 f"fetch('http://127.0.0.1:{port}/steal',{{mode:'no-cors'}}).catch(()=>{{}});"
-                 f"new Image().src='http://127.0.0.1:{port}/img';</script></body></html>")
+                 f"fetch('http://127.0.0.1:{port}/steal-{tag}',{{mode:'no-cors'}}).catch(()=>{{}});"
+                 f"new Image().src='http://127.0.0.1:{port}/img-{tag}';</script></body></html>")
         smoke_test_html(probe, settle_ms=600, play_ms=200)
-        assert hits == []  # a generated app never reaches local services
+        assert [h for h in hits if tag in h] == []  # a generated app never reaches local services
     finally:
         srv.shutdown()
         srv.server_close()
