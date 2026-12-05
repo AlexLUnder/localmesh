@@ -308,6 +308,8 @@ def test_video_jobs_run_in_a_video_turn(tmp_path) -> None:
     content = client.get(f"/v1/videos/{vid}/content")
     assert content.status_code == 200 and content.headers["content-type"] == "video/mp4" and b"ftyp" in content.content
     assert client.post("/v1/videos", json={"prompt": "x", "seconds": "lots"}).status_code == 400
+    r = client.post("/v1/videos", json={"prompt": "x", "seconds": "8"})  # 720p beyond 5 s does not fit in 24 GB
+    assert r.status_code == 400 and "1 to 5 seconds" in r.json()["error"]["message"]
     # the clip is in the library, listed in the jobs overview, and still there after a restart
     jobs = client.get("/api/jobs").json()["jobs"]
     assert any(j["id"] == vid and j["kind"] == "video" and j["status"] == "completed" for j in jobs)
