@@ -179,10 +179,12 @@ def main() -> None:
                 return kwargs
 
             pipe = STATE["pipe"]
-            # the prompt is encoded on the GPU (on the CPU bf16 took ~4.5 min on omen): the VAE steps aside while
-            # the ~11 GB text encoder visits, then everything goes back (a few seconds of transfers)
+            # the prompt is encoded on the GPU (on the CPU bf16 took ~4.5 min on omen): transformer and VAE step
+            # aside while the ~11 GB text encoder visits, then everything goes back (seconds of transfers)
             te = STATE["text_encoder"]
             pipe.vae.to("cpu")
+            pipe.transformer.to("cpu")  # 9.3 + 11.3 GB do not fit together on a 24 GB card
+            torch.cuda.empty_cache()
             te.to("cuda")
             pipe.text_encoder = te
             try:
@@ -194,6 +196,7 @@ def main() -> None:
                 pipe.text_encoder = None
                 te.to("cpu")
                 torch.cuda.empty_cache()
+                pipe.transformer.to("cuda")
                 pipe.vae.to("cuda")
             pe = pe.to("cuda")
             npe = npe.to("cuda") if npe is not None else None
