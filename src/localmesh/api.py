@@ -944,6 +944,9 @@ def create_app(
 
     gov = governor
     alt_filenames: set[str] = set()  # GGUFs of the alternate chat model (llm-alt tenant)
+    #: "alt" makes the alternate model answer every API request for the main chat model (LOCALMESH_GPU_ALT_DEFAULT=1
+    #: or POST /api/gpu/variant); the web app's multi-step chat keeps the main model
+    alt_default = {"on": os.environ.get("LOCALMESH_GPU_ALT_DEFAULT", "").lower() in {"1", "true", "yes", "alt"}}
     if gov is None and gpu_governor and not mock:
         if not external_map or not (gpu_llm_stop_cmd and gpu_llm_start_cmd):
             raise ValueError("--gpu-governor needs --external (the chat model server) and the commands that stop "
@@ -2769,7 +2772,7 @@ def create_app(
                 return _UpstreamError(503, f"The GPU is in use by another program ({who}), so {label} is paused.",
                                       err_type="gpu_turn", extra={"holder": who, "model": label, "retry_after_s": 300})
             spec = _named_spec(model_name)
-            if spec is not None and spec.filename in alt_filenames:
+            if (spec is not None and spec.filename in alt_filenames) or (alt_default["on"] and alt_filenames and not has_images):
                 return None  # the alternate model: the lease waits for the chat model to finish and swaps it in
             holder = gov.holder
             if holder == "llm-alt" and gov.holder_busy():
@@ -2847,7 +2850,19 @@ def create_app(
         turns = [r for r in roles if r not in {"system", "developer"}]
         return turns == ["user"]
 
+    def _alt_spec():
+        return next((m for m in registry.models if m.filename in alt_filenames), None)
+
     def _resolve_direct_model(model_name: str, has_images: bool):
+        spec = _resolve_direct_model_main(model_name, has_images)
+        if alt_default["on"] and not has_images and spec is not None and spec.filename in external_map \
+                and spec.filename not in alt_filenames:
+            alt = _alt_spec()
+            if alt is not None:
+                return alt  # the owner switched API clients to the alternate model
+        return spec
+
+    def _resolve_direct_model_main(model_name: str, has_images: bool):
         cur_profile = state["profile"]
         spec = _named_spec(model_name)
         if spec is not None and has_images and not spec.mmproj_filename:
@@ -3525,9 +3540,23 @@ def create_app(
         if gov is None:
             return {"governor": False}
         out = {"governor": True, **gov.status()}
+        out["variant"] = {"available": bool(alt_filenames), "default": "alt" if alt_default["on"] and alt_filenames else "main"}
         if gov.janitor is not None:
             out["ollama"] = {"loaded": gov.janitor.loaded(), "unloaded": gov.janitor.unloaded[-10:]}
         return out
+
+    @app.post("/api/gpu/variant")
+    def gpu_set_variant(body: dict, request: Request = None) -> dict:
+        """Which chat model answers API requests for the main one: "main" or "alt" (e.g. the abliterated variant)."""
+        _require_admin(request)
+        want = str(body.get("default") or "").lower()
+        if want not in {"main", "alt"}:
+            raise HTTPException(status_code=400, detail='default must be "main" or "alt".')
+        if want == "alt" and not alt_filenames:
+            raise HTTPException(status_code=400, detail="No alternate chat model is configured (LOCALMESH_GPU_ALT).")
+        alt_default["on"] = want == "alt"
+        _log.info("chat model variant for API clients: %s", want)
+        return {"default": want}
 
     # -- the image worker's own API, served by LocalMesh: apps that talked to the worker directly (the Living
     #    Table game) point FLUX_HTTP_URL here and keep their code, while LocalMesh decides the turns --------
