@@ -133,3 +133,11 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   add|list|revoke`, or `/api/devices` (owner only: the main token; behind a local proxy such as `tailscale
   serve` the main token is required even from 127.0.0.1). Only a hash of each token is stored
   (`~/.localmesh/devices.json`); the main token keeps working for the owner and mesh peers.
+
+## Phase 7: making things
+
+- [x] **Printable parts.** The coder model writes OpenSCAD, which the WebAssembly engine (pinned, SHA-256)
+  renders on the CPU. The mesh is checked (closed solid, size, bed), errors go back to the model to fix, and
+  the model confirms the measured size. Output: STL, 3MF, .scad and a rotatable preview in the web app.
+- [ ] **Video generation** behind the broker, the same way as images: a worker that takes the GPU in turns.
+
