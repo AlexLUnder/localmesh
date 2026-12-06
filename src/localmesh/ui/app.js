@@ -14,6 +14,7 @@ import { bindMediaJobs, sendCadPrompt, sendVideoPrompt, speakOnServer } from "/a
 import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
 import { initVoice } from "/assets/voice.js";
+import { state } from "/assets/state.js";
 
 // the settings panels (settings-panels.js) use these helpers of the page; function declarations are hoisted
 bindSettingsPanels({ showToast, num, applySystemData, pullModelInUI });
@@ -131,12 +132,10 @@ const mNavCanvas = document.getElementById("mNavCanvas");
 const mNavMesh = document.getElementById("mNavMesh");
 const mNavSystem = document.getElementById("mNavSystem");
 
-let sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
 // media-jobs.js and dictation.js read the live session id and media flags through these
-bindMediaJobs({ media, showToast, sessionId: () => sessionId, scrollFeedToBottom, setEmptyState });
+bindMediaJobs({ media, showToast, sessionId: () => state.sessionId, scrollFeedToBottom, setEmptyState });
 bindDictation({ media, showToast });
 // Session id of the run currently streaming (Stop must cancel THIS run even if the user navigated).
-let activeRunSid = null;
 
 function isRunActive() {
   return sendBtn.classList.contains("stop-mode");
@@ -147,21 +146,11 @@ function guardRunActive() {
   showToast("An answer is still being generated — press Stop or wait for it to finish first.");
   return true;
 }
-let attachedFiles = [];
-let allSessions = [];
-let chatTranscript = [];
-let budgetGb = 4.0;
-let currentRunAbort = null;
-let sseSuperseded = false;
-let activeAttachSid = null;
-let lastSystemData = null;
-let tpsHistory = [];
-let autoScrollEnabled = true;
 
 function scrollFeedToBottom(force = false) {
   if (!feedEl) return;
-  if (force) autoScrollEnabled = true;
-  if (!autoScrollEnabled) return;
+  if (force) state.autoScrollEnabled = true;
+  if (!state.autoScrollEnabled) return;
   requestAnimationFrame(() => {
     feedEl.scrollTop = feedEl.scrollHeight;
     if (scrollBottomBtn) scrollBottomBtn.style.display = "none";
@@ -171,20 +160,20 @@ function scrollFeedToBottom(force = false) {
 if (feedEl) {
   let lastScrollTop = 0;
   feedEl.addEventListener("wheel", (e) => {
-    if (e.deltaY < 0) autoScrollEnabled = false;
+    if (e.deltaY < 0) state.autoScrollEnabled = false;
   }, { passive: true });
   feedEl.addEventListener("scroll", () => {
     const curTop = feedEl.scrollTop;
     const dist = feedEl.scrollHeight - curTop - feedEl.clientHeight;
     if (dist < 75) {
-      autoScrollEnabled = true;
+      state.autoScrollEnabled = true;
     } else if (curTop < lastScrollTop - 8) {
       // Only pause auto-scroll when user actively scrolls upward
-      autoScrollEnabled = false;
+      state.autoScrollEnabled = false;
     }
     lastScrollTop = curTop;
     if (scrollBottomBtn) {
-      scrollBottomBtn.style.display = !autoScrollEnabled && dist > 90 ? "inline-flex" : "none";
+      scrollBottomBtn.style.display = !state.autoScrollEnabled && dist > 90 ? "inline-flex" : "none";
     }
   }, { passive: true });
 }
@@ -298,7 +287,7 @@ async function sendImagePrompt(text) {
     const res = await apiFetch("/v1/images/generations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: text, size: "1280x768", session_id: sessionId }),
+      body: JSON.stringify({ prompt: text, size: "1280x768", session_id: state.sessionId }),
     });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
@@ -634,9 +623,9 @@ function renderGpuBusy(info) {
 }
 
 function applySystemData(data) {
-  lastSystemData = data;
+  state.lastSystemData = data;
   const hw = data.hardware;
-  budgetGb = hw.safe_memory_budget_gb;
+  state.budgetGb = hw.safe_memory_budget_gb;
   tierSelect.value = String(hw.tier);
   if (data.context_preset) contextPresetSelect.value = data.context_preset;
   if (data.context_budget) {
@@ -647,7 +636,7 @@ function applySystemData(data) {
   const gpuShort = hw.gpus.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : `CPU (${hw.ram_total_gb} GB)`;
   const readyCount = data.specialists.filter((s) => s.downloaded).length;
   statusPillTitle.textContent = `${gpuShort} · Tier ${hw.tier}`;
-  statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${budgetGb} GB${data.gpu_busy ? " · GPU busy" : ""}`;
+  statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${state.budgetGb} GB${data.gpu_busy ? " · GPU busy" : ""}`;
 
   // Onboarding check for new users in real mode
   if (data.mode === "real" && (!data.engine_installed || readyCount === 0)) {
@@ -668,7 +657,7 @@ function applySystemData(data) {
     <div class="hw-stat"><div class="hw-stat-k">CPU</div><div class="hw-stat-v">${hw.cpu_cores_physical}C / ${hw.cpu_cores_logical}T</div></div>
     <div class="hw-stat"><div class="hw-stat-k">RAM</div><div class="hw-stat-v">${hw.ram_total_gb} GB</div></div>
     <div class="hw-stat"><div class="hw-stat-k">Mode</div><div class="hw-stat-v">${data.mode === "real" ? "Real (GGUF)" : "Simulated"}</div></div>
-    <div class="hw-stat"><div class="hw-stat-k">Budget</div><div class="hw-stat-v">${budgetGb} GB</div></div>
+    <div class="hw-stat"><div class="hw-stat-k">Budget</div><div class="hw-stat-v">${state.budgetGb} GB</div></div>
   `;
 
   renderGpuStatus(data.gpu_status);
@@ -761,7 +750,7 @@ if (importLocalBtn) {
 
 if (downloadAllBtn) {
   downloadAllBtn.addEventListener("click", async () => {
-    const missingSpecs = (lastSystemData?.specialists || []).filter((s) => !s.downloaded);
+    const missingSpecs = (state.lastSystemData?.specialists || []).filter((s) => !s.downloaded);
     if (!missingSpecs.length) {
       showToast("All specialists for this tier are already ready");
       return;
@@ -798,14 +787,14 @@ if (downloadAllBtn) {
 }
 
 const onboarding = createOnboarding({
-  getSystemData: () => lastSystemData,
+  getSystemData: () => state.lastSystemData,
   reloadSystem: () => loadSystemInfo(),
   onSendExample: (text) => sendPrompt(text),
   toast: (msg) => showToast(msg),
 });
 // Real mode: the banner opens the guided setup; demo mode: the model list (downloads are real files).
 onboardingBtn.addEventListener("click", () => {
-  if (lastSystemData && lastSystemData.mode === "real") onboarding.open();
+  if (state.lastSystemData && state.lastSystemData.mode === "real") onboarding.open();
   else openModal("models");
 });
 
@@ -1051,7 +1040,7 @@ async function loadDiskModels() {
 
 function renderThroughputSpark() {
   const sparkEl = document.getElementById("diagSpark");
-  if (sparkEl) sparkEl.innerHTML = renderSparkline(tpsHistory);
+  if (sparkEl) sparkEl.innerHTML = renderSparkline(state.tpsHistory);
 }
 
 async function loadDiagnostics() {
@@ -1179,9 +1168,9 @@ if (activeTargetPill) {
 
 function updateActiveTargetPill(meshData = null) {
   if (!activeTargetPill) return;
-  const hw = lastSystemData?.hardware;
+  const hw = state.lastSystemData?.hardware;
   const localGpu = hw?.gpus?.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : hw ? `CPU · T${hw.tier}` : "Local";
-  const localCoder = (lastSystemData?.specialists || []).find((s) => s.role === "coder");
+  const localCoder = (state.lastSystemData?.specialists || []).find((s) => s.role === "coder");
   const localModel = localCoder ? localCoder.name : "";
   const pref = meshData?.preferred_node || "auto";
   const onlinePeers = (meshData?.peers || []).filter((p) => p.online);
@@ -1224,7 +1213,7 @@ async function loadMeshInfo() {
     const data = await res.json();
     updateActiveTargetPill(data);
     if (topoEl) {
-      const hw = lastSystemData?.hardware;
+      const hw = state.lastSystemData?.hardware;
       const localLabel = hw?.gpus?.length
         ? hw.gpus[0].name.replace("NVIDIA GeForce ", "")
         : hw
@@ -1235,7 +1224,7 @@ async function loadMeshInfo() {
     const advisorEl = document.getElementById("meshAdvisorCard");
     if (advisorEl && data.advice) {
       const a = data.advice;
-      const curTier = lastSystemData?.hardware?.tier;
+      const curTier = state.lastSystemData?.hardware?.tier;
       const showApplyTier = typeof curTier === "number" && a.recommended_tier !== curTier;
       const modelsHtml = (a.recommended_models || []).length
         ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">${a.recommended_models
@@ -1675,7 +1664,7 @@ renderConnectSnippets();
 // Sessions
 function renderSessions(filter = "") {
   const q = filter.trim().toLowerCase();
-  const list = q ? allSessions.filter((s) => s.title.toLowerCase().includes(q)) : allSessions;
+  const list = q ? state.allSessions.filter((s) => s.title.toLowerCase().includes(q)) : state.allSessions;
   if (!list.length) {
     sessionListEl.innerHTML = `<div style="padding:10px;font-size:var(--fs-sm);color:var(--muted);">No conversations yet.</div>`;
     return;
@@ -1683,7 +1672,7 @@ function renderSessions(filter = "") {
   sessionListEl.innerHTML = "";
   list.forEach((s) => {
     const row = document.createElement("div");
-    row.className = "session-item" + (s.session_id === sessionId ? " active" : "");
+    row.className = "session-item" + (s.session_id === state.sessionId ? " active" : "");
     row.innerHTML = `
       <span class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
       <span class="session-count">${s.message_count}</span>
@@ -1701,10 +1690,10 @@ function renderSessions(filter = "") {
     row.querySelector(".session-del").setAttribute("aria-label", `Delete chat: ${s.title}`);
     row.querySelector(".session-del").addEventListener("click", async (e) => {
       e.stopPropagation();
-      if (s.session_id === sessionId && guardRunActive()) return;
+      if (s.session_id === state.sessionId && guardRunActive()) return;
       if (!window.confirm(t(`Delete the chat "${s.title}"? This cannot be undone.`))) return;
       await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
-      if (s.session_id === sessionId) startNewChat(false);
+      if (s.session_id === state.sessionId) startNewChat(false);
       await loadSessions();
       showToast("Chat deleted");
     });
@@ -1718,25 +1707,25 @@ async function loadSessions() {
   try {
     const res = await apiFetch("/api/sessions");
     const data = await res.json();
-    allSessions = data.sessions || [];
+    state.allSessions = data.sessions || [];
     renderSessions(sessionSearchEl.value);
   } catch (_) {}
 }
 
 async function restoreSession(sid) {
-  if (sid !== sessionId && guardRunActive()) return;
+  if (sid !== state.sessionId && guardRunActive()) return;
   const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
   if (!res.ok) return;
   const data = await res.json();
-  sessionId = data.session_id;
+  state.sessionId = data.session_id;
   updateContextMeter(data.compaction || { used_chars: 0 });
   profileSelect.value = data.profile || "general";
-  attachedFiles = data.attached_files || [];
+  state.attachedFiles = data.attached_files || [];
   renderAttachments();
   canvas.clear();
 
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
-  chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
+  state.chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
   setEmptyState(data.messages.length ? "none" : "block");
 
   // restored turns get the same message cards (and actions) as live ones
@@ -1848,9 +1837,9 @@ function createUserMessage(text) {
 
 async function startNewChat(notify = true) {
   if (notify && guardRunActive()) return;
-  sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
-  attachedFiles = [];
-  chatTranscript = [];
+  state.sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+  state.attachedFiles = [];
+  state.chatTranscript = [];
   renderAttachments();
   canvas.clear();
   updateContextMeter({ used_chars: 0 });
@@ -1866,7 +1855,7 @@ newChatBtn.addEventListener("click", () => startNewChat(true));
 // Attachments
 function renderAttachments() {
   attachmentsEl.innerHTML = "";
-  attachedFiles.forEach((f) => {
+  state.attachedFiles.forEach((f) => {
     const chip = document.createElement("span");
     chip.className = "att-chip";
     chip.innerHTML = `${icon("file", 13)} <span>${escapeHtml(f.name)} (${(f.size / 1024).toFixed(1)} KB)</span>`;
@@ -1924,7 +1913,7 @@ async function uploadFileObj(file) {
       res = await apiFetch("/api/upload/binary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, filename: uploadName, content_base64: resized.b64 }),
+        body: JSON.stringify({ session_id: state.sessionId, filename: uploadName, content_base64: resized.b64 }),
       });
     } else if (isBinary) {
       const buf = await file.arrayBuffer();
@@ -1934,13 +1923,13 @@ async function uploadFileObj(file) {
       res = await apiFetch("/api/upload/binary", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, filename: uploadName, content_base64: btoa(binStr) }),
+        body: JSON.stringify({ session_id: state.sessionId, filename: uploadName, content_base64: btoa(binStr) }),
       });
     } else {
       res = await apiFetch("/api/upload", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId, filename: uploadName, content: await file.text() }),
+        body: JSON.stringify({ session_id: state.sessionId, filename: uploadName, content: await file.text() }),
       });
     }
     if (!res.ok) {
@@ -1949,8 +1938,8 @@ async function uploadFileObj(file) {
       return;
     }
     const upData = await res.json();
-    attachedFiles = attachedFiles.filter((f) => f.name !== uploadName);
-    attachedFiles.push({ name: uploadName, size: file.size });
+    state.attachedFiles = state.attachedFiles.filter((f) => f.name !== uploadName);
+    state.attachedFiles.push({ name: uploadName, size: file.size });
     renderAttachments();
     if (upData.ui_artifact) canvas.register([upData.ui_artifact], true);
     showToast(`Attached locally: ${uploadName}`);
@@ -1983,7 +1972,7 @@ compactBtn.addEventListener("click", async () => {
   const res = await apiFetch("/api/session/compact", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ session_id: sessionId }),
+    body: JSON.stringify({ session_id: state.sessionId }),
   });
   const d = await res.json();
   showToast(`Context compacted (${d.compacted_turns} turns summarized)`);
@@ -2072,7 +2061,7 @@ function createBotMessageCard(promptText) {
       const res = await apiFetch("/api/session/rewind", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId }),
+        body: JSON.stringify({ session_id: state.sessionId }),
       });
       if (!res.ok) {
         showToast(await errorMessage(res));
@@ -2083,8 +2072,8 @@ function createBotMessageCard(promptText) {
     if (userEl && userEl.classList.contains("user")) userEl.remove();
     botEl.remove();
     // keep the client-side transcript (used for export) in sync
-    if (chatTranscript.length && chatTranscript[chatTranscript.length - 1].role === "assistant") chatTranscript.pop();
-    if (chatTranscript.length && chatTranscript[chatTranscript.length - 1].role === "user") chatTranscript.pop();
+    if (state.chatTranscript.length && state.chatTranscript[state.chatTranscript.length - 1].role === "assistant") state.chatTranscript.pop();
+    if (state.chatTranscript.length && state.chatTranscript[state.chatTranscript.length - 1].role === "user") state.chatTranscript.pop();
     sendPrompt(promptText);
   });
   botEl.querySelector(".copy-msg-btn").addEventListener("click", () => {
@@ -2131,8 +2120,8 @@ function createBotMessageCard(promptText) {
 }
 
 async function attachToLiveRun(sid, existingEls = null) {
-  if (activeAttachSid === sid) return true;
-  activeAttachSid = sid;
+  if (state.activeAttachSid === sid) return true;
+  state.activeAttachSid = sid;
   setRunningButton(true);
   let els = existingEls;
   let lastPartialLen = -1;
@@ -2160,15 +2149,15 @@ async function attachToLiveRun(sid, existingEls = null) {
           const d = await res.json();
           if (d.status === "running") {
             if (!els) {
-              sessionId = sid;
+              state.sessionId = sid;
               await restoreSession(sid).catch(() => {});
               setEmptyState("none");
-              if (d.prompt && (!chatTranscript.length || chatTranscript[chatTranscript.length - 1].content !== d.prompt)) {
+              if (d.prompt && (!state.chatTranscript.length || state.chatTranscript[state.chatTranscript.length - 1].content !== d.prompt)) {
                 const userEl = document.createElement("div");
                 userEl.className = "msg user";
                 userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div>${escapeHtml(d.prompt)}</div>`;
                 feedInner.appendChild(userEl);
-                chatTranscript.push({ role: "user", content: d.prompt });
+                state.chatTranscript.push({ role: "user", content: d.prompt });
               }
               els = createBotMessageCard(d.prompt || "");
               feedInner.appendChild(els.botEl);
@@ -2185,7 +2174,7 @@ async function attachToLiveRun(sid, existingEls = null) {
           } else if (d.status === "done") {
             localStorage.removeItem("lm_active_run_sid");
             if (!els) {
-              sessionId = sid;
+              state.sessionId = sid;
               await restoreSession(sid);
               showToast("Background response completed!");
               return true;
@@ -2198,7 +2187,7 @@ async function attachToLiveRun(sid, existingEls = null) {
             els.answerEl.style.color = "var(--text)";
             els.answerEl.innerHTML = "";
             els.answerEl.appendChild(renderMarkdown(ans, showToast));
-            chatTranscript.push({ role: "assistant", content: ans });
+            state.chatTranscript.push({ role: "assistant", content: ans });
             if (d.ui_artifacts && d.ui_artifacts.length) {
               canvas.register(d.ui_artifacts, true);
               appendArtifactCards(els.answerEl, d.ui_artifacts);
@@ -2230,7 +2219,7 @@ async function attachToLiveRun(sid, existingEls = null) {
               const assistants = (sData.messages || []).filter((m) => m.role === "assistant");
               if (assistants.length) {
                 if (!els) {
-                  sessionId = sid;
+                  state.sessionId = sid;
                   await restoreSession(sid);
                   showToast("Restored completed chat");
                   return true;
@@ -2243,7 +2232,7 @@ async function attachToLiveRun(sid, existingEls = null) {
                 els.answerEl.style.color = "var(--text)";
                 els.answerEl.innerHTML = "";
                 els.answerEl.appendChild(renderMarkdown(last.content || "", showToast));
-                chatTranscript.push({ role: "assistant", content: last.content || "" });
+                state.chatTranscript.push({ role: "assistant", content: last.content || "" });
                 if (last.artifacts && last.artifacts.length) {
                   canvas.register(last.artifacts, true);
                   appendArtifactCards(els.answerEl, last.artifacts);
@@ -2261,15 +2250,15 @@ async function attachToLiveRun(sid, existingEls = null) {
       await new Promise((r) => setTimeout(r, 900));
     }
   } finally {
-    if (activeAttachSid === sid) activeAttachSid = null;
-    if (!currentRunAbort) setRunningButton(false);
+    if (state.activeAttachSid === sid) state.activeAttachSid = null;
+    if (!state.currentRunAbort) setRunningButton(false);
   }
   return false;
 }
 
 async function resumePendingRunIfAny() {
   const pendingSid = localStorage.getItem("lm_active_run_sid");
-  if (!pendingSid || currentRunAbort || activeAttachSid) return;
+  if (!pendingSid || state.currentRunAbort || state.activeAttachSid) return;
   try {
     const res = await apiFetch(`/api/run/status/${encodeURIComponent(pendingSid)}`);
     if (!res.ok) return;
@@ -2283,7 +2272,7 @@ async function resumePendingRunIfAny() {
       if (sRes.ok) {
         const sData = await sRes.json();
         if ((sData.messages || []).some((m) => m.role === "assistant")) {
-          sessionId = pendingSid;
+          state.sessionId = pendingSid;
           await restoreSession(pendingSid);
         }
       }
@@ -2295,15 +2284,15 @@ async function resumePendingRunIfAny() {
 
 document.addEventListener("visibilitychange", async () => {
   if (document.visibilityState !== "visible") return;
-  if (currentRunAbort) {
+  if (state.currentRunAbort) {
     // If browser froze the SSE stream in background while server already finished/progressed, hand off cleanly
     try {
-      const res = await apiFetch(`/api/run/status/${encodeURIComponent(sessionId)}`);
+      const res = await apiFetch(`/api/run/status/${encodeURIComponent(state.sessionId)}`);
       if (res.ok) {
         const d = await res.json();
         if (d.status === "done" || d.status === "error" || d.status === "cancelled") {
-          sseSuperseded = true;
-          currentRunAbort.abort();
+          state.sseSuperseded = true;
+          state.currentRunAbort.abort();
         }
       }
     } catch (_) {}
@@ -2313,14 +2302,14 @@ document.addEventListener("visibilitychange", async () => {
 });
 
 async function stopCurrentRun() {
-  sseSuperseded = false;
+  state.sseSuperseded = false;
   localStorage.removeItem("lm_active_run_sid");
-  if (currentRunAbort) currentRunAbort.abort();
+  if (state.currentRunAbort) state.currentRunAbort.abort();
   try {
     await apiFetch("/api/run/cancel", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: activeRunSid || sessionId }),
+      body: JSON.stringify({ session_id: state.activeRunSid || state.sessionId }),
     });
   } catch (_) {}
   showToast("Generation stopped");
@@ -2348,8 +2337,8 @@ async function sendPrompt(text) {
 
   const userEl = createUserMessage(text);
   feedInner.appendChild(userEl);
-  rememberSession(sessionId);
-  chatTranscript.push({ role: "user", content: text });
+  rememberSession(state.sessionId);
+  state.chatTranscript.push({ role: "user", content: text });
 
   const botEls = createBotMessageCard(text);
   const { botEl, ribbonRow, ribbonText, shimmerBar, timeline, answerEl, telemetryEl } = botEls;
@@ -2362,12 +2351,12 @@ async function sendPrompt(text) {
   // so there it opens when an artifact arrives
   if (wantsVisual && window.innerWidth > 900) canvas.showLoading("Preparing Canvas...");
 
-  sseSuperseded = false;
-  activeRunSid = sessionId;
-  currentRunAbort = new AbortController();
+  state.sseSuperseded = false;
+  state.activeRunSid = state.sessionId;
+  state.currentRunAbort = new AbortController();
   setRunningButton(true);
   acquireWakeLock();
-  localStorage.setItem("lm_active_run_sid", sessionId);
+  localStorage.setItem("lm_active_run_sid", state.sessionId);
 
   const useOnDeviceNow = Boolean((onDeviceToggle && onDeviceToggle.checked) || (!navigator.onLine && onDevice.isReady()));
   if (useOnDeviceNow) {
@@ -2389,7 +2378,7 @@ async function sendPrompt(text) {
 
       const historyMsgs = [
         { role: "system", content: "You are LocalMesh running 100% on-device via WebGPU. Be concise, accurate, and reply in the user's language." },
-        ...chatTranscript.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+        ...state.chatTranscript.slice(-8).map((m) => ({ role: m.role, content: m.content })),
       ];
       let localText = "";
       const res = await onDevice.generateStream(historyMsgs, {
@@ -2405,13 +2394,13 @@ async function sendPrompt(text) {
       ribbonRow.innerHTML = `<span>✓</span><span>On-Device WebGPU · ${(res.total_time_ms / 1000).toFixed(1)}s (${res.tokens_per_second} tok/s)</span>`;
       chip.className = "step-chip done";
       chip.textContent = `✓ on-device · ${res.tokens_per_second} tok/s`;
-      tpsHistory.push(res.tokens_per_second);
-      if (tpsHistory.length > 24) tpsHistory.shift();
+      state.tpsHistory.push(res.tokens_per_second);
+      if (state.tpsHistory.length > 24) state.tpsHistory.shift();
       renderThroughputSpark();
 
       finalAnswerText = res.content;
       botEls.setFinal(finalAnswerText);
-      chatTranscript.push({ role: "assistant", content: finalAnswerText });
+      state.chatTranscript.push({ role: "assistant", content: finalAnswerText });
       answerEl.innerHTML = "";
       answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
 
@@ -2431,7 +2420,7 @@ async function sendPrompt(text) {
     } finally {
       localStorage.removeItem("lm_active_run_sid");
       releaseWakeLock();
-      currentRunAbort = null;
+      state.currentRunAbort = null;
       setRunningButton(false);
     }
     return;
@@ -2441,7 +2430,7 @@ async function sendPrompt(text) {
   bumpContextMeter(text.length);
   const body = {
     prompt: text,
-    session_id: sessionId,
+    session_id: state.sessionId,
     profile: profileSelect.value,
     roles: preset === "auto" ? null : preset.split(","),
     use_router_model: useRouterModel.checked,
@@ -2463,7 +2452,7 @@ async function sendPrompt(text) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-      signal: currentRunAbort.signal,
+      signal: state.currentRunAbort.signal,
     });
     if (!response.ok || !response.body) {
       const msg = await errorMessage(response);
@@ -2543,8 +2532,8 @@ async function sendPrompt(text) {
           const dtSec = (now - liveWindowStart) / 1000;
           if (dtSec >= 0.35 && liveTokCount >= 2) {
             const instTps = Math.round((liveTokCount / dtSec) * 10) / 10;
-            tpsHistory.push(instTps);
-            if (tpsHistory.length > 24) tpsHistory.shift();
+            state.tpsHistory.push(instTps);
+            if (state.tpsHistory.length > 24) state.tpsHistory.shift();
             renderThroughputSpark();
             if (activeChip) activeChip.textContent = `${activeStepLabel} · ${instTps.toFixed(1)} tok/s`;
             liveTokCount = 0;
@@ -2575,8 +2564,8 @@ async function sendPrompt(text) {
           }
           const tps = Number(payload.tokens_per_second);
           if (Number.isFinite(tps) && tps > 0) {
-            tpsHistory.push(tps);
-            if (tpsHistory.length > 24) tpsHistory.shift();
+            state.tpsHistory.push(tps);
+            if (state.tpsHistory.length > 24) state.tpsHistory.shift();
             renderThroughputSpark();
           }
         } else if (eventType === "done") {
@@ -2591,7 +2580,7 @@ async function sendPrompt(text) {
           answerEl.innerHTML = "";
           finalAnswerText = payload.final_answer || "";
           botEls.setFinal(finalAnswerText);
-          chatTranscript.push({ role: "assistant", content: finalAnswerText });
+          state.chatTranscript.push({ role: "assistant", content: finalAnswerText });
           answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
 
           if (payload.ui_artifacts && payload.ui_artifacts.length) {
@@ -2649,15 +2638,15 @@ async function sendPrompt(text) {
     }
   } catch (err) {
     streamRenderer.cancel();
-    if (err.name === "AbortError" && !sseSuperseded) {
+    if (err.name === "AbortError" && !state.sseSuperseded) {
       if (streamedText) answerEl.replaceChildren(renderMarkdown(streamedText, showToast));
       localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
     } else {
       // Mobile sleep / network switch / app-switch drops SSE stream while server finishes & saves
-      currentRunAbort = null;
-      const recovered = await attachToLiveRun(sessionId, botEls);
+      state.currentRunAbort = null;
+      const recovered = await attachToLiveRun(state.sessionId, botEls);
       if (!recovered) {
         localStorage.removeItem("lm_active_run_sid");
         shimmerBar.style.display = "none";
@@ -2666,8 +2655,8 @@ async function sendPrompt(text) {
     }
   } finally {
     releaseWakeLock();
-    currentRunAbort = null;
-    if (!activeAttachSid) setRunningButton(false);
+    state.currentRunAbort = null;
+    if (!state.activeAttachSid) setRunningButton(false);
   }
 }
 
@@ -2719,18 +2708,18 @@ promptInput.addEventListener("paste", async (e) => {
 });
 if (exportChatBtn) {
   exportChatBtn.addEventListener("click", () => {
-    if (!chatTranscript.length) {
+    if (!state.chatTranscript.length) {
       showToast("No messages to export yet");
       return;
     }
-    const md = chatTranscript
+    const md = state.chatTranscript
       .map((m) => (m.role === "user" ? `## You\n\n${m.content}` : `## LocalMesh\n\n${m.content}`))
       .join("\n\n---\n\n");
     const blob = new Blob([`# LocalMesh Conversation Export\n\n${md}\n`], { type: "text/markdown;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `localmesh_${sessionId}.md`;
+    a.download = `localmesh_${state.sessionId}.md`;
     a.click();
     URL.revokeObjectURL(url);
     showToast("Conversation exported as Markdown");
@@ -2822,11 +2811,11 @@ if (mNavSystem) {
 // Voice mode (the + menu or the palette): talk to this chat, the answer is spoken while it is written
 initVoice({
   showToast,
-  sessionId: () => sessionId,
+  sessionId: () => state.sessionId,
   guardRunActive,
   onTurnDone: (compaction) => {
     if (compaction) updateContextMeter(compaction);
-    restoreSession(sessionId); // the spoken turn is a chat turn: show it in the chat
+    restoreSession(state.sessionId); // the spoken turn is a chat turn: show it in the chat
     loadSessions();
   },
 });
@@ -3016,7 +3005,7 @@ renderActiveModeChips();
 loadSystemInfo().then(() => {
   loadMeshInfo();
   resumeRunningDownloads();
-  onboarding.maybeAutoOpen(lastSystemData);
+  onboarding.maybeAutoOpen(state.lastSystemData);
 });
 loadSessions().then(async () => {
   // a reload (or a reopened phone app) comes back to the chat it was on, unless a run is being resumed

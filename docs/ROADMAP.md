@@ -280,16 +280,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] Public agent-fidelity suite (2026-12-06): `scripts/agent_fidelity.py`, documented in `docs/AGENT_FIDELITY.md`, with 9 checks (Anthropic streaming, usage, thinking, tool round trip, stop sequences; OpenAI with no max_tokens and parallel tools; Responses function calls; count_tokens; prompt-cache reuse with Claude Code's billing line). Result on omen's Qwen4: 9/9. The attribution header does not break llama.cpp's cache (cold 3.05 s, warm 0.46 s).
 - [ ] Media refresh by licence (Z-Image / FLUX.2 klein 4B; LTX-2.x beside Wan 2.2).
 - [x] Split `create_app` into routers (2026-12-06): `routes_ollama`, `routes_tools`, `routes_mesh`, `routes_openai`, `routes_media` (api.py 4,490 -> ~2,950 lines); `ui/app.js` 3,816 -> ~2,950 lines (`settings-panels.js`, `media-jobs.js`, `dictation.js`, `palette.js`).
-- [ ] `ui/app.js` state: chat, sessions, attachments and the on-device engine share mutable state (current session, attachments, the running answer); give them one state module before splitting further.
-
-## Phase 14: voice mode and characters (approved by the owner on 2026-12-06)
-
-From the owner's "Claudia live" project (`~/projects/claudia-live`: push-to-talk, Whisper, Qwen4, Piper, an animated
-photo). The talking loop moves into LocalMesh as a feature of any chat; a character (persona, voice, face) is a
-folder on disk. Each stage is tried on a real phone (Galaxy Z Fold, cover and opened) before the next one.
-Character images stay out of this public repository (the mouths were generated with MuseTalk, trained on HDTF:
-to be cleared before any public use).
-
+- [x] `ui/app.js` state (2026-12-06): the twelve top-level variables shared by chat, sessions, attachments and the answer being written (open chat, attachments, transcript, abort handle, system snapshot...) live in one module, `ui/state.js`; app.js reads and writes `state.x` (moved with a scope-aware AST rewrite, 122 places, locals of the same name untouched), so the next pieces can leave app.js and import the state instead of receiving getters.
 - [ ] **0. Claudia live through LocalMesh.** It calls Qwen4 directly on omen (port 11450), so it bypasses the queue
   and the GPU governor ("Claudia is resting" during an image or video turn). Point it at omen's `/v1` with an
   `api` device token. A change in that project, not here.
