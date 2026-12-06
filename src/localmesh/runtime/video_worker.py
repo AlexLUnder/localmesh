@@ -25,6 +25,10 @@ import threading
 import time
 from pathlib import Path
 
+# before torch loads, where the platform supports it (Linux; Windows ignores it with a warning): memory freed between
+# the text encoder's visit and the transformer's return is reused instead of left as fragments
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None, "text_encoder": None}
 LOCK = {"path": None, "owner": None}
 _render = threading.Lock()
@@ -215,7 +219,13 @@ def main() -> None:
                     try:
                         from diffusers import WanImageToVideoPipeline
 
-                        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
+                        # built from the very same modules. from_pipe() cast them again and kept a second copy of
+                        # the transformer: 12.9 -> 22.8 GB allocated, so every image-to-video clip ran out of memory
+                        # (measured on omen; built this way a 73-frame 544x960 clip peaks at 15 GB)
+                        STATE["i2v"] = WanImageToVideoPipeline(
+                            tokenizer=pipe.tokenizer, text_encoder=None, vae=pipe.vae, scheduler=pipe.scheduler,
+                            transformer=pipe.transformer,
+                            expand_timesteps=bool(getattr(pipe.config, "expand_timesteps", True)))
                     except Exception as exc:
                         raise HTTPException(status_code=400, detail=f"image-to-video is not available: {exc}")
                 from PIL import Image
@@ -229,6 +239,12 @@ def main() -> None:
                 export_to_video(out, str(path), fps=req.fps)
                 data = path.read_bytes()
             return Response(content=data, media_type="video/mp4")
+        except Exception as exc:
+            if type(exc).__name__ == "OutOfMemoryError":
+                # an out-of-memory render leaves ~10 GB allocated that nothing frees (seen on omen: every later
+                # clip then failed, even at a lower size). Answer, then exit: LocalMesh starts a fresh worker.
+                STATE["restart"] = True
+            raise
         finally:
             STATE.update(busy=False, progress=1.0)
             _render.release()
@@ -243,6 +259,13 @@ def main() -> None:
                 _mem("after render")
             except Exception:
                 pass
+            if STATE.get("restart"):
+                def bye() -> None:
+                    time.sleep(1.0)  # the error answer goes out first
+                    release_lock()
+                    os._exit(3)
+
+                threading.Thread(target=bye, daemon=True).start()
 
     @app.post("/unload")
     def unload() -> dict:

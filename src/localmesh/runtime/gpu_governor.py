@@ -745,6 +745,7 @@ class VideoTenant:
         self.model_dir = model_dir
         self.port = port
         self.lock_path = lock_path
+        self._render_turn = threading.Lock()  # one clip at a time on the worker
         self.load_timeout_s = load_timeout_s
         self.url = f"http://127.0.0.1:{port}"
         self.script = str(Path(__file__).with_name("video_worker.py"))
@@ -844,6 +845,16 @@ class VideoTenant:
             return ""
 
     def generate(self, body: dict, timeout_s: float = 3600.0) -> bytes:
+        """One clip. Clips asked together take turns: the worker renders one at a time (a second one got
+        "HTTP 409: a clip is already rendering" and failed), and the video lease lets them in together."""
+        with self._render_turn:
+            return self._generate(body, timeout_s)
+
+    def _generate(self, body: dict, timeout_s: float) -> bytes:
+        if self.proc is not None and self.proc.poll() is not None:
+            # the worker restarted itself after running out of memory (see video_worker): start a fresh one
+            self.proc = None
+            self.prepare()
         try:
             r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
         except httpx.HTTPError as exc:
