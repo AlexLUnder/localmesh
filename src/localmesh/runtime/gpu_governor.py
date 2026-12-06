@@ -868,5 +868,12 @@ class VideoTenant:
             raise RuntimeError(f"video worker HTTP {r.status_code}: {detail}")
         return r.content
 
+    def cancel(self) -> None:
+        """Stop the clip being rendered (the worker ends it at the next denoising step)."""
+        try:
+            httpx.post(f"{self.url}/cancel", timeout=probe_timeout(self.url, 5.0))
+        except httpx.HTTPError:
+            pass
+
     def progress(self) -> float:
         return float(self._health().get("progress") or 0.0)

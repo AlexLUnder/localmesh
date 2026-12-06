@@ -9,8 +9,8 @@ import { icon } from "/assets/icons.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 
-const KIND_ICON = { image: "image", video: "film", part: "cube", agent: "terminal" };
-const KIND_LABEL = { image: "Image", video: "Video", part: "Printable part", agent: "Project agent" };
+const KIND_ICON = { image: "image", video: "film", part: "cube", agent: "terminal", chat: "chat" };
+const KIND_LABEL = { image: "Image", video: "Video", part: "Printable part", agent: "Project agent", chat: "Answer" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
   discarded: "Discarded", applied: "Applied" };
 
@@ -91,7 +91,8 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       if (j.error) li.querySelector(".hub-job-err").textContent = j.error;
       const actions = li.querySelector(".hub-job-actions");
       const running = j.status === "running" || j.status === "queued";
-      const cancelUrl = running && (j.kind === "part" ? `/api/cad/jobs/${j.id}/cancel` : j.kind === "agent" ? `/api/agent/runs/${j.id}/cancel` : null);
+      // one Stop for every kind (images, videos, parts, agent runs, answers being written)
+      const cancelUrl = running ? `/api/jobs/${encodeURIComponent(j.kind)}/${encodeURIComponent(j.id)}/cancel` : null;
       if (cancelUrl) actions.appendChild(button(t("Stop"), "stop", async () => {
         await apiFetch(cancelUrl, { method: "POST" }).catch(() => {});
         renderActivity();

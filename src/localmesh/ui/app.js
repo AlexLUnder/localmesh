@@ -1741,10 +1741,11 @@ async function restoreSession(sid) {
 
   // restored turns get the same message cards (and actions) as live ones
   let lastPrompt = "";
+  const stamp = (el, m) => { const ts = Date.parse(m.created_at || ""); if (!Number.isNaN(ts)) el.dataset.ts = String(ts / 1000); return el; };
   data.messages.forEach((m) => {
     if (m.role === "user") {
       lastPrompt = m.content;
-      feedInner.appendChild(createUserMessage(m.content));
+      feedInner.appendChild(stamp(createUserMessage(m.content), m));
       return;
     }
     const card = createBotMessageCard(lastPrompt);
@@ -1758,7 +1759,7 @@ async function restoreSession(sid) {
       canvas.register(m.artifacts, false);
       appendArtifactCards(card.answerEl, m.artifacts);
     }
-    feedInner.appendChild(card.botEl);
+    feedInner.appendChild(stamp(card.botEl, m));
   });
   appShell.classList.remove("mobile-drawer-open");
   renderSessions(sessionSearchEl.value);
@@ -1781,7 +1782,16 @@ async function restoreLibraryItems(sid) {
     const res = await apiFetch(`/api/library?session_id=${encodeURIComponent(sid)}&limit=100`);
     if (res.ok) items = (await res.json()).items || [];
   } catch (_) { return; }
-  items.reverse().forEach((item) => feedInner.appendChild(renderLibraryItem(item)));
+  // each image, video or part goes back where it was made among the chat's messages (not all at the bottom)
+  const msgs = [...feedInner.querySelectorAll(".msg[data-ts]")];
+  items.reverse().forEach((item) => {
+    const el = renderLibraryItem(item);
+    const at = Number(item.created) || 0;
+    el.dataset.ts = String(at);
+    const next = at ? msgs.find((m) => Number(m.dataset.ts) > at) : null;
+    if (next) feedInner.insertBefore(el, next);
+    else feedInner.appendChild(el);
+  });
   if (items.length) scrollFeedToBottom(true);
 }
 

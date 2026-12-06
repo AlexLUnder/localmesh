@@ -601,3 +601,47 @@ def test_video_sizes_keep_the_asked_shape_at_720p() -> None:
     assert video_size(720, 1280) == (704, 1280) and video_size(1280, 720) == (1280, 704)  # native sizes unchanged
     w, h = video_size(887, 1112)  # Claudia's 4:5 reference photo
     assert w % 32 == 0 and h % 32 == 0 and abs(w / h - 887 / 1112) < 0.03 and w * h <= 704 * 1280
+
+
+def test_one_stop_for_images_videos_and_answers(tmp_path) -> None:
+    """Activity's Stop works for every kind: a video waiting for its turn is cancelled, not rendered."""
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    log: list[str] = []
+
+    class SlowVideo(FakeTenant):
+        def __init__(self):
+            super().__init__("video", log)
+            self.rendered = 0
+
+        def generate(self, body):
+            self.rendered += 1
+            return b"\\x00\\x00\\x00\\x18ftypmp42fake"
+
+        def progress(self):
+            return 0.0
+
+        def cancel(self):
+            pass
+
+    video = SlowVideo()
+    holder = FakeTenant("llm", log, loaded=True)
+    holder.self_busy = True  # the chat model is working: the video waits for its turn
+    gov = GpuGovernor({"llm": holder, "video": video}, "llm", min_default_s=0, quiet_s=0, log=lambda m: None,
+                      background=False)
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
+    vid = client.post("/v1/videos", json={"prompt": "waves", "seconds": "1"}).json()["id"]
+    time.sleep(0.2)
+    jobs = client.get("/api/jobs").json()["jobs"]
+    assert any(j["id"] == vid and j["status"] in {"queued", "running"} for j in jobs)
+    assert client.post(f"/api/jobs/video/{vid}/cancel").json()["status"] == "cancelling"
+    for _ in range(100):
+        if client.get(f"/v1/videos/{vid}").json()["status"] == "cancelled":
+            break
+        time.sleep(0.05)
+    assert client.get(f"/v1/videos/{vid}").json()["status"] == "cancelled" and video.rendered == 0
+    assert client.post("/api/jobs/video/nope/cancel").status_code == 404
+    assert client.post("/api/jobs/chat/nope/cancel").status_code == 404
+    assert client.post("/api/jobs/bogus/x/cancel").status_code == 400

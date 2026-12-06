@@ -228,10 +228,47 @@ def register(app, ctx) -> None:
             out.append({"id": r.id, "kind": "agent", "status": {"done": "completed"}.get(r.status, r.status),
                         "title": (getattr(r, "task", "") or "")[:120], "created_at": int(getattr(r, "started", 0) or 0),
                         "progress": None, "error": getattr(r, "error", None) or None})
+        with ctx.active_runs_lock:  # answers being written, from any device: they can be stopped here too
+            for sid, run in ctx.active_runs.items():
+                if run.get("status") == "running":
+                    out.append({"id": sid, "kind": "chat", "status": "running", "title": str(run.get("prompt") or "")[:120],
+                                "created_at": int(run.get("started_at") or 0), "progress": None, "session_id": sid,
+                                "error": None})
         out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         running = sum(1 for x in out if x["status"] in {"running", "queued", "pending"})
         gpu = ctx.gov.status() if ctx.gov is not None else None
         return {"jobs": out, "running": running, "gpu": gpu}
+
+    @app.post("/api/jobs/{kind}/{job_id}/cancel")
+    def job_cancel(kind: str, job_id: str, request: Request = None) -> dict:
+        """One Stop for every kind of job in Activity: an image waits no longer for its turn (the ones already made
+        stay), a video stops (also mid-render), a part, an agent run or an answer being written stops."""
+        if kind == "image":
+            job = ctx.image_jobs.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="No such image job.")
+            job.setdefault("_cancel", threading.Event()).set()
+        elif kind == "video":
+            job = ctx.video_jobs.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="No such video job.")
+            job.setdefault("_cancel", threading.Event()).set()
+            if job.get("_rendering"):
+                vt = ctx._video_tenant()
+                if vt is not None:
+                    vt.cancel()
+        elif kind == "part":
+            return cad_cancel(job_id)
+        elif kind == "agent":
+            return agent_cancel(job_id, request)
+        elif kind == "chat":
+            ev = ctx.active_cancels.get(job_id)
+            if ev is None:
+                raise HTTPException(status_code=404, detail="No answer is being written for this chat.")
+            ev.set()
+        else:
+            raise HTTPException(status_code=400, detail="kind must be image, video, part, agent or chat.")
+        return {"status": "cancelling", "kind": kind, "id": job_id}
 
     def _agent_get(run_id: str) -> "AgentRun":
         run = agent_runs.get(run_id)
