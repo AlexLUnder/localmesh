@@ -52,3 +52,34 @@ def test_a_down_server_is_asked_again_less_often(monkeypatch) -> None:
     clock[0] += 31
     srv.healthy()
     assert len(calls) == 3
+
+
+def test_an_online_peer_is_refreshed_in_the_background(monkeypatch) -> None:
+    import threading
+    import time as _time
+
+    from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerHealth
+
+    peer = MeshPeer(name="omen", url="http://100.96.72.125:8000", engine="localmesh", tier=3)
+    mesh = MeshCoordinator(peers=[peer])
+    probed = threading.Event()
+    slow = threading.Event()
+
+    def probe(p, client=None):
+        probed.set()
+        slow.wait(2)
+        return PeerHealth(name=p.name, url=p.base_url, online=True, active_jobs=7, checked_at=_time.time())
+
+    monkeypatch.setattr(mesh, "probe_peer", probe)
+    mesh._health_cache = {f"{peer.name}|{peer.base_url}": PeerHealth(
+        name="omen", url=peer.base_url, online=True, active_jobs=1, checked_at=_time.time() - 20)}
+    t0 = _time.perf_counter()
+    h = mesh.cached_health(peer)
+    assert h.active_jobs == 1 and _time.perf_counter() - t0 < 0.5  # last seen, no waiting
+    assert probed.wait(1)
+    slow.set()
+    for _ in range(50):
+        if mesh.cached_health(peer).active_jobs == 7:
+            break
+        _time.sleep(0.02)
+    assert mesh.cached_health(peer).active_jobs == 7  # the background probe refreshed it
