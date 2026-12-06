@@ -3008,6 +3008,7 @@ def create_app(
     from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_tools, routes_voice
 
     _ctx = _NS(**locals())
+    app.state.ctx = _ctx  # the shared helpers of the route modules (tests swap services on it)
     routes_ollama.register(app, _ctx)
     routes_tools.register(app, _ctx)
     routes_mesh.register(app, _ctx)
