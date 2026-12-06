@@ -195,3 +195,52 @@ def test_syntax_error_names_the_html_line_and_shows_the_code() -> None:
     err = validate_html_js(html)
     assert err.splitlines()[0] == "SyntaxError: Unexpected token ';' (line 5 of the HTML, module script)"
     assert "for (let i = 0; i < 3; ci = 0; i++)" in err and "localmesh_js_" not in err
+
+
+def _peer_pipeline(monkeypatch, peer_outputs):
+    """The coder step runs on a mesh peer (this node has no coder weights: local generation raises)."""
+    from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
+    from localmesh.orchestrator.handoff import StepResult
+
+    class _NoWeights(_Coder):
+        def generate(self, *a, **k):
+            raise FileNotFoundError("GGUF file not found for 'qwen3.5-4b-coder'")
+
+    prof = HardwareProfiler.classify(os_name="Linux", cpu_arch="x86_64", cpu_cores_physical=8, cpu_cores_logical=16,
+                                     ram_total_gb=32.0, ram_available_gb=24.0)
+    peer = MeshPeer(name="alexlunder", url="http://100.96.72.125:8000", engine="localmesh", tier=2)
+    mesh = MeshCoordinator(peers=[peer])
+    monkeypatch.setattr(mesh, "select_remote_peer", lambda role, tier, **k: peer if role == SpecialistRole.CODER else None)
+    prompts: list[str] = []
+
+    def invoke(p, role, prompt, **k):
+        prompts.append(prompt)
+        out = peer_outputs[min(len(prompts), len(peer_outputs)) - 1]
+        if isinstance(out, Exception):
+            raise out
+        return StepResult(role=role, model_id="alexlunder/qwen4-35b-a3b-coder", output=f"```html\n{out}\n```",
+                          compressed_summary="", ttft_ms=1, generation_time_ms=2, swap_time_ms=0, tokens_per_second=1,
+                          prompt_tokens=1, completion_tokens=1)
+
+    monkeypatch.setattr(mesh, "invoke_remote", invoke)
+    pool = ModelPoolManager(_NoWeights(FIXED), prof)
+    pipe = CollaborationPipeline(ModelRegistry.load_default(), prof, pool, mesh=mesh,
+                                 html_smoke_test=lambda html: "TypeError: boom" if "x = 1" in html else None)
+    return pipe, prompts
+
+
+def test_the_fix_goes_back_to_the_peer_that_wrote_the_app(monkeypatch) -> None:
+    pipe, prompts = _peer_pipeline(monkeypatch, [GOOD, FIXED])
+    res = pipe.run("Crea un gioco arcade giocabile in HTML", explicit_roles=[SpecialistRole.CODER])
+    assert len(prompts) == 2 and "TypeError: boom" in prompts[1]
+    assert extract_best_html_block(res.steps[0].output) == FIXED
+    assert "fixed automatically" in (res.steps[0].notice or "")
+
+
+def test_a_failed_fix_keeps_the_app_instead_of_failing_the_answer(monkeypatch) -> None:
+    import httpx
+
+    pipe, prompts = _peer_pipeline(monkeypatch, [GOOD, httpx.ConnectError("connection lost")])
+    res = pipe.run("Crea un gioco arcade giocabile in HTML", explicit_roles=[SpecialistRole.CODER])
+    assert extract_best_html_block(res.steps[0].output) == GOOD
+    assert "may not work" in (res.steps[0].notice or "")
