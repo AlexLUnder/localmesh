@@ -175,14 +175,43 @@ class MeshCoordinator:
     #: An offline peer is not re-probed more often than this (avoids a 3.5s stall per pipeline step).
     health_ttl_offline_s: float = 30.0
 
+    #: an online peer's last health is still used (and refreshed in the background) for this long: a chat step
+    #: does not wait for a probe of a peer that answered a minute ago (on omen a cold /health took 1-3 s)
+    health_stale_online_s: float = 90.0
+
+    def _refresh_in_background(self, peer: MeshPeer, key: str, cache: dict) -> None:
+        busy: set[str] = self.__dict__.setdefault("_health_refreshing", set())
+        with self._lock:
+            if key in busy:
+                return
+            busy.add(key)
+
+        def run() -> None:
+            try:
+                health = self.probe_peer(peer)
+                if not health.checked_at:
+                    health.checked_at = time.time()
+                cache[key] = health
+            finally:
+                with self._lock:
+                    busy.discard(key)
+
+        threading.Thread(target=run, name="peer-health", daemon=True).start()
+
     def cached_health(self, peer: MeshPeer, *, client: Optional[httpx.Client] = None) -> PeerHealth:
-        """Peer health with a short TTL cache, probing in parallel-safe fashion."""
+        """Peer health with a short TTL cache, probing in parallel-safe fashion. An online peer past its TTL is
+        returned as last seen while a background probe refreshes it; a step that then fails over handles a peer
+        that went away in between."""
         cache: dict[str, PeerHealth] = self.__dict__.setdefault("_health_cache", {})
         key = f"{peer.name}|{peer.base_url}"
         cached = cache.get(key)
         if cached is not None:
+            age = time.time() - cached.checked_at
             ttl = self.health_ttl_online_s if cached.online else self.health_ttl_offline_s
-            if time.time() - cached.checked_at < ttl:
+            if age < ttl:
+                return cached
+            if cached.online and age < self.health_stale_online_s:
+                self._refresh_in_background(peer, key, cache)
                 return cached
         health = self.probe_peer(peer, client=client)
         if not health.checked_at:
