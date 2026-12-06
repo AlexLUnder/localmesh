@@ -815,28 +815,35 @@ def mcp_stdio_cmd(
 @app.command(name="voice")
 def voice_cmd(
     action: str = typer.Argument("list", help="list (installed voices) or install."),
-    voices: Optional[list[str]] = typer.Argument(None, help="Piper voice names, e.g. it_IT-paola-medium en_GB-cori-high."),
+    voices: Optional[list[str]] = typer.Argument(
+        None, help="Piper voice names (e.g. it_IT-paola-medium en_GB-cori-high), or 'whisper' for local transcription."),
 ) -> None:
     """Local voices for the voice mode (Piper, on the CPU): `localmesh voice install it_IT-paola-medium`.
 
     Piper is installed in its own environment under ~/.localmesh/piper (it is GPL-3.0 and runs as a separate
     process). Voice names: https://huggingface.co/rhasspy/piper-voices
+
+    `localmesh voice install whisper` adds Whisper large-v3-turbo (~/.localmesh/whisper, about 1.6 GB): this node
+    then transcribes speech itself, more accurately than Whisper small on a speech server.
     """
     from localmesh.runtime.piper import PREFERRED, PiperError, PiperTTS
+    from localmesh.runtime.whisper import LocalWhisper
 
     tts = PiperTTS()
+    stt = LocalWhisper()
     if action == "install":
         if not voices:
             console.print(f"[yellow]Name the voices to install, e.g.: localmesh voice install {' '.join(PREFERRED.values())}[/yellow]")
             raise typer.Exit(code=1)
         for name in voices:
             try:
-                path = tts.install(name, say=lambda m: console.print(f"[cyan]{m}[/cyan]"))
+                say = lambda m: console.print(f"[cyan]{m}[/cyan]")  # noqa: E731
+                path = stt.install(say=say) if name == "whisper" else tts.install(name, say=say)
             except (PiperError, subprocess.CalledProcessError, OSError) as exc:
                 console.print(f"[bold red]{name}: {exc}[/bold red]")
                 raise typer.Exit(code=1) from exc
             console.print(f"[green]Installed {name}[/green] ({path})")
-        console.print("Restart LocalMesh to use the new voices.")
+        console.print("Restart LocalMesh to use them.")
         return
     if action != "list":
         console.print("[yellow]Use: localmesh voice list | localmesh voice install <voice>...[/yellow]")
@@ -846,6 +853,7 @@ def voice_cmd(
         console.print(f"No Piper voice installed. Try: [cyan]localmesh voice install {' '.join(PREFERRED.values())}[/cyan]")
     for name in installed:
         console.print(name)
+    console.print(f"Transcription: {'Whisper large-v3-turbo (local)' if stt.installed() else 'the speech server (localmesh voice install whisper for a local one)'}")
 
 
 @app.command(name="character-loops")

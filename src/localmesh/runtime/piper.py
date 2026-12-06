@@ -7,9 +7,7 @@ Piper lives in its own environment under ``~/.localmesh/piper`` (``venv/`` and `
 from __future__ import annotations
 
 import base64
-import json
 import os
-import queue
 import re
 import subprocess
 import sys
@@ -19,6 +17,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import httpx
+
+from localmesh.runtime.jsonl_worker import JsonLineWorker, WorkerError
 
 PIPER_PACKAGE = "piper-tts==1.9.0"
 VOICES_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main"
@@ -45,69 +45,25 @@ def voice_urls(voice: str) -> tuple[str, str]:
     return base, base + ".json"
 
 
-class _Worker:
+class _Worker(JsonLineWorker):
+    """One loaded Piper voice (piper_worker.py, run by the Piper environment's Python)."""
+
     def __init__(self, python: Path, model: Path, log: Callable[[str], None]) -> None:
         script = Path(__file__).with_name("piper_worker.py")
-        self.proc = subprocess.Popen(
-            [str(python), "-I", str(script), str(model)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
-            env={**os.environ, "PYTHONWARNINGS": "ignore", "PYTHONIOENCODING": "utf-8"},
-        )
-        self.lines: queue.Queue[Optional[dict]] = queue.Queue()
-        self.lock = threading.Lock()
-        self.next_id = 1
-        self.last_used = time.monotonic()
-        threading.Thread(target=self._read, name="piper-reader", daemon=True).start()
-        first = self._get(60.0)
-        if not first or not first.get("ready"):
-            self.close()
-            raise PiperError(f"The Piper voice {model.stem} did not start.")
-        log(f"voice {model.stem} loaded")
-
-    def _read(self) -> None:
-        assert self.proc.stdout is not None
-        for line in self.proc.stdout:
-            try:
-                self.lines.put(json.loads(line))
-            except ValueError:
-                continue
-        self.lines.put(None)  # the process ended
-
-    def _get(self, timeout: float) -> Optional[dict]:
         try:
-            return self.lines.get(timeout=timeout)
-        except queue.Empty:
-            return None
-
-    def alive(self) -> bool:
-        return self.proc.poll() is None
+            super().__init__([str(python), "-I", str(script), str(model)], f"The Piper voice {model.stem}")
+        except WorkerError as exc:
+            raise PiperError(str(exc)) from exc
+        log(f"voice {model.stem} loaded")
 
     def synthesize(self, text: str, timeout: float = 60.0) -> dict:
         """{"wav": bytes, "phonemes": [...], "aligned": [samples per phoneme] or None}."""
-        with self.lock:
-            if not self.alive() or self.proc.stdin is None:
-                raise PiperError("The Piper voice process is not running.")
-            rid = self.next_id
-            self.next_id += 1
-            self.proc.stdin.write(json.dumps({"id": rid, "text": text}) + "\n")
-            self.proc.stdin.flush()
-            deadline = time.monotonic() + timeout
-            while True:
-                msg = self._get(max(0.1, deadline - time.monotonic()))
-                if msg is None:
-                    self.close()
-                    raise PiperError("The Piper voice did not answer.")
-                if msg.get("id") != rid:
-                    continue  # the answer to a request that timed out earlier
-                self.last_used = time.monotonic()
-                if msg.get("error"):
-                    raise PiperError(f"Piper: {msg['error']}")
-                return {"wav": base64.b64decode(msg["wav"]), "phonemes": list(msg.get("phonemes") or []),
-                        "aligned": msg.get("aligned")}
-
-    def close(self) -> None:
-        if self.alive():
-            self.proc.kill()
+        try:
+            msg = self.request({"text": text}, timeout)
+        except WorkerError as exc:
+            raise PiperError(str(exc)) from exc
+        return {"wav": base64.b64decode(msg["wav"]), "phonemes": list(msg.get("phonemes") or []),
+                "aligned": msg.get("aligned")}
 
 
 class PiperTTS:

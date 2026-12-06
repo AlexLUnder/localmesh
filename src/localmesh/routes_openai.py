@@ -23,6 +23,9 @@ def register(app, ctx) -> None:
             if m.explicit_only and m.filename not in ctx.alt_filenames:
                 continue  # an alternate variant is listed only where the governor can swap it in
             data.append({"id": m.id, "object": "model", "created": now, "owned_by": m.hf_repo})
+        if ctx.whisper is not None and ctx.whisper.installed():  # first: another node using this one picks it
+            data.append({"id": ctx.whisper.model_id, "object": "model", "created": now, "owned_by": "localmesh",
+                         "task": "automatic-speech-recognition"})
         if ctx.speech is not None:  # lets another LocalMesh use this one as its speech server
             for m in ctx.speech.models():
                 if m.get("task") in {"automatic-speech-recognition", "text-to-speech"}:

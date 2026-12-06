@@ -63,7 +63,8 @@ def _turn(client: TestClient, **body) -> list[dict]:
 def test_a_spoken_turn_streams_sentences_with_audio_and_is_a_chat_turn(tmp_path: Path) -> None:
     piper = FakePiper()
     client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", piper=piper))
-    assert client.get("/api/media").json()["voice"] == {"transcription": False, "tts": "piper", "voices": ["it_IT-paola-medium"]}
+    assert client.get("/api/media").json()["voice"] == {"transcription": False, "stt": None, "tts": "piper",
+                                                    "voices": ["it_IT-paola-medium"]}
     events = _turn(client, text="Ciao, come stai?", lang="it", session_id="v1")
     kinds = [e["type"] for e in events]
     assert kinds[0] == "transcript" and kinds[-1] == "done" and kinds.count("sentence") >= 2
