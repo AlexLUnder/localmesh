@@ -1,0 +1,256 @@
+"""GPU turns, FLUX, video, images and speech routes (moved out of api.create_app; registered by register(app, ctx))."""
+
+# no `from __future__ import annotations`: FastAPI must resolve the route signatures at runtime
+
+import asyncio
+import base64
+import os
+import sys
+import threading
+import time
+import uuid
+from fastapi import HTTPException, Request
+from fastapi.responses import JSONResponse, Response
+from localmesh.compat import openai_error
+from localmesh.runtime.media import MediaError, fit_size, parse_multipart
+from typing import Any
+from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
+
+
+def register(app, ctx) -> None:
+    @app.get("/api/gpu")
+    def gpu_governor_status() -> dict:
+        if ctx.gov is None:
+            return {"governor": False}
+        out = {"governor": True, **ctx.gov.status()}
+        out["variant"] = {"available": bool(ctx.alt_filenames), "default": "alt" if ctx.alt_default["on"] and ctx.alt_filenames else "main"}
+        if ctx.gov.janitor is not None:
+            out["ollama"] = {"loaded": ctx.gov.janitor.loaded(), "unloaded": ctx.gov.janitor.unloaded[-10:]}
+        return out
+
+    @app.post("/api/gpu/variant")
+    def gpu_set_variant(body: dict, request: Request = None) -> dict:
+        """Which chat model answers API requests for the main one: "main" or "alt" (e.g. the abliterated variant)."""
+        ctx._require_admin(request)
+        want = str(body.get("default") or "").lower()
+        if want not in {"main", "alt"}:
+            raise HTTPException(status_code=400, detail='default must be "main" or "alt".')
+        if want == "alt" and not ctx.alt_filenames:
+            raise HTTPException(status_code=400, detail="No alternate chat model is configured (LOCALMESH_GPU_ALT).")
+        ctx.alt_default["on"] = want == "alt"
+        _log.info("chat model variant for API clients: %s", want)
+        return {"default": want}
+
+    @app.get("/flux/health")
+    def flux_health() -> Any:
+        if ctx.images is None:
+            return JSONResponse(status_code=503, content={"detail": "no image worker configured"})
+        h = ctx.images.health()
+        if h is None:
+            return JSONResponse(status_code=503, content={"detail": "worker not ready"})
+        return {**h, "turn": ctx._flux_turn_label(), "governed_by": "localmesh" if ctx.gov is not None else None}
+
+    @app.post("/flux/unload")
+    def flux_unload() -> Any:
+        if ctx.images is None:
+            return JSONResponse(status_code=503, content={"detail": "no image worker configured"})
+        r = ctx._httpx.post(f"{ctx.images.url}/unload", headers=ctx.images._headers(), timeout=30.0)
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json")
+
+    @app.post("/flux/generate")
+    async def flux_generate(request: Request) -> Any:
+        """The worker's /generate. Outside a flux turn: 503 + Retry-After at once while LocalMesh prepares the
+        turn in the background (the protocol the worker itself used, so callers' retry loops keep working)."""
+        if ctx.images is None:
+            return JSONResponse(status_code=503, content={"detail": "no image worker configured"})
+        body = await request.body()
+        if ctx.gov is not None and "flux" in ctx.gov.tenants and (ctx.gov.holder != "flux" or ctx.gov.switching):
+            def prepare() -> None:
+                try:
+                    with ctx.gov.lease("flux", timeout_s=900):
+                        pass  # the turn stays with flux until it has been idle for a while
+                except Exception as exc:
+                    print(f"[LocalMesh GPU] flux turn not prepared: {exc}", file=sys.stderr)
+            if not ctx.gov.waiting.get("flux"):
+                threading.Thread(target=prepare, daemon=True).start()
+            return JSONResponse(status_code=503, content={"detail": "LLM server turn in progress, retry later"},
+                                headers={"Retry-After": "20", "X-Turn-Wait": "preparing"})
+
+        def forward() -> ctx._httpx.Response:
+            with ctx._flux_lease():
+                return ctx._httpx.post(f"{ctx.images.url}/generate", content=body, headers={**ctx.images._headers(),
+                                   "Content-Type": "application/json"}, timeout=600.0)
+        try:
+            r = await asyncio.to_thread(forward)
+        except ctx._gg.GpuBusy as exc:
+            return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "30"})
+        except ctx._httpx.HTTPError as exc:
+            return JSONResponse(status_code=503, content={"detail": f"image worker unreachable: {exc}"})
+        headers = {k: v for k, v in r.headers.items() if k.lower() in {"retry-after", "x-turn-wait"}}
+        return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=headers)
+
+    @app.post("/v1/videos")
+    def create_video(req: VideoRequest) -> Any:
+        """A clip from a prompt (and optionally a first image), rendered when LocalMesh gives video the GPU.
+        Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content."""
+        if ctx._video_tenant() is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
+                "LOCALMESH_VIDEO_MODEL).", status=404))
+        # 720p clips longer than ~5 s run out of memory on a 24 GB card (measured on omen, 2026-12-05: 8 s and 10 s
+        # failed at the first denoising step), so the default ceiling is 5 s; a bigger GPU can raise it
+        max_secs = max(1, min(10, int(os.environ.get("LOCALMESH_VIDEO_MAX_SECONDS") or 5)))
+        try:
+            secs = int(str(req.seconds).strip() or 5)
+        except ValueError:
+            return JSONResponse(status_code=400, content=openai_error(f"seconds must be a number from 1 to {max_secs}."))
+        if not 1 <= secs <= max_secs:
+            return JSONResponse(status_code=400, content=openai_error(
+                f"Clips can last 1 to {max_secs} seconds on this node (longer 720p clips do not fit in its GPU memory)."))
+        portrait = False
+        if req.size:
+            try:
+                w, h = (int(x) for x in req.size.lower().split("x"))
+                portrait = h > w
+            except ValueError:
+                return JSONResponse(status_code=400, content=openai_error("size must look like 1280x720."))
+        width, height = (704, 1280) if portrait else (1280, 704)  # the model's native 720p sizes
+        steps = {"low": 20, "fast": 20, "high": 50}.get((req.quality or "").lower(), 30)
+        body = {"prompt": req.prompt, "width": width, "height": height, "num_frames": 24 * secs + 1, "steps": steps,
+                "seed": req.seed, "image_base64": req.input_reference_base64}
+        job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
+               "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
+               "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}
+        with ctx._video_lock:
+            ctx.video_jobs[job["id"]] = job
+            while len(ctx.video_jobs) > 100:
+                ctx.video_jobs.pop(next(iter(ctx.video_jobs)))
+        threading.Thread(target=ctx._run_video, args=(job, body), daemon=True).start()
+        return ctx._video_snapshot(job)
+
+    @app.get("/v1/videos")
+    def list_videos() -> dict:
+        return {"object": "list", "data": [ctx._video_snapshot(j) for j in reversed(list(ctx.video_jobs.values()))]}
+
+    @app.get("/v1/videos/{video_id}")
+    def get_video(video_id: str) -> Any:
+        job = ctx.video_jobs.get(video_id)
+        if job is None:
+            old = ctx._video_from_library(video_id)
+            if old is not None:
+                return old
+            return JSONResponse(status_code=404, content=openai_error(f"Video '{video_id}' not found.", status=404))
+        return ctx._video_snapshot(job)
+
+    @app.get("/v1/videos/{video_id}/content")
+    def video_content(video_id: str) -> Any:
+        job = ctx.video_jobs.get(video_id) or ctx._video_from_library(video_id)
+        path = ctx.video_dir / f"{video_id}.mp4"
+        if job is not None and job.get("library_id"):
+            try:
+                path = ctx.library.file_path(video_id, "video.mp4")
+            except ctx.LibraryError:
+                pass
+        if job is None or job["status"] != "completed" or not path.is_file():
+            return JSONResponse(status_code=404, content=openai_error("The video is not ready.", status=404))
+        return Response(content=path.read_bytes(), media_type="video/mp4",
+                        headers={"Content-Disposition": f'attachment; filename="{video_id}.mp4"'})
+
+    @app.get("/api/media")
+    def media_status() -> dict:
+        out: dict[str, Any] = {"images": None, "speech": None}
+        if ctx.images is not None:
+            h = ctx.images.health()
+            out["images"] = {"url": ctx.images.url, "reachable": h is not None, "busy": bool(h and h.get("busy")),
+                             "turn": (h or {}).get("turn"), "last_error": ctx.images.last_error}
+        if ctx.speech is not None:
+            out["speech"] = ctx.speech.status()
+        out["video"] = {"model": "wan2.2-ti2v-5b"} if ctx._video_tenant() is not None else None
+        return out
+
+    @app.post("/v1/images/generations")
+    def images_generations(req: ImagesRequest) -> Any:
+        """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min)."""
+        if ctx.images is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "No image worker is configured on this node (serve --image-worker URL).", status=404))
+        try:
+            width, height = fit_size(req.size)
+        except MediaError as exc:
+            return ctx._media_error(exc)
+        steps = req.steps or {"low": 10, "high": 28, "hd": 28}.get((req.quality or "").lower(), 18)
+        data = []
+        session_id = (req.model_extra or {}).get("session_id")
+        job = {"id": f"img_{uuid.uuid4().hex[:16]}", "kind": "image", "status": "running", "prompt": req.prompt,
+               "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id}
+        ctx.image_jobs[job["id"]] = job
+        while len(ctx.image_jobs) > 50:
+            ctx.image_jobs.pop(next(iter(ctx.image_jobs)))
+        for i in range(req.n):
+            t0 = time.perf_counter()
+            try:
+                with ctx._flux_lease():
+                    out = ctx.images.generate(req.prompt, width=width, height=height, steps=steps,
+                                          guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
+                                          seed=None if req.seed is None else req.seed + i,
+                                          references_b64=req.reference_images_base64)
+            except ctx._gg.GpuBusy as exc:
+                job.update(status="failed", error=str(exc))
+                return ctx._media_error(MediaError(503, str(exc), retry_after_s=60))
+            except MediaError as exc:
+                job.update(status="failed", error=exc.message)
+                ctx._record_media("flux", "image", t0, error=exc.message)
+                return ctx._media_error(exc)
+            ctx._record_media("flux", "image", t0, wait_ms=max(0.0, out["waited_s"]) * 1000)
+            b64 = base64.b64encode(out["png"]).decode("ascii")
+            item: dict[str, Any] = {"revised_prompt": None}
+            stored = ctx._library_add("image", req.prompt, {"image.png": out["png"]}, session_id=session_id,
+                                  extra={"width": width, "height": height, "steps": steps})
+            if stored is not None:
+                item["localmesh_library_id"] = stored["id"]  # kept: the client can show it again after a reload
+            job["done"] = i + 1
+            if (req.response_format or "b64_json") == "url":
+                item["url"] = f"data:image/png;base64,{b64}"  # no file hosting here: a data URL
+            else:
+                item["b64_json"] = b64
+            data.append(item)
+        job["status"] = "completed"
+        return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
+
+    @app.post("/v1/audio/transcriptions")
+    async def audio_transcriptions(request: Request) -> Any:
+        """OpenAI speech-to-text, run by Speaches (Whisper on the CPU)."""
+        if ctx.speech is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "No speech server is configured on this node (serve --speech-url URL).", status=404))
+        body = await request.body()
+        if len(body) > 50 * 1024 * 1024:
+            return JSONResponse(status_code=413, content=openai_error("Audio larger than 50 MB.", status=413))
+        t0 = time.perf_counter()
+        try:
+            fields, files = parse_multipart(body, request.headers.get("content-type", ""))
+            audio = next((f for f in files if f[0] == "file"), None)
+            if audio is None:
+                raise MediaError(400, "Missing the 'file' field with the audio.")
+            resp = await asyncio.to_thread(ctx.speech.transcribe, audio[3], audio[1], audio[2], fields)
+        except MediaError as exc:
+            return ctx._media_error(exc)
+        ctx._record_media(fields.get("model") or "whisper", "transcription", t0,
+                      error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "application/json"))
+
+    @app.post("/v1/audio/speech")
+    def audio_speech(req: SpeechRequest) -> Any:
+        """OpenAI text-to-speech, run by Speaches (Kokoro on the CPU)."""
+        if ctx.speech is None:
+            return JSONResponse(status_code=404, content=openai_error(
+                "No speech server is configured on this node (serve --speech-url URL).", status=404))
+        t0 = time.perf_counter()
+        try:
+            resp = ctx.speech.speech(req.model_dump(exclude_none=True))
+        except MediaError as exc:
+            return ctx._media_error(exc)
+        ctx._record_media(req.model or "tts", "speech", t0, error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
+        return Response(content=resp.content, status_code=resp.status_code,
+                        media_type=resp.headers.get("content-type", "audio/mpeg"))
