@@ -80,6 +80,7 @@ files = [
     "src/localmesh/runtime/piper.py",
     "src/localmesh/runtime/voice_text.py",
     "src/localmesh/runtime/visemes.py",
+    "src/localmesh/characters.py",
 ]
 python_version = "3.11"
 follow_imports = "silent"

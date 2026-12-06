@@ -731,7 +731,8 @@ _PUBLIC_PATHS = {"/", "/manifest.json", "/sw.js", "/health", "/api/mesh/pair/con
 
 
 def _is_public_path(path: str) -> bool:
-    return path in _PUBLIC_PATHS or path.startswith("/assets/")
+    # /characters/<id>/<key>/...: a character's face files; the route itself checks the random key
+    return path in _PUBLIC_PATHS or path.startswith("/assets/") or path.startswith("/characters/")
 
 
 _OLLAMA_PATHS = {"/api/tags", "/api/chat", "/api/show", "/api/version", "/api/generate", "/api/embed", "/api/ps",
@@ -2881,6 +2882,9 @@ def create_app(
     from localmesh.runtime.piper import PiperTTS
 
     piper_tts = piper if piper is not None else (None if mock else PiperTTS())
+    from localmesh.characters import Characters
+
+    characters = Characters()
 
     def _media_error(exc: MediaError) -> JSONResponse:
         headers = {"Retry-After": str(exc.retry_after_s)} if exc.retry_after_s else None
