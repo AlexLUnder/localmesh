@@ -28,6 +28,10 @@ from localmesh.runtime.probe import probe_timeout
 
 _ROLE_SUFFIX = re.compile(r"-(coder|reasoner|writer|vision|router|summarizer)$")
 _HEALTH_TTL_S = 5.0
+#: a server that is down (the alternate model, started only on demand) is asked again less often: every probe of
+#: a closed port costs a connect timeout, and /health (polled by peers before each step) probes every server.
+#: Waits that need to know at once (wait_until_ready, the governor) ask with fresh=True.
+_DOWN_TTL_S = 30.0
 #: once waiting, how long a server may be down with no pause marker (start-up gap) before LocalMesh gives up
 _DOWN_GRACE_S = 60.0
 
@@ -57,7 +61,8 @@ class ExternalServer:
         now = time.monotonic()
         with self._lock:
             checked_at, ok = self._health
-            if not fresh and now - checked_at < _HEALTH_TTL_S:
+            ttl = _HEALTH_TTL_S if (ok or self._loading) else _DOWN_TTL_S
+            if not fresh and checked_at and now - checked_at < ttl:
                 return ok
         loading = False
         try:
