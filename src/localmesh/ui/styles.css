@@ -2057,3 +2057,7 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .voice-panel[data-handsfree][data-state="recording"] .voice-talk {
   box-shadow: 0 0 0 calc(4px + var(--level, 0) * 18px) color-mix(in srgb, var(--accent) 22%, transparent); transform: none; }
 .voice-panel[data-handsfree][data-state="recording"] .voice-talk { background: var(--surface-2); border-color: var(--accent); color: var(--accent); }
+/* the voice-conversation button beside the dictation mic: accent-tinted so the two microphones read differently */
+.voice-quick-btn { color: var(--accent); }
+/* on the narrowest phones the placeholder must not wrap into a clipped second line */
+#promptInput::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
