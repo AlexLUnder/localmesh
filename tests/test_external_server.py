@@ -169,8 +169,9 @@ def test_output_budget_is_not_shrunk_by_vram_held_by_the_external_server(tmp_pat
     with_ext = api_mod.create_app(db_path=tmp_path / "a.sqlite", external_servers=[f"qwen4-35b-a3b={fake_server}"], **common)
     budget = TestClient(with_ext).get("/api/system").json()["context_budget"]
     assert budget["max_output_tokens"] == 16384  # a quarter of the external server's 64K window, not tier 0's 3584
-    # the chat memory grows with the window too: ~12% of 64K tokens (~31K chars), not the tier's few thousand
-    assert budget["max_history_chars"] == int(65536 * 4 * 0.12) and budget["max_doc_chars"] == int(65536 * 4 * 0.09)
+    # the chat memory grows with the window too: ~37% of 64K tokens (~98K chars), not the tier's few thousand
+    assert budget["max_history_chars"] == int(65536 * 4 * 0.375) and budget["max_doc_chars"] == int(65536 * 4 * 0.09)
+    assert budget["max_turns"] == 40
     without = api_mod.create_app(db_path=tmp_path / "b.sqlite", **common)
     assert TestClient(without).get("/api/system").json()["context_budget"]["max_output_tokens"] == 3584
 
