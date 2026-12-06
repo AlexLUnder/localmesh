@@ -274,7 +274,6 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] `localmesh launch claude|codex|opencode|pi` (2026-12-05): checks the node and model, configures and starts the agent; verified live against omen with Claude Code (wrote and ran a file), Codex and Pi.
 - [x] Claude Code's per-request billing header no longer breaks llama.cpp's prompt cache (22.7K-token turn: 4.4-5 s -> 0.8-1.4 s).
 - [x] The GPU governor as a documented standalone component with an MCP interface (2026-12-06): `docs/GPU_GOVERNOR.md`; leases for programs outside LocalMesh (`/api/gpu/leases`: acquire blocks until the card is free, renew, release, expiry so a crashed job cannot keep the GPU; one program at a time; scope `api`); `localmesh gpu-mcp` exposes gpu_status / gpu_acquire / gpu_renew / gpu_release.
-- [ ] Public agent-fidelity suite (thinking, tools, cache reuse) from the 2026-12-05 sweep; check the Claude Code
-  attribution header's effect on llama.cpp prompt caching.
+- [x] Public agent-fidelity suite (2026-12-06): `scripts/agent_fidelity.py`, documented in `docs/AGENT_FIDELITY.md`, with 9 checks (Anthropic streaming, usage, thinking, tool round trip, stop sequences; OpenAI with no max_tokens and parallel tools; Responses function calls; count_tokens; prompt-cache reuse with Claude Code's billing line). Result on omen's Qwen4: 9/9. The attribution header does not break llama.cpp's cache (cold 3.05 s, warm 0.46 s).
 - [ ] Media refresh by licence (Z-Image / FLUX.2 klein 4B; LTX-2.x beside Wan 2.2).
 - [ ] Split `create_app` into routers (media and agent/CAD first) and `ui/app.js` into modules.
