@@ -22,11 +22,31 @@ from piper import PiperVoice  # noqa: E402
 voice = PiperVoice.load(sys.argv[1])
 
 
-def synth(text: str) -> bytes:
+def synth(text: str) -> tuple[bytes, list, object]:
+    """WAV bytes, the phonemes said, and the samples of each phoneme when the voice gives them (else None)."""
+    audio = bytearray()
+    phonemes: list = []
+    aligned: list = []
+    exact = True
+    rate = voice.config.sample_rate
+    for chunk in voice.synthesize(text, include_alignments=True):
+        rate = chunk.sample_rate
+        if phonemes:
+            phonemes.append(" ")  # between Piper's sentences
+            aligned.append(0)
+        audio += chunk.audio_int16_bytes
+        phonemes += list(chunk.phonemes or [])
+        if chunk.phoneme_alignments:
+            aligned += [a.num_samples for a in chunk.phoneme_alignments if a.phoneme in (chunk.phonemes or [])]
+        else:
+            exact = False
     buf = io.BytesIO()
     with wave.open(buf, "wb") as w:
-        voice.synthesize_wav(text, w)
-    return buf.getvalue()
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(audio))
+    return buf.getvalue(), phonemes, (aligned if exact and len(aligned) == len(phonemes) else None)
 
 
 synth("Ok.")  # warm-up: the first real sentence does not pay for the load
@@ -37,7 +57,8 @@ for line in sys.stdin:
     except ValueError:
         continue
     try:
-        out = {"id": req["id"], "wav": base64.b64encode(synth(str(req["text"]))).decode()}
+        wav, phonemes, aligned = synth(str(req["text"]))
+        out = {"id": req["id"], "wav": base64.b64encode(wav).decode(), "phonemes": phonemes, "aligned": aligned}
     except Exception as exc:  # noqa: BLE001  (reported to the caller)
         out = {"id": req.get("id"), "error": str(exc)}
     print(json.dumps(out), flush=True)

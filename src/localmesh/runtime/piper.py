@@ -82,7 +82,8 @@ class _Worker:
     def alive(self) -> bool:
         return self.proc.poll() is None
 
-    def synthesize(self, text: str, timeout: float = 60.0) -> bytes:
+    def synthesize(self, text: str, timeout: float = 60.0) -> dict:
+        """{"wav": bytes, "phonemes": [...], "aligned": [samples per phoneme] or None}."""
         with self.lock:
             if not self.alive() or self.proc.stdin is None:
                 raise PiperError("The Piper voice process is not running.")
@@ -101,7 +102,8 @@ class _Worker:
                 self.last_used = time.monotonic()
                 if msg.get("error"):
                     raise PiperError(f"Piper: {msg['error']}")
-                return base64.b64decode(msg["wav"])
+                return {"wav": base64.b64decode(msg["wav"]), "phonemes": list(msg.get("phonemes") or []),
+                        "aligned": msg.get("aligned")}
 
     def close(self) -> None:
         if self.alive():
@@ -146,6 +148,10 @@ class PiperTTS:
 
     def synthesize(self, text: str, voice: str) -> bytes:
         """Text to a WAV file (mono, 16 bit)."""
+        return self.synthesize_timed(text, voice)["wav"]
+
+    def synthesize_timed(self, text: str, voice: str) -> dict:
+        """Text to {"wav", "phonemes", "aligned"}: the audio and what was pronounced (for a face's mouth)."""
         if voice not in self.voices():
             raise PiperError(f"The Piper voice '{voice}' is not installed (localmesh voice install {voice}).")
         with self._lock:

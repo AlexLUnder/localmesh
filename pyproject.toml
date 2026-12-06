@@ -79,6 +79,7 @@ files = [
     "src/localmesh/updater.py",
     "src/localmesh/runtime/piper.py",
     "src/localmesh/runtime/voice_text.py",
+    "src/localmesh/runtime/visemes.py",
 ]
 python_version = "3.11"
 follow_imports = "silent"
