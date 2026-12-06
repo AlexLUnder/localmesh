@@ -693,9 +693,12 @@ def serve(
 @app.command(name="update")
 def update_cmd(
     check: bool = typer.Option(False, "--check", help="Only check for updates without modifying files."),
+    channel: Optional[str] = typer.Option(
+        None, "--channel", help="stable (newest release tag, default) or main (every commit). Env: LOCALMESH_UPDATE_CHANNEL."
+    ),
 ) -> None:
     """Check for LocalMesh updates on GitHub and apply fast-forward updates in 1 command."""
-    status = check_app_update()
+    status = check_app_update(channel=channel)
     if check:
         if status.update_available:
             console.print(f"[bold yellow]{status.message}[/bold yellow]\nRun [cyan]localmesh update[/cyan] to install.")
@@ -711,8 +714,8 @@ def update_cmd(
         console.print(f"[green]{status.message}[/green]")
         return
 
-    console.print(f"[cyan]Updating LocalMesh ({status.installed_commit} -> {status.latest_commit or 'latest'})...[/cyan]")
-    res = apply_app_update()
+    console.print(f"[cyan]Updating LocalMesh ({status.installed_commit} -> {status.latest_version or status.latest_commit or 'latest'})...[/cyan]")
+    res = apply_app_update(channel=channel)
     if res.updated:
         console.print(f"[bold green]{res.message}[/bold green]")
     elif "Could not" in res.message:

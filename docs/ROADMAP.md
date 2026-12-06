@@ -232,7 +232,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] Pinned llama.cpp engine (`b12969`, tested on omen; `LOCALMESH_ENGINE_TAG` overrides, `latest` allowed),
   archives checked against GitHub's SHA-256 digests, previous engine kept in `bin/previous` and restored on a
   failed unpack.
-- [ ] App updates follow release tags instead of `main`.
+- [x] App updates follow release tags instead of `main` (2026-12-06): the default `stable` channel fast-forwards to the newest `vX.Y.Z` tag; a build already past it stays put; `LOCALMESH_UPDATE_CHANNEL=main` (or `localmesh update --channel main`) follows every commit.
 - [x] CI: ruff (pyflakes + bugbear), Windows/macOS and Python 3.11–3.13 matrix; tag builds run the tests.
 - [ ] A type check on the protocol modules (compat, responses_api, pool).
 - [x] Windows and macOS CI failures fixed (2026-12-05). Two were real bugs: printable parts never rendered on

@@ -474,7 +474,7 @@ def test_app_update_checker_detects_new_commit(tmp_path: Path, monkeypatch) -> N
         return _FakeProc("", rc=1)
 
     monkeypatch.setattr(updater, "_run_git", _fake_git)
-    st = updater.check_app_update(repo_dir=tmp_path)
+    st = updater.check_app_update(repo_dir=tmp_path, channel="main")
     assert st.can_self_update is True
     assert st.installed_commit == "1111111"
     assert st.latest_commit == "2222222"

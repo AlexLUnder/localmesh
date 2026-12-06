@@ -1,4 +1,8 @@
-"""Built-in LocalMesh self-update checker and safe fast-forward updater."""
+"""Built-in LocalMesh self-update checker and safe fast-forward updater.
+
+Two channels: ``stable`` (default) follows the newest release tag (``vX.Y.Z``); ``main`` follows every commit on
+``main``. ``LOCALMESH_UPDATE_CHANNEL`` picks the channel; the CLI's ``--channel`` overrides it.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,7 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+import re
 from typing import Optional
 
 import httpx
@@ -13,6 +18,14 @@ from pydantic import BaseModel
 
 
 GITHUB_COMMIT_API = "https://api.github.com/repos/AlexLUnder/localmesh/commits/main"
+CHANNELS = ("stable", "main")
+_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+
+def update_channel(channel: Optional[str] = None) -> str:
+    """The channel to follow: the argument, else LOCALMESH_UPDATE_CHANNEL, else stable."""
+    value = (channel or os.environ.get("LOCALMESH_UPDATE_CHANNEL") or "stable").strip().lower()
+    return value if value in CHANNELS else "stable"
 
 
 class AppUpdateStatus(BaseModel):
@@ -23,6 +36,8 @@ class AppUpdateStatus(BaseModel):
     update_available: bool = False
     can_self_update: bool = False
     repo_dir: Optional[str] = None
+    channel: str = "stable"
+    latest_version: str = ""
     message: str = ""
 
 
@@ -85,8 +100,57 @@ def _fetch_latest_commit(repo_dir: Optional[Path], timeout_s: float = 5.0) -> Op
     return None
 
 
-def check_app_update(repo_dir: Optional[Path] = None, *, timeout_s: float = 5.0) -> AppUpdateStatus:
-    """Check whether a newer commit is available on origin/main."""
+def _latest_release(target: Path) -> Optional[tuple[str, str]]:
+    """Highest ``vX.Y.Z`` tag in the local checkout and the commit it points to."""
+    proc = _run_git(target, ["tag", "--list", "v*"], timeout_s=5.0)
+    if proc.returncode != 0:
+        return None
+    tags = [t.strip() for t in proc.stdout.splitlines() if _TAG_RE.match(t.strip())]
+    if not tags:
+        return None
+    best = max(tags, key=lambda t: tuple(int(x) for x in _TAG_RE.match(t).groups()))
+    sha = _run_git(target, ["rev-parse", f"{best}^{{commit}}"], timeout_s=3.0)
+    if sha.returncode != 0 or not sha.stdout.strip():
+        return None
+    return best, sha.stdout.strip()
+
+
+def _is_ancestor(target: Path, older: str, newer: str) -> bool:
+    return _run_git(target, ["merge-base", "--is-ancestor", older, newer], timeout_s=5.0).returncode == 0
+
+
+def _check_stable(target: Path, local_full: str, timeout_s: float) -> AppUpdateStatus:
+    """Compare HEAD with the newest release tag (tags fetched from origin first)."""
+    local_short = local_full[:7]
+    fetched = _run_git(target, ["fetch", "--quiet", "--tags", "origin"], timeout_s=max(timeout_s, 15.0)).returncode == 0
+    release = _latest_release(target)
+    base = {"installed_commit": local_short, "can_self_update": True, "repo_dir": str(target), "channel": "stable"}
+    if release is None:
+        msg = "Offline or unable to reach GitHub right now." if not fetched else "No release published yet."
+        return AppUpdateStatus(**base, message=msg)
+    tag, tag_sha = release
+    base.update(latest_commit=tag_sha[:7], latest_version=tag)
+    if tag_sha == local_full or _is_ancestor(target, tag_sha, local_full):
+        msg = (
+            f"LocalMesh is up to date ({tag})."
+            if tag_sha == local_full
+            else f"This build ({local_short}) is newer than the latest release {tag}."
+        )
+        return AppUpdateStatus(**base, message=msg)
+    if not _is_ancestor(target, local_full, tag_sha):
+        base["can_self_update"] = False
+        return AppUpdateStatus(
+            **base, message=f"Release {tag} is available, but this checkout has local changes on another line: update by hand."
+        )
+    suffix = "" if fetched else " (offline: last known release)"
+    return AppUpdateStatus(**base, update_available=True, message=f"Update available: {local_short} -> {tag}{suffix}")
+
+
+def check_app_update(
+    repo_dir: Optional[Path] = None, *, timeout_s: float = 5.0, channel: Optional[str] = None
+) -> AppUpdateStatus:
+    """Check whether a newer release (stable channel) or commit on origin/main (main channel) is available."""
+    chan = update_channel(channel)
     target = repo_dir or detect_repo_dir()
     if target is None:
         return AppUpdateStatus(
@@ -103,6 +167,8 @@ def check_app_update(repo_dir: Optional[Path] = None, *, timeout_s: float = 5.0)
         )
     local_full = head_proc.stdout.strip()
     local_short = local_full[:7]
+    if chan == "stable":
+        return _check_stable(target, local_full, timeout_s)
 
     remote_full = _fetch_latest_commit(target, timeout_s=timeout_s)
     if not remote_full:
@@ -110,28 +176,46 @@ def check_app_update(repo_dir: Optional[Path] = None, *, timeout_s: float = 5.0)
             installed_commit=local_short,
             can_self_update=True,
             repo_dir=str(target),
+            channel="main",
             message="Offline or unable to reach GitHub right now.",
         )
 
     remote_short = remote_full[:7]
     has_update = local_full != remote_full
-    msg = (
-        f"Update available: {local_short} -> {remote_short}"
-        if has_update
-        else f"LocalMesh is up to date ({local_short})."
-    )
+    msg = f"Update available: {local_short} -> {remote_short}" if has_update else f"LocalMesh is up to date ({local_short})."
     return AppUpdateStatus(
         installed_commit=local_short,
         latest_commit=remote_short,
         update_available=has_update,
         can_self_update=True,
         repo_dir=str(target),
+        channel="main",
         message=msg,
     )
 
 
-def apply_app_update(repo_dir: Optional[Path] = None) -> AppUpdateApplyResult:
-    """Safely fast-forward LocalMesh to origin/main and refresh editable package metadata."""
+def _fast_forward(target: Path, chan: str) -> tuple[bool, str]:
+    """Move HEAD forward only: to the newest release tag (stable) or origin/main (main)."""
+    if chan == "main":
+        proc = _run_git(target, ["pull", "--ff-only", "origin", "main"], timeout_s=45.0)
+        return proc.returncode == 0, (proc.stderr or proc.stdout or "git pull failed").strip()[-300:]
+    fetch = _run_git(target, ["fetch", "--quiet", "--tags", "origin"], timeout_s=45.0)
+    if fetch.returncode != 0:
+        return False, (fetch.stderr or "git fetch failed").strip()[-300:]
+    release = _latest_release(target)
+    if release is None:
+        return False, "no release tag found"
+    tag, tag_sha = release
+    head = _run_git(target, ["rev-parse", "HEAD"], timeout_s=3.0).stdout.strip()
+    if head and (head == tag_sha or _is_ancestor(target, tag_sha, head)):
+        return True, ""  # already at or past the release: nothing to move
+    proc = _run_git(target, ["merge", "--ff-only", tag], timeout_s=45.0)
+    return proc.returncode == 0, (proc.stderr or proc.stdout or f"cannot fast-forward to {tag}").strip()[-300:]
+
+
+def apply_app_update(repo_dir: Optional[Path] = None, *, channel: Optional[str] = None) -> AppUpdateApplyResult:
+    """Safely fast-forward LocalMesh (newest release, or origin/main) and refresh editable package metadata."""
+    chan = update_channel(channel)
     target = repo_dir or detect_repo_dir()
     if target is None:
         return AppUpdateApplyResult(
@@ -142,9 +226,8 @@ def apply_app_update(repo_dir: Optional[Path] = None) -> AppUpdateApplyResult:
     before_proc = _run_git(target, ["rev-parse", "--short", "HEAD"], timeout_s=3.0)
     prev_sha = before_proc.stdout.strip() if before_proc.returncode == 0 else ""
 
-    pull_proc = _run_git(target, ["pull", "--ff-only", "origin", "main"], timeout_s=45.0)
-    if pull_proc.returncode != 0:
-        err = (pull_proc.stderr or pull_proc.stdout or "git pull failed").strip()[-300:]
+    ok, err = _fast_forward(target, chan)
+    if not ok:
         return AppUpdateApplyResult(
             updated=False,
             previous_commit=prev_sha,
