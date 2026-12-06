@@ -268,7 +268,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   with a left nav on desktop (Models, This computer, Network and devices, Appearance and preferences, then
   Tools: project agent, knowledge base, connect apps and IDEs) and one scrolling tab row, full screen, on phones.
 - [x] Tokens and base components (2026-12-06): one scale for text sizes (`--fs-2xs`…`--fs-base`) and corners (`--r-xs`…`--r-pill`) used across styles.css and inline styles; shared pieces (`.hint`, `.row`, `.row-between`, `.box`, `.mono-box`, `.section-sep`); `scripts/ui_tokens_check.py` in CI (also caught two undefined colours, `--surface-1` and `--danger`, and hard-coded greens that ignored the light theme).
-- [ ] Command palette.
+- [x] Command palette (2026-12-06): Ctrl+K / Cmd+K or the search button in the top bar; new chat, Activity, Library, Canvas, every settings section and the recent chats, with accent-insensitive search, arrows/Enter/Esc and the back button; full width on the Fold cover, centred on the opened Fold and desktop (`ui/palette.js`, it drives existing buttons and holds no state).
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 
