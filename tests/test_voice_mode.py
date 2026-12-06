@@ -241,3 +241,13 @@ def test_hands_free_utterance_uses_the_transcription_and_answer_started_at_the_p
     _t.sleep(0.5)  # a dropped early answer must not leave a turn behind
     saved = client.get("/api/sessions/live1").json()["messages"]
     assert len(saved) == 4  # two questions, two answers: no duplicate from the dropped early answer
+
+
+def test_the_voice_guidance_is_in_the_conversations_language() -> None:
+    from localmesh.routes_voice import _guidance
+
+    it = _guidance("it", face=True)
+    assert it.startswith("CONVERSAZIONE A VOCE") and "Rispondi solo in italiano" in it and "[happy]" in it
+    assert "Answer in" not in it  # an English guidance pulled Italian answers into English
+    en = _guidance("en", face=False)
+    assert en.startswith("VOICE CONVERSATION") and "English" in en and "[happy]" not in en
