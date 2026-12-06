@@ -316,9 +316,13 @@ to be cleared before any public use).
   speech drops it (and takes back a turn already saved). Talking over the answer stops it (a higher threshold
   while it speaks). Measured on minisforum: first sentence 1.7-1.9 s after the pause; transcription (faster-whisper
   small on the CPU, ~1 s) is now most of it. Still to judge on a real phone: echo and background noise.
-- [ ] **4. Characters.** `~/.localmesh/characters/<name>/`: persona, voice, canned phrases, face files. The voice
-  mode shows the face; without a character it is plain voice. First renderer: Claudia live's photo with the
-  mouth atlas, driven by stage 2's timings.
+- [x] **4. Characters (2026-12-06).** `~/.localmesh/characters/<id>/` with `character.json`, a persona, voices per
+  language and an optional face module the folder ships (`createFace(canvas, baseUrl)`; format in
+  `docs/CHARACTERS.md`). The voice panel lists them as chips; a character talks in its own conversation with its
+  persona (never saved) and voice; its face gets each sentence's emotion and visemes. Face files are served under a
+  random per-start key. First character, on minisforum only: Claudia, with her animated photo and MuseTalk mouth
+  atlas built from `~/projects/claudia-live` (nothing of hers in this repository). The voice guidance is in the
+  conversation's language (an English one pulled Qwen4 into English; 8/8 expressions right, 0/8 English after).
 - [ ] **5. A face made of real video.** Short loops (listening, thinking, smiling, nodding) rendered ahead of time
   from the character's reference photo with the video model on omen, under a GPU lease; the browser alternates
   them and overlays the mouth, tracked frame by frame. No GPU cost while talking.

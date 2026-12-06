@@ -22,7 +22,7 @@ import uuid
 from typing import Any, Iterator, Optional
 
 from fastapi import HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from localmesh.api import StreamRunRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 from localmesh.runtime.media import MediaError, parse_multipart
@@ -68,7 +68,13 @@ _FACE_GUIDANCE_IT = (
 )
 
 
-def _guidance(lang: str, face: bool) -> str:
+def _guidance(lang: str, face: bool, persona: str = "") -> str:
+    """The voice rules (and the face tags), after the character's persona when there is one."""
+    head = f"{persona.strip()}\n\n" if persona.strip() else ""
+    return head + _guidance_rules(lang, face)
+
+
+def _guidance_rules(lang: str, face: bool) -> str:
     if lang == "it":
         return _GUIDANCE_IT + (_FACE_GUIDANCE_IT if face else "")
     text = _GUIDANCE.format(language=_LANG_NAMES.get(lang, "the language of the request"))
@@ -115,8 +121,8 @@ def pcm_to_wav(pcm: bytes, rate: int = LIVE_RATE) -> bytes:
 class _Utterance:
     """Audio of one hands-free utterance as it arrives, with a transcription started at the first pause."""
 
-    def __init__(self, lang: str, session_id: Optional[str], face: bool) -> None:
-        self.lang, self.session_id, self.face = lang, session_id, face
+    def __init__(self, lang: str, session_id: Optional[str], face: bool, character: Optional[str] = None) -> None:
+        self.lang, self.session_id, self.face, self.character = lang, session_id, face, character
         self.pcm = bytearray()
         self.touched = time.monotonic()
         self.lock = threading.Lock()
@@ -155,9 +161,12 @@ def register(app, ctx) -> None:
         """One sentence as WAV: the local Piper voice of the language, else the speech server, else nothing."""
         return (_speak_timed(text, lang, face=face) or {}).get("wav")
 
-    def _speak_timed(text: str, lang: str, *, face: bool = False) -> Optional[dict]:
-        """{"wav", "visemes"?, "duration_ms"?}: with `face`, the mouth shapes and their times (a Piper voice only)."""
-        voice = ctx.piper_tts.voice_for(lang) if ctx.piper_tts is not None else None
+    def _speak_timed(text: str, lang: str, *, face: bool = False, voice: Optional[str] = None) -> Optional[dict]:
+        """{"wav", "visemes"?, "duration_ms"?}: with `face`, the mouth shapes and their times (a Piper voice only).
+        `voice`: a character's own Piper voice, when installed."""
+        if voice and (ctx.piper_tts is None or voice not in ctx.piper_tts.voices()):
+            voice = None
+        voice = voice or (ctx.piper_tts.voice_for(lang) if ctx.piper_tts is not None else None)
         if voice:
             out = ctx.piper_tts.synthesize_timed(text, voice) if face else {"wav": ctx.piper_tts.synthesize(text, voice)}
             if face and out.get("phonemes"):
@@ -197,7 +206,7 @@ def register(app, ctx) -> None:
         return str(resp.json().get("text") or "").strip()
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
-              face: bool = False, abort: Optional[threading.Event] = None) -> Iterator[str]:
+              face: bool = False, abort: Optional[threading.Event] = None, character: Optional[str] = None) -> Iterator[str]:
         def line(**event: Any) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -219,7 +228,9 @@ def register(app, ctx) -> None:
 
         req = StreamRunRequest(prompt=text, session_id=session_id, roles=["writer"], think_mode="fast",
                                max_tokens=VOICE_MAX_TOKENS)
-        guidance = _guidance(lang, face)
+        char = ctx.characters.get(character) if character else None
+        guidance = _guidance(lang, face, char.persona(lang) if char else "")
+        char_voice = char.voice(lang) if char else None
         events, cancel = ctx._run_stream(req, guidance=guidance, answer_filter=strip_emotions if face else None)
         pumped: queue.Queue[Optional[str]] = queue.Queue()
 
@@ -248,7 +259,7 @@ def register(app, ctx) -> None:
                 extra["emotion"] = emotion
             if not tts_failed:
                 try:
-                    said = _speak_timed(piece, lang, face=face) or {}
+                    said = _speak_timed(piece, lang, face=face, voice=char_voice) or {}
                     audio_b64 = base64.b64encode(said["wav"]).decode() if said.get("wav") else None
                     for k in ("visemes", "duration_ms", "timing_source"):
                         if k in said:
@@ -369,7 +380,7 @@ def register(app, ctx) -> None:
 
             def answer() -> None:
                 try:
-                    for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort):
+                    for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort, character=utt.character):
                         if '"type": "done"' in row[:30]:
                             finished.set()  # the turn is saved from here on
                         held.put(row)
@@ -385,7 +396,8 @@ def register(app, ctx) -> None:
         """Start a hands-free utterance: the page then sends 16 kHz 16-bit mono PCM while the person speaks."""
         uid = uuid.uuid4().hex[:16]
         utt = _Utterance((str(body.get("lang") or "en")).lower()[:2], (str(body.get("session_id") or "").strip() or None),
-                         str(body.get("face") or "").lower() in {"1", "true", "yes"})
+                         str(body.get("face") or "").lower() in {"1", "true", "yes"},
+                         (str(body.get("character") or "").strip() or None))
         if utt.session_id:
             sid = utt.session_id
 
@@ -459,7 +471,7 @@ def register(app, ctx) -> None:
                     yield json.dumps({"type": "error", "detail": f"Transcription failed: {exc}"}) + "\n"
                     return
             waited = round((time.perf_counter() - t0) * 1000)
-            for row in _turn(text, None, utt.lang, utt.session_id, utt.face):
+            for row in _turn(text, None, utt.lang, utt.session_id, utt.face, character=utt.character):
                 if '"type": "transcript"' in row[:40]:
                     event = json.loads(row)
                     event["ms"] = waited
@@ -469,6 +481,29 @@ def register(app, ctx) -> None:
 
         return StreamingResponse(stream(), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+    @app.get("/api/characters")
+    def characters_list() -> dict:
+        """The characters installed on this node (~/.localmesh/characters), with the URL of each one's face."""
+        return {"characters": [c.summary(ctx.characters.key) for c in ctx.characters.all()]}
+
+    @app.get("/characters/{cid}/{key}/{path:path}")
+    def character_file(cid: str, key: str, path: str) -> Response:
+        """A character's face files. Public route (the page, images and relative imports load as plain files);
+        the random key, handed out by the signed-in /api/characters, guards it."""
+        import hmac
+
+        from localmesh.characters import FACE_TYPES
+
+        if not hmac.compare_digest(key.encode(), ctx.characters.key.encode()):
+            raise HTTPException(status_code=404, detail="Not found.")
+        char = ctx.characters.get(cid)
+        target = char.file(path) if char else None
+        ctype = FACE_TYPES.get(target.suffix.lower()) if target is not None else None
+        if target is None or ctype is None:
+            raise HTTPException(status_code=404, detail="Not found.")
+        return Response(content=target.read_bytes(), media_type=ctype,
+                        headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"})
 
     @app.post("/api/voice/turn")
     async def voice_turn(request: Request) -> StreamingResponse:
@@ -493,8 +528,9 @@ def register(app, ctx) -> None:
             raise HTTPException(status_code=400, detail="Send the audio as 'file' or the words as 'text'.")
         lang = (fields.get("lang") or "en").lower()[:2]
         face = (fields.get("face") or "").lower() in {"1", "true", "yes"}  # a client with a face: expressions + mouth
+        character = (fields.get("character") or "").strip() or None
         return StreamingResponse(
-            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face),
+            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face, character=character),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )

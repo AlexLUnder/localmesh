@@ -21,6 +21,8 @@ export function initVoice(helpers) {
       <h2 class="voice-title">${icon("mic", 17)} <span id="voiceTitle"></span></h2>
       <button id="voiceCloseBtn" class="btn-ghost btn-icon" type="button">${icon("x", 16)}</button>
     </header>
+    <div id="voiceCharacters" class="voice-characters" role="radiogroup" hidden></div>
+    <div id="voiceFace" class="voice-face" hidden><canvas id="voiceFaceCanvas"></canvas><div id="voiceCredits" class="voice-credits"></div></div>
     <div class="voice-body" aria-live="polite">
       <p id="voiceYou" class="voice-you" hidden></p>
       <p id="voiceReply" class="voice-reply"></p>
@@ -80,6 +82,7 @@ export function initVoice(helpers) {
     return ctx;
   }
   function stopPlayback() {
+    faceCall("stop");
     for (const src of playing) { try { src.onended = null; src.stop(); } catch (_) {} }
     playing = new Set();
     playHead = 0;
@@ -91,7 +94,7 @@ export function initVoice(helpers) {
       setState("idle", hf.on ? t("Listening… talk whenever you want") : undefined);
     }
   }
-  function enqueue(b64, myTurn, span) {
+  function enqueue(b64, myTurn, span, ev = null) {
     myTurn.pending += 1;
     chain = chain.then(async () => {
       if (turn !== myTurn) return;
@@ -106,7 +109,12 @@ export function initVoice(helpers) {
         playHead = at + buffer.duration;
         playing.add(src);
         if (state !== "speaking") setState("speaking");
-        if (span) setTimeout(() => { if (turn === myTurn) span.classList.add("said"); }, Math.max(0, (at - ctx.currentTime) * 1000));
+        const startIn = Math.max(0, (at - ctx.currentTime) * 1000);
+        if (span) setTimeout(() => { if (turn === myTurn) span.classList.add("said"); }, startIn);
+        if (face && ev) { // the face changes before the words and moves its mouth with them
+          setTimeout(() => { if (turn === myTurn && ev.emotion) faceCall("setExpression", ev.emotion); }, Math.max(0, startIn - 150));
+          faceCall("speak", ev.visemes || [], performance.now() + startIn, buffer.duration * 1000);
+        }
         src.onended = () => { playing.delete(src); maybeIdle(myTurn); };
         src.start(at);
       } catch (_) { /* a sentence that cannot be decoded is skipped; its text is on screen */ }
@@ -164,10 +172,10 @@ export function initVoice(helpers) {
       if (!ev.audio) span.classList.add("said");
       replyEl.appendChild(span);
       replyEl.scrollIntoView({ block: "end" });
-      if (ev.audio) enqueue(ev.audio, myTurn, span);
+      if (ev.audio) enqueue(ev.audio, myTurn, span, ev);
     } else if (ev.type === "done") {
       if (ev.voice_failed) helpers.showToast(t("The voice is not available: the answer is shown as text."));
-      helpers.onTurnDone(ev.compaction);
+      if (!character) helpers.onTurnDone(ev.compaction); // a character talks in its own chat, not the open one
     } else if (ev.type === "error") {
       turn = null;
       stopPlayback();
@@ -211,7 +219,8 @@ export function initVoice(helpers) {
       const form = new FormData();
       form.append("file", blob, type.includes("mp4") ? "voice.m4a" : type.includes("ogg") ? "voice.ogg" : "voice.webm");
       form.append("lang", (currentLang() || "en").slice(0, 2));
-      form.append("session_id", helpers.sessionId());
+      form.append("session_id", turnSession());
+      if (character) { form.append("character", character.id); if (face) form.append("face", "1"); }
       sendTurn(form);
     };
     recStart = performance.now();
@@ -274,7 +283,8 @@ export function initVoice(helpers) {
     return apiFetch(path, opts);
   }
   async function hfBeginUtterance() {
-    const res = await hfSend("/api/voice/live", JSON.stringify({ lang: (currentLang() || "en").slice(0, 2), session_id: helpers.sessionId() }), true);
+    const res = await hfSend("/api/voice/live", JSON.stringify({ lang: (currentLang() || "en").slice(0, 2), session_id: turnSession(),
+      character: character ? character.id : undefined, face: face ? "1" : undefined }), true);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()).id;
   }
@@ -390,6 +400,78 @@ export function initVoice(helpers) {
     if (e.target.checked) hfStart(); else hfStop();
   });
 
+
+  // -- characters: a persona, a voice and (optionally) a face, from ~/.localmesh/characters ---------------
+  let characters = [];
+  let character = null; // {id, name, face, credits}
+  let face = null;      // the character's own module: {setExpression, speak, stop, destroy}
+  function faceCall(name, ...args) {
+    try { face?.[name]?.(...args); } catch (err) { console.warn("face:", err); }
+  }
+  function turnSession() {
+    if (!character) return helpers.sessionId();
+    const key = `lm_char_session_${character.id}`; // each character keeps its own conversation
+    let sid = "";
+    try { sid = localStorage.getItem(key) || ""; } catch (_) {}
+    if (!sid) {
+      sid = `char-${character.id}-` + Math.random().toString(36).slice(2, 10);
+      try { localStorage.setItem(key, sid); } catch (_) {}
+    }
+    return sid;
+  }
+  async function loadFace(c) {
+    faceCall("destroy");
+    face = null;
+    const box = $("voiceFace");
+    box.hidden = !c || !c.face;
+    $("voiceCredits").textContent = c?.credits || "";
+    if (!c || !c.face) return;
+    const old = $("voiceFaceCanvas");
+    const canvas = document.createElement("canvas"); // a fresh canvas: the previous face may hold a WebGL context
+    canvas.id = "voiceFaceCanvas";
+    old.replaceWith(canvas);
+    try {
+      const mod = await import(c.face);
+      const base = new URL(".", new URL(c.face, location.href)).href;
+      face = await mod.createFace(canvas, base);
+    } catch (err) {
+      box.hidden = true;
+      helpers.showToast(t("The character's face could not be loaded:") + " " + (err.message || err));
+    }
+  }
+  function renderCharacters() {
+    const row = $("voiceCharacters");
+    row.hidden = characters.length === 0;
+    if (!characters.length) return;
+    const chip = (id, label) => `<button type="button" class="voice-chip${(character?.id || "") === id ? " active" : ""}" role="radio"
+      aria-checked="${(character?.id || "") === id}" data-id="${id}">${label.replace(/[&<>"]/g, "")}</button>`;
+    row.innerHTML = chip("", t("Voice only")) + characters.map((c) => chip(c.id, c.name)).join("");
+  }
+  async function pickCharacter(id) {
+    interrupt();
+    character = characters.find((c) => c.id === id) || null;
+    try { localStorage.setItem("lm_voice_character", character ? character.id : ""); } catch (_) {}
+    renderCharacters();
+    youEl.hidden = true;
+    replyEl.textContent = "";
+    await loadFace(character);
+  }
+  async function loadCharacters() {
+    try {
+      const res = await apiFetch("/api/characters");
+      characters = res.ok ? (await res.json()).characters || [] : [];
+    } catch (_) { characters = []; }
+    let saved = "";
+    try { saved = localStorage.getItem("lm_voice_character") || ""; } catch (_) {}
+    character = characters.find((c) => c.id === saved) || null;
+    renderCharacters();
+    await loadFace(character);
+  }
+  $("voiceCharacters").addEventListener("click", (e) => {
+    const b = e.target.closest(".voice-chip");
+    if (b) pickCharacter(b.dataset.id);
+  });
+
   // -- open / close ---------------------------------------------------------------------------------
   function open() {
     if (panel.classList.contains("open")) return;
@@ -410,12 +492,15 @@ export function initVoice(helpers) {
     navigator.wakeLock?.request("screen").then((l) => { wakeLock = l; }).catch(() => {});
     setTimeout(() => talkBtn.focus(), 0);
     if ($("voiceHandsFree").checked) hfStart();
+    loadCharacters();
   }
   function close() {
     if (!panel.classList.contains("open")) return;
     if (recorder && recorder.state === "recording") { recorder.onstop = null; recorder.stop(); recorder = null; }
     hfStop();
     interrupt();
+    faceCall("destroy");
+    face = null;
     if (stream) { stream.getTracks().forEach((tr) => tr.stop()); stream = null; }
     wakeLock?.release?.().catch(() => {});
     wakeLock = null;
