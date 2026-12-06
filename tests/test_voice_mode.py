@@ -251,3 +251,14 @@ def test_the_voice_guidance_is_in_the_conversations_language() -> None:
     assert "Answer in" not in it  # an English guidance pulled Italian answers into English
     en = _guidance("en", face=False)
     assert en.startswith("VOICE CONVERSATION") and "English" in en and "[happy]" not in en
+
+
+def test_whisper_phantoms_count_as_silence() -> None:
+    from localmesh.routes_voice import is_whisper_phantom
+
+    for phantom in ["Sottotitoli e revisione a cura di QTSS", "Sottotitoli creati dalla comunità Amara.org",
+                    "Grazie per la visione!", "Thank you for watching.", "Subtitles by the Amara.org community"]:
+        assert is_whisper_phantom(phantom), phantom
+    for real in ["Ciao, come ti chiami?", "Mi piacciono i sottotitoli dei film in lingua originale, tu li usi?",
+                 "Grazie, sei gentile"]:
+        assert not is_whisper_phantom(real), real
