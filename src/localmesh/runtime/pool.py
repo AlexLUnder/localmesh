@@ -91,6 +91,8 @@ class ModelPoolManager:
         self.on_generation: Optional[Callable[..., None]] = None
         #: GPU governor gate (serve --gpu-governor), else None
         self.gpu_gate: Optional[GpuGate] = None
+        #: the model that really answers for one asked for (the owner's alternate chat model), else None
+        self.substitute: Optional[Callable[[ModelSpec, bool], ModelSpec]] = None
         # per-server request queue: weights key -> requests running / tickets waiting (FIFO)
         self._running: dict[str, int] = {}
         self._waiting: dict[str, list[object]] = {}
@@ -369,6 +371,8 @@ class ModelPoolManager:
         on_queue: Optional[Callable[[int], None]] = None,
     ) -> tuple[GenerationResult, float]:
         """Acquire the model (hot-swapping if necessary), wait for a free server slot, and run inference."""
+        if self.substitute is not None:
+            model = self.substitute(model, bool(images))
         t_checkout = time.perf_counter()
         load_ms = self._checkout(model)
         try:

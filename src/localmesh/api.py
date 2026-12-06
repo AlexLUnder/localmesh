@@ -948,8 +948,8 @@ def create_app(
 
     gov = governor
     alt_filenames: set[str] = set()  # GGUFs of the alternate chat model (llm-alt tenant)
-    #: "alt" makes the alternate model answer every API request for the main chat model (LOCALMESH_GPU_ALT_DEFAULT=1
-    #: or POST /api/gpu/variant); the web app's multi-step chat keeps the main model
+    #: "alt" makes the alternate model answer for the main chat model (LOCALMESH_GPU_ALT_DEFAULT=1, POST
+    #: /api/gpu/variant or the setting in the web app): API clients and the web app's chat alike; images stay on the main
     alt_default = {"on": os.environ.get("LOCALMESH_GPU_ALT_DEFAULT", "").lower() in {"1", "true", "yes", "alt"}}
     if gov is None and gpu_governor and not mock:
         if not external_map or not (gpu_llm_stop_cmd and gpu_llm_start_cmd):
@@ -1180,6 +1180,7 @@ def create_app(
         pool = ModelPoolManager(backend, pool_profile)
         pool.on_generation = _record_metric
         pool.gpu_gate = _governor_gate
+        pool.substitute = lambda model, has_images: _variant_for(model, has_images)  # noqa: E731
         return pool
 
     state: dict = {
@@ -1601,7 +1602,7 @@ def create_app(
             # who holds the shared GPU: the external LLM's label, a neighbour's name (e.g. "flux"), or None
             "turn": (_gpu_status_payload() or {}).get("holder"),
             # brokered services: /v1/images/generations (FLUX worker) and /v1/audio/* (Speaches)
-            "variant": {"available": bool(alt_filenames), "default": "alt" if alt_default["on"] and alt_filenames else "main"},
+            "variant": _variant_payload(),
             "media": {"images": images is not None, "speech": speech is not None,
                       "video": gov is not None and "video" in gov.tenants},
         }
@@ -1628,7 +1629,7 @@ def create_app(
     def system_info() -> dict:
         from localmesh import build_info
 
-        return {**_build_system_payload(), "build": build_info()}
+        return {**_build_system_payload(), "build": build_info(), "variant": _variant_payload()}
 
     @app.post("/api/models/import-local")
     def import_local_models() -> dict:
@@ -2399,14 +2400,22 @@ def create_app(
     def _alt_spec():
         return next((m for m in registry.models if m.filename in alt_filenames), None)
 
-    def _resolve_direct_model(model_name: str, has_images: bool):
-        spec = _resolve_direct_model_main(model_name, has_images)
+    def _variant_for(spec, has_images: bool):
+        """The alternate chat model in place of the main one, when the owner switched to it (it has no vision)."""
         if alt_default["on"] and not has_images and spec is not None and spec.filename in external_map \
                 and spec.filename not in alt_filenames:
             alt = _alt_spec()
             if alt is not None:
-                return alt  # the owner switched API clients to the alternate model
+                return alt
         return spec
+
+    def _variant_payload() -> dict:
+        alt = _alt_spec() if alt_filenames else None
+        return {"available": alt is not None, "default": "alt" if alt_default["on"] and alt is not None else "main",
+                "alt_model": alt.id if alt is not None else None}
+
+    def _resolve_direct_model(model_name: str, has_images: bool):
+        return _variant_for(_resolve_direct_model_main(model_name, has_images), has_images)
 
     def _resolve_direct_model_main(model_name: str, has_images: bool):
         cur_profile = state["profile"]

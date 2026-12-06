@@ -460,10 +460,40 @@ def test_variant_switch_needs_an_alternate_model(tmp_path) -> None:
     log: list[str] = []
     gov = GpuGovernor({"llm": FakeTenant("llm", log, loaded=True)}, "llm", log=lambda m: None, background=False)
     c = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
-    assert c.get("/api/gpu").json()["variant"] == {"available": False, "default": "main"}
+    assert c.get("/api/gpu").json()["variant"] == {"available": False, "default": "main", "alt_model": None}
     assert c.post("/api/gpu/variant", json={"default": "alt"}).status_code == 400
     assert c.post("/api/gpu/variant", json={"default": "nope"}).status_code == 400
-    assert c.post("/api/gpu/variant", json={"default": "main"}).json() == {"default": "main"}
+    assert c.post("/api/gpu/variant", json={"default": "main"}).json()["default"] == "main"
+    assert c.get("/api/system").json()["variant"]["available"] is False  # the web app hides the setting
+
+
+def test_the_alternate_model_answers_the_web_chat_too_but_not_images(tmp_path) -> None:
+    """The setting in the web app: every generation for the main chat model (the multi-step chat included, through
+    the pool) goes to the alternate one; a request with images stays on the main model (no vision there)."""
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    log: list[str] = []
+    gov = GpuGovernor({"llm": FakeTenant("llm", log, loaded=True)}, "llm", log=lambda m: None, background=False)
+    app = create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov)
+    c, ctx = TestClient(app), app.state.ctx
+    main = ctx.registry.get("qwen4-35b-a3b-writer")
+    alt = ctx.registry.get("qwen4-abliterated")
+    from localmesh.runtime.external import parse_external_specs
+
+    ctx.external_map.update(parse_external_specs(["qwen4-35b-a3b=http://127.0.0.1:9", "qwen4-abliterated=http://127.0.0.1:8"],
+                                                 ctx.registry))
+    ctx.alt_filenames.add(alt.filename)
+    assert c.get("/api/system").json()["variant"] == {"available": True, "default": "main", "alt_model": "qwen4-abliterated"}
+    pool = ctx.state["pool"]
+    assert pool.substitute(main, False) is main  # not switched yet
+    assert c.post("/api/gpu/variant", json={"default": "alt"}).json()["default"] == "alt"
+    assert pool.substitute(main, False) is alt and pool.substitute(main, True) is main
+    other = next(m for m in ctx.registry.models if m.filename not in ctx.external_map)
+    assert pool.substitute(other, False) is other  # a local model is not the chat model: untouched
+    c.post("/api/gpu/variant", json={"default": "main"})
+    assert pool.substitute(main, False) is main
 
 
 def test_ollama_models_are_forwarded_through_the_governor(tmp_path, monkeypatch) -> None:
@@ -527,7 +557,7 @@ def test_ollama_models_are_forwarded_through_the_governor(tmp_path, monkeypatch)
     c.post("/api/generate", json={"model": "qwen3.8:27b", "keep_alive": 0})  # "unload": no GPU lease needed
     assert c.request("DELETE", "/api/delete", json={"model": "old:1b"}).status_code == 200 and seen[-1][0] == "DELETE"
     assert c.get("/api/ps").status_code == 200
-    assert c.get("/health").json()["variant"] == {"available": False, "default": "main"}
+    assert c.get("/health").json()["variant"] == {"available": False, "default": "main", "alt_model": None}
     srv.shutdown()
 
 

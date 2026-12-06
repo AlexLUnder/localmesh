@@ -2091,3 +2091,8 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .voice-panel.has-face .voice-foot { gap: 8px; padding-top: 10px; padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
 .voice-panel.has-face .voice-talk { width: 72px; height: 72px; }
 .voice-panel.has-face .voice-characters { padding-bottom: 6px; }
+
+/* Models tab: which chat model answers (main or the alternate one, e.g. an abliterated variant) */
+.variant-row { margin-bottom: 12px; }
+.variant-row[hidden] { display: none; }
+.variant-hint { font-size: var(--fs-xs); color: var(--muted); margin-top: 4px; }
