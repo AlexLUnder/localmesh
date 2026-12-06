@@ -6,6 +6,30 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 
 ---
 
+## Highlights (v0.6.0)
+
+- **Voice conversation.** Talk to any chat and hear the answer sentence by sentence while it is still being
+  written, with local Piper voices (`localmesh voice install it_IT-paola-medium`, about 0.1 s per sentence).
+  Hold to talk, or turn on hands-free: LocalMesh hears when you stop, starts transcribing and answering at the
+  first pause, and stops when you talk over it. A client with a face also gets each sentence's emotion and
+  timed mouth shapes.
+- **Much faster on Windows.** LocalMesh no longer reloads the trusted certificates for every connection
+  (0.3 s each on Windows): on the GPU node it now adds nothing measurable over llama-server, and its status
+  answers in 0.13 s instead of up to 3 s. A small node in front of it no longer waits for status probes.
+- **The conversation memory follows the model.** With a long-context model the chat memory scales with its
+  window (Qwen4 at 128K: about 48K tokens instead of 3.5K), a small node adopts the memory of the stronger
+  peer that answers, the most recent answers reach the model in full instead of as summaries, and a meter
+  above the composer shows how much is used.
+- **Mesh fixes.** A step sent to a peer may be as long as the peer writes (a game asked from a small node was
+  cut off mid-file), an automatic app fix goes back to the model that wrote the app, and an answer cut off
+  before the end of its file says so.
+- **The app.** A command palette (Ctrl+K or the search button), one scale for text sizes and corners, every
+  UI string checked for an Italian translation in CI, settings usable on the Galaxy Fold cover screen.
+- **Under the hood.** App updates follow release tags (`LOCALMESH_UPDATE_CHANNEL=main` for every commit), a
+  documented GPU governor with leases for outside programs and an MCP server (`localmesh gpu-mcp`), a public
+  agent-fidelity suite (`scripts/agent_fidelity.py`), mypy on the protocol modules, and `api.py`/`app.js`
+  split into modules.
+
 ## Highlights (v0.5.0)
 
 - **LocalMesh governs the GPU.** One queue decides whether the chat model, the image worker or the video model
