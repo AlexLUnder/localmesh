@@ -165,6 +165,12 @@ def register(app, ctx) -> None:
         steps = {"low": 20, "fast": 20, "high": 50}.get((req.quality or "").lower(), 30)
         body = {"prompt": req.prompt, "width": width, "height": height, "num_frames": 24 * secs + 1, "steps": steps,
                 "seed": req.seed, "image_base64": req.input_reference_base64}
+        negative = (req.model_extra or {}).get("negative_prompt")
+        if isinstance(negative, str) and negative.strip():
+            # what the clip must not show, as its own list (the model follows it far better than "no X" in the prompt)
+            from localmesh.runtime.video_worker import NEGATIVE
+
+            body["negative_prompt"] = f"{negative.strip()[:2000]}, {NEGATIVE}"  # on top of the usual quality list
         job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
                "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
                "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}

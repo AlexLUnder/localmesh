@@ -45,3 +45,20 @@ the owner's disk.
 
 The web app lists the characters as chips at the top of the voice panel ("Voice only" first). The choice is
 remembered per device.
+
+## Expression loops (video)
+
+`localmesh character-loops <id> --url http://<gpu-node>:8000` renders short clips of the character's
+expressions (listen, think, smile, nod, surprised), in a few variants each, from a reference photo, on a node
+with the video model, and saves them as `face/loops/<expression>-<n>.mp4` with `face/loops/loops.json` (prompt,
+seed, size, render time; `chosen` to mark the keepers). The lips stay closed in every loop: the face's mouth layer
+does the talking. Settings in `character.json`:
+
+```json
+"loops": {"reference": "face/claudia-front.jpg", "look": "A woman with a glossy black jaw-length bob, ...",
+          "size": "832x1056"}
+```
+
+Clips are rendered one at a time under the GPU governor (the chat model is stopped and restarted by it): about
+6-12 minutes each on an RTX 4090, so a full set is an hour or two. Clips already in the folder are skipped, so an
+interrupted run can simply be started again.

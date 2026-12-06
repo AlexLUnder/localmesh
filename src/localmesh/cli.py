@@ -848,6 +848,33 @@ def voice_cmd(
         console.print(name)
 
 
+@app.command(name="character-loops")
+def character_loops_cmd(
+    character: str = typer.Argument(..., help="Character id (a folder in ~/.localmesh/characters)."),
+    url: str = typer.Option("http://127.0.0.1:8000", "--url", help="The node with the video model (GPU governor)."),
+    token_file: Optional[Path] = typer.Option(None, "--token-file", help="Token for that node (default ~/.localmesh/token)."),
+    variants: int = typer.Option(2, "--variants", min=1, max=5, help="Clips per expression (different seeds)."),
+    expression: Optional[list[str]] = typer.Option(None, "--expression", help="Only these expressions (repeatable)."),
+) -> None:
+    """Render a character's expression loops (listen, think, smile, nod, surprised) on the GPU node."""
+    from localmesh.character_loops import EXPRESSIONS, render_loops
+    from localmesh.characters import characters_dir
+
+    folder = characters_dir() / character
+    if not (folder / "character.json").exists():
+        console.print(f"[red]No character '{character}' in {characters_dir()}[/red]")
+        raise typer.Exit(code=1)
+    bad = [e for e in (expression or []) if e not in EXPRESSIONS]
+    if bad:
+        console.print(f"[red]Unknown expressions: {', '.join(bad)} (known: {', '.join(EXPRESSIONS)})[/red]")
+        raise typer.Exit(code=1)
+    path = token_file or Path.home() / ".localmesh" / "token"
+    token = os.environ.get("LOCALMESH_TOKEN") or (path.read_text(encoding="utf-8").strip() if path.exists() else None)
+    done = render_loops(folder, url, token, expressions=expression or None, variants=variants,
+                        say=lambda m: console.print(m))
+    console.print(f"[green]{len(done)} clips rendered into {folder / 'face' / 'loops'}[/green]")
+
+
 @app.command(name="gpu-mcp")
 def gpu_mcp_cmd(
     url: str = typer.Option("http://127.0.0.1:8000", "--url", help="The LocalMesh node whose GPU governor to use."),
