@@ -17,6 +17,13 @@ export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 const IT = {
   // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
   "7 days": "7 giorni",
+  "Actions": "Azioni",
+  "Recent chats": "Chat recenti",
+  "Go to": "Vai a",
+  "Search: new chat, settings, library, a chat…": "Cerca: nuova chat, impostazioni, libreria, una chat…",
+  "Nothing found": "Nessun risultato",
+  "Search and go (Ctrl+K)": "Cerca e vai (Ctrl+K)",
+  "Search and go": "Cerca e vai",
   "The app is incomplete: the answer stopped before the end of the file. Press Regenerate.":
     "L'app è incompleta: la risposta si è fermata prima della fine del file. Premi Rigenera.",
   "30 days": "30 giorni",
@@ -131,7 +138,7 @@ const IT = {
   "Experience Mode": "Modalità",
   "Clean everyday experience": "Esperienza semplice di tutti i giorni",
   "Power-user telemetry, Mesh topology, Deep Think, KB & overrides": "Telemetria avanzata, topologia Mesh, Deep Think, KB e override",
-  "Canvas": "Canvas",
+  "Canvas": "Tela",
   "Export": "Esporta",
   "Export conversation as Markdown": "Esporta la conversazione in Markdown",
   "Mobile Navigation": "Navigazione",

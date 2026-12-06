@@ -1538,7 +1538,7 @@ html, body, .app-shell, .center-stage {
 #activeTargetPill.target-pill {
   display: block;
   flex: 0 1 220px;
-  min-width: 0;
+  min-width: 72px; /* below that it is an unreadable sliver: hidden instead (see canvas-open below) */
   max-width: 220px;
   font-size: var(--fs-xs);
   padding: 5px 9px;
@@ -1551,6 +1551,10 @@ html, body, .app-shell, .center-stage {
   .app-shell.canvas-open #activeTargetPill.target-pill {
     max-width: 120px;
   }
+}
+/* opened Fold in landscape with the canvas open: the chat column is too narrow for the device pill */
+@media (max-width: 1000px) {
+  .app-shell.canvas-open #activeTargetPill.target-pill { display: none; }
 }
 @media (max-width: 720px) {
   #activeTargetPill.target-pill {
@@ -1981,4 +1985,28 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 @media (max-width: 899px) {
   #systemModal { padding: 0; }
   #systemModal .modal { width: 100%; height: 100%; border-radius: 0; border: none; padding-top: env(safe-area-inset-top); }
+}
+
+/* ---- command palette (Ctrl+K / search button): centred box, full width on phones and the Fold cover ---- */
+.palette-backdrop { position: fixed; inset: 0; z-index: 80; display: none; justify-content: center; align-items: flex-start;
+  padding: max(12vh, calc(env(safe-area-inset-top) + 12px)) 16px 16px; background: rgba(3, 6, 10, 0.55); backdrop-filter: blur(4px); }
+.palette-backdrop.open { display: flex; animation: fadeSlideUp 0.16s var(--ease); }
+.palette { width: min(560px, 100%); max-height: min(70vh, 560px); display: flex; flex-direction: column; overflow: hidden;
+  background: var(--bg-elev); border: 1px solid var(--border-bright); border-radius: var(--radius); box-shadow: var(--shadow); }
+.palette-search { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--border);
+  color: var(--muted); flex-shrink: 0; }
+.palette-search input { flex: 1; min-width: 0; background: transparent; border: none; outline: none; color: var(--text);
+  font: inherit; font-size: var(--fs-base); min-height: 32px; }
+.palette-list { overflow-y: auto; padding: 6px; min-height: 0; }
+.palette-group { margin: 8px 8px 4px; font-size: var(--fs-2xs); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+.palette-item { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 44px; padding: 8px 10px; border: none;
+  border-radius: var(--r-md); background: transparent; color: var(--text); font: inherit; font-size: var(--fs-lg); text-align: left; cursor: pointer; }
+.palette-item span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-item svg { flex-shrink: 0; color: var(--muted); }
+.palette-item.active, .palette-item:hover { background: var(--surface-2); }
+.palette-item.active svg { color: var(--accent); }
+.palette-empty { padding: 18px 12px; font-size: var(--fs-md); color: var(--muted); text-align: center; }
+@media (max-width: 699px) {
+  .palette-backdrop { padding: calc(env(safe-area-inset-top) + 8px) 8px 8px; }
+  .palette { max-height: 80vh; }
 }

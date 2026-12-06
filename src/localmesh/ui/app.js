@@ -12,6 +12,7 @@ import {
 } from "/assets/settings-panels.js";
 import { bindMediaJobs, sendCadPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
 import { bindDictation } from "/assets/dictation.js";
+import { initPalette } from "/assets/palette.js";
 
 // the settings panels (settings-panels.js) use these helpers of the page; function declarations are hoisted
 bindSettingsPanels({ showToast, num, applySystemData, pullModelInUI });
@@ -2733,7 +2734,9 @@ if (mNavSystem) {
 (() => {
   const isMobile = () => window.innerWidth <= 900;
   const hubPanel = document.getElementById("hubPanel");
+  const paletteEl = () => document.getElementById("paletteBackdrop");
   const anyOverlay = () => systemModal.classList.contains("open") || hubPanel.classList.contains("open")
+    || Boolean(paletteEl()?.classList.contains("open"))
     || appShell.classList.contains("mobile-drawer-open")
     || (isMobile() && appShell.classList.contains("canvas-open"));
   let ignorePop = false;
@@ -2748,16 +2751,22 @@ if (mNavSystem) {
   mo.observe(systemModal, { attributes: true, attributeFilter: ["class"] });
   mo.observe(appShell, { attributes: true, attributeFilter: ["class"] });
   mo.observe(hubPanel, { attributes: true, attributeFilter: ["class"] });
+  // the palette is created after this block runs: observe it once it exists
+  setTimeout(() => { if (paletteEl()) mo.observe(paletteEl(), { attributes: true, attributeFilter: ["class"] }); }, 0);
   window.addEventListener("popstate", () => {
     if (ignorePop) { ignorePop = false; return; }
     wasOpen = false;
-    if (hubPanel.classList.contains("open")) document.getElementById("hubCloseBtn").click();
+    if (paletteEl()?.classList.contains("open")) paletteEl().classList.remove("open");
+    else if (hubPanel.classList.contains("open")) document.getElementById("hubCloseBtn").click();
     else if (systemModal.classList.contains("open")) closeModal();
     else if (isMobile() && appShell.classList.contains("canvas-open")) { appShell.classList.remove("canvas-open"); setMobileNavActive(mNavChat); }
     else if (appShell.classList.contains("mobile-drawer-open")) appShell.classList.remove("mobile-drawer-open");
     if (anyOverlay()) { history.pushState({ lmOverlay: true }, ""); wasOpen = true; }
   });
 })();
+
+// Command palette (Ctrl+K / the search button): jump to a new chat, a settings section, Activity, Library, a chat
+initPalette();
 
 // Activity (jobs) and Library (everything made), in a panel over the chat
 const hub = initHub({
