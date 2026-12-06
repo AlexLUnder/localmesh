@@ -244,3 +244,42 @@ def test_a_failed_fix_keeps_the_app_instead_of_failing_the_answer(monkeypatch) -
     res = pipe.run("Crea un gioco arcade giocabile in HTML", explicit_roles=[SpecialistRole.CODER])
     assert extract_best_html_block(res.steps[0].output) == GOOD
     assert "may not work" in (res.steps[0].notice or "")
+
+
+def test_a_peer_step_asks_for_the_peers_reply_limit_not_this_nodes(monkeypatch) -> None:
+    from localmesh.mesh.coordinator import PeerHealth
+
+    pipe, prompts = _peer_pipeline(monkeypatch, [FIXED])
+    seen = []
+    orig = pipe.mesh.invoke_remote
+    monkeypatch.setattr(pipe.mesh, "invoke_remote", lambda p, r, pr, **k: seen.append(k["max_tokens"]) or orig(p, r, pr, **k))
+    monkeypatch.setattr(pipe.mesh, "cached_health", lambda peer, **k: PeerHealth(name=peer.name, url=peer.url, online=True,
+                                                                                 max_output_tokens=32768))
+    pipe.run("Crea un gioco arcade giocabile in HTML", explicit_roles=[SpecialistRole.CODER], max_tokens=4096)
+    assert seen == [32768]
+
+
+def test_an_app_cut_off_before_the_end_says_so(monkeypatch) -> None:
+    from localmesh.orchestrator.pipeline import _INCOMPLETE_APP_NOTICE
+
+    half = "<!DOCTYPE html><html><body><script>const hotbar = [1, 2,"
+    pipe, _ = _peer_pipeline(monkeypatch, [half])
+    # the peer answer is an unclosed ```html block
+    orig = pipe.mesh.invoke_remote
+
+    def cut(p, r, pr, **k):
+        res = orig(p, r, pr, **k)
+        return res.model_copy(update={"output": res.output.rsplit("```", 1)[0]})
+
+    monkeypatch.setattr(pipe.mesh, "invoke_remote", cut)
+    res = pipe.run("Crea un gioco arcade giocabile in HTML", explicit_roles=[SpecialistRole.CODER])
+    assert _INCOMPLETE_APP_NOTICE in (res.steps[0].notice or "")
+
+
+def test_health_tells_peers_how_long_an_answer_it_writes(tmp_path) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+
+    h = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite")).get("/health").json()
+    assert isinstance(h["max_output_tokens"], int) and h["max_output_tokens"] > 0
