@@ -2901,10 +2901,11 @@ def create_app(
 
     from contextlib import nullcontext as _nullcontext
 
-    def _flux_lease():
-        """With the governor the image worker renders only in a flux turn LocalMesh prepared."""
+    def _flux_lease(cancel: Optional[threading.Event] = None):
+        """With the governor the image worker renders only in a flux turn LocalMesh prepared. `cancel` stops the
+        wait for that turn (Stop in Activity)."""
         if gov is not None and "flux" in gov.tenants:
-            return gov.lease("flux", timeout_s=900)
+            return gov.lease("flux", timeout_s=900, cancel=cancel)
         return _nullcontext()
 
 
@@ -2972,9 +2973,14 @@ def create_app(
         t0 = time.perf_counter()
         try:
             job["status"] = "in_progress"
-            with gov.lease("video", timeout_s=3600):
+            cancel = job.setdefault("_cancel", threading.Event())
+            with gov.lease("video", timeout_s=3600, cancel=cancel):
+                if cancel.is_set():
+                    raise _gg.GpuBusy("cancelled")
                 job["_rendering"] = True
                 data = vt.generate(body)
+            if cancel.is_set():
+                raise _gg.GpuBusy("cancelled")  # stopped while rendering: the partial clip is dropped
             # kept in the library under the job's id: the clip outlives a restart and the job list
             stored = _library_add("video", job["prompt"], {"video.mp4": data}, item_id=job["id"],
                                   session_id=job.get("session_id"),
@@ -2986,6 +2992,9 @@ def create_app(
                        render_s=round(time.perf_counter() - t0), library_id=job["id"] if stored else None)
             _record_media("wan2.2-ti2v-5b", "video", t0)
         except Exception as exc:
+            if job.get("_cancel") is not None and job["_cancel"].is_set():
+                job.update(status="cancelled", error=None)
+                return
             job.update(status="failed", error={"message": str(exc)[:500]})
             _record_media("wan2.2-ti2v-5b", "video", t0, error=str(exc)[:200])
         finally:

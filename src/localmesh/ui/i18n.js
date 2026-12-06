@@ -18,6 +18,7 @@ const IT = {
   // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
   "7 days": "7 giorni",
   "Voice conversation": "Conversazione a voce",
+  "Answer": "Risposta",
   "Voice only": "Solo voce",
   "The character's face could not be loaded:": "Impossibile caricare il volto del personaggio:",
   "Hands-free: talk without pressing": "Mani libere: parla senza premere",

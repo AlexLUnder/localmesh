@@ -224,7 +224,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   with their prompt and chat; `/api/library`, and `/api/jobs` lists every long-running job in one place. Agent
   history bounded to 50 runs, memory sessions LRU (200), evicted CAD folders deleted, startup sweep of old agent
   workspaces and part folders. Videos survive a restart (`/v1/videos/{id}` falls back to the library).
-- [ ] Show library items again in restored chats; one cancel API across job kinds (with the Activity view, phase 12).
+- [x] Library items in restored chats go back where they were made among the messages (they were all appended at the bottom); one Stop across job kinds (2026-12-06): `POST /api/jobs/{kind}/{id}/cancel` for images (no more waiting for the turn; those already made stay), videos (also mid-render: the worker leaves the denoising loop at the next step), parts, agent runs and answers being written, which Activity now lists from any device.
 - [x] Fix the stuck `active_jobs` counter when a streamed run fails before its worker starts.
 - [x] `/health` never blocks: pool stats answer from the last snapshot during a model load, telemetry is cached
   for 2 s (no nvidia-smi per call), the swap log is bounded.

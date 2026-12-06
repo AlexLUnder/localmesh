@@ -195,8 +195,12 @@ def main() -> None:
             frames = req.num_frames - (req.num_frames - 1) % 4  # Wan needs 4k+1 frames
             gen = torch.Generator("cpu").manual_seed(req.seed if req.seed is not None else secrets.randbelow(2**31))
 
+            STATE["cancel"] = False
+
             def on_step(pipe, step, timestep, kwargs):
                 STATE["progress"] = (step + 1) / req.steps
+                if STATE.get("cancel"):
+                    pipe._interrupt = True  # diffusers leaves the denoising loop at the next step
                 return kwargs
 
             pipe = STATE["pipe"]
@@ -246,6 +250,8 @@ def main() -> None:
                 out = STATE["i2v"](image=img, **common).frames[0]
             else:
                 out = pipe(**common).frames[0]
+            if STATE.get("cancel"):
+                raise HTTPException(status_code=499, detail="cancelled")
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "clip.mp4"
                 export_to_video(out, str(path), fps=req.fps)
@@ -278,6 +284,12 @@ def main() -> None:
                     os._exit(3)
 
                 threading.Thread(target=bye, daemon=True).start()
+
+    @app.post("/cancel")
+    def cancel() -> dict:
+        """Stop the clip being rendered (LocalMesh's Stop in Activity)."""
+        STATE["cancel"] = bool(STATE["busy"])
+        return {"cancelling": STATE["cancel"]}
 
     @app.post("/unload")
     def unload() -> dict:

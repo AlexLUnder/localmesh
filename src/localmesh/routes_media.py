@@ -238,19 +238,26 @@ def register(app, ctx) -> None:
         data = []
         session_id = (req.model_extra or {}).get("session_id")
         job = {"id": f"img_{uuid.uuid4().hex[:16]}", "kind": "image", "status": "running", "prompt": req.prompt,
-               "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id}
+               "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id,
+               "_cancel": threading.Event()}
         ctx.image_jobs[job["id"]] = job
         while len(ctx.image_jobs) > 50:
             ctx.image_jobs.pop(next(iter(ctx.image_jobs)))
         for i in range(req.n):
             t0 = time.perf_counter()
+            if job["_cancel"].is_set():  # Stop in Activity: the images already made stay
+                job["status"] = "cancelled"
+                break
             try:
-                with ctx._flux_lease():
+                with ctx._flux_lease(job["_cancel"]):
                     out = ctx.images.generate(req.prompt, width=width, height=height, steps=steps,
                                           guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
                                           seed=None if req.seed is None else req.seed + i,
                                           references_b64=req.reference_images_base64)
             except ctx._gg.GpuBusy as exc:
+                if job["_cancel"].is_set():
+                    job["status"] = "cancelled"
+                    break
                 job.update(status="failed", error=str(exc))
                 return ctx._media_error(MediaError(503, str(exc), retry_after_s=60))
             except MediaError as exc:
@@ -270,7 +277,10 @@ def register(app, ctx) -> None:
             else:
                 item["b64_json"] = b64
             data.append(item)
-        job["status"] = "completed"
+        if job["status"] != "cancelled":
+            job["status"] = "completed"
+        elif not data:
+            return JSONResponse(status_code=499, content=openai_error("The image was cancelled.", status=499))
         return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
 
     @app.post("/v1/audio/transcriptions")
