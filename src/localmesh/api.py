@@ -731,8 +731,8 @@ def _scope_allows(scope: str, method: str, path: str) -> bool:
         return True
     if path.startswith("/v1/") or path == "/v1":
         return True  # the model APIs: every scope
-    if scope == "api":  # the model APIs: OpenAI (/v1), the image worker (/flux), Ollama's chat endpoints
-        return path.startswith("/flux/") or path in _OLLAMA_PATHS
+    if scope == "api":  # the model APIs: OpenAI (/v1), the image worker (/flux), Ollama's chat endpoints, GPU leases
+        return path.startswith("/flux/") or path in _OLLAMA_PATHS or path == "/api/gpu" or path.startswith("/api/gpu/leases")
     if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs
         return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender"}) or (
             method == "POST" and path == "/api/tools/blender/run")
@@ -950,6 +950,8 @@ def create_app(
         if gpu_ollama:
             # models apps pick on Ollama, forwarded by LocalMesh's Ollama API, take the card like any other job
             _tenants["ollama"] = _gg.OllamaTenant("ollama", gpu_ollama[0])
+        # programs outside LocalMesh (training runs, other apps' tests) ask for the card with a lease
+        _tenants["external"] = _gg.ExternalProgramTenant("external")
         gov = _gg.GpuGovernor(_tenants, "llm", janitor=_gg.OllamaJanitor(gpu_ollama) if gpu_ollama else None,
                               lock_path=gpu_lock_path)
 
@@ -978,6 +980,8 @@ def create_app(
                 gov.release(tenant)
 
     _governor_gate = _GovernorGate() if gov is not None else None
+    gpu_leases = (_gg.ExternalLeases(gov) if gov is not None
+                  and isinstance(gov.tenants.get("external"), _gg.ExternalProgramTenant) else None)
 
     def _governor_bring_llm(notify=None, cancel=None) -> None:
         """Make sure the chat model holds the card before a model is picked (it may be stopped for a turn)."""

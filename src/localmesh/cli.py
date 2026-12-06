@@ -811,6 +811,24 @@ def mcp_stdio_cmd(
         server.serve_stdio()
 
 
+@app.command(name="gpu-mcp")
+def gpu_mcp_cmd(
+    url: str = typer.Option("http://127.0.0.1:8000", "--url", help="The LocalMesh node whose GPU governor to use."),
+    token_file: Optional[Path] = typer.Option(
+        None, "--token-file", help="File with the owner token or an api-scope device token (default: LOCALMESH_TOKEN, "
+        "then ~/.localmesh/token)."
+    ),
+) -> None:
+    """Stdio MCP server with gpu_status / gpu_acquire / gpu_renew / gpu_release (leases on the node's GPU)."""
+    from localmesh.mcp.gpu_server import GpuMCPServer
+
+    token = os.environ.get("LOCALMESH_TOKEN") if token_file is None else None
+    path = token_file or Path.home() / ".localmesh" / "token"
+    if not token and path.exists():
+        token = path.read_text(encoding="utf-8").strip()
+    GpuMCPServer(url, token or None).serve_stdio()
+
+
 @app.command(name="kb-add")
 def kb_add_cmd(
     folder: Path = typer.Argument(..., help="Local folder to index into the persistent Knowledge Base."),

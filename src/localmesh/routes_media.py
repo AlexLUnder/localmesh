@@ -26,7 +26,37 @@ def register(app, ctx) -> None:
         out["variant"] = {"available": bool(ctx.alt_filenames), "default": "alt" if ctx.alt_default["on"] and ctx.alt_filenames else "main"}
         if ctx.gov.janitor is not None:
             out["ollama"] = {"loaded": ctx.gov.janitor.loaded(), "unloaded": ctx.gov.janitor.unloaded[-10:]}
+        if ctx.gpu_leases is not None:
+            out["leases"] = ctx.gpu_leases.status()
         return out
+
+    def _leases():
+        if ctx.gpu_leases is None:
+            raise HTTPException(status_code=404, detail="GPU leases need the GPU governor (serve --gpu-governor).")
+        return ctx.gpu_leases
+
+    @app.post("/api/gpu/leases")
+    def gpu_lease_acquire(body: dict) -> Any:
+        """A program outside LocalMesh takes the card: blocks until the governor frees it (up to wait_s)."""
+        from localmesh.runtime.gpu_governor import GpuBusy
+
+        try:
+            return _leases().acquire(str(body.get("program") or ""), ttl_s=body.get("ttl_s"), wait_s=body.get("wait_s"))
+        except GpuBusy as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    @app.post("/api/gpu/leases/{lease_id}/renew")
+    def gpu_lease_renew(lease_id: str, body: dict = None) -> dict:
+        try:
+            return _leases().renew(lease_id, (body or {}).get("ttl_s"))
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Unknown or expired lease.") from None
+
+    @app.delete("/api/gpu/leases/{lease_id}")
+    def gpu_lease_release(lease_id: str) -> dict:
+        if not _leases().release(lease_id):
+            raise HTTPException(status_code=404, detail="Unknown or expired lease.")
+        return {"released": True}
 
     @app.post("/api/gpu/variant")
     def gpu_set_variant(body: dict, request: Request = None) -> dict:
