@@ -267,7 +267,8 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] **Settings as pages.** The Control Center is now "Settings": a fixed-size page (no jumping between tabs)
   with a left nav on desktop (Models, This computer, Network and devices, Appearance and preferences, then
   Tools: project agent, knowledge base, connect apps and IDEs) and one scrolling tab row, full screen, on phones.
-- [ ] Tokens and base components; command palette.
+- [x] Tokens and base components (2026-12-06): one scale for text sizes (`--fs-2xs`…`--fs-base`) and corners (`--r-xs`…`--r-pill`) used across styles.css and inline styles; shared pieces (`.hint`, `.row`, `.row-between`, `.box`, `.mono-box`, `.section-sep`); `scripts/ui_tokens_check.py` in CI (also caught two undefined colours, `--surface-1` and `--danger`, and hard-coded greens that ignored the light theme).
+- [ ] Command palette.
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 

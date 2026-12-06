@@ -44,6 +44,9 @@ jobs:
       - name: Every UI string has an Italian translation
         run: node scripts/i18n_check.mjs
 
+      - name: UI design tokens (defined variables, text and corner scale)
+        run: python scripts/ui_tokens_check.py
+
   matrix:
     name: Tests on ${{ matrix.os }} / Python ${{ matrix.python }}
     needs: test

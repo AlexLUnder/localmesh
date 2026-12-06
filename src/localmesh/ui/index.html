@@ -62,7 +62,7 @@
               <div id="statusPillSub" class="status-pill-sub">System &amp; Models</div>
             </div>
           </div>
-          <span style="color:var(--muted);" data-ico="settings" data-ico-size="15"></span>
+          <span class="text-muted" data-ico="settings" data-ico-size="15"></span>
         </button>
       </div>
     </aside>
@@ -93,7 +93,7 @@
       <div id="onboardingBanner" class="onboarding-banner">
         <div>
           <strong>Welcome to LocalMesh!</strong>
-          <div id="onboardingText" style="font-size:0.8rem;color:var(--muted);margin-top:2px;"></div>
+          <div id="onboardingText" style="font-size:var(--fs-md);color:var(--muted);margin-top:2px;"></div>
         </div>
         <button id="onboardingBtn" class="btn-pull" type="button">1-Click Setup</button>
         <button id="onboardingDismissBtn" class="onboarding-dismiss" type="button" aria-label="Dismiss" title="Dismiss">×</button>
@@ -216,7 +216,7 @@
           <button id="modePreviewBtn" class="seg-btn active" type="button">Preview</button>
           <button id="modeSourceBtn" class="seg-btn" type="button">Source</button>
         </div>
-        <span id="canvasMeta" style="font-size:0.72rem;color:var(--muted);"></span>
+        <span class="hint" id="canvasMeta"></span>
       </div>
       <div id="canvasBody" class="canvas-body"></div>
     </section>
@@ -244,7 +244,7 @@
       <div class="modal-body">
         <div class="modal-tab-panel" data-panel="models">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
-            <span style="font-size:0.82rem;color:var(--muted);">Hardware Tier:</span>
+            <span class="hint-md">Hardware Tier:</span>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <select id="tierSelect">
                 <option value="0">Tier 0 · Ultra-Light (4 GB)</option>
@@ -258,14 +258,14 @@
             </div>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:6px;">
-            <span style="font-size:0.82rem;color:var(--muted);">Context Window:</span>
+            <span class="hint-md">Context Window:</span>
             <select id="contextPresetSelect">
               <option value="compact">Compact (8K · faster, less VRAM)</option>
               <option value="auto">Auto by Tier (balanced)</option>
               <option value="extended">Extended (up to 128K on Tier 2 · long docs &amp; chats)</option>
             </select>
           </div>
-          <div id="contextBudgetInfo" style="font-size:0.74rem;color:var(--muted);margin-bottom:12px;"></div>
+          <div id="contextBudgetInfo" style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:12px;"></div>
           <div id="gpuStatusNote" class="gpu-status-note" role="status" hidden></div>
           <div id="gpuBusyNote" class="gpu-busy-note" role="status" hidden></div>
           <div id="specialistList" class="spec-grid"></div>
@@ -312,25 +312,25 @@
             <button id="benchStopBtn" class="btn-ghost" type="button" hidden>Stop</button>
             <span id="benchStatus" class="bench-status" role="status"></span>
           </div>
-          <div id="onDeviceCard" style="margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--surface-2);border:1px solid var(--border);">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <div id="onDeviceCard" style="margin-top:16px;padding:12px 14px;border-radius:var(--r-lg);background:var(--surface-2);border:1px solid var(--border);">
+            <div class="row-between" style="margin-bottom:6px;">
               <div>
-                <strong style="font-size:0.84rem;">On-Device WebGPU (Phone Offline Mode)</strong>
-                <span id="onDeviceStatus" style="font-size:0.72rem;color:var(--muted);margin-left:8px;">Not loaded</span>
+                <strong class="text-md">On-Device WebGPU (Phone Offline Mode)</strong>
+                <span id="onDeviceStatus" style="font-size:var(--fs-xs);color:var(--muted);margin-left:8px;">Not loaded</span>
               </div>
               <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
                 <select id="onDeviceModelSelect"></select>
                 <button id="onDeviceLoadBtn" class="btn-pull" type="button"><span data-ico="download" data-ico-size="13"></span> Load to Device</button>
               </div>
             </div>
-            <div id="onDeviceProgText" style="font-size:0.72rem;color:var(--muted);">Run directly on your phone GPU (Adreno / Apple / Desktop WebGPU) even without Tailscale or internet.</div>
+            <div class="hint" id="onDeviceProgText">Run directly on your phone GPU (Adreno / Apple / Desktop WebGPU) even without Tailscale or internet.</div>
             <div class="meter" id="onDeviceMeterWrap" style="margin-top:6px;display:none;"><div class="meter-fill" id="onDeviceMeterFill" style="width:0%;"></div></div>
           </div>
           <div id="diskStorageSection" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--border);">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
               <div>
-                <strong style="font-size:0.84rem;">Local Disk Storage</strong>
-                <span id="diskTotalBadge" style="font-size:0.74rem;color:var(--muted);margin-left:8px;">0 GB used</span>
+                <strong class="text-md">Local Disk Storage</strong>
+                <span id="diskTotalBadge" style="font-size:var(--fs-xs);color:var(--muted);margin-left:8px;">0 GB used</span>
               </div>
               <button id="cleanUnusedBtn" class="btn-ghost" type="button" style="display:none;color:var(--warn);"><span data-ico="trash" data-ico-size="13"></span> Clean Unused</button>
             </div>
@@ -339,9 +339,9 @@
         </div>
 
         <div class="modal-tab-panel" data-panel="diag" style="display:none;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-            <span style="font-size:0.82rem;color:var(--muted);">Detected Specs &amp; Live Telemetry</span>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <div class="row-between" style="margin-bottom:10px;">
+            <span class="hint-md">Detected Specs &amp; Live Telemetry</span>
+            <div class="row">
               <button id="updateAppBtn" class="btn-ghost" type="button" title="Check and install LocalMesh updates from GitHub"><span data-ico="download" data-ico-size="14"></span> Check Updates</button>
               <button id="updateEngineBtn" class="btn-ghost" type="button" title="Download latest prebuilt llama.cpp runtime"><span data-ico="download" data-ico-size="14"></span> Update Engine</button>
               <button id="unloadVramBtn" class="btn-ghost" type="button"><span data-ico="broom" data-ico-size="14"></span> Free VRAM</button>
@@ -355,25 +355,25 @@
         </div>
 
         <div class="modal-tab-panel" data-panel="mesh" style="display:none;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <div class="row-between" style="margin-bottom:10px;">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <span style="font-size:0.82rem;color:var(--muted);">Execution Target:</span>
+              <span class="hint-md">Execution Target:</span>
               <select id="meshTargetSelect" title="Choose whether to auto-route to the best mesh node, stay local, or force a specific peer">
                 <option value="auto">Auto (Best in Mesh)</option>
                 <option value="local">This Device Only (Local)</option>
               </select>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <div class="row">
               <button id="scanLanBtn" class="btn-ghost" type="button"><span data-ico="search" data-ico-size="14"></span> Scan LAN / Tailscale</button>
               <button id="pairPinBtn" class="btn-ghost" type="button"><span data-ico="key" data-ico-size="14"></span> Pair PIN</button>
             </div>
           </div>
-          <div id="meshAdvisorCard" style="display:none;margin-bottom:10px;padding:11px 13px;border-radius:12px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.32);font-size:0.8rem;"></div>
+          <div id="meshAdvisorCard" style="display:none;margin-bottom:10px;padding:11px 13px;border-radius:var(--r-lg);background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.32);font-size:var(--fs-md);"></div>
           <div id="meshTopology"></div>
-          <div id="pairPinBox" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border-bright);font-size:0.8rem;"></div>
+          <div id="pairPinBox" style="display:none;margin-bottom:10px;padding:9px 12px;border-radius:var(--r-md);background:var(--surface-2);border:1px solid var(--border-bright);font-size:var(--fs-md);"></div>
           <div id="meshList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:10px;"></div>
           <div id="lanDiscoveredList" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;"></div>
-          <form id="addPeerForm" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <form class="row" id="addPeerForm">
             <input id="peerUrlInput" class="search-input" style="flex:1;min-width:190px;" type="url" placeholder="Add peer URL (e.g. http://100.x.y.z:8000)" aria-label="Peer URL" required />
             <input id="peerPinInput" class="search-input" style="width:110px;" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="PIN (opt.)" aria-label="Pairing PIN shown on the remote node" title="6-digit PIN from the remote node's Pair PIN button: pairs securely and stores its access token" />
             <select id="peerEngineSelect">
@@ -384,15 +384,15 @@
             <input id="peerApiKeyInput" class="search-input" style="display:none;width:150px;" type="password" autocomplete="off" placeholder="API key (optional)" aria-label="API key for this peer" />
             <button class="btn-pull" type="submit"><span data-ico="plus" data-ico-size="14"></span> Add Peer</button>
           </form>
-          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--border);">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-              <strong style="font-size:0.82rem;">LAN VRAM Pooling (llama.cpp RPC · Optional)</strong>
-              <span id="rpcStatusBadge" style="font-size:0.72rem;color:var(--muted);">Off</span>
+          <div class="section-sep">
+            <div class="row-between" style="margin-bottom:6px;">
+              <strong class="text-md">LAN VRAM Pooling (llama.cpp RPC · Optional)</strong>
+              <span class="hint" id="rpcStatusBadge">Off</span>
             </div>
-            <div style="font-size:0.74rem;color:var(--muted);margin-bottom:8px;">
+            <div style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:8px;">
               Pool VRAM across wired LAN PCs running <code>localmesh rpc-worker</code> to load larger single models (70B+). Trusted Ethernet LAN only.
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+            <div class="row">
               <input id="rpcWorkersInput" class="search-input" style="flex:1;min-width:190px;" type="text" placeholder="Comma-separated workers (e.g. 192.168.1.50:50052)" />
               <button id="saveRpcWorkersBtn" class="btn-ghost" type="button">Save RPC</button>
             </div>
@@ -451,7 +451,7 @@
         </div>
 
         <div class="modal-tab-panel" data-panel="kb" style="display:none;">
-          <div style="font-size:0.82rem;color:var(--muted);margin-bottom:10px;">
+          <div class="hint-md" style="margin-bottom:10px;">
             Index local folders (Markdown, text, code, CSV, PDF, Excel) into an on-disk search index. Turn on
             <strong>Knowledge Base</strong> in the composer's <strong>+</strong> menu to let answers cite them. Nothing leaves this machine, and no VRAM is used.
           </div>
@@ -459,7 +459,7 @@
             <input id="kbPathInput" class="search-input" style="flex:1;min-width:220px;" type="text" placeholder="Folder path on this machine (e.g. ~/Documents/progetti)" aria-label="Folder to index" required />
             <button id="kbIndexBtn" class="btn-pull" type="submit">Index folder</button>
           </form>
-          <div id="kbStatus" style="font-size:0.78rem;color:var(--muted);margin-bottom:8px;">Loading…</div>
+          <div id="kbStatus" style="font-size:var(--fs-sm);color:var(--muted);margin-bottom:8px;">Loading…</div>
           <div id="kbSources" style="display:flex;flex-direction:column;gap:4px;max-height:260px;overflow:auto;margin-bottom:10px;"></div>
           <button id="kbClearBtn" class="btn-ghost" type="button" style="color:var(--err);">Clear Knowledge Base</button>
         </div>
@@ -491,7 +491,7 @@
         </div>
 
         <div class="modal-tab-panel" data-panel="connect" style="display:none;">
-          <div style="font-size:0.82rem;color:var(--muted);margin-bottom:10px;">
+          <div class="hint-md" style="margin-bottom:10px;">
             Use this LocalMesh node from <strong>Claude Code</strong>, <strong>Cline / Continue / Cursor</strong>, <strong>MCP</strong>, or your phone — 100% private.
           </div>
           <div id="connectCards" style="display:flex;flex-direction:column;gap:10px;"></div>
