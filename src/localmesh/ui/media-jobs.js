@@ -1,7 +1,7 @@
 // Printable parts, videos and spoken replies started from the chat, split out of app.js; app.js binds the page
 // helpers they use.
 import { apiFetch, errorMessage } from "/assets/api.js";
-import { t } from "/assets/i18n.js";
+import { currentLang, t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
 
@@ -244,7 +244,8 @@ export async function speakOnServer(text, btn, idleHtml, playingHtml) {
     const res = await apiFetch("/v1/audio/speech", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ input: text.slice(0, 4000), response_format: "mp3" }),
+      // WAV + the language: a local Piper voice answers when there is one (much faster); else the speech server
+      body: JSON.stringify({ input: text.slice(0, 4000), response_format: "wav", language: (currentLang() || "en").slice(0, 2) }),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const url = URL.createObjectURL(await res.blob());

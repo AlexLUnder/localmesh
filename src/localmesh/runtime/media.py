@@ -168,6 +168,10 @@ class SpeechService:
         self._models = (time.monotonic(), data)
         return data
 
+    def _is_localmesh(self) -> bool:
+        """The speech server is another LocalMesh node (its model list names LocalMesh's own models)."""
+        return any(str(m.get("owned_by") or "") == "localmesh" for m in self.models())
+
     def _pick(self, task: str, wanted: Optional[str]) -> Optional[str]:
         ids = [m["id"] for m in self.models() if m.get("task") == task]
         if wanted and wanted in ids:
@@ -199,6 +203,8 @@ class SpeechService:
         if chosen is None:
             raise MediaError(503, "No text-to-speech model is installed in Speaches.")
         payload = {**body, "model": chosen}
+        if not self._is_localmesh():
+            payload.pop("language", None)  # LocalMesh's own hint (a Piper voice by language); Speaches does not take it
         voice = payload.get("voice")
         if not voice or voice in _OPENAI_VOICES:  # OpenAI voice names mean "the default voice" here
             if self.voice:

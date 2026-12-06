@@ -25,7 +25,8 @@ from localmesh.runtime.voice_text import SentenceStream
 
 #: a spoken answer is short; a written part asked on purpose (code, a table) still fits
 VOICE_MAX_TOKENS = 1500
-#: with no first sentence after this long, a short "let me think" is said (only with a fast local voice)
+#: when the model has not started to answer after this long (a queue, a GPU turn), a short "let me think" is
+#: said (only with a fast local voice)
 FILLER_AFTER_S = 1.2
 _LANG_NAMES = {"it": "Italian", "en": "English", "es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese"}
 _FILLERS = {"it": ["Mmh, fammi pensare.", "Vediamo un po'."], "en": ["Hmm, let me think.", "Let's see."]}
@@ -54,7 +55,8 @@ def register(app, ctx) -> None:
         if voice:
             return ctx.piper_tts.synthesize(text, voice)
         if ctx.speech is not None:
-            resp = ctx.speech.speech({"input": text, "response_format": "wav"})
+            # `language` lets a speech server that is another LocalMesh node answer with its own Piper voice
+            resp = ctx.speech.speech({"input": text, "response_format": "wav", "language": lang})
             if resp.status_code < 400:
                 return resp.content
             raise MediaError(resp.status_code, f"speech server: HTTP {resp.status_code}")
@@ -160,9 +162,11 @@ def register(app, ctx) -> None:
                 except ValueError:
                     continue
                 if event == "token":
+                    if not got_tokens:
+                        timing["first_token_ms"] = ms()
                     got_tokens = True
+                    filler_at = None  # the answer is being written: its first sentence is about to be spoken
                     for piece in sentences.feed(str(data.get("text") or "")):
-                        filler_at = None
                         yield spoken(piece)
                 elif event == "step_start":
                     yield line(type="status", model=data.get("model_id"))

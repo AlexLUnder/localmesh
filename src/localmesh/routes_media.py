@@ -275,13 +275,27 @@ def register(app, ctx) -> None:
 
     @app.post("/v1/audio/speech")
     def audio_speech(req: SpeechRequest) -> Any:
-        """OpenAI text-to-speech, run by Speaches (Kokoro on the CPU)."""
+        """OpenAI text-to-speech: a local Piper voice when one fits, else Speaches (Kokoro on the CPU)."""
+        t0 = time.perf_counter()
+        body = req.model_dump(exclude_none=True)
+        # a local Piper voice answers when the caller names one, or names a language it has a voice for, and takes
+        # WAV (the voice mode of another node, the web app's read-aloud): 0.1-0.5 s instead of seconds
+        language = str(body.pop("language", "") or "")
+        if ctx.piper_tts is not None and (req.response_format or "").lower() == "wav":
+            installed = ctx.piper_tts.voices()
+            voice = req.voice if req.voice in installed else (ctx.piper_tts.voice_for(language) if language else None)
+            if voice:
+                try:
+                    wav = ctx.piper_tts.synthesize(req.input, voice)
+                    ctx._record_media(voice, "speech", t0)
+                    return Response(content=wav, media_type="audio/wav")
+                except Exception as exc:  # fall back to the speech server
+                    _log.warning("Piper voice %s failed: %s", voice, exc)
         if ctx.speech is None:
             return JSONResponse(status_code=404, content=openai_error(
                 "No speech server is configured on this node (serve --speech-url URL).", status=404))
-        t0 = time.perf_counter()
         try:
-            resp = ctx.speech.speech(req.model_dump(exclude_none=True))
+            resp = ctx.speech.speech(body)
         except MediaError as exc:
             return ctx._media_error(exc)
         ctx._record_media(req.model or "tts", "speech", t0, error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
