@@ -293,11 +293,16 @@ to be cleared before any public use).
 - [ ] **0. Claudia live through LocalMesh.** It calls Qwen4 directly on omen (port 11450), so it bypasses the queue
   and the GPU governor ("Claudia is resting" during an image or video turn). Point it at omen's `/v1` with an
   `api` device token. A change in that project, not here.
-- [ ] **1. Voice mode v1.** One endpoint streams a spoken answer: transcript, then each sentence as text and audio
-  as soon as it is written (today read-aloud starts when the whole answer is done). Push-to-talk in the chat, the
-  conversation memory and the mesh as for typed chats, canned "let me think" after 1.2 s. Piper as a local voice
-  (a separate process, downloaded on demand: it is GPL, LocalMesh is MIT); Paola answers in 0.1-0.2 s against
-  ~1.4 s for the current voice on minisforum.
+- [x] **1. Voice mode v1 (2026-12-06).** `POST /api/voice/turn` streams a spoken answer as NDJSON: the transcript,
+  then each sentence as text and WAV as soon as the model has written it; the turn is an ordinary chat turn
+  (same session, memory, mesh, GPU queue; the "answer for speech" guidance is not saved). Push-to-talk panel in
+  the web app (the + menu or the palette: hold, or tap to start and tap to send; pressing while it speaks
+  interrupts), subtitles, the turn shown in the chat afterwards. Local voices with Piper in their own
+  environment (`localmesh voice install it_IT-paola-medium`, GPL, a separate process): 0.07 s per sentence on
+  minisforum once loaded. `/v1/audio/speech` answers with a Piper voice when the caller names one or a language
+  (so read-aloud and other nodes get it too). "Let me think" is said only when the model has not started after
+  1.2 s. Measured on minisforum with omen's Qwen4: transcription 0.9 s, first spoken sentence 2.3-2.9 s after
+  the end of the question (stage 3 is about the first part).
 - [ ] **2. Timing data for a face.** The emotion tag at the start of each sentence (at the end, the smile comes
   after the words), and the sounds with their durations from the synthesizer in the stream, so a mouth follows
   the words instead of the volume.

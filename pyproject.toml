@@ -77,6 +77,8 @@ files = [
     "src/localmesh/runtime/gpu_governor.py",
     "src/localmesh/mcp/gpu_server.py",
     "src/localmesh/updater.py",
+    "src/localmesh/runtime/piper.py",
+    "src/localmesh/runtime/voice_text.py",
 ]
 python_version = "3.11"
 follow_imports = "silent"
