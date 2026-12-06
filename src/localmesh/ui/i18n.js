@@ -7,12 +7,26 @@
 //
 // To add a string: put the English text as key in IT (exact match after trimming whitespace)
 // or add a [RegExp, replacement] pair to IT_PATTERNS for text with runtime values.
+// CI runs scripts/i18n_check.mjs: a fixed UI string with no entry here fails the build
+// (names that stay the same in Italian go in scripts/i18n_same.txt).
 
 const STORAGE_KEY = "lm_lang";
 
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
+  "7 days": "7 giorni",
+  "30 days": "30 giorni",
+  "Active": "In uso",
+  "Unused / Legacy": "Inutilizzato / obsoleto",
+  "No LAN peers found. Make sure the remote node runs with": "Nessun peer trovato in LAN. Controlla che il nodo remoto sia avviato con",
+  "On the other device: Mesh → enter this node's URL + PIN → Add Peer.": "Sull'altro dispositivo: Mesh → inserisci l'URL e il PIN di questo nodo → Aggiungi peer.",
+  "Could not load WebGPU model on this device.": "Impossibile caricare il modello WebGPU su questo dispositivo.",
+  "Loading GLB...": "Carico il GLB...",
+  "Auto-Spin": "Rotazione automatica",
+  "No artifacts in this session yet. Attach a file or ask for charts, code, or mini-apps!":
+    "Ancora nessun elemento in questa sessione. Allega un file o chiedi grafici, codice o mini-app!",
   // ---- Phase C (2026-12-05): strings the UI audit found still in English
   "Ask anything or drop a CSV, Excel, PDF or code file.": "Chiedi qualsiasi cosa o trascina un file CSV, Excel, PDF o di codice.",
   "LocalMesh routes to the right specialist for your hardware, runs calculations and charts locally, and opens results in the Canvas on the right.":
@@ -630,8 +644,11 @@ const IT_PATTERNS = [
   [/^Updated (\w+) -> (\w+) \(dependencies refreshed\)\. Restart LocalMesh and refresh your browser\.$/, "Aggiornato $1 → $2 (dipendenze aggiornate). Riavvia LocalMesh e ricarica la pagina."],
   [/^Updated (\w+) -> (\w+)\. Dependencies changed: stop LocalMesh, run (.+), then start LocalMesh again\.$/s, "Aggiornato $1 → $2. Sono cambiate le dipendenze: ferma LocalMesh, esegui $3 e poi riavvialo."],
   [/^Already up to date \((\w+)\)\.$/, "Già aggiornato ($1)."],
-  [/^LocalMesh is up to date \((\w+)\)\.$/, "LocalMesh è aggiornato ($1)."],
-  [/^Update available: (\w+) -> (\w+)$/, "Aggiornamento disponibile: $1 → $2"],
+  [/^LocalMesh is up to date \(([\w.]+)\)\.$/, "LocalMesh è aggiornato ($1)."],
+  [/^Update available: (\w+) -> ([\w.]+)( \(offline: last known release\))?$/, (m, a, b, off) => `Aggiornamento disponibile: ${a} → ${b}${off ? " (offline: ultima versione nota)" : ""}`],
+  [/^This build \((\w+)\) is newer than the latest release ([\w.]+)\.$/, "Questa versione ($1) è più recente dell'ultima release $2."],
+  [/^Release ([\w.]+) is available, but this checkout has local changes on another line: update by hand\.$/, "È disponibile la release $1, ma questa copia ha modifiche locali su un'altra linea: aggiorna a mano."],
+  [/^No release published yet\.$/, "Nessuna release pubblicata."],
   [/^That address is this LocalMesh node itself, not another machine\.$/, "Quell'indirizzo è questo stesso nodo LocalMesh, non un'altra macchina."],
   [/^This is not a Blender script \(it never imports bpy\)\. Press Regenerate to get a Blender 3D script\.$/, "Non è uno script Blender (non importa bpy). Premi Rigenera per ottenere uno script 3D per Blender."],
   [/^The script imports (.+), which is not available inside Blender\. Press Regenerate to get a pure Blender \(bpy\) script\.$/, "Lo script importa $1, che non è disponibile in Blender. Premi Rigenera per ottenere uno script Blender (bpy) puro."],
@@ -748,6 +765,13 @@ export function t(text) {
   const lead = raw.match(/^\s*/)[0];
   const trail = raw.match(/\s*$/)[0];
   return lead + out + trail;
+}
+
+/** True when the Italian dictionary knows the string (also when Italian keeps the same text). Used by the CI check. */
+export function hasTranslation(text, lang = "it") {
+  const dict = DICTS[lang];
+  const s = String(text ?? "").trim();
+  return !!dict && (Object.prototype.hasOwnProperty.call(dict.exact, s) || dict.patterns.some(([re]) => re.test(s)));
 }
 
 const ATTRS = ["placeholder", "title", "aria-label"];
