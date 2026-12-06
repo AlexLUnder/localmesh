@@ -65,3 +65,17 @@ def test_a_character_turn_uses_its_persona_and_voice_but_saves_only_the_words(tm
     assert all(v == "it_IT-paola-medium" for v, _t in piper.said)
     saved = client.get("/api/sessions/c1").json()["messages"]
     assert saved[0]["content"] == "Ciao" and "cantante" not in saved[0]["content"]
+
+
+def test_face_aspect_is_parsed_and_only_sent_with_a_face(tmp_path: Path) -> None:
+    from localmesh.characters import Character
+
+    def aspect(value, module="face/face.js"):
+        root = tmp_path / "c"
+        (root / "face").mkdir(parents=True, exist_ok=True)
+        (root / "face" / "face.js").write_text("x", encoding="utf-8")
+        return Character("c", root, {"face": {"module": module, "aspect": value}}).summary("k")["face_aspect"]
+
+    assert aspect("887:1112") == round(887 / 1112, 4) and aspect("16/9") == round(16 / 9, 4) and aspect(0.8) == 0.8
+    assert aspect(None) is None and aspect("wide") is None and aspect("1:0") is None and aspect(40) is None
+    assert aspect("887:1112", module="face/missing.js") is None  # no face, no shape

@@ -20,7 +20,7 @@ the owner's disk.
   "description": "One line shown to whoever picks a character.",
   "persona": "persona.md",
   "voices": {"it": "it_IT-paola-medium", "en": "en_GB-cori-high"},
-  "face": {"module": "face/face.js"},
+  "face": {"module": "face/face.js", "aspect": "887:1112"},
   "credits": "Claudia by anabology"
 }
 ```
@@ -41,6 +41,11 @@ the owner's disk.
   The module and its files are served under `/characters/<id>/<key>/...`. The key is random, changes at every
   start and is handed out by the signed-in `GET /api/characters`. Only face file types are served (code, JSON,
   images, audio, video, glTF), never the persona.
+
+  `aspect` (optional, `"W:H"`, `"W/H"` or a number): the face's shape. With it the canvas keeps that shape, whole
+  and centred at the top of the space, on the panel's own background (like a video-call tile); without it the
+  canvas fills the space and the module frames itself. Give it for a photo: filling a wide screen cropped
+  Claudia's photo and showed an imitation of its background around it.
 - **credits**: shown over the face; put there what the character's licence asks for.
 
 The web app lists the characters as chips at the top of the voice panel ("Voice only" first). The choice is
