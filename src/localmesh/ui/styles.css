@@ -2074,5 +2074,15 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .voice-credits { position: absolute; bottom: 8px; right: 12px; padding: 2px 8px; border-radius: var(--r-pill);
   font-size: var(--fs-2xs); color: #fff; background: rgba(0, 0, 0, 0.55); }
 .voice-credits:empty { display: none; }
-/* with a face the subtitles get a fixed share, so the face does not change size when the answer arrives */
-.voice-panel:has(.voice-face:not([hidden])) .voice-body { flex: 0 0 30%; justify-content: flex-start; }
+/* with a face: the face fills the space, the subtitles float over its lower part on a fade, the controls shrink */
+.voice-panel.has-face .voice-face { flex: 1 1 auto; overflow: hidden; }
+.voice-panel.has-face .voice-face .voice-body { position: absolute; left: 0; right: 0; bottom: 0; margin: 0 auto;
+  max-height: 42%; justify-content: flex-end; gap: 8px; padding: 48px 18px 10px;
+  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--bg) 82%, transparent) 38%, var(--bg)); }
+.voice-panel.has-face .voice-reply { font-size: var(--fs-base); }
+.voice-panel.has-face .voice-you { font-size: var(--fs-md); padding: 6px 12px; }
+.voice-panel.has-face .voice-credits { top: 8px; bottom: auto; }
+.voice-panel.has-face .voice-hint { display: none; }
+.voice-panel.has-face .voice-foot { gap: 8px; padding-top: 10px; padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
+.voice-panel.has-face .voice-talk { width: 72px; height: 72px; }
+.voice-panel.has-face .voice-characters { padding-bottom: 6px; }

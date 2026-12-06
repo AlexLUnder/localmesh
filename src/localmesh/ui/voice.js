@@ -423,9 +423,15 @@ export function initVoice(helpers) {
     faceCall("destroy");
     face = null;
     const box = $("voiceFace");
-    box.hidden = !c || !c.face;
+    const body = panel.querySelector(".voice-body");
+    const withFace = Boolean(c && c.face);
+    box.hidden = !withFace;
+    panel.classList.toggle("has-face", withFace);
+    // with a face the subtitles float over its lower part (as in a video call), so the face can fill the screen
+    if (withFace && body.parentElement !== box) box.appendChild(body);
+    if (!withFace && body.parentElement === box) panel.insertBefore(body, panel.querySelector(".voice-foot"));
     $("voiceCredits").textContent = c?.credits || "";
-    if (!c || !c.face) return;
+    if (!withFace) return;
     const old = $("voiceFaceCanvas");
     const canvas = document.createElement("canvas"); // a fresh canvas: the previous face may hold a WebGL context
     canvas.id = "voiceFaceCanvas";
@@ -436,6 +442,8 @@ export function initVoice(helpers) {
       face = await mod.createFace(canvas, base);
     } catch (err) {
       box.hidden = true;
+      panel.classList.remove("has-face");
+      panel.insertBefore(body, panel.querySelector(".voice-foot"));
       helpers.showToast(t("The character's face could not be loaded:") + " " + (err.message || err));
     }
   }
