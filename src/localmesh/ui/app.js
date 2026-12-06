@@ -267,7 +267,10 @@ async function loadMediaStatus() {
     // voice mode: needs transcription and a voice (a local Piper voice or the speech server)
     media.voice = Boolean(data.voice && data.voice.transcription && data.voice.tts);
     const voiceModeBtn = document.getElementById("voiceModeBtn");
-    if (voiceModeBtn) voiceModeBtn.style.display = media.voice && navigator.mediaDevices && window.MediaRecorder ? "" : "none";
+    const voiceOk = media.voice && navigator.mediaDevices && window.MediaRecorder;
+    if (voiceModeBtn) voiceModeBtn.style.display = voiceOk ? "" : "none";
+    const voiceQuick = document.getElementById("voiceModeQuickBtn");
+    if (voiceQuick) voiceQuick.style.display = voiceOk ? "" : "none";
     if (videoModeLabel) videoModeLabel.style.display = media.video ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
   } catch (_) {}
@@ -2818,6 +2821,8 @@ initVoice({
   },
 });
 document.getElementById("voiceModeBtn")?.addEventListener("click", () => setToolsPopoverOpen(false));
+// the dedicated button next to the dictation mic: the microphone types, the waveform talks
+document.getElementById("voiceModeQuickBtn")?.addEventListener("click", () => document.getElementById("voiceModeBtn")?.click());
 
 // Command palette (Ctrl+K / the search button): jump to a new chat, a settings section, Activity, Library, a chat
 initPalette();
