@@ -283,7 +283,8 @@ class ConversationMemory:
 
     def compaction_info(self, session_id: Optional[str]) -> dict:
         if not session_id or session_id not in self._sessions:
-            return {"compacted_turns": 0, "compacted_summary": "", "context_pct": 0}
+            return {"compacted_turns": 0, "compacted_summary": "", "context_pct": 0, "used_chars": 0,
+                    "max_chars": self.max_history_chars}
         state = self._sessions[session_id]
         used_chars = len(state.compacted_summary) + sum(
             len(t.user_prompt) + len(t.assistant_summary) for t in state.turns
@@ -293,6 +294,9 @@ class ConversationMemory:
             "compacted_turns": state.compacted_turns,
             "compacted_summary": state.compacted_summary,
             "context_pct": pct,
+            # what the conversation memory holds and can hold (older turns are summarized past the limit)
+            "used_chars": used_chars,
+            "max_chars": self.max_history_chars,
         }
 
     def clear(self, session_id: str) -> None:

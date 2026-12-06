@@ -24,6 +24,9 @@ const IT = {
   "Nothing found": "Nessun risultato",
   "Search and go (Ctrl+K)": "Cerca e vai (Ctrl+K)",
   "Search and go": "Cerca e vai",
+  "Conversation memory": "Memoria della conversazione",
+  "Conversation memory used. Past the limit, older turns are summarized automatically.":
+    "Memoria della conversazione usata. Oltre il limite, i turni più vecchi vengono riassunti automaticamente.",
   "The app is incomplete: the answer stopped before the end of the file. Press Regenerate.":
     "L'app è incompleta: la risposta si è fermata prima della fine del file. Premi Rigenera.",
   "30 days": "30 giorni",
@@ -599,6 +602,7 @@ const IT = {
 
 const IT_PATTERNS = [
   [/^Canvas \((\d+)\)$/, "Tela ($1)"],
+  [/^Context: (\S+) \/ (\S+) tokens · (\d+)%$/, "Contesto: $1 / $2 token · $3%"],
   [/^Setup All \((\d+)\)$/, "Scarica tutti ($1)"],
   [/^Shared GGUF with (.+)$/s, (m, rest) => `GGUF condiviso con ${rest.replace(" + Vision projector", " + proiettore visivo")}`],
   [/^([\d.]+) GB free disk$/, "$1 GB liberi su disco"],

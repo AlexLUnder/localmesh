@@ -68,6 +68,36 @@ const scrollBottomBtn = document.getElementById("scrollBottomBtn");
 const attachmentsEl = document.getElementById("attachments");
 const compactBtn = document.getElementById("compactBtn");
 const ctxPctEl = document.getElementById("ctxPct");
+// Context meter above the composer: how much of the conversation memory is used and how much is left
+const ctxMeterEl = document.getElementById("ctxMeter");
+const ctxMeterState = { used: 0, max: 0 };
+const fmtTokens = (chars) => {
+  const tok = Math.round(chars / 4); // ~4 characters per token
+  const lang = document.documentElement.lang || undefined; // 1,6K in Italian, 1.6K in English
+  return tok >= 1000 ? `${(tok / 1000).toLocaleString(lang, { maximumFractionDigits: tok >= 10000 ? 0 : 1 })}K` : String(tok);
+};
+function renderContextMeter() {
+  if (!ctxMeterEl) return;
+  const { used, max } = ctxMeterState;
+  const pct = max ? Math.min(100, Math.round((used / max) * 100)) : 0;
+  ctxMeterEl.hidden = !used || !max;
+  ctxMeterEl.setAttribute("aria-valuenow", String(pct));
+  ctxMeterEl.dataset.level = pct >= 90 ? "full" : pct >= 70 ? "high" : "ok";
+  document.getElementById("ctxMeterFill").style.width = `${pct}%`;
+  document.getElementById("ctxMeterText").textContent = `Context: ${fmtTokens(used)} / ${fmtTokens(max)} tokens · ${pct}%`;
+  ctxPctEl.textContent = `${pct}%`;
+}
+function updateContextMeter(info) {
+  ctxMeterState.used = Number(info?.used_chars) || 0;
+  ctxMeterState.max = Number(info?.max_chars) || ctxMeterState.max;
+  renderContextMeter();
+}
+function bumpContextMeter(chars) {
+  // while a message is on its way: count it now, the server's figure replaces it when the answer is done
+  if (!ctxMeterState.max) return;
+  ctxMeterState.used += chars;
+  renderContextMeter();
+}
 const composer = document.getElementById("composer");
 
 const sessionListEl = document.getElementById("sessionList");
@@ -1691,6 +1721,7 @@ async function restoreSession(sid) {
   if (!res.ok) return;
   const data = await res.json();
   sessionId = data.session_id;
+  updateContextMeter(data.compaction || { used_chars: 0 });
   profileSelect.value = data.profile || "general";
   attachedFiles = data.attached_files || [];
   renderAttachments();
@@ -1804,7 +1835,7 @@ async function startNewChat(notify = true) {
   chatTranscript = [];
   renderAttachments();
   canvas.clear();
-  ctxPctEl.textContent = "0%";
+  updateContextMeter({ used_chars: 0 });
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   setEmptyState("block");
   appShell.classList.remove("mobile-drawer-open");
@@ -2389,6 +2420,7 @@ async function sendPrompt(text) {
   }
 
   const preset = presetSelect.value;
+  bumpContextMeter(text.length);
   const body = {
     prompt: text,
     session_id: sessionId,
@@ -2559,7 +2591,7 @@ async function sendPrompt(text) {
           `;
 
           if (payload.compaction) {
-            ctxPctEl.textContent = `${payload.compaction.context_pct || 0}%`;
+            updateContextMeter(payload.compaction);
             if (payload.compaction.compacted_turns > 0) {
               const cp = document.createElement("span");
               cp.className = "compact-pill";

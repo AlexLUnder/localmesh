@@ -2010,3 +2010,12 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   .palette-backdrop { padding: calc(env(safe-area-inset-top) + 8px) 8px 8px; }
   .palette { max-height: 80vh; }
 }
+/* ---- context meter above the composer: conversation memory used / available ---- */
+.ctx-meter { display: flex; align-items: center; gap: 8px; padding: 0 6px 6px; }
+.ctx-meter[hidden] { display: none; }
+.ctx-meter-bar { flex: 1; height: 4px; border-radius: var(--r-pill); background: var(--surface-2); overflow: hidden; }
+.ctx-meter-bar span { display: block; height: 100%; width: 0; border-radius: inherit; background: var(--accent);
+  transition: width 0.3s var(--ease), background 0.3s var(--ease); }
+.ctx-meter[data-level="high"] .ctx-meter-bar span { background: var(--warn); }
+.ctx-meter[data-level="full"] .ctx-meter-bar span { background: var(--err); }
+.ctx-meter-text { font-size: var(--fs-2xs); color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
