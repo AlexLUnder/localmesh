@@ -911,15 +911,16 @@ def create_app(
             ext_ctx = min(srv.ctx_size() for srv in up)
             ext_out = int(ext_ctx // 4 * scale)
             out = max(budget.max_output_tokens, min(RuntimeTuner.max_output_cap(ext_ctx), ext_out))
-            # ...and remember more of the conversation: ~12% of the window for history, ~9% for attached files
-            # (Qwen4 at 128K: about 15K tokens of chat instead of the tier's 3.5K), capped to keep prompts quick
-            hist = int(min(64000, ext_ctx * 4 * 0.12) * scale)
+            # ...and remember much more of the conversation: ~37% of the window for history, ~9% for attached files
+            # (Qwen4 at 128K: about 48K tokens of chat; with files, handoff and the 32K reply about 100K of 128K).
+            # Rereading it costs only on a cold prompt cache: llama.cpp reuses the part it has already read.
+            hist = int(min(200000, ext_ctx * 4 * 0.375) * scale)
             docs = int(min(48000, ext_ctx * 4 * 0.09) * scale)
             budget = budget.model_copy(update={
                 "max_output_tokens": out,
                 "max_history_chars": max(budget.max_history_chars, hist),
                 "max_doc_chars": max(budget.max_doc_chars, docs),
-                "max_turns": max(budget.max_turns, min(30, int(24 * scale))),
+                "max_turns": max(budget.max_turns, min(40, int(40 * scale))),
                 "handoff_token_budget": max(budget.handoff_token_budget, min(8192, ext_ctx // 16)),
             })
         return budget
