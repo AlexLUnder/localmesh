@@ -24,3 +24,5 @@ def build_info() -> dict:
             pass
     label = __version__ + (f"+{commit}" if commit else "") + ("-dirty" if dirty else "")
     return {"version": __version__, "commit": commit, "dirty": dirty, "label": label}
+
+from localmesh import _ssl_cache as _ssl_cache  # noqa: E402,F401  (certificates loaded once: Windows paid 0.3 s per HTTP client)
