@@ -177,3 +177,20 @@ def test_llama_backend_aliases_sibling_roles_to_one_server():
     assert not proc.terminated  # reasoner still uses it
     backend.unload(reasoner.id)
     assert proc.terminated
+
+
+def test_substitute_picks_the_model_that_really_answers():
+    """The owner's alternate chat model: the pool generates with the substitute, images keep the asked model."""
+    profile, a, b = _two_distinct_models()
+    seen: list[str] = []
+
+    class Spy(MockBackend):
+        def generate(self, model, system_prompt, user_prompt, **kw):
+            seen.append(model.id)
+            return super().generate(model, system_prompt, user_prompt, **kw)
+
+    pool = ModelPoolManager(Spy(), profile)
+    pool.substitute = lambda model, has_images: model if has_images else b
+    result, _ = pool.generate(a, "s", "hello")
+    pool.generate(a, "s", "look", images=["data:image/png;base64,AAAA"])
+    assert seen == [b.id, a.id] and result.model_id == b.id

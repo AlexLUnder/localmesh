@@ -279,6 +279,16 @@
             </select>
           </div>
           <div id="contextBudgetInfo" style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:12px;"></div>
+          <div id="variantRow" class="variant-row" hidden>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
+              <span class="hint-md">Chat model:</span>
+              <select id="variantSelect" aria-label="Chat model">
+                <option value="main">Main model</option>
+                <option value="alt">Alternate model</option>
+              </select>
+            </div>
+            <div class="variant-hint">For the chat and for apps and agents. Requests with images stay on the main model. The switch takes the GPU for about a minute.</div>
+          </div>
           <div id="gpuStatusNote" class="gpu-status-note" role="status" hidden></div>
           <div id="gpuBusyNote" class="gpu-busy-note" role="status" hidden></div>
           <div id="specialistList" class="spec-grid"></div>

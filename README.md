@@ -266,7 +266,7 @@ LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"   # catalog id = UR
 LOCALMESH_GPU_ALT_CMD='"C:\path\llama-server.exe" -m C:\path\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf --port 11460 ...'
 ```
 
-To make the alternate model answer every API request for the main one (OpenAI, Anthropic, Ollama endpoints, agents, apps), set `LOCALMESH_GPU_ALT_DEFAULT=1` or `POST /api/gpu/variant {"default": "alt"}` (`"main"` to switch back); `GET /api/gpu` shows it. The web app's multi-step chat keeps the main model.
+To make the alternate model answer for the main one everywhere (the web app's chat, and OpenAI, Anthropic, Ollama endpoints, agents, apps), pick it under Settings → Models → Chat model, or set `LOCALMESH_GPU_ALT_DEFAULT=1`, or `POST /api/gpu/variant {"default": "alt"}` (`"main"` to switch back); `GET /api/gpu` shows it. Requests with images stay on the main model (the alternate one has no vision).
 
 Catalog entries marked `explicit_only` (such as `qwen4-abliterated`) are never picked for a role or a pipeline
 step: agents keep the main model unless they ask for the other by name. Its output goes to

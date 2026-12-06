@@ -633,6 +633,8 @@ function applySystemData(data) {
     contextBudgetInfo.textContent = `Handoff: ${cb.handoff_token_budget} tok · History: ${cb.max_history_chars} chars (${cb.max_turns} turns) · Files: ${cb.max_doc_chars} chars · Output: ${cb.max_output_tokens} tok`;
   }
 
+  renderVariant(data.variant);
+
   const gpuShort = hw.gpus.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : `CPU (${hw.ram_total_gb} GB)`;
   const readyCount = data.specialists.filter((s) => s.downloaded).length;
   statusPillTitle.textContent = `${gpuShort} · Tier ${hw.tier}`;
@@ -1517,6 +1519,34 @@ tierSelect.addEventListener("change", async () => {
   const data = await res.json();
   applySystemData(data);
   showToast(`Active profile: ${data.hardware.tier_label}`);
+});
+
+// Which chat model answers: the main one or the alternate one the node offers (e.g. an abliterated variant).
+const variantSelect = document.getElementById("variantSelect");
+function renderVariant(v) {
+  const row = document.getElementById("variantRow");
+  if (!row || !variantSelect) return;
+  row.hidden = !(v && v.available);
+  if (!v || !v.available) return;
+  variantSelect.options[1].textContent = `${t("Alternate model")} (${v.alt_model})`;
+  variantSelect.value = v.default === "alt" ? "alt" : "main";
+}
+variantSelect?.addEventListener("change", async () => {
+  const want = variantSelect.value;
+  try {
+    const res = await apiFetch("/api/gpu/variant", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ default: want }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    renderVariant(data);
+    showToast(want === "alt" ? t("The chat now uses the alternate model") : t("The chat now uses the main model"));
+  } catch (err) {
+    variantSelect.value = want === "alt" ? "main" : "alt";
+    showToast(t("Could not change the chat model:") + " " + (err.message || err));
+  }
 });
 
 contextPresetSelect.addEventListener("change", async () => {

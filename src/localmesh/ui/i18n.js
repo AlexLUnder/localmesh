@@ -15,6 +15,16 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-07: chat model variant (Models tab)
+  "Chat model:": "Modello di chat:",
+  "Chat model": "Modello di chat",
+  "Main model": "Modello principale",
+  "Alternate model": "Modello alternativo",
+  "For the chat and for apps and agents. Requests with images stay on the main model. The switch takes the GPU for about a minute.":
+    "Vale per la chat e per app e agenti. Le richieste con immagini restano sul modello principale. Il cambio occupa la GPU per circa un minuto.",
+  "The chat now uses the alternate model": "La chat ora usa il modello alternativo",
+  "The chat now uses the main model": "La chat ora usa il modello principale",
+  "Could not change the chat model:": "Impossibile cambiare il modello di chat:",
   // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
   "7 days": "7 giorni",
   "Voice conversation": "Conversazione a voce",

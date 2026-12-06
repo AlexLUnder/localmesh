@@ -41,7 +41,7 @@ def register(app, ctx) -> None:
         if ctx.gov is None:
             return {"governor": False}
         out = {"governor": True, **ctx.gov.status()}
-        out["variant"] = {"available": bool(ctx.alt_filenames), "default": "alt" if ctx.alt_default["on"] and ctx.alt_filenames else "main"}
+        out["variant"] = ctx._variant_payload()
         if ctx.gov.janitor is not None:
             out["ollama"] = {"loaded": ctx.gov.janitor.loaded(), "unloaded": ctx.gov.janitor.unloaded[-10:]}
         if ctx.gpu_leases is not None:
@@ -86,8 +86,8 @@ def register(app, ctx) -> None:
         if want == "alt" and not ctx.alt_filenames:
             raise HTTPException(status_code=400, detail="No alternate chat model is configured (LOCALMESH_GPU_ALT).")
         ctx.alt_default["on"] = want == "alt"
-        _log.info("chat model variant for API clients: %s", want)
-        return {"default": want}
+        _log.info("chat model variant: %s", want)
+        return ctx._variant_payload()
 
     @app.get("/flux/health")
     def flux_health() -> Any:
