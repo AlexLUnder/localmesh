@@ -62,6 +62,22 @@ class Character:
         module = face.get("module") if isinstance(face, dict) else None
         return str(module) if module and self.file(str(module)) is not None else None
 
+    @property
+    def face_aspect(self) -> Optional[float]:
+        """face.aspect: the face's width / height ("887:1112", "887/1112" or 0.8). With it the web app shows the whole
+        face at that shape instead of filling the screen (a photo then is not cropped, nor its background imitated)."""
+        face = self.meta.get("face") or {}
+        raw = face.get("aspect") if isinstance(face, dict) else None
+        try:
+            if isinstance(raw, str) and re.fullmatch(r"\s*\d+(\.\d+)?\s*[:/]\s*\d+(\.\d+)?\s*", raw):
+                w, h = (float(x) for x in re.split(r"[:/]", raw))
+                value = w / h
+            else:
+                value = float(raw) if raw is not None else 0.0
+        except (TypeError, ValueError, ZeroDivisionError):
+            return None
+        return round(value, 4) if 0.2 <= value <= 5 else None
+
     def file(self, rel: str) -> Optional[Path]:
         """A file inside the folder (no way out of it), or None."""
         try:
@@ -76,7 +92,8 @@ class Character:
         module = self.face_module
         return {"id": self.id, "name": self.name, "description": str(self.meta.get("description") or "")[:300],
                 "credits": str(self.meta.get("credits") or "")[:200], "voices": self.meta.get("voices") or {},
-                "face": f"/characters/{self.id}/{key}/{module}" if module else None}
+                "face": f"/characters/{self.id}/{key}/{module}" if module else None,
+                "face_aspect": self.face_aspect if module else None}
 
 
 class Characters:

@@ -419,9 +419,24 @@ export function initVoice(helpers) {
     }
     return sid;
   }
+  // a face with a fixed shape (face_aspect, e.g. a photo) is shown whole at that shape, centred like a video-call
+  // tile: filling the screen cropped the photo's top and sides and showed an imitation of its background around it
+  let fitObserver = null;
+  function fitFace(box, canvas, aspect) {
+    const r = box.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    let w = r.width;
+    let h = w / aspect;
+    if (h > r.height) { h = r.height; w = h * aspect; }
+    canvas.style.width = `${Math.floor(w)}px`;
+    canvas.style.height = `${Math.floor(h)}px`;
+    $("voiceCredits").style.right = `${Math.floor((r.width - w) / 2) + 12}px`; // the credit stays on the photo
+  }
   async function loadFace(c) {
     faceCall("destroy");
     face = null;
+    fitObserver?.disconnect();
+    fitObserver = null;
     const box = $("voiceFace");
     const body = panel.querySelector(".voice-body");
     const withFace = Boolean(c && c.face);
@@ -436,6 +451,15 @@ export function initVoice(helpers) {
     const canvas = document.createElement("canvas"); // a fresh canvas: the previous face may hold a WebGL context
     canvas.id = "voiceFaceCanvas";
     old.replaceWith(canvas);
+    const aspect = Number(c.face_aspect) || 0;
+    box.classList.toggle("fit", aspect > 0);
+    $("voiceCredits").style.right = "";
+    box.style.background = ""; // a face module may have painted the previous character's background here
+    if (aspect > 0) {
+      fitFace(box, canvas, aspect);
+      fitObserver = new ResizeObserver(() => fitFace(box, canvas, aspect));
+      fitObserver.observe(box);
+    }
     try {
       const mod = await import(c.face);
       const base = new URL(".", new URL(c.face, location.href)).href;
