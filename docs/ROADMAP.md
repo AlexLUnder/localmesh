@@ -279,4 +279,36 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] The GPU governor as a documented standalone component with an MCP interface (2026-12-06): `docs/GPU_GOVERNOR.md`; leases for programs outside LocalMesh (`/api/gpu/leases`: acquire blocks until the card is free, renew, release, expiry so a crashed job cannot keep the GPU; one program at a time; scope `api`); `localmesh gpu-mcp` exposes gpu_status / gpu_acquire / gpu_renew / gpu_release.
 - [x] Public agent-fidelity suite (2026-12-06): `scripts/agent_fidelity.py`, documented in `docs/AGENT_FIDELITY.md`, with 9 checks (Anthropic streaming, usage, thinking, tool round trip, stop sequences; OpenAI with no max_tokens and parallel tools; Responses function calls; count_tokens; prompt-cache reuse with Claude Code's billing line). Result on omen's Qwen4: 9/9. The attribution header does not break llama.cpp's cache (cold 3.05 s, warm 0.46 s).
 - [ ] Media refresh by licence (Z-Image / FLUX.2 klein 4B; LTX-2.x beside Wan 2.2).
-- [ ] Split `create_app` into routers (media and agent/CAD first) and `ui/app.js` into modules.
+- [x] Split `create_app` into routers (2026-12-06): `routes_ollama`, `routes_tools`, `routes_mesh`, `routes_openai`, `routes_media` (api.py 4,490 -> ~2,950 lines); `ui/app.js` 3,816 -> ~2,950 lines (`settings-panels.js`, `media-jobs.js`, `dictation.js`, `palette.js`).
+- [ ] `ui/app.js` state: chat, sessions, attachments and the on-device engine share mutable state (current session, attachments, the running answer); give them one state module before splitting further.
+
+## Phase 14: voice mode and characters (approved by the owner on 2026-12-06)
+
+From the owner's "Claudia live" project (`~/projects/claudia-live`: push-to-talk, Whisper, Qwen4, Piper, an animated
+photo). The talking loop moves into LocalMesh as a feature of any chat; a character (persona, voice, face) is a
+folder on disk. Each stage is tried on a real phone (Galaxy Z Fold, cover and opened) before the next one.
+Character images stay out of this public repository (the mouths were generated with MuseTalk, trained on HDTF:
+to be cleared before any public use).
+
+- [ ] **0. Claudia live through LocalMesh.** It calls Qwen4 directly on omen (port 11450), so it bypasses the queue
+  and the GPU governor ("Claudia is resting" during an image or video turn). Point it at omen's `/v1` with an
+  `api` device token. A change in that project, not here.
+- [ ] **1. Voice mode v1.** One endpoint streams a spoken answer: transcript, then each sentence as text and audio
+  as soon as it is written (today read-aloud starts when the whole answer is done). Push-to-talk in the chat, the
+  conversation memory and the mesh as for typed chats, canned "let me think" after 1.2 s. Piper as a local voice
+  (a separate process, downloaded on demand: it is GPL, LocalMesh is MIT); Paola answers in 0.1-0.2 s against
+  ~1.4 s for the current voice on minisforum.
+- [ ] **2. Timing data for a face.** The emotion tag at the start of each sentence (at the end, the smile comes
+  after the words), and the sounds with their durations from the synthesizer in the stream, so a mouth follows
+  the words instead of the volume.
+- [ ] **3. Listening without a button.** Audio streamed while the person speaks, transcribed as it arrives, end of
+  speech detected, and the answer stops when the person talks over it. Transcription after release is 1.6-2.7 s
+  of today's 2.6-3.6 s to the first word; the target is under 1 s.
+- [ ] **4. Characters.** `~/.localmesh/characters/<name>/`: persona, voice, canned phrases, face files. The voice
+  mode shows the face; without a character it is plain voice. First renderer: Claudia live's photo with the
+  mouth atlas, driven by stage 2's timings.
+- [ ] **5. A face made of real video.** Short loops (listening, thinking, smiling, nodding) rendered ahead of time
+  from the character's reference photo with the video model on omen, under a GPU lease; the browser alternates
+  them and overlays the mouth, tracked frame by frame. No GPU cost while talking.
+- [ ] **6. Owner's decisions.** A blind listening test of three or four Italian voices; the GPU memory budget on
+  omen (a smaller Qwen4 window or a second 12-16 GB card) if a natural voice or faster transcription needs the card.
