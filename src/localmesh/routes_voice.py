@@ -16,6 +16,7 @@ import base64
 import json
 import queue
 import random
+import re
 import threading
 import time
 import uuid
@@ -103,6 +104,21 @@ def _wav_samples(wav: bytes) -> tuple[list[int], int]:
 LIVE_IDLE_S = 60.0
 LIVE_MAX_BYTES = 16000 * 2 * 120  # two minutes of 16 kHz 16-bit mono
 LIVE_RATE = 16000
+
+
+#: what Whisper "hears" in silence or noise: credits of the subtitled videos it was trained on. Such a transcript
+#: means nobody spoke (answering it gave replies to "Sottotitoli e revisione a cura di QTSS").
+_PHANTOM_RE = re.compile(
+    r"(sottotitoli|sottotitolato|sottotitolazione|revisione)\b.{0,40}\b(a cura|creati|realizzati|di qtss|amara)"
+    r"|amara\.org|\bqtss\b|grazie per la visione|iscriviti al canale|"
+    r"thanks? (you )?for watching|subtitles? by|transcribed by|please subscribe",
+    re.I,
+)
+
+
+def is_whisper_phantom(text: str) -> bool:
+    t = text.strip().strip(".!… ")
+    return bool(t) and len(t) < 120 and bool(_PHANTOM_RE.search(t))
 
 
 def pcm_to_wav(pcm: bytes, rate: int = LIVE_RATE) -> bytes:
@@ -203,7 +219,8 @@ def register(app, ctx) -> None:
         resp = ctx.speech.transcribe(audio[3], audio[1], audio[2], fields)
         if resp.status_code >= 400:
             raise MediaError(resp.status_code, f"transcription: HTTP {resp.status_code}")
-        return str(resp.json().get("text") or "").strip()
+        text = str(resp.json().get("text") or "").strip()
+        return "" if is_whisper_phantom(text) else text
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
               face: bool = False, abort: Optional[threading.Event] = None, character: Optional[str] = None) -> Iterator[str]:

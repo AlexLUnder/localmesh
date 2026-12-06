@@ -2076,8 +2076,10 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .voice-credits:empty { display: none; }
 /* with a face: the face fills the space, the subtitles float over its lower part on a fade, the controls shrink */
 .voice-panel.has-face .voice-face { flex: 1 1 auto; overflow: hidden; }
-.voice-panel.has-face .voice-face .voice-body { position: absolute; left: 0; right: 0; bottom: 0; margin: 0 auto;
-  max-height: 42%; justify-content: flex-end; gap: 8px; padding: 48px 18px 10px;
+/* the fade spans the whole width (on a wide screen the photo's side bands fade too); the text stays 720 px wide */
+.voice-panel.has-face .voice-face .voice-body { position: absolute; left: 0; right: 0; bottom: 0; margin: 0;
+  width: 100%; max-height: 42%; justify-content: flex-end; gap: 8px;
+  padding: 48px max(18px, calc((100% - 720px) / 2)) 10px;
   background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--bg) 82%, transparent) 38%, var(--bg)); }
 .voice-panel.has-face .voice-reply { font-size: var(--fs-base); }
 .voice-panel.has-face .voice-you { font-size: var(--fs-md); padding: 6px 12px; }
