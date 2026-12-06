@@ -36,6 +36,8 @@ from typing import Callable, Iterator, Optional, Protocol
 
 import httpx
 
+from localmesh.runtime.probe import probe_timeout
+
 
 class Tenant(Protocol):
     name: str
@@ -476,7 +478,7 @@ class OllamaJanitor:
 
     def _ps(self, url: str) -> list[dict]:
         try:
-            r = httpx.get(f"{url}/api/ps", timeout=3.0)
+            r = httpx.get(f"{url}/api/ps", timeout=probe_timeout(url, 3.0))
             return r.json().get("models", []) if r.status_code == 200 else []
         except (httpx.HTTPError, ValueError):
             return []
@@ -566,13 +568,13 @@ class ExternalLlmTenant:
 
     def is_loaded(self) -> bool:
         try:
-            return httpx.get(f"{self.base_url}/health", timeout=2.0).status_code == 200
+            return httpx.get(f"{self.base_url}/health", timeout=probe_timeout(self.base_url, 2.0)).status_code == 200
         except httpx.HTTPError:
             return False
 
     def busy(self) -> bool:
         try:
-            r = httpx.get(f"{self.base_url}/slots", timeout=2.0)
+            r = httpx.get(f"{self.base_url}/slots", timeout=probe_timeout(self.base_url, 2.0))
             return r.status_code == 200 and any(s.get("is_processing") for s in r.json())
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
@@ -606,13 +608,13 @@ class ProcessLlmTenant:
 
     def is_loaded(self) -> bool:
         try:
-            return httpx.get(f"{self.base_url}/health", timeout=2.0).status_code == 200
+            return httpx.get(f"{self.base_url}/health", timeout=probe_timeout(self.base_url, 2.0)).status_code == 200
         except httpx.HTTPError:
             return False
 
     def busy(self) -> bool:
         try:
-            r = httpx.get(f"{self.base_url}/slots", timeout=2.0)
+            r = httpx.get(f"{self.base_url}/slots", timeout=probe_timeout(self.base_url, 2.0))
             return r.status_code == 200 and any(s.get("is_processing") for s in r.json())
         except (httpx.HTTPError, ValueError, AttributeError):
             return False
@@ -672,7 +674,7 @@ class OllamaTenant:
 
     def _ps(self) -> list[dict]:
         try:
-            r = httpx.get(f"{self.url}/api/ps", timeout=3.0)
+            r = httpx.get(f"{self.url}/api/ps", timeout=probe_timeout(self.url, 3.0))
             return r.json().get("models", []) if r.status_code == 200 else []
         except (httpx.HTTPError, ValueError):
             return []
@@ -707,7 +709,7 @@ class FluxTenant:
 
     def _health(self) -> dict:
         try:
-            r = httpx.get(f"{self.url}/health", headers=self.headers, timeout=3.0)
+            r = httpx.get(f"{self.url}/health", headers=self.headers, timeout=probe_timeout(self.url, 3.0))
             return r.json() if r.status_code == 200 else {}
         except (httpx.HTTPError, ValueError):
             return {}
@@ -751,7 +753,7 @@ class VideoTenant:
 
     def _health(self) -> dict:
         try:
-            r = httpx.get(f"{self.url}/health", timeout=2.0)
+            r = httpx.get(f"{self.url}/health", timeout=probe_timeout(self.url, 2.0))
             return r.json() if r.status_code == 200 else {}
         except (httpx.HTTPError, ValueError):
             return {}

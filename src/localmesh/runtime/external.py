@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 import httpx
 
 from localmesh.registry.catalog import ModelRegistry, ModelSpec
+from localmesh.runtime.probe import probe_timeout
 
 _ROLE_SUFFIX = re.compile(r"-(coder|reasoner|writer|vision|router|summarizer)$")
 _HEALTH_TTL_S = 5.0
@@ -60,7 +61,7 @@ class ExternalServer:
                 return ok
         loading = False
         try:
-            code = httpx.get(f"{self.base_url}/health", timeout=1.5).status_code
+            code = httpx.get(f"{self.base_url}/health", timeout=probe_timeout(self.base_url, 1.5)).status_code
             ok, loading = code == 200, code == 503  # llama-server answers 503 while it loads the model
         except httpx.HTTPError:
             ok = False
@@ -122,7 +123,7 @@ class ExternalServer:
         if self._ctx is not None:
             return self._ctx
         try:
-            props = httpx.get(f"{self.base_url}/props", timeout=3.0).json()
+            props = httpx.get(f"{self.base_url}/props", timeout=probe_timeout(self.base_url, 3.0)).json()
             n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
             self._ctx = int(n_ctx) if n_ctx else default
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
@@ -136,7 +137,7 @@ class ExternalServer:
         if self._vision is not None or cached_only:
             return bool(self._vision)
         try:
-            props = httpx.get(f"{self.base_url}/props", timeout=3.0).json()
+            props = httpx.get(f"{self.base_url}/props", timeout=probe_timeout(self.base_url, 3.0)).json()
             self._vision = bool((props.get("modalities") or {}).get("vision"))
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
             return False
@@ -148,7 +149,7 @@ class ExternalServer:
         if self._build is not None:
             return self._build
         try:
-            props = httpx.get(f"{self.base_url}/props", timeout=3.0).json()
+            props = httpx.get(f"{self.base_url}/props", timeout=probe_timeout(self.base_url, 3.0)).json()
             self._build = str(props.get("build_info") or "")
         except (httpx.HTTPError, ValueError, TypeError, AttributeError):
             return ""
