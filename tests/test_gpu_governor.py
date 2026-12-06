@@ -521,3 +521,30 @@ def test_ollama_models_are_forwarded_through_the_governor(tmp_path, monkeypatch)
     assert c.get("/api/ps").status_code == 200
     assert c.get("/health").json()["variant"] == {"available": False, "default": "main"}
     srv.shutdown()
+
+
+def test_clips_asked_together_take_turns_on_the_worker(monkeypatch) -> None:
+    """Two clips in one video turn reached the one-clip worker at once: the second failed with HTTP 409."""
+    import httpx
+
+    from localmesh.runtime.gpu_governor import VideoTenant
+
+    vt = VideoTenant.__new__(VideoTenant)
+    vt._render_turn = threading.Lock()
+    vt.url = "http://127.0.0.1:1"
+    inside = {"now": 0, "max": 0}
+
+    def post(url, json=None, timeout=None):
+        inside["now"] += 1
+        inside["max"] = max(inside["max"], inside["now"])
+        time.sleep(0.05)
+        inside["now"] -= 1
+        return httpx.Response(200, content=b"clip")
+
+    monkeypatch.setattr(httpx, "post", post)
+    threads = [threading.Thread(target=vt.generate, args=({"prompt": str(i)},)) for i in range(3)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert inside["max"] == 1

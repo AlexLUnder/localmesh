@@ -25,6 +25,10 @@ import threading
 import time
 from pathlib import Path
 
+# before torch loads, where the platform supports it (Linux; Windows ignores it with a warning): memory freed between
+# the text encoder's visit and the transformer's return is reused instead of left as fragments
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 STATE = {"loaded": False, "busy": False, "progress": 0.0, "error": "", "pipe": None, "i2v": None, "text_encoder": None}
 LOCK = {"path": None, "owner": None}
 _render = threading.Lock()
