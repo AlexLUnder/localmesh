@@ -39,7 +39,7 @@ let token = readStored();
 
 let pendingPrompt = null;
 
-function askForToken() {
+function askForToken(wasRefused = false) {
   if (pendingPrompt) return pendingPrompt;
   pendingPrompt = new Promise((resolve) => {
     // Defer so the prompt never blocks the module evaluation.
@@ -49,14 +49,17 @@ function askForToken() {
         saved = localStorage.getItem("lm_lang") || "";
       } catch (_) {}
       const italian = saved ? saved === "it" : (navigator.language || "").toLowerCase().startsWith("it");
+      const refused = italian
+        ? "Il token inserito non è stato accettato da questo server.\n\n"
+        : "This server did not accept the token.\n\n";
       const entered = window.prompt(
-        italian
-          ? "Questo server LocalMesh richiede un token di accesso.\nLo trovi nel terminale dove hai avviato `localmesh serve` (o in ~/.localmesh/token)."
-          : "This LocalMesh server requires an access token.\n" +
-              "Find it in the terminal where you ran `localmesh serve` (or in ~/.localmesh/token).",
+        (wasRefused ? refused : "") + (italian
+          ? "Questo server LocalMesh richiede un token di accesso.\nSul computer dove gira LocalMesh è nel file ~/.localmesh/token (su Windows %USERPROFILE%\\.localmesh\\token), oppure apri il link stampato da `localmesh link`."
+          : "This LocalMesh server requires an access token.\nOn the computer running LocalMesh it is in ~/.localmesh/token (on Windows %USERPROFILE%\\.localmesh\\token), or open the link printed by `localmesh link`."),
         ""
       );
-      const value = (entered || "").trim();
+      // pasted tokens often carry quotes, spaces or a line break from the terminal
+      const value = (entered || "").trim().replace(/^["']+|["']+$/g, "").trim();
       if (value) {
         token = value;
         writeStored(value);
@@ -84,20 +87,31 @@ export class ApiError extends Error {
   }
 }
 
-/** fetch() wrapper: adds the auth header and retries once after asking the user for a token on 401. */
+/** fetch() wrapper: adds the auth header and retries once after asking the user for a token on 401.
+ *
+ * The page sends many requests at once: a 401 that comes back after a new token was entered belongs to a request
+ * sent before it, so it is simply sent again with the new token. It neither asks again (that looked like "the
+ * token is wrong") nor clears the token (that threw away the good one just entered). */
 export async function apiFetch(input, init = {}) {
-  const doFetch = () => {
+  const doFetch = (tok) => {
     const headers = new Headers(init.headers || {});
-    if (token) headers.set("X-LocalMesh-Token", token);
+    if (tok) headers.set("X-LocalMesh-Token", tok);
     return fetch(input, { ...init, headers });
   };
-  let res = await doFetch();
-  if (res.status === 401) {
-    const hadToken = Boolean(token);
-    if (hadToken) clearToken();
-    const ok = await askForToken();
-    if (ok) res = await doFetch();
+  const sent = token;
+  let res = await doFetch(sent);
+  if (res.status !== 401) return res;
+  if (token && token !== sent) {
+    res = await doFetch(token); // a newer token arrived meanwhile
+    if (res.status !== 401) return res;
   }
+  if (pendingPrompt) {
+    const ok = await pendingPrompt; // someone is already asking: wait for that answer
+    return ok ? doFetch(token) : res;
+  }
+  if (token && token === sent) clearToken(); // this token was refused: forget it
+  const ok = await askForToken(Boolean(sent));
+  if (ok) res = await doFetch(token);
   return res;
 }
 
