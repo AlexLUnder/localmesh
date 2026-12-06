@@ -8,7 +8,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import threading
 import time
-from typing import Callable, Iterator, Optional
+from typing import Callable, Iterator, Optional, Protocol
 
 import httpx
 from pydantic import BaseModel, Field
@@ -16,6 +16,13 @@ from pydantic import BaseModel, Field
 from localmesh.hardware.profiler import HardwareProfile
 from localmesh.registry.catalog import ModelSpec
 from localmesh.runtime.backend import GenerationResult, InferenceBackend, TokenCallback
+
+
+class GpuGate(Protocol):
+    """The GPU governor's hook (api._GovernorGate): a generation holds a lease on its service for its whole run."""
+
+    def acquire(self, model: ModelSpec) -> bool: ...  # True when it took a lease for the model's service
+    def release(self, model_id: str) -> None: ...
 
 
 class SwapEvent(BaseModel):
@@ -82,13 +89,13 @@ class ModelPoolManager:
         self._pending_unload: set[str] = set()
         #: called with one dict per generation (success or failure); see storage.metrics.MetricsStore.record
         self.on_generation: Optional[Callable[..., None]] = None
-        #: GPU governor gate: acquire(model) -> True when it took a lease for the model's service; release(model_id)
-        self.gpu_gate = None
+        #: GPU governor gate (serve --gpu-governor), else None
+        self.gpu_gate: Optional[GpuGate] = None
         # per-server request queue: weights key -> requests running / tickets waiting (FIFO)
         self._running: dict[str, int] = {}
         self._waiting: dict[str, list[object]] = {}
 
-    def _report(self, model: ModelSpec, load_ms: float, wait_ms: float, *, result=None, ok: bool = True,
+    def _report(self, model: ModelSpec, load_ms: float, wait_ms: float, *, result: Optional[GenerationResult] = None, ok: bool = True,
                 error: str = "", total_ms: float = 0.0) -> None:
         hook = self.on_generation
         if hook is None:
@@ -242,7 +249,7 @@ class ModelPoolManager:
                 self._in_use[model.id] = self._in_use.get(model.id, 0) + 1
                 return load_ms
         except BaseException:
-            if gated:
+            if gated and gate is not None:
                 gate.release(model.id)
             raise
 
@@ -471,5 +478,5 @@ class ModelPoolManager:
     def __enter__(self) -> ModelPoolManager:
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         self.close()

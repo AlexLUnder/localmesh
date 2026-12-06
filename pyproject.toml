@@ -65,3 +65,23 @@ target-version = "py311"
 # real bugs only (pyflakes + bugbear); typer's Option() defaults and plain re-raises are fine here
 select = ["F", "B"]
 ignore = ["B008", "B904", "B905"]
+
+[tool.mypy]
+# Type check for the protocol modules (client-facing translations, the model pool, the GPU governor, the
+# updater). The rest of the code base is not typed strictly yet; add modules here as they are cleaned up.
+files = [
+    "src/localmesh/compat.py",
+    "src/localmesh/responses_api.py",
+    "src/localmesh/ollama_api.py",
+    "src/localmesh/runtime/pool.py",
+    "src/localmesh/runtime/gpu_governor.py",
+    "src/localmesh/mcp/gpu_server.py",
+    "src/localmesh/updater.py",
+]
+python_version = "3.11"
+follow_imports = "silent"
+ignore_missing_imports = true
+check_untyped_defs = true
+disallow_incomplete_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true

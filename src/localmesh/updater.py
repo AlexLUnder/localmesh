@@ -11,7 +11,7 @@ import os
 import subprocess
 import sys
 import re
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from pydantic import BaseModel
@@ -105,10 +105,10 @@ def _latest_release(target: Path) -> Optional[tuple[str, str]]:
     proc = _run_git(target, ["tag", "--list", "v*"], timeout_s=5.0)
     if proc.returncode != 0:
         return None
-    tags = [t.strip() for t in proc.stdout.splitlines() if _TAG_RE.match(t.strip())]
-    if not tags:
+    versions = [(tuple(int(x) for x in m.groups()), m.group(0)) for m in map(_TAG_RE.match, proc.stdout.split()) if m]
+    if not versions:
         return None
-    best = max(tags, key=lambda t: tuple(int(x) for x in _TAG_RE.match(t).groups()))
+    best = max(versions)[1]
     sha = _run_git(target, ["rev-parse", f"{best}^{{commit}}"], timeout_s=3.0)
     if sha.returncode != 0 or not sha.stdout.strip():
         return None
@@ -124,7 +124,7 @@ def _check_stable(target: Path, local_full: str, timeout_s: float) -> AppUpdateS
     local_short = local_full[:7]
     fetched = _run_git(target, ["fetch", "--quiet", "--tags", "origin"], timeout_s=max(timeout_s, 15.0)).returncode == 0
     release = _latest_release(target)
-    base = {"installed_commit": local_short, "can_self_update": True, "repo_dir": str(target), "channel": "stable"}
+    base: dict[str, Any] = {"installed_commit": local_short, "can_self_update": True, "repo_dir": str(target), "channel": "stable"}
     if release is None:
         msg = "Offline or unable to reach GitHub right now." if not fetched else "No release published yet."
         return AppUpdateStatus(**base, message=msg)
