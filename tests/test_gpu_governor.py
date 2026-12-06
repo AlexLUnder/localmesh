@@ -569,3 +569,27 @@ def test_a_video_worker_that_exited_is_started_again_before_the_next_clip(monkey
     vt.prepare = lambda: started.append(True) or setattr(vt, "proc", None)
     monkeypatch.setattr(httpx, "post", lambda url, json=None, timeout=None: httpx.Response(200, content=b"clip"))
     assert vt.generate({"prompt": "x"}) == b"clip" and started == [True]
+
+
+def test_the_first_frame_is_cropped_not_stretched() -> None:
+    from PIL import Image
+
+    from localmesh.runtime.video_worker import _fit
+
+    portrait = Image.new("RGB", (887, 1112), "white")
+    for x in range(400, 487):  # a vertical bar in the middle, 87 px wide
+        for y in range(0, 1112, 50):
+            portrait.putpixel((x, y), (0, 0, 0))
+    out = _fit(portrait, 704, 1280)
+    assert out.size == (704, 1280)
+    # cover scale 1280/1112 = 1.151: the bar keeps its proportions (about 100 px wide), it is not squeezed
+    row = [out.getpixel((x, 0))[0] < 128 for x in range(704)]
+    assert 95 <= sum(row) <= 105
+
+
+def test_video_sizes_keep_the_asked_shape_at_720p() -> None:
+    from localmesh.routes_media import video_size
+
+    assert video_size(720, 1280) == (704, 1280) and video_size(1280, 720) == (1280, 704)  # native sizes unchanged
+    w, h = video_size(887, 1112)  # Claudia's 4:5 reference photo
+    assert w % 32 == 0 and h % 32 == 0 and abs(w / h - 887 / 1112) < 0.03 and w * h <= 704 * 1280
