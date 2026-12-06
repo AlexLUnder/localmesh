@@ -65,6 +65,12 @@ AUDIT_JS = r"""
     const a = comp.getBoundingClientRect(), b = nav.getBoundingClientRect();
     out.overlap = a.bottom > b.top + 1 ? `composer bottom ${Math.round(a.bottom)} > nav top ${Math.round(b.top)}` : null;
   }
+  // a header or a sideways tab row cut vertically (squashed by a tall panel below it)
+  out.squashed = [];
+  for (const el of document.querySelectorAll('.modal-head, .modal-tabs')) {
+    if (!visible(el) || getComputedStyle(el).flexDirection === 'column') continue;  // the side nav scrolls vertically
+    if (el.scrollHeight > el.clientHeight + 1) out.squashed.push(label(el) + ` ${el.clientHeight}px of ${el.scrollHeight}px`);
+  }
   out.smallTargets = [...new Set(out.smallTargets)].slice(0, 12);
   return out;
 }
@@ -133,6 +139,8 @@ for vp, data in report.items():
             problems.append(f"{vp}/{state}: {a['overlap']}")
         if a["offscreen"]:
             problems.append(f"{vp}/{state}: off-screen {a['offscreen'][:3]}")
+        if a.get("squashed"):
+            problems.append(f"{vp}/{state}: squashed {a['squashed'][:3]}")
         if state in {"1-empty", "2-answer", "3-canvas"} and a["smallTargets"]:
             problems.append(f"{vp}/{state}: small targets {a['smallTargets'][:3]}")
 for line in problems:
