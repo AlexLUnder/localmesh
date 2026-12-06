@@ -118,6 +118,19 @@ def _discard_token(_token: str) -> None:
     """Token sink for intermediate steps that are streamed but not displayed."""
 
 
+_INCOMPLETE_APP_NOTICE = "The app is incomplete: the answer stopped before the end of the file. Press Regenerate."
+
+
+def _peer_max_tokens(mesh, peer, local_max: int) -> int:
+    """A step sent to a mesh peer may be as long as the PEER writes (omen's Qwen4: 32K), not this node's own,
+    smaller limit: a game asked from a small node was cut off mid-file at the small node's reply size."""
+    try:
+        peer_max = mesh.cached_health(peer).max_output_tokens
+    except Exception:
+        peer_max = None
+    return max(local_max, int(peer_max)) if peer_max else local_max
+
+
 class CollaborationPipeline:
     """Executes an ordered chain of specialized local models passing compact HandoffPackets."""
 
@@ -375,11 +388,12 @@ class CollaborationPipeline:
                         remote_cb = None
                         if on_token is not None and idx == total_steps - 1:
                             remote_cb = lambda tok, _i=idx + 1, _t=total_steps, _r=role: on_token(_i, _t, _r, tok)
+                        peer_max = _peer_max_tokens(self.mesh, remote_peer, max_tokens)
                         step_result = self.mesh.invoke_remote(
                             remote_peer,
                             role,
                             _continuation_prompt(prompt, partial) if partial else prompt,
-                            max_tokens=max_tokens,
+                            max_tokens=peer_max,
                             on_token=remote_cb,
                             cancel_event=cancel_event,
                         )
@@ -468,6 +482,13 @@ class CollaborationPipeline:
                 and not (cancel_event is not None and cancel_event.is_set())
             ):
                 html_block = extract_best_html_block(step_result.output)
+                out_lower = step_result.output.lower()
+                if not html_block and ("```html" in out_lower or "<!doctype html" in out_lower) and "</html>" not in out_lower:
+                    # the answer stopped before the end of the file (reply limit, connection): say so instead of
+                    # handing over a half game that cannot run
+                    step_result = step_result.model_copy(update={"notice": "\n".join(filter(None, [
+                        step_result.notice, _INCOMPLETE_APP_NOTICE]))})
+                    handoff.completed_steps[-1] = step_result
                 if html_block:
                     _i, _model_id = idx + 1, step_result.model_id
 
@@ -498,7 +519,8 @@ class CollaborationPipeline:
                             if used_peer is not None and self.mesh is not None:
                                 retry_content = self.mesh.invoke_remote(
                                     used_peer, SpecialistRole.CODER, fix_html_prompt,
-                                    max_tokens=max_tokens, cancel_event=cancel_event,
+                                    max_tokens=_peer_max_tokens(self.mesh, used_peer, max_tokens),
+                                    cancel_event=cancel_event,
                                 ).output
                             else:
                                 coder_model = self.registry.select_best_model(

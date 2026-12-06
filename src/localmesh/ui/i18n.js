@@ -17,6 +17,8 @@ export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 const IT = {
   // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
   "7 days": "7 giorni",
+  "The app is incomplete: the answer stopped before the end of the file. Press Regenerate.":
+    "L'app è incompleta: la risposta si è fermata prima della fine del file. Premi Rigenera.",
   "30 days": "30 giorni",
   "Active": "In uso",
   "Unused / Legacy": "Inutilizzato / obsoleto",

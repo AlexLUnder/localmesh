@@ -135,6 +135,8 @@ class PeerHealth(BaseModel):
     active_jobs: int = 0
     gpu_util_pct: Optional[float] = None
     vram_free_gb: Optional[float] = None
+    #: the longest answer the peer writes (its context budget); None for peers that do not say
+    max_output_tokens: Optional[int] = None
     checked_at: float = 0.0
     error: Optional[str] = None
 
@@ -351,6 +353,7 @@ class MeshCoordinator:
                 active_jobs=int(data.get("active_jobs", 0) or 0),
                 gpu_util_pct=data.get("gpu_util_pct"),
                 vram_free_gb=data.get("vram_free_gb"),
+                max_output_tokens=data.get("max_output_tokens") if isinstance(data.get("max_output_tokens"), int) else None,
                 checked_at=time.time(),
             )
         except Exception as exc:

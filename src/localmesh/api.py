@@ -1546,8 +1546,13 @@ def create_app(
         )
         with active_jobs_lock:
             cur_jobs = int(state["active_jobs"])
+        try:  # how long an answer this node can write (a mesh peer asks for that much, not its own smaller limit)
+            max_out: Optional[int] = _default_max_output()
+        except Exception:
+            max_out = None
         return {
             "status": "ok",
+            "max_output_tokens": max_out,
             "tier": cur_profile.tier.label,
             "tier_level": int(cur_profile.tier),
             "safe_memory_budget_gb": cur_profile.safe_memory_budget_gb,
