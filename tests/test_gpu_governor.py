@@ -532,6 +532,7 @@ def test_clips_asked_together_take_turns_on_the_worker(monkeypatch) -> None:
     vt = VideoTenant.__new__(VideoTenant)
     vt._render_turn = threading.Lock()
     vt.url = "http://127.0.0.1:1"
+    vt.proc = None
     inside = {"now": 0, "max": 0}
 
     def post(url, json=None, timeout=None):
