@@ -1,0 +1,104 @@
+// Dictation on the server (Whisper in Speaches), split out of app.js; app.js binds the page helpers it uses.
+import { apiFetch } from "/assets/api.js";
+import { currentLang, t } from "/assets/i18n.js";
+import { icon } from "/assets/icons.js";
+
+let app = {};
+/** { media, showToast } from app.js: media is the live object filled by GET /api/media. */
+export function bindDictation(helpers) {
+  app = helpers;
+}
+const micBtn = document.getElementById("micBtn");
+const promptInput = document.getElementById("promptInput");
+// Dictation on the server (Whisper in Speaches): the audio never leaves the user's machines, unlike the
+// browser's own speech recognition, which on Chrome sends it to Google.
+let recorder = null;
+async function toggleServerDictation() {
+  if (recorder && recorder.state === "recording") {
+    recorder.stop();
+    return;
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (_) {
+    app.showToast(t("Microphone not available (the page needs HTTPS and permission)"));
+    return;
+  }
+  const chunks = [];
+  recorder = new MediaRecorder(stream);
+  recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+  recorder.onstart = () => {
+    micBtn.classList.add("mic-active");
+    micBtn.innerHTML = icon("stop", 15);
+  };
+  recorder.onstop = async () => {
+    stream.getTracks().forEach((tr) => tr.stop());
+    micBtn.classList.remove("mic-active");
+    micBtn.innerHTML = icon("loader", 15);
+    try {
+      const type = recorder.mimeType || "audio/webm";
+      const blob = new Blob(chunks, { type });
+      const form = new FormData();
+      form.append("file", blob, type.includes("mp4") ? "voice.m4a" : type.includes("ogg") ? "voice.ogg" : "voice.webm");
+      form.append("language", (currentLang() || "en").slice(0, 2));
+      const res = await apiFetch("/v1/audio/transcriptions", { method: "POST", body: form });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = ((await res.json()).text || "").trim();
+      if (text) {
+        promptInput.value = (promptInput.value ? promptInput.value + " " : "") + text;
+        promptInput.dispatchEvent(new Event("input"));
+        promptInput.focus();
+      }
+    } catch (err) {
+      app.showToast(t("Dictation failed:") + " " + (err.message || err));
+    } finally {
+      micBtn.innerHTML = icon("mic", 16);
+    }
+  };
+  recorder.start();
+}
+
+if (micBtn) {
+  let recognition = null;
+  let listening = false;
+  micBtn.addEventListener("click", () => {
+    if (app.media.speech && navigator.mediaDevices && window.MediaRecorder) {
+      toggleServerDictation();
+      return;
+    }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      app.showToast("Voice dictation is not supported in this browser");
+      return;
+    }
+    if (listening && recognition) {
+      recognition.stop();
+      return;
+    }
+    recognition = new SR();
+    recognition.interimResults = false;
+    recognition.continuous = false;
+    recognition.lang = navigator.language || "en-US";
+    recognition.onstart = () => {
+      listening = true;
+      micBtn.classList.add("mic-active");
+      micBtn.innerHTML = icon("stop", 15);
+    };
+    recognition.onresult = (ev) => {
+      const transcript = ev.results?.[0]?.[0]?.transcript || "";
+      if (transcript) {
+        promptInput.value = (promptInput.value ? promptInput.value + " " : "") + transcript;
+        promptInput.focus();
+      }
+    };
+    recognition.onerror = () => app.showToast("Voice dictation interrupted");
+    recognition.onend = () => {
+      listening = false;
+      micBtn.classList.remove("mic-active");
+      micBtn.innerHTML = icon("mic", 16);
+    };
+    recognition.start();
+  });
+}
+
