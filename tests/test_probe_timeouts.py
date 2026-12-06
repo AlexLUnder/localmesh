@@ -32,3 +32,23 @@ def test_status_probes_use_it(monkeypatch) -> None:
     assert len(seen) == 3
     for _url, timeout in seen:
         assert isinstance(timeout, httpx.Timeout) and timeout.connect == LOOPBACK_CONNECT_S
+
+
+def test_a_down_server_is_asked_again_less_often(monkeypatch) -> None:
+    calls: list[str] = []
+
+    def refused(url, **kw):
+        calls.append(url)
+        raise httpx.ConnectError("refused")
+
+    monkeypatch.setattr(httpx, "get", refused)
+    clock = [1000.0]
+    monkeypatch.setattr(external.time, "monotonic", lambda: clock[0])
+    srv = external.ExternalServer("http://127.0.0.1:11460")
+    assert srv.healthy() is False and len(calls) == 1
+    clock[0] += 10  # past the 5 s of a healthy server, within the 30 s of a down one
+    assert srv.healthy() is False and len(calls) == 1
+    assert srv.healthy(fresh=True) is False and len(calls) == 2  # waits still ask at once
+    clock[0] += 31
+    srv.healthy()
+    assert len(calls) == 3

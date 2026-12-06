@@ -989,6 +989,8 @@ def create_app(
             if tenant is None:
                 return False
             gov.acquire(tenant)
+            # the switch may just have started this server (the alternate model): forget a cached "down"
+            external_map[model.filename].healthy(fresh=True)
             return True
 
         def release(self, model_id: str) -> None:
