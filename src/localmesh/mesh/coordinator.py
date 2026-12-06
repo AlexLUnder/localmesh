@@ -137,6 +137,8 @@ class PeerHealth(BaseModel):
     vram_free_gb: Optional[float] = None
     #: the longest answer the peer writes (its context budget); None for peers that do not say
     max_output_tokens: Optional[int] = None
+    #: the peer's chat memory budget (max_history_chars, max_doc_chars, max_turns, handoff_token_budget, ...)
+    context: Optional[dict] = None
     checked_at: float = 0.0
     error: Optional[str] = None
 
@@ -354,6 +356,7 @@ class MeshCoordinator:
                 gpu_util_pct=data.get("gpu_util_pct"),
                 vram_free_gb=data.get("vram_free_gb"),
                 max_output_tokens=data.get("max_output_tokens") if isinstance(data.get("max_output_tokens"), int) else None,
+                context=data.get("context") if isinstance(data.get("context"), dict) else None,
                 checked_at=time.time(),
             )
         except Exception as exc:

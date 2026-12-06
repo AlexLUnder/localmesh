@@ -571,3 +571,29 @@ def test_context_meter_figures_in_runs_and_on_restore(tmp_path: Path) -> None:
     assert done["compaction"]["used_chars"] > 0 and done["compaction"]["max_chars"] > 0
     restored = client.get("/api/sessions/ctx-1").json()
     assert restored["compaction"]["used_chars"] > 0 and restored["compaction"]["max_chars"] > 0
+
+
+def test_a_small_node_adopts_the_memory_of_the_stronger_peer_that_answers(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+
+    from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerHealth
+
+    peer = MeshPeer(name="omen", url="http://100.96.72.125:8000", engine="localmesh", tier=3)
+    mesh = MeshCoordinator(peers=[peer])
+    big = {"max_history_chars": 61440, "max_doc_chars": 46080, "max_turns": 24, "handoff_token_budget": 8192,
+           "max_output_tokens": 32768}
+    monkeypatch.setattr(mesh, "cached_health", lambda p, **k: PeerHealth(name=p.name, url=p.url, online=True, tier_level=3,
+                                                                       context=big))
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", mesh=mesh))
+    local = client.get("/health").json()["context"]
+    assert local["max_history_chars"] < 61440  # /health reports this node's own budget (peers probe each other)
+    eff = client.get("/api/system").json()["context_budget"]
+    assert eff["max_history_chars"] == 61440 and eff["max_doc_chars"] == 46080 and eff["max_turns"] == 24
+    assert eff["max_output_tokens"] == local["max_output_tokens"]  # the reply length stays per step
+    with client.stream("POST", "/api/run/stream", json={"prompt": "ciao", "session_id": "big-1"}) as r:
+        body = "".join(r.iter_text())
+    done = json.loads(body.split("event: done", 1)[1].split("data:", 1)[1].split("\n", 1)[0])
+    assert done["compaction"]["max_chars"] == 61440  # the context meter shows the peer-sized memory
+
+    mesh.set_preferred_node("local")  # pinned to this node: its own budget again
+    assert client.get("/api/system").json()["context_budget"]["max_history_chars"] == local["max_history_chars"]
