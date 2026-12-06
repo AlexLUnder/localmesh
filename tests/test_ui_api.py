@@ -550,3 +550,24 @@ def test_blender_guard_rejects_non_blender_scripts_with_actionable_message():
     assert msg and "matplotlib" in msg and "Regenerate" in msg
     assert "not a Blender script" in (check_blender_script_safety("import math\nprint(1)") or "")
     assert check_blender_script_safety("import bpy, math, mathutils\nbpy.ops.mesh.primitive_cube_add()") is None
+
+
+def test_context_meter_figures_in_runs_and_on_restore(tmp_path: Path) -> None:
+    from localmesh.orchestrator.memory import ConversationMemory
+
+    mem = ConversationMemory(max_history_chars=1000)
+    assert mem.compaction_info("nope") == {"compacted_turns": 0, "compacted_summary": "", "context_pct": 0,
+                                           "used_chars": 0, "max_chars": 1000}
+    mem.record_turn("s1", "a" * 100, "b" * 50)
+    info = mem.compaction_info("s1")
+    assert info["max_chars"] == 1000 and 0 < info["used_chars"] <= 150 and info["context_pct"] == info["used_chars"] // 10
+
+    from fastapi.testclient import TestClient
+
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    with client.stream("POST", "/api/run/stream", json={"prompt": "Spiega la fotosintesi", "session_id": "ctx-1"}) as r:
+        body = "".join(r.iter_text())
+    done = json.loads(body.split("event: done", 1)[1].split("data:", 1)[1].split("\n", 1)[0])
+    assert done["compaction"]["used_chars"] > 0 and done["compaction"]["max_chars"] > 0
+    restored = client.get("/api/sessions/ctx-1").json()
+    assert restored["compaction"]["used_chars"] > 0 and restored["compaction"]["max_chars"] > 0

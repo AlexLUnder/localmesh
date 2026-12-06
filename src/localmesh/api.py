@@ -541,6 +541,8 @@ def iter_pipeline_sse(
                 "compacted_turns": 0,
                 "compacted_summary": "",
                 "context_pct": 0,
+                "used_chars": 0,
+                "max_chars": 0,
             }
 
             ui_artifacts = extract_artifacts_from_run(
@@ -1979,6 +1981,7 @@ def create_app(
             doc = memory.add_document(session_id, fname, raw_content)
             attached_files.append({"name": doc.name, "size": doc.size_bytes})
         data["attached_files"] = attached_files
+        data["compaction"] = memory.compaction_info(session_id)  # the context meter shows it on restore
         return data
 
     @app.delete("/api/sessions/{session_id}")

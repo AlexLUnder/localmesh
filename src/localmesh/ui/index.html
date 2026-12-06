@@ -180,6 +180,11 @@
 
           <div id="activeModeChips" class="active-mode-chips"></div>
           <div id="attachments" class="attachments"></div>
+          <div id="ctxMeter" class="ctx-meter" role="meter" aria-label="Conversation memory" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden
+            title="Conversation memory used. Past the limit, older turns are summarized automatically.">
+            <div class="ctx-meter-bar"><span id="ctxMeterFill"></span></div>
+            <span id="ctxMeterText" class="ctx-meter-text"></span>
+          </div>
           <div class="composer-row">
             <button id="toolsMenuBtn" class="composer-circle-btn" type="button" title="Tools, files &amp; modes" aria-expanded="false">
               <span data-ico="plus" data-ico-size="17"></span>
