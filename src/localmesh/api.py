@@ -378,6 +378,7 @@ _ALLOWED_UI_ASSETS = {
     "icons.js": "application/javascript; charset=utf-8",
     "ondevice.js": "application/javascript; charset=utf-8",
     "hub.js": "application/javascript; charset=utf-8",
+    "settings-panels.js": "application/javascript; charset=utf-8",
     "qrcode.js": "application/javascript; charset=utf-8",
     "marked.min.js": "application/javascript; charset=utf-8",
     "purify.min.js": "application/javascript; charset=utf-8",
