@@ -17,6 +17,24 @@ from typing import Any
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 
 
+#: the 720p pixel budget the model is trained and measured at (704x1280); sides are multiples of 32
+VIDEO_PIXELS = 704 * 1280
+
+
+def video_size(w: int, h: int) -> tuple[int, int]:
+    """The asked shape at about 720p (a 4:5 portrait is 832x1024, not stretched to 704x1280)."""
+    w, h = max(1, w), max(1, h)
+    if abs(w / h - 704 / 1280) < 0.02:
+        return 704, 1280  # the native 720p shapes stay exact
+    if abs(w / h - 1280 / 704) < 0.06:
+        return 1280, 704
+    import math
+
+    k = math.sqrt(VIDEO_PIXELS / (w * h))
+    snap = lambda v: max(256, min(1280, int(v * k) // 32 * 32))  # noqa: E731
+    return snap(w), snap(h)
+
+
 def register(app, ctx) -> None:
     @app.get("/api/gpu")
     def gpu_governor_status() -> dict:
@@ -137,14 +155,13 @@ def register(app, ctx) -> None:
         if not 1 <= secs <= max_secs:
             return JSONResponse(status_code=400, content=openai_error(
                 f"Clips can last 1 to {max_secs} seconds on this node (longer 720p clips do not fit in its GPU memory)."))
-        portrait = False
+        width, height = 1280, 704  # the model's native 720p size
         if req.size:
             try:
                 w, h = (int(x) for x in req.size.lower().split("x"))
-                portrait = h > w
             except ValueError:
                 return JSONResponse(status_code=400, content=openai_error("size must look like 1280x720."))
-        width, height = (704, 1280) if portrait else (1280, 704)  # the model's native 720p sizes
+            width, height = video_size(w, h)
         steps = {"low": 20, "fast": 20, "high": 50}.get((req.quality or "").lower(), 30)
         body = {"prompt": req.prompt, "width": width, "height": height, "num_frames": 24 * secs + 1, "steps": steps,
                 "seed": req.seed, "image_base64": req.input_reference_base64}

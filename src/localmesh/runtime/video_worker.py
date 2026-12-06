@@ -103,6 +103,18 @@ def _mem(tag: str) -> None:
         pass
 
 
+def _fit(img, width: int, height: int):
+    """The first frame at the clip's size without distortion: scaled to cover it and cropped around the centre
+    (a 4:5 portrait stretched to 9:16 made the face long and narrow in every frame)."""
+    from PIL import Image
+
+    scale = max(width / img.width, height / img.height)
+    w, h = max(width, round(img.width * scale)), max(height, round(img.height * scale))
+    img = img.resize((w, h), Image.LANCZOS)
+    left, top = (w - width) // 2, (h - height) // 2
+    return img.crop((left, top, left + width, top + height))
+
+
 def load(model_dir: str) -> None:
     """Transformer (bf16, ~10 GB) and VAE stay on the GPU; the ~11 GB text encoder stays on the CPU and only
     encodes the prompt (the official recipe's t5_cpu). diffusers' enable_model_cpu_offload() was tried first:
@@ -230,7 +242,7 @@ def main() -> None:
                         raise HTTPException(status_code=400, detail=f"image-to-video is not available: {exc}")
                 from PIL import Image
 
-                img = Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB").resize((req.width, req.height))
+                img = _fit(Image.open(io.BytesIO(base64.b64decode(req.image_base64))).convert("RGB"), req.width, req.height)
                 out = STATE["i2v"](image=img, **common).frames[0]
             else:
                 out = pipe(**common).frames[0]
