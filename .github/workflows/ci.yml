@@ -40,6 +40,9 @@ jobs:
         run: |
           for f in src/localmesh/ui/*.js; do node --check "$f"; done
 
+      - name: Every UI string has an Italian translation
+        run: node scripts/i18n_check.mjs
+
   matrix:
     name: Tests on ${{ matrix.os }} / Python ${{ matrix.python }}
     needs: test

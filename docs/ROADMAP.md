@@ -245,7 +245,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 
 - [x] Italian everywhere: hero and agent intro as whole sentences, ~40 Control Center/diagnostics strings and
   patterns, code-block Copy, thought-process label and the Mermaid/3D viewer controls.
-- [ ] Key-based strings with a CI check for leftovers.
+- [x] CI check for leftovers (2026-12-06): `scripts/i18n_check.mjs` collects the fixed strings the UI shows (index.html text and attributes, `t()`/`showToast()`/`textContent`/`title` literals and markup built in the JS modules) and fails when the Italian dictionary has no entry; it found 21 leftovers, now translated, plus the new update messages with release names. The English text stays the key (gettext style): ids would mean rewriting ~900 strings with no visible change.
 - [x] The last chat comes back on reload (and its images, videos and parts from the library); the back button
   closes settings, canvas and chat list; restored messages have the same actions as live ones.
 - [x] Image/video/part modes one-shot and mutually exclusive; Stop for printable parts; no canvas auto-open

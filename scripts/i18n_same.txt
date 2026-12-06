@@ -1,0 +1,13 @@
+# UI strings that stay the same in Italian (product names, units, codes). One per line.
+LocalMesh
+Casual
+Pro
+English
+Italiano
+Claude Code
+Cline / Continue / Cursor
+MCP
+CPU
+RAM
+VRAM:
+tok/s
