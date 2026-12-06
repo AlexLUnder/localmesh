@@ -654,7 +654,7 @@ function applySystemData(data) {
     item.dataset.role = s.role;
     const sharedWith = (fileRoles[s.filename] || []).filter((r) => r !== s.role);
     const sharedBadge = sharedWith.length
-      ? `<div style="font-size:0.68rem;color:var(--accent-2);margin-top:2px;">Shared GGUF with ${escapeHtml(sharedWith.join(", "))}${s.has_mmproj ? " + Vision projector" : ""}</div>`
+      ? `<div style="font-size:var(--fs-2xs);color:var(--accent-2);margin-top:2px;">Shared GGUF with ${escapeHtml(sharedWith.join(", "))}${s.has_mmproj ? " + Vision projector" : ""}</div>`
       : "";
     const action = s.served_by
       ? `<span class="badge-ok">● Ready</span>`
@@ -982,21 +982,21 @@ async function loadDiskModels() {
     }
 
     if (!files.length) {
-      listEl.innerHTML = `<div style="font-size:0.76rem;color:var(--muted);">No GGUF models downloaded on disk yet.</div>`;
+      listEl.innerHTML = `<div class="hint">No GGUF models downloaded on disk yet.</div>`;
       return;
     }
 
     listEl.innerHTML = files
       .map((f) => {
         const badge = f.in_catalog
-          ? `<span style="font-size:0.68rem;color:var(--ok);margin-left:6px;">Active</span>`
-          : `<span style="font-size:0.68rem;color:var(--warn);margin-left:6px;">Unused / Legacy</span>`;
+          ? `<span style="font-size:var(--fs-2xs);color:var(--ok);margin-left:6px;">Active</span>`
+          : `<span style="font-size:var(--fs-2xs);color:var(--warn);margin-left:6px;">Unused / Legacy</span>`;
         const sizeLabel = f.size_gb >= 0.1 ? `${f.size_gb} GB` : `${f.size_mb} MB`;
         return `
           <div class="mesh-row">
             <div style="min-width:0;overflow:hidden;">
-              <div style="font-size:0.78rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}${badge}</div>
-              <div style="font-size:0.7rem;color:var(--muted);">${sizeLabel}${f.model_ids && f.model_ids.length ? " · " + escapeHtml(f.model_ids.join(", ")) : ""}</div>
+              <div style="font-size:var(--fs-sm);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}${badge}</div>
+              <div style="font-size:var(--fs-2xs);color:var(--muted);">${sizeLabel}${f.model_ids && f.model_ids.length ? " · " + escapeHtml(f.model_ids.join(", ")) : ""}</div>
             </div>
             <button class="btn-ghost disk-del-btn" type="button" style="color:var(--err);padding:4px 8px;" data-filename="${escapeHtml(f.filename)}">${icon("trash", 13)} Delete</button>
           </div>
@@ -1072,9 +1072,9 @@ async function loadDiagnostics() {
 
     let html = "";
     if (d.loaded_models && d.loaded_models.length) {
-      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">Loaded in local VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
+      html += `<div class="hint" style="margin-top:6px;">Loaded in local VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
     } else {
-      html += `<div style="font-size:0.78rem;color:var(--muted);margin-top:6px;">No models currently pinned in local VRAM (lazy-loads on first prompt).</div>`;
+      html += `<div class="hint" style="margin-top:6px;">No models currently pinned in local VRAM (lazy-loads on first prompt).</div>`;
     }
     box.innerHTML = html;
 
@@ -1082,12 +1082,12 @@ async function loadDiagnostics() {
     if (meshDiagEl && Array.isArray(d.mesh_nodes) && d.mesh_nodes.length) {
       const sum = d.mesh_summary || {};
       const summaryHtml = `
-        <div style="padding:10px 12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);margin-bottom:8px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-            <strong style="font-size:0.82rem;">Entire Mesh Hardware Telemetry</strong>
-            <span style="font-size:0.72rem;color:var(--accent);font-weight:700;">${num(sum.online_nodes, "1")}/${num(sum.total_nodes, "1")} online · Target: ${escapeHtml(sum.preferred_node || "auto")}</span>
+        <div class="box" style="margin-bottom:8px;">
+          <div class="row-between" style="margin-bottom:6px;">
+            <strong class="text-md">Entire Mesh Hardware Telemetry</strong>
+            <span style="font-size:var(--fs-xs);color:var(--accent);font-weight:700;">${num(sum.online_nodes, "1")}/${num(sum.total_nodes, "1")} online · Target: ${escapeHtml(sum.preferred_node || "auto")}</span>
           </div>
-          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:0.75rem;color:var(--muted);">
+          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:var(--fs-xs);color:var(--muted);">
             <span>Combined VRAM: <strong>${num(sum.used_vram_gb, "0")} / ${num(sum.total_vram_gb, "0")} GB</strong></span>
             <span>Combined RAM: <strong>${num(sum.total_ram_gb, "0")} GB</strong></span>
           </div>
@@ -1114,12 +1114,12 @@ async function loadDiagnostics() {
           return `
             <div class="mesh-row" style="align-items:flex-start;margin-bottom:6px;">
               <div style="min-width:0;flex:1;">
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <div class="row">
                   <strong>${escapeHtml(node.name)}</strong>
-                  <span style="font-size:0.68rem;color:var(--muted);">${node.is_local ? "[local]" : `[${escapeHtml(node.url)}]`}</span>
+                  <span style="font-size:var(--fs-2xs);color:var(--muted);">${node.is_local ? "[local]" : `[${escapeHtml(node.url)}]`}</span>
                 </div>
-                <div style="font-size:0.73rem;color:var(--text);margin-top:2px;">${gpuStr}</div>
-                <div style="font-size:0.71rem;color:var(--muted);margin-top:2px;">${[cpuStr, ramStr, modelsStr].filter(Boolean).join(" · ")}</div>
+                <div style="font-size:var(--fs-xs);color:var(--text);margin-top:2px;">${gpuStr}</div>
+                <div style="font-size:var(--fs-2xs);color:var(--muted);margin-top:2px;">${[cpuStr, ramStr, modelsStr].filter(Boolean).join(" · ")}</div>
               </div>
               <span style="color:${node.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.74rem;white-space:nowrap;">
                 ${node.online ? (node.is_local ? "● Local" : `● ${num(node.latency_ms)} ms`) : "○ Offline"}
@@ -1150,7 +1150,7 @@ function updateActiveTargetPill(meshData = null) {
   if (pref !== "auto" && pref !== "local") {
     const forced = onlinePeers.find((p) => p.name.toLowerCase() === pref.toLowerCase());
     if (forced) {
-      activeTargetPill.innerHTML = `<span style="color:var(--ok);">●</span> <span>Mesh → ${escapeHtml(forced.name)} (${escapeHtml(forced.tier_label || "Remote")})</span>`;
+      activeTargetPill.innerHTML = `<span class="text-ok">●</span> <span>Mesh → ${escapeHtml(forced.name)} (${escapeHtml(forced.tier_label || "Remote")})</span>`;
       activeTargetPill.style.borderColor = "var(--accent)";
       return;
     }
@@ -1167,7 +1167,7 @@ function updateActiveTargetPill(meshData = null) {
         ((p.tier_level ?? 0) === localTier && ((p.vram_free_gb || 0) >= 8 || (p.loaded_roles || []).length > 0))
     );
     if (better) {
-      activeTargetPill.innerHTML = `<span style="color:var(--ok);">●</span> <span>Mesh Auto → ${escapeHtml(better.name)}</span>`;
+      activeTargetPill.innerHTML = `<span class="text-ok">●</span> <span>Mesh Auto → ${escapeHtml(better.name)}</span>`;
       activeTargetPill.style.borderColor = "var(--accent)";
       return;
     }
@@ -1200,26 +1200,26 @@ async function loadMeshInfo() {
       const showApplyTier = typeof curTier === "number" && a.recommended_tier !== curTier;
       const modelsHtml = (a.recommended_models || []).length
         ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">${a.recommended_models
-            .map((m) => `<span style="font-size:0.7rem;padding:2px 7px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border);color:var(--text);">${escapeHtml(m)}</span>`)
+            .map((m) => `<span style="font-size:var(--fs-2xs);padding:2px 7px;border-radius:var(--r-pill);background:var(--surface-2);border:1px solid var(--border);color:var(--text);">${escapeHtml(m)}</span>`)
             .join("")}</div>`
         : "";
       const cmdHtml = a.suggested_command
-        ? `<div style="margin-top:7px;padding:6px 8px;border-radius:8px;background:var(--surface-1);border:1px solid var(--border);font-family:monospace;font-size:0.72rem;word-break:break-all;">${escapeHtml(a.suggested_command)}</div>`
+        ? `<div class="mono-box" style="margin-top:7px;">${escapeHtml(a.suggested_command)}</div>`
         : "";
       const applyBtnHtml = showApplyTier
-        ? `<button id="applyRecommendedTierBtn" class="btn-pull" type="button" style="padding:4px 10px;font-size:0.74rem;">Apply Tier ${a.recommended_tier}</button>`
+        ? `<button id="applyRecommendedTierBtn" class="btn-pull" type="button" style="padding:4px 10px;font-size:var(--fs-xs);">Apply Tier ${a.recommended_tier}</button>`
         : "";
       advisorEl.style.display = "block";
       advisorEl.innerHTML = `
         <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <span style="font-size:0.68rem;font-weight:700;text-transform:uppercase;letter-spacing:0.04em;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.2);color:var(--accent);">${escapeHtml(a.mode_label)}</span>
-            <span style="font-size:0.72rem;color:var(--muted);">Mesh memory: <strong>~${num(a.combined_memory_gb)} GB</strong></span>
+          <div class="row">
+            <span style="font-size:var(--fs-2xs);font-weight:700;text-transform:uppercase;letter-spacing:0.04em;padding:2px 7px;border-radius:var(--r-pill);background:rgba(16,185,129,0.2);color:var(--accent);">${escapeHtml(a.mode_label)}</span>
+            <span class="hint">Mesh memory: <strong>~${num(a.combined_memory_gb)} GB</strong></span>
           </div>
           ${applyBtnHtml}
         </div>
         <div style="font-weight:700;color:var(--text);margin-bottom:3px;">${escapeHtml(a.headline)}</div>
-        <div style="font-size:0.75rem;color:var(--muted);line-height:1.45;">${escapeHtml(a.rationale)}</div>
+        <div style="font-size:var(--fs-xs);color:var(--muted);line-height:1.45;">${escapeHtml(a.rationale)}</div>
         ${modelsHtml}
         ${cmdHtml}
       `;
@@ -1256,7 +1256,7 @@ async function loadMeshInfo() {
       targetSel.value = curPref;
     }
     if (!data.enabled || !data.peers.length) {
-      box.innerHTML = `<div style="font-size:0.8rem;color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN / Tailscale</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
+      box.innerHTML = `<div style="font-size:var(--fs-md);color:var(--muted);">Single-node mode active.<br/>Click <strong>Scan LAN / Tailscale</strong> or add a Tailscale / Ollama / PAIR peer URL below.</div>`;
       return;
     }
     box.innerHTML = data.peers
@@ -1266,14 +1266,14 @@ async function loadMeshInfo() {
         return `
       <div class="mesh-row">
         <div>
-          <strong>${escapeHtml(p.name)}</strong> <span style="font-size:0.7rem;color:var(--accent);">[${escapeHtml(p.engine || "localmesh")}]</span>
-          <div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(p.url)}${warm}${jobs}</div>
+          <strong>${escapeHtml(p.name)}</strong> <span style="font-size:var(--fs-2xs);color:var(--accent);">[${escapeHtml(p.engine || "localmesh")}]</span>
+          <div class="hint">${escapeHtml(p.url)}${warm}${jobs}</div>
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
             ${p.online ? `● ${num(p.latency_ms)} ms` : "○ Offline"}
           </span>
-          <button class="btn-ghost btn-remove-peer" type="button" data-peer-name="${escapeHtml(p.name)}" title="Remove peer" style="padding:2px 7px;font-size:0.74rem;">×</button>
+          <button class="btn-ghost btn-remove-peer" type="button" data-peer-name="${escapeHtml(p.name)}" title="Remove peer" style="padding:2px 7px;font-size:var(--fs-xs);">×</button>
         </div>
       </div>`;
       })
@@ -1309,13 +1309,13 @@ if (scanLanBtn) {
       const data = await res.json();
       const items = data.discovered || [];
       if (!items.length) {
-        lanDiscoveredList.innerHTML = `<div style="font-size:0.76rem;color:var(--muted);">No LAN peers found. Make sure the remote node runs with <code>--host 0.0.0.0</code>.</div>`;
+        lanDiscoveredList.innerHTML = `<div class="hint">No LAN peers found. Make sure the remote node runs with <code>--host 0.0.0.0</code>.</div>`;
       } else {
         lanDiscoveredList.innerHTML = items
           .map(
             (d) => `
           <div class="mesh-row">
-            <div><strong>${escapeHtml(d.name)}</strong><div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(d.url)} · ${escapeHtml(d.tier_label || "Tier " + d.tier)}</div></div>
+            <div><strong>${escapeHtml(d.name)}</strong><div class="hint">${escapeHtml(d.url)} · ${escapeHtml(d.tier_label || "Tier " + d.tier)}</div></div>
             <button class="btn-pull lan-connect-btn" type="button" data-name="${escapeHtml(d.name)}" data-url="${escapeHtml(d.url)}" data-tier="${num(d.tier, "")}">Connect</button>
           </div>`
           )
@@ -1352,7 +1352,7 @@ if (pairPinBtn) {
       const res = await apiFetch("/api/mesh/pair/start", { method: "POST" });
       const d = await res.json();
       pairPinBox.style.display = "block";
-      pairPinBox.innerHTML = `Pairing PIN for <strong>${escapeHtml(d.node_name)}</strong>: <code style="font-size:1.05rem;font-weight:800;color:var(--accent);">${escapeHtml(d.pin)}</code> (valid 2 min, 5 attempts).<br/><span style="color:var(--muted);font-size:0.74rem;">On the other device: Mesh → enter this node's URL + PIN → Add Peer.</span>`;
+      pairPinBox.innerHTML = `Pairing PIN for <strong>${escapeHtml(d.node_name)}</strong>: <code style="font-size:1.05rem;font-weight:800;color:var(--accent);">${escapeHtml(d.pin)}</code> (valid 2 min, 5 attempts).<br/><span style="color:var(--muted);font-size:var(--fs-xs);">On the other device: Mesh → enter this node's URL + PIN → Add Peer.</span>`;
     } catch (err) {
       showToast("Pairing error: " + err);
     }
@@ -1616,11 +1616,11 @@ function renderConnectSnippets() {
       (it, idx) => `
       <div class="spec-item" style="gap:6px;">
         <div class="spec-top">
-          <strong style="font-size:0.82rem;">${escapeHtml(it.title)}</strong>
+          <strong class="text-md">${escapeHtml(it.title)}</strong>
           <button class="btn-ghost connect-copy-btn" type="button" data-idx="${idx}" style="padding:3px 8px;">${icon("copy", 12)} Copy</button>
         </div>
-        <div style="font-size:0.72rem;color:var(--muted);">${escapeHtml(it.sub)}</div>
-        <pre style="margin:2px 0 0;padding:8px 10px;border-radius:8px;background:var(--bg);border:1px solid var(--border);font-size:0.73rem;overflow-x:auto;color:var(--text);"><code>${escapeHtml(it.code)}</code></pre>
+        <div class="hint">${escapeHtml(it.sub)}</div>
+        <pre style="margin:2px 0 0;padding:8px 10px;border-radius:var(--r-sm);background:var(--bg);border:1px solid var(--border);font-size:var(--fs-xs);overflow-x:auto;color:var(--text);"><code>${escapeHtml(it.code)}</code></pre>
       </div>`
     )
     .join("");
@@ -1638,7 +1638,7 @@ function renderSessions(filter = "") {
   const q = filter.trim().toLowerCase();
   const list = q ? allSessions.filter((s) => s.title.toLowerCase().includes(q)) : allSessions;
   if (!list.length) {
-    sessionListEl.innerHTML = `<div style="padding:10px;font-size:0.76rem;color:var(--muted);">No conversations yet.</div>`;
+    sessionListEl.innerHTML = `<div style="padding:10px;font-size:var(--fs-sm);color:var(--muted);">No conversations yet.</div>`;
     return;
   }
   sessionListEl.innerHTML = "";
@@ -2005,7 +2005,7 @@ function createBotMessageCard(promptText) {
       <div class="shimmer-bar"></div>
     </div>
     <div class="timeline nerd-flex"></div>
-    <div class="answer" style="color:var(--muted);"></div>
+    <div class="answer text-muted"></div>
     <div class="telemetry"></div>
   `;
   let finalAnswerText = "";

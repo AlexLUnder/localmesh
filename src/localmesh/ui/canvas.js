@@ -249,9 +249,9 @@ function finishMarkdown(html, blocks, blockLangs, thinkBlocks, onToast) {
     const isBlender = /\b(import\s+bpy|from\s+bpy\b)/.test(code);
     const isMermaid = langLower === "mermaid";
     const actionBtn = isBlender
-      ? `<button class="copy-btn run-blender-btn" type="button" data-blender-idx="${idx}" style="right:68px;background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.55);color:#6ee7b7;">▶ Run in Blender (3D)</button>`
+      ? `<button class="copy-btn run-blender-btn copy-btn-accent" type="button" data-blender-idx="${idx}">▶ Run in Blender (3D)</button>`
       : isMermaid
-        ? `<button class="copy-btn open-mermaid-btn" type="button" data-mermaid-idx="${idx}" style="right:68px;background:rgba(16,185,129,0.2);border-color:rgba(16,185,129,0.55);color:#6ee7b7;">▶ Open Diagram</button>`
+        ? `<button class="copy-btn open-mermaid-btn copy-btn-accent" type="button" data-mermaid-idx="${idx}">▶ Open Diagram</button>`
         : "";
     const snippet = `<div class="code-wrap">${actionBtn}<button class="copy-btn" type="button" data-copy-idx="${idx}">${t("Copy")}</button><pre><code>${highlighted}</code></pre></div>`;
     html = html
@@ -773,7 +773,7 @@ export class CanvasController {
       this.els.title.textContent = "Artifacts Canvas";
       this.els.file.textContent = "";
       this.els.meta.textContent = "";
-      this.els.body.innerHTML = `<div class="canvas-doc" style="color:var(--muted);">No artifacts in this session yet. Attach a file or ask for charts, code, or mini-apps!</div>`;
+      this.els.body.innerHTML = `<div class="canvas-doc text-muted">No artifacts in this session yet. Attach a file or ask for charts, code, or mini-apps!</div>`;
       return;
     }
 

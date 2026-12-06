@@ -154,7 +154,7 @@ export async function loadKnowledgeBase() {
     statusEl.appendChild(sem);
     listEl.innerHTML = (d.sources || [])
       .map(
-        (src) => `<div class="mesh-row" style="padding:5px 8px;"><span style="font-size:0.75rem;overflow-wrap:anywhere;">${escapeHtml(src.source)}</span><span style="font-size:0.7rem;color:var(--muted);white-space:nowrap;">${num(src.chunk_count, "0")} chunks</span></div>`
+        (src) => `<div class="mesh-row" style="padding:5px 8px;"><span style="font-size:var(--fs-xs);overflow-wrap:anywhere;">${escapeHtml(src.source)}</span><span style="font-size:var(--fs-2xs);color:var(--muted);white-space:nowrap;">${num(src.chunk_count, "0")} chunks</span></div>`
       )
       .join("");
   } catch (err) {
