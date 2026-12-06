@@ -309,9 +309,13 @@ to be cleared before any public use).
   in ms, `runtime/visemes.py`). Times are exact when the Piper voice exports phoneme alignments; Paola and Cori
   do not, so they are estimated from the phonemes over the voiced part of the audio (`timing_source`). Checked
   live with Qwen4: "Ho appena vinto una gara!" -> happy; one sad question came back neutral (the model's choice).
-- [ ] **3. Listening without a button.** Audio streamed while the person speaks, transcribed as it arrives, end of
-  speech detected, and the answer stops when the person talks over it. Transcription after release is 1.6-2.7 s
-  of today's 2.6-3.6 s to the first word; the target is under 1 s.
+- [x] **3. Listening without a button (2026-12-06).** "Hands-free" switch in the voice panel: the microphone stays
+  open, an energy VAD on 20 ms frames (adaptive noise floor, 300 ms pre-roll) streams 16 kHz PCM in ~200 ms
+  chunks (`/api/voice/live`, `/audio`, `/pause`, `/end`; plain HTTP, no new dependency). At a 260 ms pause the
+  server transcribes what was said and starts the answer, held; the end (700 ms of silence) releases it, more
+  speech drops it (and takes back a turn already saved). Talking over the answer stops it (a higher threshold
+  while it speaks). Measured on minisforum: first sentence 1.7-1.9 s after the pause; transcription (faster-whisper
+  small on the CPU, ~1 s) is now most of it. Still to judge on a real phone: echo and background noise.
 - [ ] **4. Characters.** `~/.localmesh/characters/<name>/`: persona, voice, canned phrases, face files. The voice
   mode shows the face; without a character it is plain voice. First renderer: Claudia live's photo with the
   mouth atlas, driven by stage 2's timings.

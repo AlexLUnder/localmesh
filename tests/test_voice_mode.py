@@ -189,3 +189,55 @@ def test_face_turns_carry_the_emotion_before_the_words_and_the_mouth_shapes(tmp_
     assert [v["v"] for v in first["visemes"]] == ["PP", "aa", "sil", "SS", "I"]
     plain = _turn(client, text="Ciao", lang="it", session_id="f2")
     assert all("visemes" not in e and "emotion" not in e for e in plain if e["type"] == "sentence")
+
+
+def test_hands_free_utterance_uses_the_transcription_and_answer_started_at_the_pause(tmp_path: Path, monkeypatch) -> None:
+    import localmesh.routes_voice as rv
+    from localmesh import api as api_mod
+
+    seen = {}
+    piper = FakePiper()
+    app = api_mod.create_app(mock=True, db_path=tmp_path / "db.sqlite", piper=piper)
+    client = TestClient(app)
+    seen["ctx"] = app.state.ctx  # give the voice routes a speech server (mock mode has none)
+    import httpx
+
+    class FakeSpeech:
+        calls = 0
+
+        def status(self):
+            return {"transcription": "fake-whisper", "speech": None}
+
+        def transcribe(self, audio, filename, ctype, fields):
+            FakeSpeech.calls += 1
+            assert audio.startswith(b"RIFF")  # PCM wrapped in a WAV header
+            return httpx.Response(200, json={"text": "Ciao, come stai?"})
+
+    seen["ctx"].speech = FakeSpeech()
+    monkeypatch.setattr(rv, "FILLER_AFTER_S", 99)
+
+    def run(speak_again: bool) -> list[dict]:
+        uid = client.post("/api/voice/live", json={"lang": "it", "session_id": "live1"}).json()["id"]
+        pcm = b"\x10\x00" * 16000
+        assert client.post(f"/api/voice/live/{uid}/audio", content=pcm).json()["bytes"] == len(pcm)
+        client.post(f"/api/voice/live/{uid}/pause")
+        if speak_again:  # went on talking after the pause: what was started there is dropped
+            import time as _t
+
+            _t.sleep(0.3)
+            client.post(f"/api/voice/live/{uid}/audio", content=pcm)
+        with client.stream("POST", f"/api/voice/live/{uid}/end") as r:
+            events = [json.loads(line) for line in r.iter_lines() if line]
+        assert client.post(f"/api/voice/live/{uid}/pause").status_code == 404  # an ended utterance is gone
+        return events
+
+    first = run(False)
+    assert first[0]["type"] == "transcript" and first[0]["text"] == "Ciao, come stai?" and first[0]["early"] == "answer"
+    assert first[-1]["type"] == "done" and any(e["type"] == "sentence" for e in first)
+    second = run(True)
+    assert second[0]["early"] is False and second[-1]["type"] == "done"  # transcribed again over all the audio
+    import time as _t
+
+    _t.sleep(0.5)  # a dropped early answer must not leave a turn behind
+    saved = client.get("/api/sessions/live1").json()["messages"]
+    assert len(saved) == 4  # two questions, two answers: no duplicate from the dropped early answer

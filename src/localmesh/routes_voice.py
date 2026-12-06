@@ -18,6 +18,7 @@ import queue
 import random
 import threading
 import time
+import uuid
 from typing import Any, Iterator, Optional
 
 from fastapi import HTTPException, Request
@@ -62,6 +63,53 @@ def _wav_samples(wav: bytes) -> tuple[list[int], int]:
         return [], rate
     samples = array.array("h", frames)
     return list(samples[::channels]), rate
+
+
+#: hands-free listening: an utterance that gets no audio for this long is dropped
+LIVE_IDLE_S = 60.0
+LIVE_MAX_BYTES = 16000 * 2 * 120  # two minutes of 16 kHz 16-bit mono
+LIVE_RATE = 16000
+
+
+def pcm_to_wav(pcm: bytes, rate: int = LIVE_RATE) -> bytes:
+    import io
+    import wave
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm)
+    return buf.getvalue()
+
+
+class _Utterance:
+    """Audio of one hands-free utterance as it arrives, with a transcription started at the first pause."""
+
+    def __init__(self, lang: str, session_id: Optional[str], face: bool) -> None:
+        self.lang, self.session_id, self.face = lang, session_id, face
+        self.pcm = bytearray()
+        self.touched = time.monotonic()
+        self.lock = threading.Lock()
+        self.spec_len = -1  # audio length the running/finished early transcription covers
+        self.spec_done = threading.Event()
+        self.spec_text: Optional[str] = None
+        self.spec_error: Optional[str] = None
+        #: the answer started at the pause, held until the pause is confirmed as the end (or dropped)
+        self.answer: Optional[queue.Queue] = None
+        self.answer_len = -1
+        self.answer_abort: Optional[threading.Event] = None
+        self.answer_finished: Optional[threading.Event] = None
+        #: called when an early answer that already reached its end is dropped (it was saved: take it back)
+        self.on_dropped_finished = None
+
+    def drop_answer(self) -> None:
+        if self.answer_abort is not None:
+            self.answer_abort.set()
+            if self.answer_finished is not None and self.answer_finished.is_set() and self.on_dropped_finished:
+                self.on_dropped_finished()
+        self.answer, self.answer_len, self.answer_abort, self.answer_finished = None, -1, None, None
 
 
 def voice_status(ctx) -> dict[str, Any]:
@@ -121,7 +169,7 @@ def register(app, ctx) -> None:
         return str(resp.json().get("text") or "").strip()
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
-              face: bool = False) -> Iterator[str]:
+              face: bool = False, abort: Optional[threading.Event] = None) -> Iterator[str]:
         def line(**event: Any) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -189,10 +237,16 @@ def register(app, ctx) -> None:
 
         try:
             while True:
+                if abort is not None and abort.is_set():
+                    return  # a speculative answer the person talked over: `finally` stops the run
                 try:
                     wait = None if filler_at is None else max(0.01, filler_at - time.perf_counter())
+                    if abort is not None:
+                        wait = 0.1 if wait is None else min(wait, 0.1)
                     chunk = pumped.get(timeout=wait)
                 except queue.Empty:
+                    if filler_at is None or time.perf_counter() < filler_at:
+                        continue  # only the abort check woke us
                     filler_at = None
                     try:
                         found = _filler(lang)
@@ -241,6 +295,154 @@ def register(app, ctx) -> None:
         finally:
             if not finished:
                 cancel.set()  # the listener left or interrupted: stop generating
+
+    live: dict[str, _Utterance] = {}
+    live_lock = threading.Lock()
+
+    def _live_get(uid: str) -> _Utterance:
+        now = time.monotonic()
+        with live_lock:
+            for k in [k for k, u in live.items() if now - u.touched > LIVE_IDLE_S]:
+                live.pop(k, None)
+            utt = live.get(uid)
+        if utt is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired utterance.")
+        utt.touched = now
+        return utt
+
+    def _early_transcription(utt: _Utterance) -> None:
+        """At a pause, transcribe what was said so far: if the pause turns out to be the end, the text is ready."""
+        with utt.lock:
+            if utt.spec_len == len(utt.pcm) or not utt.pcm:
+                return
+            utt.spec_len = len(utt.pcm)
+            utt.spec_done.clear()
+            utt.spec_text, utt.spec_error = None, None
+            audio = ("file", "voice.wav", "audio/wav", pcm_to_wav(bytes(utt.pcm)))
+            length = utt.spec_len
+
+        def run() -> None:
+            try:
+                text = _transcribe(audio, utt.lang)
+                err = None
+            except Exception as exc:
+                text, err = None, str(exc)
+            with utt.lock:
+                if utt.spec_len != length:
+                    return  # overtaken by newer audio
+                utt.spec_text, utt.spec_error = text, err
+                utt.spec_done.set()
+                if not text or len(utt.pcm) != length:
+                    return
+                # still silent: start the answer now and hold it; the end only has to release it
+                utt.drop_answer()
+                held: queue.Queue = queue.Queue()
+                abort = threading.Event()
+                finished = threading.Event()
+                utt.answer, utt.answer_len, utt.answer_abort, utt.answer_finished = held, length, abort, finished
+
+            def answer() -> None:
+                try:
+                    for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort):
+                        if '"type": "done"' in row[:30]:
+                            finished.set()  # the turn is saved from here on
+                        held.put(row)
+                finally:
+                    held.put(None)
+
+            threading.Thread(target=answer, name="voice-early-answer", daemon=True).start()
+
+        threading.Thread(target=run, name="voice-early-stt", daemon=True).start()
+
+    @app.post("/api/voice/live")
+    def live_start(body: dict) -> dict:
+        """Start a hands-free utterance: the page then sends 16 kHz 16-bit mono PCM while the person speaks."""
+        uid = uuid.uuid4().hex[:16]
+        utt = _Utterance((str(body.get("lang") or "en")).lower()[:2], (str(body.get("session_id") or "").strip() or None),
+                         str(body.get("face") or "").lower() in {"1", "true", "yes"})
+        if utt.session_id:
+            sid = utt.session_id
+
+            def take_back() -> None:  # an answer to half a sentence that was already saved: remove it
+                ctx.memory.drop_last_turn(sid)
+                if ctx.store is not None:
+                    try:
+                        ctx.store.remove_last_exchange(sid)
+                    except Exception:
+                        _log.warning("could not remove a dropped early voice answer from %s", sid)
+
+            utt.on_dropped_finished = take_back
+        with live_lock:
+            live[uid] = utt
+        return {"id": uid, "rate": LIVE_RATE}
+
+    @app.post("/api/voice/live/{uid}/audio")
+    async def live_audio(uid: str, request: Request) -> dict:
+        utt = _live_get(uid)
+        chunk = await request.body()
+        with utt.lock:
+            if len(utt.pcm) + len(chunk) > LIVE_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="The utterance is too long.")
+            if chunk:
+                utt.drop_answer()  # the person went on talking: that early answer was for half a sentence
+            utt.pcm += chunk[: len(chunk) - (len(chunk) % 2)]
+        return {"bytes": len(utt.pcm)}
+
+    @app.post("/api/voice/live/{uid}/pause")
+    def live_pause(uid: str) -> dict:
+        utt = _live_get(uid)
+        if ctx.speech is not None:
+            _early_transcription(utt)
+        return {"ok": True}
+
+    @app.post("/api/voice/live/{uid}/end")
+    def live_end(uid: str) -> StreamingResponse:
+        utt = _live_get(uid)
+        with live_lock:
+            live.pop(uid, None)
+
+        def stream() -> Iterator[str]:
+            t0 = time.perf_counter()
+            with utt.lock:
+                ready = utt.spec_len == len(utt.pcm)
+                pcm = bytes(utt.pcm)
+            if ready:
+                utt.spec_done.wait(60)  # the transcription started at the pause (the answer starts right after it)
+            with utt.lock:
+                held = utt.answer if utt.answer_len == len(pcm) else None
+                if held is None:
+                    utt.drop_answer()  # never two answers for one question
+            if held is not None:  # the answer started at the pause: release it
+                while True:
+                    row = held.get()
+                    if row is None:
+                        return
+                    if '"type": "transcript"' in row[:40]:
+                        event = json.loads(row)
+                        event["ms"] = round((time.perf_counter() - t0) * 1000)
+                        event["early"] = "answer"
+                        row = json.dumps(event, ensure_ascii=False) + "\n"
+                    yield row
+            text = None
+            if ready and utt.spec_done.is_set():
+                text = utt.spec_text  # the transcription started at the pause covers all the audio
+            if text is None:
+                try:
+                    text = _transcribe(("file", "voice.wav", "audio/wav", pcm_to_wav(pcm)), utt.lang)
+                except Exception as exc:
+                    yield json.dumps({"type": "error", "detail": f"Transcription failed: {exc}"}) + "\n"
+                    return
+            waited = round((time.perf_counter() - t0) * 1000)
+            for row in _turn(text, None, utt.lang, utt.session_id, utt.face):
+                if '"type": "transcript"' in row[:40]:
+                    event = json.loads(row)
+                    event["ms"] = waited
+                    event["early"] = ready
+                    row = json.dumps(event, ensure_ascii=False) + "\n"
+                yield row
+
+        return StreamingResponse(stream(), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
     @app.post("/api/voice/turn")
     async def voice_turn(request: Request) -> StreamingResponse:

@@ -2050,3 +2050,10 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   .voice-hint { display: none; }
   .voice-foot { gap: 8px; padding-top: 8px; }
 }
+.voice-talk { --level: 0; }
+.voice-handsfree { display: flex; align-items: center; gap: 8px; font-size: var(--fs-md); color: var(--muted); cursor: pointer; }
+.voice-panel[data-handsfree] .voice-hint { display: none; }
+.voice-panel[data-handsfree][data-state="idle"] .voice-talk,
+.voice-panel[data-handsfree][data-state="recording"] .voice-talk {
+  box-shadow: 0 0 0 calc(4px + var(--level, 0) * 18px) color-mix(in srgb, var(--accent) 22%, transparent); transform: none; }
+.voice-panel[data-handsfree][data-state="recording"] .voice-talk { background: var(--surface-2); border-color: var(--accent); color: var(--accent); }

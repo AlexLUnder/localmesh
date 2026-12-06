@@ -18,6 +18,8 @@ const IT = {
   // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
   "7 days": "7 giorni",
   "Voice conversation": "Conversazione a voce",
+  "Hands-free: talk without pressing": "Mani libere: parla senza premere",
+  "Listening… talk whenever you want": "Ti ascolto… parla quando vuoi",
   "Talk and listen: the answer is spoken sentence by sentence": "Parla e ascolta: la risposta viene detta frase per frase",
   "Talk": "Parla",
   "Hold the button and talk": "Tieni premuto il pulsante e parla",
