@@ -851,6 +851,10 @@ class VideoTenant:
             return self._generate(body, timeout_s)
 
     def _generate(self, body: dict, timeout_s: float) -> bytes:
+        if self.proc is not None and self.proc.poll() is not None:
+            # the worker restarted itself after running out of memory (see video_worker): start a fresh one
+            self.proc = None
+            self.prepare()
         try:
             r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
         except httpx.HTTPError as exc:

@@ -548,3 +548,23 @@ def test_clips_asked_together_take_turns_on_the_worker(monkeypatch) -> None:
     for th in threads:
         th.join()
     assert inside["max"] == 1
+
+
+def test_a_video_worker_that_exited_is_started_again_before_the_next_clip(monkeypatch) -> None:
+    import httpx
+
+    from localmesh.runtime.gpu_governor import VideoTenant
+
+    vt = VideoTenant.__new__(VideoTenant)
+    vt._render_turn = threading.Lock()
+    vt.url = "http://127.0.0.1:1"
+
+    class Dead:
+        def poll(self):
+            return 3  # exited after an out-of-memory render
+
+    vt.proc = Dead()
+    started = []
+    vt.prepare = lambda: started.append(True) or setattr(vt, "proc", None)
+    monkeypatch.setattr(httpx, "post", lambda url, json=None, timeout=None: httpx.Response(200, content=b"clip"))
+    assert vt.generate({"prompt": "x"}) == b"clip" and started == [True]

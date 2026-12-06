@@ -233,6 +233,12 @@ def main() -> None:
                 export_to_video(out, str(path), fps=req.fps)
                 data = path.read_bytes()
             return Response(content=data, media_type="video/mp4")
+        except Exception as exc:
+            if type(exc).__name__ == "OutOfMemoryError":
+                # an out-of-memory render leaves ~10 GB allocated that nothing frees (seen on omen: every later
+                # clip then failed, even at a lower size). Answer, then exit: LocalMesh starts a fresh worker.
+                STATE["restart"] = True
+            raise
         finally:
             STATE.update(busy=False, progress=1.0)
             _render.release()
@@ -247,6 +253,13 @@ def main() -> None:
                 _mem("after render")
             except Exception:
                 pass
+            if STATE.get("restart"):
+                def bye() -> None:
+                    time.sleep(1.0)  # the error answer goes out first
+                    release_lock()
+                    os._exit(3)
+
+                threading.Thread(target=bye, daemon=True).start()
 
     @app.post("/unload")
     def unload() -> dict:
