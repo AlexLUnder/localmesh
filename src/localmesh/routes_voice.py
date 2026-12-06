@@ -50,6 +50,34 @@ _FACE_GUIDANCE = (
 )
 
 
+#: the guidance in the conversation's own language: written in English it pulled Qwen4 into English halfway
+#: through Italian answers ("Sì, indeed it's a beautiful day."), most of all with the face tags added
+_GUIDANCE_IT = (
+    "CONVERSAZIONE A VOCE. La tua risposta sarà letta ad alta voce da una sintesi vocale. Rispondi solo in "
+    "italiano, come parla una persona: da una a tre frasi brevi, parole semplici, niente elenchi, niente "
+    "markdown, niente emoji, niente indirizzi web. Scrivi numeri e sigle come si pronunciano. Solo se la "
+    "richiesta ha davvero bisogno di qualcosa di scritto (codice, una tabella, un testo lungo), di' in una frase "
+    "che cosa è e poi scrivilo nella forma solita."
+)
+_FACE_GUIDANCE_IT = (
+    " Comincia la risposta con un'etichetta per l'espressione del tuo viso, scritta così, in inglese: "
+    + ", ".join(f"[{e}]" for e in EMOTIONS)
+    + ". Scegli quella che corrisponde al tono: [happy] per una bella notizia, [sad] per una brutta, "
+    "[surprised] per una sorpresa, [thinking] quando ragioni. Metti un'altra etichetta all'inizio di una frase "
+    "solo dove il tono cambia. Le etichette non vengono lette."
+)
+
+
+def _guidance(lang: str, face: bool) -> str:
+    if lang == "it":
+        return _GUIDANCE_IT + (_FACE_GUIDANCE_IT if face else "")
+    text = _GUIDANCE.format(language=_LANG_NAMES.get(lang, "the language of the request"))
+    if face:
+        text += _FACE_GUIDANCE + (" Pick the tag that matches the tone: [happy] for good news, [sad] for bad "
+                                  "news, [surprised] for a surprise, [thinking] while you reason.")
+    return text
+
+
 def _wav_samples(wav: bytes) -> tuple[list[int], int]:
     """The int16 samples and rate of a mono WAV (for timings estimated over the voiced part)."""
     import array
@@ -191,9 +219,7 @@ def register(app, ctx) -> None:
 
         req = StreamRunRequest(prompt=text, session_id=session_id, roles=["writer"], think_mode="fast",
                                max_tokens=VOICE_MAX_TOKENS)
-        guidance = _GUIDANCE.format(language=_LANG_NAMES.get(lang, "the language of the request"))
-        if face:
-            guidance += _FACE_GUIDANCE
+        guidance = _guidance(lang, face)
         events, cancel = ctx._run_stream(req, guidance=guidance, answer_filter=strip_emotions if face else None)
         pumped: queue.Queue[Optional[str]] = queue.Queue()
 
