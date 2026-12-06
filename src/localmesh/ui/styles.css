@@ -1538,7 +1538,7 @@ html, body, .app-shell, .center-stage {
 #activeTargetPill.target-pill {
   display: block;
   flex: 0 1 220px;
-  min-width: 0;
+  min-width: 72px; /* below that it is an unreadable sliver: hidden instead (see canvas-open below) */
   max-width: 220px;
   font-size: var(--fs-xs);
   padding: 5px 9px;
@@ -1551,6 +1551,10 @@ html, body, .app-shell, .center-stage {
   .app-shell.canvas-open #activeTargetPill.target-pill {
     max-width: 120px;
   }
+}
+/* opened Fold in landscape with the canvas open: the chat column is too narrow for the device pill */
+@media (max-width: 1000px) {
+  .app-shell.canvas-open #activeTargetPill.target-pill { display: none; }
 }
 @media (max-width: 720px) {
   #activeTargetPill.target-pill {
