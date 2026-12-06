@@ -28,6 +28,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+from localmesh.runtime.probe import probe_timeout
+
 _TTL_S = 3.0
 #: neighbour states in which it owns (or is taking) the GPU
 HOLDING_STATES = {"active", "preparing"}
@@ -55,7 +57,7 @@ class GpuNeighbor:
                 return cached
         out = {"name": self.name, "reachable": False, "state": "unknown", "rendering": False, "warm": False}
         try:
-            resp = httpx.get(self.url, timeout=2.0)
+            resp = httpx.get(self.url, timeout=probe_timeout(self.url, 2.0))
             body = resp.json() if resp.status_code == 200 else None
         except (httpx.HTTPError, ValueError):
             body = None

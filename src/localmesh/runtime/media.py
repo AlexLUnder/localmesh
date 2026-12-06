@@ -21,6 +21,8 @@ from typing import Any, Callable, Optional
 
 import httpx
 
+from localmesh.runtime.probe import probe_timeout
+
 #: the FLUX worker's limits (living-table-flux-http/validation.py)
 FLUX_MAX_SIDE = 1280
 FLUX_MIN_SIDE = 256
@@ -84,7 +86,7 @@ class ImageWorker:
 
     def health(self) -> Optional[dict[str, Any]]:
         try:
-            r = httpx.get(f"{self.url}/health", headers=self._headers(), timeout=4.0)
+            r = httpx.get(f"{self.url}/health", headers=self._headers(), timeout=probe_timeout(self.url, 4.0))
             return r.json() if r.status_code == 200 else None
         except (httpx.HTTPError, ValueError):
             return None
@@ -157,7 +159,7 @@ class SpeechService:
         if not fresh and at is not None and time.monotonic() - at < 60:
             return cached
         try:
-            r = httpx.get(f"{self.url}/v1/models", headers=self._headers(), timeout=4.0)
+            r = httpx.get(f"{self.url}/v1/models", headers=self._headers(), timeout=probe_timeout(self.url, 4.0))
             if r.status_code != 200:
                 raise ValueError(f"HTTP {r.status_code}")
             data = r.json().get("data", [])
