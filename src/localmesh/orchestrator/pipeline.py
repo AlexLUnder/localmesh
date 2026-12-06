@@ -359,6 +359,7 @@ class CollaborationPipeline:
             # Try delegating heavy roles to a stronger online Tailscale/LAN mesh peer. A peer that stops
             # mid-answer is replaced by the next one (or this node) which continues from where it stopped.
             partial = ""
+            used_peer = None  # the peer that answered this step: an app fix goes back to it
             if self.mesh is not None:
                 from localmesh.mesh.coordinator import PeerStreamBroken
 
@@ -384,6 +385,7 @@ class CollaborationPipeline:
                         )
                         if partial:
                             step_result = _joined(step_result, partial, peer_failure)
+                        used_peer = remote_peer
                         break
                     except Exception as exc:
                         import sys as _sys
@@ -490,18 +492,36 @@ class CollaborationPipeline:
                             "Fix that bug (and any other obvious one), keep everything else (features, style, text) as it "
                             "is, and return the COMPLETE corrected file in ONE ```html ... ``` block ending with </html>."
                         )
-                        coder_model = self.registry.select_best_model(SpecialistRole.CODER, self.profile, prefer_available=True)
-                        retry_gen, _ = self.pool.generate(
-                            coder_model,
-                            coder_model.system_prompt,
-                            fix_html_prompt,
-                            max_tokens=max_tokens,
-                            cancel_event=cancel_event,
-                        )
-                        fixed_html = extract_best_html_block(retry_gen.content)
+                        # the fix goes to the model that wrote the app: the same mesh peer when the step ran there
+                        # (this node may have no coder weights at all), else this node's coder
+                        try:
+                            if used_peer is not None and self.mesh is not None:
+                                retry_content = self.mesh.invoke_remote(
+                                    used_peer, SpecialistRole.CODER, fix_html_prompt,
+                                    max_tokens=max_tokens, cancel_event=cancel_event,
+                                ).output
+                            else:
+                                coder_model = self.registry.select_best_model(
+                                    SpecialistRole.CODER, self.profile, prefer_available=True)
+                                retry_gen, _ = self.pool.generate(
+                                    coder_model,
+                                    coder_model.system_prompt,
+                                    fix_html_prompt,
+                                    max_tokens=max_tokens,
+                                    cancel_event=cancel_event,
+                                )
+                                retry_content = retry_gen.content
+                        except Exception as exc:
+                            # a failed fix (peer gone, no local weights) must not lose the app already written:
+                            # keep it with the "may not work" notice below
+                            import sys as _sys
+
+                            print(f"[LocalMesh] app fix failed: {exc}", file=_sys.stderr)
+                            break
+                        fixed_html = extract_best_html_block(retry_content)
                         if not fixed_html:
                             continue  # no usable file: try again with the same error
-                        current_html, current_output = fixed_html, retry_gen.content
+                        current_html, current_output = fixed_html, retry_content
                         html_err = validate_html_js(fixed_html)
                         if html_err is None and self.html_smoke_test is not None:
                             _status(f"{_model_id} · testing the app")
