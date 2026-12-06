@@ -1133,7 +1133,10 @@ textarea:focus { outline: none; }
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
 }
-.modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; min-height: 0; }
+/* the header and the tab row keep their height; only the body scrolls. A scrolling tab row (overflow-x) has a
+   flex minimum of 0, so a tall panel squashed it on the Fold cover until the first interaction */
+.modal-head, .modal-tabs { flex-shrink: 0; }
 .spec-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
 .spec-item {
   padding: 11px 13px;
