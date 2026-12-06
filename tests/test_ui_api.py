@@ -560,7 +560,8 @@ def test_context_meter_figures_in_runs_and_on_restore(tmp_path: Path) -> None:
                                            "used_chars": 0, "max_chars": 1000}
     mem.record_turn("s1", "a" * 100, "b" * 50)
     info = mem.compaction_info("s1")
-    assert info["max_chars"] == 1000 and 0 < info["used_chars"] <= 150 and info["context_pct"] == info["used_chars"] // 10
+    # what the model gets: the turn in full with its labels
+    assert info["max_chars"] == 1000 and 150 < info["used_chars"] < 200 and info["context_pct"] == info["used_chars"] // 10
 
     from fastapi.testclient import TestClient
 

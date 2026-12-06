@@ -9,17 +9,33 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from localmesh.orchestrator.handoff import HandoffPacket
+from localmesh.orchestrator.handoff import HandoffPacket, _textual_artifact
 
 
 _WORD_RE = re.compile(r"[a-zA-Z0-9àèéìòù_]{3,}")
 
 
 class TurnRecord(BaseModel):
-    """Single compressed conversation turn."""
+    """One conversation turn: short summaries (routing, compaction) and the full texts (the model's history)."""
 
     user_prompt: str
     assistant_summary: str
+    #: the full request and answer (images stripped, very long ones trimmed in the middle): recent turns reach the
+    #: model as they were, so a follow-up can refer to what was actually written, not to a 260-character summary
+    user_full: str = ""
+    assistant_full: str = ""
+
+
+#: one turn's full text is never longer than this (a whole game or report fits; larger ones keep head and tail)
+MAX_TURN_TEXT_CHARS = 16000
+
+
+def _turn_text(text: str) -> str:
+    t = _textual_artifact(text or "").strip()
+    if len(t) > MAX_TURN_TEXT_CHARS:
+        half = MAX_TURN_TEXT_CHARS // 2
+        t = t[:half] + "\n...[middle trimmed]...\n" + t[-half:]
+    return t
 
 
 class AttachedDocument(BaseModel):
@@ -232,6 +248,8 @@ class ConversationMemory:
             TurnRecord(
                 user_prompt=HandoffPacket.compress_text(user_prompt, max_chars=180),
                 assistant_summary=HandoffPacket.compress_text(assistant_answer, max_chars=260),
+                user_full=_turn_text(user_prompt),
+                assistant_full=_turn_text(assistant_answer),
             )
         )
         lang, code = extract_primary_code(assistant_answer)
@@ -286,9 +304,7 @@ class ConversationMemory:
             return {"compacted_turns": 0, "compacted_summary": "", "context_pct": 0, "used_chars": 0,
                     "max_chars": self.max_history_chars}
         state = self._sessions[session_id]
-        used_chars = len(state.compacted_summary) + sum(
-            len(t.user_prompt) + len(t.assistant_summary) for t in state.turns
-        )
+        used_chars = len(self._history_text(state))
         pct = min(100, int((used_chars / max(1, self.max_history_chars)) * 100))
         return {
             "compacted_turns": state.compacted_turns,
@@ -343,25 +359,41 @@ class ConversationMemory:
                 f"```{fence}\n{code}\n```"
             )
 
-        if state.compacted_summary or state.turns:
-            parts: list[str] = []
-            if state.compacted_summary:
-                parts.append(f"[Compacted Summary of {state.compacted_turns} earlier turns]\n{state.compacted_summary}")
-            if state.turns:
-                turn_lines = [
-                    f"- User: {t.user_prompt}\n  Assistant: {t.assistant_summary}"
-                    for t in state.turns
-                ]
-                parts.append("\n".join(turn_lines))
-            history = "\n".join(parts)
-            if len(history) > self.max_history_chars:
-                history = history[-self.max_history_chars :]
+        history = self._history_text(state, skip_full_of_last=bool(state.last_code and is_edit_followup(current_prompt)))
+        if history:
             sections.append(f"CONVERSATION HISTORY (reference only):\n{history}")
 
         if len(sections) == 1:
             return current_prompt
 
         return "\n\n".join(sections)
+
+    def _history_text(self, state: "SessionState", *, skip_full_of_last: bool = False) -> str:
+        """The conversation as the model sees it, within max_history_chars: the most recent turns in full, older
+        ones as their summary once the full texts no longer fit, the compacted summary of earlier turns first.
+        `skip_full_of_last`: the last answer's code is already carried as PREVIOUS CODE TO MODIFY."""
+        budget = self.max_history_chars
+        head = f"[Compacted Summary of {state.compacted_turns} earlier turns]\n{state.compacted_summary}" if state.compacted_summary else ""
+        left = budget - len(head)
+        lines: list[str] = []
+        full_allowed = True
+        for i, t in enumerate(reversed(state.turns)):
+            short = f"- User: {t.user_prompt}\n  Assistant: {t.assistant_summary}"
+            full = ""
+            if full_allowed and (t.user_full or t.assistant_full) and not (i == 0 and skip_full_of_last):
+                full = f"- User: {t.user_full or t.user_prompt}\n  Assistant: {t.assistant_full or t.assistant_summary}"
+            if full and len(full) <= left:
+                lines.append(full)
+                left -= len(full) + 1
+                continue
+            full_allowed = False  # once one turn no longer fits in full, older ones are summaries (keeps order sane)
+            if len(short) > left:
+                break
+            lines.append(short)
+            left -= len(short) + 1
+        parts = [p for p in (head, "\n".join(reversed(lines))) if p]
+        history = "\n".join(parts)
+        return history[-budget:] if len(history) > budget else history
 
     def _extract_relevant_excerpts(self, docs: list[AttachedDocument], query: str) -> str:
         """Select the most query-relevant chunks across attached local files within max_doc_chars."""
