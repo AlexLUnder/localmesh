@@ -903,7 +903,17 @@ def create_app(
             ext_ctx = min(srv.ctx_size() for srv in up)
             ext_out = int(ext_ctx // 4 * scale)
             out = max(budget.max_output_tokens, min(RuntimeTuner.max_output_cap(ext_ctx), ext_out))
-            budget = budget.model_copy(update={"max_output_tokens": out})
+            # ...and remember more of the conversation: ~12% of the window for history, ~9% for attached files
+            # (Qwen4 at 128K: about 15K tokens of chat instead of the tier's 3.5K), capped to keep prompts quick
+            hist = int(min(64000, ext_ctx * 4 * 0.12) * scale)
+            docs = int(min(48000, ext_ctx * 4 * 0.09) * scale)
+            budget = budget.model_copy(update={
+                "max_output_tokens": out,
+                "max_history_chars": max(budget.max_history_chars, hist),
+                "max_doc_chars": max(budget.max_doc_chars, docs),
+                "max_turns": max(budget.max_turns, min(30, int(24 * scale))),
+                "handoff_token_budget": max(budget.handoff_token_budget, min(8192, ext_ctx // 16)),
+            })
         return budget
 
     from localmesh.runtime.html_smoke import html_smoke_available, smoke_test_html
@@ -1483,7 +1493,7 @@ def create_app(
             "gpu_busy": _gpu_busy_payload(cur_profile),
             "gpu_status": None if mock else _gpu_status_payload(),
             "context_preset": state["context_preset"],
-            "context_budget": state["context_budget"].model_dump(),
+            "context_budget": _effective_budget().model_dump(),
             "rpc_workers": list(getattr(backend, "rpc_workers", [])),
             "security": {
                 "auth_enabled": bool(auth_token),
@@ -1549,13 +1559,16 @@ def create_app(
         )
         with active_jobs_lock:
             cur_jobs = int(state["active_jobs"])
-        try:  # how long an answer this node can write (a mesh peer asks for that much, not its own smaller limit)
-            max_out: Optional[int] = _default_max_output()
+        try:  # how long an answer and how much chat this node handles (a smaller node in front of it adopts that)
+            _lb = _local_budget()
+            max_out: Optional[int] = int(_lb.max_output_tokens)
+            ctx_info: Optional[dict] = {k: int(getattr(_lb, k)) for k in _MEMORY_FIELDS}
         except Exception:
-            max_out = None
+            max_out, ctx_info = None, None
         return {
             "status": "ok",
             "max_output_tokens": max_out,
+            "context": ctx_info,
             "tier": cur_profile.tier.label,
             "tier_level": int(cur_profile.tier),
             "safe_memory_budget_gb": cur_profile.safe_memory_budget_gb,
@@ -2180,8 +2193,8 @@ def create_app(
             if req.session_id and active_cancels.get(req.session_id) is cancel_ev:
                 active_cancels.pop(req.session_id, None)
 
-        # re-read per run: the external server may have come back (or gone) since startup
-        budget = _context_budget_for(state["profile"], state["context_preset"]) if external_map else state["context_budget"]
+        # re-read per run: the external server may have come back (or gone), a mesh peer may write the answers
+        budget = _effective_budget()
 
         def _guarded() -> Iterator[str]:
             """A run that fails before its worker starts (bad role, web search, KB) must not stay "running" and
@@ -2397,6 +2410,36 @@ def create_app(
             ):
                 return True
         return False
+
+    _MEMORY_FIELDS = ("max_history_chars", "max_doc_chars", "max_turns", "handoff_token_budget", "max_output_tokens")
+
+    def _local_budget():
+        return _context_budget_for(state["profile"], state["context_preset"]) if external_map else state["context_budget"]
+
+    def _effective_budget():
+        """This node's budget, raised to the one of the stronger mesh peer that will write the answers (a small
+        node in front of omen remembered only ~1.6K tokens of chat). Applied to the conversation memory."""
+        budget = _local_budget()
+        pref = mesh_coord.preferred_node.lower()
+        if pref != "local":
+            local_tier = int(state["profile"].tier)
+            for peer in list(mesh_coord.peers):
+                if not peer.enabled or (pref != "auto" and peer.name.lower() != pref):
+                    continue
+                try:
+                    h = mesh_coord.cached_health(peer)
+                except Exception:
+                    continue
+                tier = h.tier_level if h.tier_level is not None else peer.tier
+                if not h.online or not h.context or (pref == "auto" and tier <= local_tier):
+                    continue
+                # the reply length is the pipeline's business per step (a local fallback must not be asked for 32K)
+                budget = budget.model_copy(update={
+                    k: max(getattr(budget, k), int(h.context.get(k) or 0)) for k in _MEMORY_FIELDS
+                    if k != "max_output_tokens"})
+        memory.apply_budget(max_turns=budget.max_turns, max_history_chars=budget.max_history_chars,
+                            max_doc_chars=budget.max_doc_chars)
+        return budget
 
     def _default_max_output() -> int:
         budget = _context_budget_for(state["profile"], state["context_preset"]) if external_map else state["context_budget"]
@@ -2704,7 +2747,7 @@ def create_app(
                 cancel_event=cancel_event,
                 # Delegated/IDE prompts arrive pre-built: use this node's full hand-off budget instead of
                 # the 600-token default that used to truncate the instructions a peer was sent.
-                token_budget=state["context_budget"].handoff_token_budget,
+                token_budget=_effective_budget().handoff_token_budget,
             )
         finally:
             with active_jobs_lock:
