@@ -219,7 +219,13 @@ def main() -> None:
                     try:
                         from diffusers import WanImageToVideoPipeline
 
-                        STATE["i2v"] = WanImageToVideoPipeline.from_pipe(pipe)
+                        # built from the very same modules. from_pipe() cast them again and kept a second copy of
+                        # the transformer: 12.9 -> 22.8 GB allocated, so every image-to-video clip ran out of memory
+                        # (measured on omen; built this way a 73-frame 544x960 clip peaks at 15 GB)
+                        STATE["i2v"] = WanImageToVideoPipeline(
+                            tokenizer=pipe.tokenizer, text_encoder=None, vae=pipe.vae, scheduler=pipe.scheduler,
+                            transformer=pipe.transformer,
+                            expand_timesteps=bool(getattr(pipe.config, "expand_timesteps", True)))
                     except Exception as exc:
                         raise HTTPException(status_code=400, detail=f"image-to-video is not available: {exc}")
                 from PIL import Image
