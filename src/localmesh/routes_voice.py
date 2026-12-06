@@ -41,7 +41,9 @@ _GUIDANCE = (
     "VOICE CONVERSATION. Your answer will be read aloud by a speech synthesizer. Answer in {language}, the way a "
     "person talks: one to three short sentences, plain words, no lists, no markdown, no emoji, no web addresses. "
     "Write numbers and abbreviations the way they are spoken. Only if the request really needs something written "
-    "(code, a table, a long text), say in one spoken sentence what it is and then give it in the usual written form."
+    "(code, a table, a long text), say in one spoken sentence what it is and then give it in the usual written form. "
+    "What you are told comes from speech recognition, which sometimes mishears: if a sentence makes no sense or "
+    "sounds cut off, do not guess, ask naturally to hear it again."
 )
 
 
@@ -58,7 +60,8 @@ _GUIDANCE_IT = (
     "italiano, come parla una persona: da una a tre frasi brevi, parole semplici, niente elenchi, niente "
     "markdown, niente emoji, niente indirizzi web. Scrivi numeri e sigle come si pronunciano. Solo se la "
     "richiesta ha davvero bisogno di qualcosa di scritto (codice, una tabella, un testo lungo), di' in una frase "
-    "che cosa è e poi scrivilo nella forma solita."
+    "che cosa è e poi scrivilo nella forma solita. Quello che ti dicono arriva da un riconoscimento vocale che a "
+    "volte sbaglia: se una frase non ha senso o sembra tagliata, non indovinare, chiedi con naturalezza di ripeterla."
 )
 _FACE_GUIDANCE_IT = (
     " Comincia la risposta con un'etichetta per l'espressione del tuo viso, scritta così, in inglese: "
@@ -162,12 +165,47 @@ class _Utterance:
         self.answer, self.answer_len, self.answer_abort, self.answer_finished = None, -1, None, None
 
 
+def _stt_prompt(lang: str, name: str) -> str:
+    """A hint for Whisper with the character's name. A whole sentence: a bare name made it drop the words before it
+    ("Allora Claudia, come stai?" came back as "Claudia, come stai?")."""
+    if not name:
+        return ""
+    return f"Conversazione con {name}." if lang == "it" else f"A conversation with {name}."
+
+
+def transcribe(ctx, audio: tuple[str, str, str, bytes], lang: Optional[str], prompt: str = "") -> str:
+    """Speech to text: the local Whisper when installed (localmesh voice install whisper), else the speech server."""
+    if ctx.whisper is not None and ctx.whisper.installed():
+        try:
+            return ctx.whisper.transcribe(audio[3], language=lang, prompt=prompt)
+        except Exception as exc:  # noqa: BLE001  (the speech server, if any, still works)
+            if ctx.speech is None:
+                raise MediaError(503, f"transcription: {exc}") from exc
+            _log.warning("local Whisper failed, using the speech server: %s", exc)
+    if ctx.speech is None:
+        raise MediaError(404, "No speech server is configured on this node (serve --speech-url URL).")
+    fields = {"response_format": "json"}
+    if lang:
+        fields["language"] = lang
+    if prompt:
+        fields["prompt"] = prompt
+    resp = ctx.speech.transcribe(audio[3], audio[1], audio[2], fields)
+    if resp.status_code >= 400:
+        raise MediaError(resp.status_code, f"transcription: HTTP {resp.status_code}")
+    return str(resp.json().get("text") or "").strip()
+
+
+def local_transcription(ctx) -> bool:
+    return ctx.whisper is not None and ctx.whisper.installed()
+
+
 def voice_status(ctx) -> dict[str, Any]:
     """What the voice mode can do on this node (part of GET /api/media)."""
     voices = ctx.piper_tts.voices() if ctx.piper_tts is not None else []
     speech = ctx.speech.status() if ctx.speech is not None else {}
     tts = "piper" if voices else ("speaches" if speech.get("speech") else None)
-    return {"transcription": bool(speech.get("transcription")), "tts": tts, "voices": voices}
+    stt = "whisper" if local_transcription(ctx) else ("speaches" if speech.get("transcription") else None)
+    return {"transcription": bool(stt), "stt": stt, "tts": tts, "voices": voices}
 
 
 def register(app, ctx) -> None:
@@ -210,16 +248,9 @@ def register(app, ctx) -> None:
             filler_cache[(voice, text)] = ctx.piper_tts.synthesize(text, voice)
         return text, filler_cache[(voice, text)]
 
-    def _transcribe(audio: tuple[str, str, str, bytes], lang: str) -> str:
-        if ctx.speech is None:
-            raise MediaError(404, "No speech server is configured on this node (serve --speech-url URL).")
-        fields = {"response_format": "json"}
-        if lang in _LANG_NAMES:
-            fields["language"] = lang
-        resp = ctx.speech.transcribe(audio[3], audio[1], audio[2], fields)
-        if resp.status_code >= 400:
-            raise MediaError(resp.status_code, f"transcription: HTTP {resp.status_code}")
-        text = str(resp.json().get("text") or "").strip()
+    def _transcribe(audio: tuple[str, str, str, bytes], lang: str, character: Optional[str] = None) -> str:
+        char = ctx.characters.get(character) if character else None
+        text = transcribe(ctx, audio, lang if lang in _LANG_NAMES else None, prompt=_stt_prompt(lang, char.name if char else ""))
         return "" if is_whisper_phantom(text) else text
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
@@ -232,7 +263,7 @@ def register(app, ctx) -> None:
         timing: dict[str, Any] = {}
         try:
             if audio is not None:
-                text = _transcribe(audio, lang)
+                text = _transcribe(audio, lang, character)
                 timing["transcription_ms"] = ms()
         except Exception as exc:
             _log.warning("voice turn: transcription failed: %s", exc)
@@ -377,7 +408,7 @@ def register(app, ctx) -> None:
 
         def run() -> None:
             try:
-                text = _transcribe(audio, utt.lang)
+                text = _transcribe(audio, utt.lang, utt.character)
                 err = None
             except Exception as exc:
                 text, err = None, str(exc)
@@ -483,7 +514,7 @@ def register(app, ctx) -> None:
                 text = utt.spec_text  # the transcription started at the pause covers all the audio
             if text is None:
                 try:
-                    text = _transcribe(("file", "voice.wav", "audio/wav", pcm_to_wav(pcm)), utt.lang)
+                    text = _transcribe(("file", "voice.wav", "audio/wav", pcm_to_wav(pcm)), utt.lang, utt.character)
                 except Exception as exc:
                     yield json.dumps({"type": "error", "detail": f"Transcription failed: {exc}"}) + "\n"
                     return

@@ -28,7 +28,8 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
   written, with local Piper voices (`localmesh voice install it_IT-paola-medium`, about 0.1 s per sentence).
   Hold to talk, or turn on hands-free: LocalMesh hears when you stop, starts transcribing and answering at the
   first pause, and stops when you talk over it. A client with a face also gets each sentence's emotion and
-  timed mouth shapes.
+  timed mouth shapes. `localmesh voice install whisper` adds an accurate local transcription (Whisper
+  large-v3-turbo on the CPU).
 - **Much faster on Windows.** LocalMesh no longer reloads the trusted certificates for every connection
   (0.3 s each on Windows): on the GPU node it now adds nothing measurable over llama-server, and its status
   answers in 0.13 s instead of up to 3 s. A small node in front of it no longer waits for status probes.

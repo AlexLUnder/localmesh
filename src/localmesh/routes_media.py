@@ -218,6 +218,8 @@ def register(app, ctx) -> None:
                              "turn": (h or {}).get("turn"), "last_error": ctx.images.last_error}
         if ctx.speech is not None:
             out["speech"] = ctx.speech.status()
+        if ctx.whisper is not None and ctx.whisper.installed():  # dictation also uses the local Whisper
+            out["speech"] = {**(out["speech"] or {}), "transcription": ctx.whisper.model_id}
         out["video"] = {"model": "wan2.2-ti2v-5b"} if ctx._video_tenant() is not None else None
         from localmesh.routes_voice import voice_status
 
@@ -285,8 +287,11 @@ def register(app, ctx) -> None:
 
     @app.post("/v1/audio/transcriptions")
     async def audio_transcriptions(request: Request) -> Any:
-        """OpenAI speech-to-text, run by Speaches (Whisper on the CPU)."""
-        if ctx.speech is None:
+        """OpenAI speech-to-text: the local Whisper when installed (json/text answers), else Speaches."""
+        from localmesh.routes_voice import local_transcription
+
+        local = local_transcription(ctx)
+        if ctx.speech is None and not local:
             return JSONResponse(status_code=404, content=openai_error(
                 "No speech server is configured on this node (serve --speech-url URL).", status=404))
         body = await request.body()
@@ -298,9 +303,23 @@ def register(app, ctx) -> None:
             audio = next((f for f in files if f[0] == "file"), None)
             if audio is None:
                 raise MediaError(400, "Missing the 'file' field with the audio.")
+            fmt = (fields.get("response_format") or "json").lower()
+            model = fields.get("model") or ""
+            # a request naming another Speaches model, or wanting segments/subtitles, still goes to Speaches
+            if local and fmt in ("json", "text") and ("/" not in model or ctx.speech is None):
+                text = await asyncio.to_thread(ctx.whisper.transcribe, audio[3], language=fields.get("language") or None,
+                                               prompt=fields.get("prompt") or "")
+                ctx._record_media(ctx.whisper.model_id, "transcription", t0)
+                if fmt == "text":
+                    return Response(content=text, media_type="text/plain; charset=utf-8")
+                return {"text": text}
+            if ctx.speech is None:
+                raise MediaError(400, f"response_format '{fmt}' needs a speech server (only json and text locally).")
             resp = await asyncio.to_thread(ctx.speech.transcribe, audio[3], audio[1], audio[2], fields)
         except MediaError as exc:
             return ctx._media_error(exc)
+        except Exception as exc:  # the local Whisper
+            return ctx._media_error(MediaError(503, f"transcription: {exc}"))
         ctx._record_media(fields.get("model") or "whisper", "transcription", t0,
                       error="" if resp.status_code < 400 else f"HTTP {resp.status_code}")
         return Response(content=resp.content, status_code=resp.status_code,

@@ -314,6 +314,15 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   random per-start key. First character, on minisforum only: Claudia, with her animated photo and MuseTalk mouth
   atlas built from `~/projects/claudia-live` (nothing of hers in this repository). The voice guidance is in the
   conversation's language (an English one pulled Qwen4 into English; 8/8 expressions right, 0/8 English after).
+- [x] **4b. Hearing right (2026-12-06).** Whisper small on minisforum's Speaches misheard Italian often enough that
+  Claudia answered sentences nobody said ("com'è sta' a", "un posto ancora"). `localmesh voice install whisper`
+  puts Whisper large-v3-turbo (faster-whisper, int8, all physical cores) in its own environment under
+  `~/.localmesh/whisper`; the node then transcribes itself, for the voice mode, dictation and
+  `/v1/audio/transcriptions` (listed first in `/v1/models`, so omen, which uses minisforum as its speech server,
+  gets it too). About 2.2 s per utterance on minisforum's CPU (Whisper small: 1.0 s, often wrong); with
+  hands-free most of it runs during the pause. The character's name goes to Whisper as a sentence ("Conversazione
+  con Claudia."; a bare name made it drop the words before it). The voice guidance now says to ask again when a
+  sentence makes no sense instead of guessing.
 - [ ] **5. A face made of real video.** Short loops (listening, thinking, smiling, nodding) rendered ahead of time
   from the character's reference photo with the video model on omen, under a GPU lease; the browser alternates
   them and overlays the mouth, tracked frame by frame. No GPU cost while talking.

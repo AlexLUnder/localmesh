@@ -835,6 +835,7 @@ def create_app(
     gpu_ollama: Optional[list[str]] = None,
     governor=None,
     piper=None,
+    whisper_stt=None,
     video_python: Optional[str] = None,
     video_model: Optional[str] = None,
     gpu_lock_path: Optional[str] = None,
@@ -2883,6 +2884,12 @@ def create_app(
     from localmesh.runtime.piper import PiperTTS
 
     piper_tts = piper if piper is not None else (None if mock else PiperTTS())
+    # local Whisper (localmesh voice install whisper): accurate transcription without the speech server
+    from localmesh.runtime.whisper import LocalWhisper
+
+    whisper = whisper_stt if whisper_stt is not None else (None if mock else LocalWhisper())
+    if whisper is not None and not mock:
+        whisper.warm()
     from localmesh.characters import Characters
 
     characters = Characters()
