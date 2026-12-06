@@ -22,6 +22,7 @@ const IT = {
   "Listening… talk whenever you want": "Ti ascolto… parla quando vuoi",
   "Talk and listen: the answer is spoken sentence by sentence": "Parla e ascolta: la risposta viene detta frase per frase",
   "Talk": "Parla",
+  "Stop the answer": "Ferma la risposta",
   "Hold the button and talk": "Tieni premuto il pulsante e parla",
   "Hold while you talk, or tap once to start and once more to send.": "Tieni premuto mentre parli, oppure tocca una volta per iniziare e un'altra per inviare.",
   "Listening…": "Ti ascolto…",

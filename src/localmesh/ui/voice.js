@@ -63,8 +63,14 @@ export function initVoice(helpers) {
     state = next;
     panel.dataset.state = next;
     $("voiceStatus").textContent = statusText || t(STATUS[next]);
-    talkBtn.innerHTML = icon(next === "recording" ? "stop" : next === "sending" || next === "thinking" ? "loader" : "mic", 30);
+    // the icon says what a press does: push-to-talk stops the recording; hands-free only ever stops the answer
+    const handsFree = panel.dataset.handsfree === "1";
+    const ico = next === "sending" || next === "thinking" ? "loader"
+      : next === "recording" ? (handsFree ? "mic" : "stop")
+      : next === "speaking" && handsFree ? "stop" : "mic";
+    talkBtn.innerHTML = icon(ico, 30);
     talkBtn.setAttribute("aria-pressed", String(next === "recording"));
+    talkBtn.setAttribute("aria-label", t(next === "speaking" ? "Stop the answer" : "Talk"));
   }
 
   // -- playback: sentences in order, one after the other --------------------------------------------
