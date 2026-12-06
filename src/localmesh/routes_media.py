@@ -196,6 +196,9 @@ def register(app, ctx) -> None:
         if ctx.speech is not None:
             out["speech"] = ctx.speech.status()
         out["video"] = {"model": "wan2.2-ti2v-5b"} if ctx._video_tenant() is not None else None
+        from localmesh.routes_voice import voice_status
+
+        out["voice"] = voice_status(ctx)  # the voice mode: transcription + a voice (Piper or the speech server)
         return out
 
     @app.post("/v1/images/generations")

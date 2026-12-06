@@ -24,6 +24,10 @@ function commands() {
     { group: t("Actions"), label: t("Library"), ico: "grid", run: () => click('[data-hub="library"]'), keys: "images video immagini" },
     { group: t("Actions"), label: t("Canvas"), ico: "panel", run: () => click("#toggleCanvasBtn"), keys: "tela" },
   ];
+  const voiceBtn = $("#voiceModeBtn");
+  if (voiceBtn && voiceBtn.style.display !== "none") {
+    out.splice(1, 0, { group: t("Actions"), label: t("Voice conversation"), ico: "mic", run: () => voiceBtn.click(), keys: "voice voce parla talk" });
+  }
   for (const b of document.querySelectorAll("#systemModal .modal-tab-btn[data-tab]")) {
     const label = b.textContent.trim();
     if (label) out.push({ group: t("Settings"), label, ico: "settings", run: () => openSettings(b.dataset.tab), keys: `settings impostazioni ${b.dataset.tab}` });

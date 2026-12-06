@@ -382,6 +382,7 @@ _ALLOWED_UI_ASSETS = {
     "media-jobs.js": "application/javascript; charset=utf-8",
     "dictation.js": "application/javascript; charset=utf-8",
     "palette.js": "application/javascript; charset=utf-8",
+    "voice.js": "application/javascript; charset=utf-8",
     "qrcode.js": "application/javascript; charset=utf-8",
     "marked.min.js": "application/javascript; charset=utf-8",
     "purify.min.js": "application/javascript; charset=utf-8",
@@ -411,8 +412,12 @@ def iter_pipeline_sse(
     on_finished: Optional[Callable[[], None]] = None,
     run_state: Optional[dict[str, Any]] = None,
     run_state_lock: Optional[threading.Lock] = None,
+    guidance: Optional[str] = None,
 ) -> Iterator[str]:
-    """Run CollaborationPipeline in a worker thread and yield SSE-formatted events."""
+    """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
+
+    `guidance` is put before the request for the model only (e.g. the voice mode's "answer for speech"): the
+    saved chat and the memory keep the person's own words."""
     work_profile = get_work_profile(req.profile)
     explicit_roles: Optional[list[SpecialistRole]] = None
     if req.roles:
@@ -424,6 +429,8 @@ def iter_pipeline_sse(
         explicit_roles = list(work_profile.preferred_roles)
 
     base_prompt = f"{work_profile.guidance}\n\n{req.prompt}" if work_profile.guidance else req.prompt
+    if guidance:
+        base_prompt = f"{guidance}\n\n{base_prompt}"
     if req.web_search:
         web_results = search_web_local(req.prompt, max_results=5)
         web_ctx = format_search_context(web_results)
@@ -822,6 +829,7 @@ def create_app(
     gpu_llm_start_cmd: Optional[str] = None,
     gpu_ollama: Optional[list[str]] = None,
     governor=None,
+    piper=None,
     video_python: Optional[str] = None,
     video_model: Optional[str] = None,
     gpu_lock_path: Optional[str] = None,
@@ -2146,8 +2154,8 @@ def create_app(
                 "error": entry.get("error", ""),
             }
 
-    @app.post("/api/run/stream")
-    def stream_run(req: StreamRunRequest) -> StreamingResponse:
+    def _run_stream(req: StreamRunRequest, *, guidance: Optional[str] = None) -> tuple[Iterator[str], threading.Event]:
+        """Start a chat run: its SSE events and the event that cancels it (used by the chat and the voice mode)."""
         _ensure_external_reservation()
         cancel_ev = threading.Event()
         run_entry: Optional[dict[str, Any]] = None
@@ -2212,6 +2220,7 @@ def create_app(
                     on_finished=_cleanup,
                     run_state=run_entry,
                     run_state_lock=active_runs_lock,
+                    guidance=guidance,
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
@@ -2222,8 +2231,13 @@ def create_app(
                 _cleanup()
                 yield _format_sse("error", {"message": str(detail)})
 
+        return _guarded(), cancel_ev
+
+    @app.post("/api/run/stream")
+    def stream_run(req: StreamRunRequest) -> StreamingResponse:
+        events, _cancel = _run_stream(req)
         return StreamingResponse(
-            _guarded(),
+            events,
             media_type="text/event-stream",
             headers={
                 "Cache-Control": "no-cache, no-transform",
@@ -2855,6 +2869,10 @@ def create_app(
     # -- images and speech (brokered services, see runtime/media.py) ----------------------------
     images = ImageWorker(image_worker, token=image_worker_token) if image_worker else None
     speech = SpeechService(speech_url, api_key=speech_api_key, voice=speech_voice) if speech_url else None
+    # local Piper voices (localmesh voice install): fast speech for the voice mode
+    from localmesh.runtime.piper import PiperTTS
+
+    piper_tts = piper if piper is not None else (None if mock else PiperTTS())
 
     def _media_error(exc: MediaError) -> JSONResponse:
         headers = {"Retry-After": str(exc.retry_after_s)} if exc.retry_after_s else None
@@ -2979,7 +2997,7 @@ def create_app(
     # route groups kept in their own modules; registered last, when every helper they use exists
     from types import SimpleNamespace as _NS
 
-    from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_tools
+    from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_tools, routes_voice
 
     _ctx = _NS(**locals())
     routes_ollama.register(app, _ctx)
@@ -2987,5 +3005,6 @@ def create_app(
     routes_mesh.register(app, _ctx)
     routes_openai.register(app, _ctx)
     routes_media.register(app, _ctx)
+    routes_voice.register(app, _ctx)
 
     return app

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 
 from pathlib import Path
@@ -809,6 +810,42 @@ def mcp_stdio_cmd(
         pipeline = CollaborationPipeline(registry, profile, pool, mesh=mesh)
         server = LocalMeshMCPServer(pipeline=pipeline, profile=profile, pool=pool, mesh=mesh)
         server.serve_stdio()
+
+
+@app.command(name="voice")
+def voice_cmd(
+    action: str = typer.Argument("list", help="list (installed voices) or install."),
+    voices: Optional[list[str]] = typer.Argument(None, help="Piper voice names, e.g. it_IT-paola-medium en_GB-cori-high."),
+) -> None:
+    """Local voices for the voice mode (Piper, on the CPU): `localmesh voice install it_IT-paola-medium`.
+
+    Piper is installed in its own environment under ~/.localmesh/piper (it is GPL-3.0 and runs as a separate
+    process). Voice names: https://huggingface.co/rhasspy/piper-voices
+    """
+    from localmesh.runtime.piper import PREFERRED, PiperError, PiperTTS
+
+    tts = PiperTTS()
+    if action == "install":
+        if not voices:
+            console.print(f"[yellow]Name the voices to install, e.g.: localmesh voice install {' '.join(PREFERRED.values())}[/yellow]")
+            raise typer.Exit(code=1)
+        for name in voices:
+            try:
+                path = tts.install(name, say=lambda m: console.print(f"[cyan]{m}[/cyan]"))
+            except (PiperError, subprocess.CalledProcessError, OSError) as exc:
+                console.print(f"[bold red]{name}: {exc}[/bold red]")
+                raise typer.Exit(code=1) from exc
+            console.print(f"[green]Installed {name}[/green] ({path})")
+        console.print("Restart LocalMesh to use the new voices.")
+        return
+    if action != "list":
+        console.print("[yellow]Use: localmesh voice list | localmesh voice install <voice>...[/yellow]")
+        raise typer.Exit(code=1)
+    installed = tts.voices()
+    if not installed:
+        console.print(f"No Piper voice installed. Try: [cyan]localmesh voice install {' '.join(PREFERRED.values())}[/cyan]")
+    for name in installed:
+        console.print(name)
 
 
 @app.command(name="gpu-mcp")

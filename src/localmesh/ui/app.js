@@ -13,6 +13,7 @@ import {
 import { bindMediaJobs, sendCadPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
 import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
+import { initVoice } from "/assets/voice.js";
 
 // the settings panels (settings-panels.js) use these helpers of the page; function declarations are hoisted
 bindSettingsPanels({ showToast, num, applySystemData, pullModelInUI });
@@ -263,6 +264,10 @@ async function loadMediaStatus() {
     media.tts = Boolean(data.speech && data.speech.speech);
     if (imageModeLabel) imageModeLabel.style.display = media.images ? "" : "none";
     media.video = Boolean(data.video);
+    // voice mode: needs transcription and a voice (a local Piper voice or the speech server)
+    media.voice = Boolean(data.voice && data.voice.transcription && data.voice.tts);
+    const voiceModeBtn = document.getElementById("voiceModeBtn");
+    if (voiceModeBtn) voiceModeBtn.style.display = media.voice && navigator.mediaDevices && window.MediaRecorder ? "" : "none";
     if (videoModeLabel) videoModeLabel.style.display = media.video ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
   } catch (_) {}
@@ -2767,8 +2772,9 @@ if (mNavSystem) {
   const isMobile = () => window.innerWidth <= 900;
   const hubPanel = document.getElementById("hubPanel");
   const paletteEl = () => document.getElementById("paletteBackdrop");
+  const voiceEl = () => document.getElementById("voicePanel");
   const anyOverlay = () => systemModal.classList.contains("open") || hubPanel.classList.contains("open")
-    || Boolean(paletteEl()?.classList.contains("open"))
+    || Boolean(paletteEl()?.classList.contains("open")) || Boolean(voiceEl()?.classList.contains("open"))
     || appShell.classList.contains("mobile-drawer-open")
     || (isMobile() && appShell.classList.contains("canvas-open"));
   let ignorePop = false;
@@ -2784,11 +2790,14 @@ if (mNavSystem) {
   mo.observe(appShell, { attributes: true, attributeFilter: ["class"] });
   mo.observe(hubPanel, { attributes: true, attributeFilter: ["class"] });
   // the palette is created after this block runs: observe it once it exists
-  setTimeout(() => { if (paletteEl()) mo.observe(paletteEl(), { attributes: true, attributeFilter: ["class"] }); }, 0);
+  setTimeout(() => {
+    for (const el of [paletteEl(), voiceEl()]) if (el) mo.observe(el, { attributes: true, attributeFilter: ["class"] });
+  }, 0);
   window.addEventListener("popstate", () => {
     if (ignorePop) { ignorePop = false; return; }
     wasOpen = false;
     if (paletteEl()?.classList.contains("open")) paletteEl().classList.remove("open");
+    else if (voiceEl()?.classList.contains("open")) document.getElementById("voiceCloseBtn").click();
     else if (hubPanel.classList.contains("open")) document.getElementById("hubCloseBtn").click();
     else if (systemModal.classList.contains("open")) closeModal();
     else if (isMobile() && appShell.classList.contains("canvas-open")) { appShell.classList.remove("canvas-open"); setMobileNavActive(mNavChat); }
@@ -2796,6 +2805,19 @@ if (mNavSystem) {
     if (anyOverlay()) { history.pushState({ lmOverlay: true }, ""); wasOpen = true; }
   });
 })();
+
+// Voice mode (the + menu or the palette): talk to this chat, the answer is spoken while it is written
+initVoice({
+  showToast,
+  sessionId: () => sessionId,
+  guardRunActive,
+  onTurnDone: (compaction) => {
+    if (compaction) updateContextMeter(compaction);
+    restoreSession(sessionId); // the spoken turn is a chat turn: show it in the chat
+    loadSessions();
+  },
+});
+document.getElementById("voiceModeBtn")?.addEventListener("click", () => setToolsPopoverOpen(false));
 
 // Command palette (Ctrl+K / the search button): jump to a new chat, a settings section, Activity, Library, a chat
 initPalette();
