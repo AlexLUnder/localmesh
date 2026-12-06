@@ -3,6 +3,10 @@
 POST /api/voice/turn takes the person's audio (or text) and streams the answer as NDJSON: the transcript, then
 each sentence as text and audio as soon as the model has written it, so the voice starts while the answer is
 still being generated. The turn is an ordinary chat turn: same session, memory, mesh and GPU queue.
+
+With ``face=1`` (a client that shows a face) each sentence also carries ``emotion`` (the model tags its tone
+before the sentence, so the face changes before the words, not after) and, with a Piper voice, ``visemes``:
+mouth shapes with start and duration in ms, exact when the voice gives phoneme alignments, else estimated.
 """
 
 # no `from __future__ import annotations`: FastAPI must resolve the route signatures at runtime
@@ -21,7 +25,8 @@ from fastapi.responses import StreamingResponse
 
 from localmesh.api import StreamRunRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 from localmesh.runtime.media import MediaError, parse_multipart
-from localmesh.runtime.voice_text import SentenceStream
+from localmesh.runtime.visemes import timeline
+from localmesh.runtime.voice_text import EMOTIONS, SentenceStream, emotion_of, strip_emotions
 
 #: a spoken answer is short; a written part asked on purpose (code, a table) still fits
 VOICE_MAX_TOKENS = 1500
@@ -38,6 +43,27 @@ _GUIDANCE = (
 )
 
 
+_FACE_GUIDANCE = (
+    " Begin the answer with one tag that tells the expression of your face: " + ", ".join(f"[{e}]" for e in EMOTIONS)
+    + ". Put a new tag at the start of a sentence only where your tone changes. The tags are not read aloud."
+)
+
+
+def _wav_samples(wav: bytes) -> tuple[list[int], int]:
+    """The int16 samples and rate of a mono WAV (for timings estimated over the voiced part)."""
+    import array
+    import io
+    import wave
+
+    with wave.open(io.BytesIO(wav)) as w:
+        rate, frames = w.getframerate(), w.readframes(w.getnframes())
+        width, channels = w.getsampwidth(), w.getnchannels()
+    if width != 2:
+        return [], rate
+    samples = array.array("h", frames)
+    return list(samples[::channels]), rate
+
+
 def voice_status(ctx) -> dict[str, Any]:
     """What the voice mode can do on this node (part of GET /api/media)."""
     voices = ctx.piper_tts.voices() if ctx.piper_tts is not None else []
@@ -49,16 +75,27 @@ def voice_status(ctx) -> dict[str, Any]:
 def register(app, ctx) -> None:
     filler_cache: dict[tuple[str, str], bytes] = {}
 
-    def _speak(text: str, lang: str) -> Optional[bytes]:
+    def _speak(text: str, lang: str, *, face: bool = False) -> Optional[bytes]:
         """One sentence as WAV: the local Piper voice of the language, else the speech server, else nothing."""
+        return (_speak_timed(text, lang, face=face) or {}).get("wav")
+
+    def _speak_timed(text: str, lang: str, *, face: bool = False) -> Optional[dict]:
+        """{"wav", "visemes"?, "duration_ms"?}: with `face`, the mouth shapes and their times (a Piper voice only)."""
         voice = ctx.piper_tts.voice_for(lang) if ctx.piper_tts is not None else None
         if voice:
-            return ctx.piper_tts.synthesize(text, voice)
+            out = ctx.piper_tts.synthesize_timed(text, voice) if face else {"wav": ctx.piper_tts.synthesize(text, voice)}
+            if face and out.get("phonemes"):
+                samples, rate = _wav_samples(out["wav"])
+                out["visemes"] = timeline(out["phonemes"], total_samples=len(samples), sample_rate=rate or 22050,
+                                          samples=samples, aligned=out.get("aligned"))
+                out["duration_ms"] = round(len(samples) / (rate or 22050) * 1000)
+                out["timing_source"] = "exact" if out.get("aligned") else "estimated"
+            return out
         if ctx.speech is not None:
             # `language` lets a speech server that is another LocalMesh node answer with its own Piper voice
             resp = ctx.speech.speech({"input": text, "response_format": "wav", "language": lang})
             if resp.status_code < 400:
-                return resp.content
+                return {"wav": resp.content}
             raise MediaError(resp.status_code, f"speech server: HTTP {resp.status_code}")
         return None
 
@@ -83,7 +120,8 @@ def register(app, ctx) -> None:
             raise MediaError(resp.status_code, f"transcription: HTTP {resp.status_code}")
         return str(resp.json().get("text") or "").strip()
 
-    def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str]) -> Iterator[str]:
+    def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
+              face: bool = False) -> Iterator[str]:
         def line(**event: Any) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -106,7 +144,9 @@ def register(app, ctx) -> None:
         req = StreamRunRequest(prompt=text, session_id=session_id, roles=["writer"], think_mode="fast",
                                max_tokens=VOICE_MAX_TOKENS)
         guidance = _GUIDANCE.format(language=_LANG_NAMES.get(lang, "the language of the request"))
-        events, cancel = ctx._run_stream(req, guidance=guidance)
+        if face:
+            guidance += _FACE_GUIDANCE
+        events, cancel = ctx._run_stream(req, guidance=guidance, answer_filter=strip_emotions if face else None)
         pumped: queue.Queue[Optional[str]] = queue.Queue()
 
         def pump() -> None:  # the run goes on to its end (and cleans up) even if the listener leaves
@@ -123,21 +163,29 @@ def register(app, ctx) -> None:
         tts_failed = False
         finished = False
         filler_at: Optional[float] = time.perf_counter() + FILLER_AFTER_S
+        emotion = "neutral"
 
-        def spoken(piece: str) -> str:
-            nonlocal index, tts_failed
+        def spoken(piece: str, raw: str = "") -> str:
+            nonlocal index, tts_failed, emotion
             audio_b64 = None
+            extra: dict[str, Any] = {}
+            if face:
+                emotion = emotion_of(raw) or emotion  # the expression holds until the model changes it
+                extra["emotion"] = emotion
             if not tts_failed:
                 try:
-                    wav = _speak(piece, lang)
-                    audio_b64 = base64.b64encode(wav).decode() if wav else None
+                    said = _speak_timed(piece, lang, face=face) or {}
+                    audio_b64 = base64.b64encode(said["wav"]).decode() if said.get("wav") else None
+                    for k in ("visemes", "duration_ms", "timing_source"):
+                        if k in said:
+                            extra[k] = said[k]
                 except Exception as exc:  # the text still reaches the person; say once that the voice failed
                     tts_failed = True
                     _log.warning("voice turn: speech failed: %s", exc)
             if index == 0:
                 timing["first_sentence_ms"] = ms()
             index += 1
-            return line(type="sentence", index=index - 1, text=piece, audio=audio_b64, mime="audio/wav")
+            return line(type="sentence", index=index - 1, text=piece, audio=audio_b64, mime="audio/wav", **extra)
 
         try:
             while True:
@@ -166,18 +214,23 @@ def register(app, ctx) -> None:
                         timing["first_token_ms"] = ms()
                     got_tokens = True
                     filler_at = None  # the answer is being written: its first sentence is about to be spoken
-                    for piece in sentences.feed(str(data.get("text") or "")):
-                        yield spoken(piece)
+                    pieces = sentences.feed(str(data.get("text") or ""))
+                    for piece, raw in zip(pieces, sentences.raw):
+                        yield spoken(piece, raw)
                 elif event == "step_start":
                     yield line(type="status", model=data.get("model_id"))
                 elif event == "done":
                     final = str(data.get("final_answer") or "")
-                    rest = sentences.flush()
+                    tail = sentences
+                    rest = tail.flush()
+                    raws = list(tail.raw)
                     if not got_tokens:  # a step that did not stream: speak the whole answer now
                         tail = SentenceStream()
-                        rest = tail.feed(final) + tail.flush()
-                    for piece in rest:
-                        yield spoken(piece)
+                        rest, raws = tail.feed(final), list(tail.raw)
+                        rest_end = tail.flush()
+                        rest, raws = rest + rest_end, raws + list(tail.raw)
+                    for piece, raw in zip(rest, raws):
+                        yield spoken(piece, raw)
                     timing["total_ms"] = ms()
                     finished = True
                     yield line(type="done", reply=final, compaction=data.get("compaction"), timing=timing,
@@ -211,8 +264,9 @@ def register(app, ctx) -> None:
         if audio is None and not text:
             raise HTTPException(status_code=400, detail="Send the audio as 'file' or the words as 'text'.")
         lang = (fields.get("lang") or "en").lower()[:2]
+        face = (fields.get("face") or "").lower() in {"1", "true", "yes"}  # a client with a face: expressions + mouth
         return StreamingResponse(
-            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None),
+            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )

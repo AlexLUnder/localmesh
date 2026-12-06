@@ -303,9 +303,12 @@ to be cleared before any public use).
   (so read-aloud and other nodes get it too). "Let me think" is said only when the model has not started after
   1.2 s. Measured on minisforum with omen's Qwen4: transcription 0.9 s, first spoken sentence 2.3-2.9 s after
   the end of the question (stage 3 is about the first part).
-- [ ] **2. Timing data for a face.** The emotion tag at the start of each sentence (at the end, the smile comes
-  after the words), and the sounds with their durations from the synthesizer in the stream, so a mouth follows
-  the words instead of the volume.
+- [x] **2. Timing data for a face (2026-12-06).** `face=1` on `/api/voice/turn`: the model tags its tone before a
+  sentence (`[happy]`, `[surprised]`, `[sad]`, `[thinking]`, `[angry]`, `[neutral]`; the tags are not spoken nor
+  saved) and each sentence carries `emotion` plus `visemes` (the 15 Oculus mouth shapes with start and duration
+  in ms, `runtime/visemes.py`). Times are exact when the Piper voice exports phoneme alignments; Paola and Cori
+  do not, so they are estimated from the phonemes over the voiced part of the audio (`timing_source`). Checked
+  live with Qwen4: "Ho appena vinto una gara!" -> happy; one sad question came back neutral (the model's choice).
 - [ ] **3. Listening without a button.** Audio streamed while the person speaks, transcribed as it arrives, end of
   speech detected, and the answer stops when the person talks over it. Transcription after release is 1.6-2.7 s
   of today's 2.6-3.6 s to the first word; the target is under 1 s.

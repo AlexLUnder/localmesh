@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Optional
 
 #: a sentence is spoken as soon as it ends; shorter pieces wait for the next one (so "Sì." joins what follows)
 MIN_SENTENCE_CHARS = 18
@@ -11,6 +12,9 @@ MAX_SENTENCE_CHARS = 240
 
 _END_RE = re.compile(r"([.!?…]+[\"')\]»”]*)(\s+|$)")
 _ABBREV_RE = re.compile(r"(?:\b(?:sig|sigg|dott|dr|prof|ing|avv|es|ecc|etc|mr|mrs|ms|vs|no|nr|art|pag|tel|st)|\b[A-Za-z]|\d)\.$", re.I)
+#: expressions a face can show; the voice mode asks the model to put one before a sentence when its tone changes
+EMOTIONS = ("neutral", "happy", "surprised", "sad", "thinking", "angry")
+_EMOTION_RE = re.compile(r"\[\s*(" + "|".join(EMOTIONS) + r")\s*\]", re.I)
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U0001F1E6-\U0001F1FF‍️]")
 
 
@@ -28,14 +32,28 @@ def speakable(text: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+def emotion_of(raw: str) -> Optional[str]:
+    """The first expression tag in a piece of answer ("[happy] Che bello!" -> "happy"), or None."""
+    m = _EMOTION_RE.search(raw)
+    return m.group(1).lower() if m else None
+
+
+def strip_emotions(text: str) -> str:
+    """The answer without expression tags (what the chat saves and shows)."""
+    return re.sub(r"[ \t]{2,}", " ", _EMOTION_RE.sub("", text)).strip()
+
+
 class SentenceStream:
     """Feed tokens, get complete sentences back in order. Text inside a ``` code block is never split or spoken."""
 
     def __init__(self) -> None:
         self._buf = ""
+        #: the raw text of each sentence last returned (with its tags), in the same order
+        self.raw: list[str] = []
 
     def _take(self, final: bool) -> list[str]:
         out: list[str] = []
+        self.raw = []
         while True:
             buf = self._buf
             if buf.count("```") % 2 == 1 and not final:
@@ -66,11 +84,13 @@ class SentenceStream:
             said = speakable(piece)
             if said:
                 out.append(said)
+                self.raw.append(piece)
         if final:
             said = speakable(self._buf)
-            self._buf = ""
             if said:
                 out.append(said)
+                self.raw.append(self._buf)
+            self._buf = ""
         return out
 
     def feed(self, token: str) -> list[str]:

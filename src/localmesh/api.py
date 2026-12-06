@@ -413,11 +413,13 @@ def iter_pipeline_sse(
     run_state: Optional[dict[str, Any]] = None,
     run_state_lock: Optional[threading.Lock] = None,
     guidance: Optional[str] = None,
+    answer_filter: Optional[Callable[[str], str]] = None,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
 
     `guidance` is put before the request for the model only (e.g. the voice mode's "answer for speech"): the
-    saved chat and the memory keep the person's own words."""
+    saved chat and the memory keep the person's own words. `answer_filter` cleans the answer before it is saved
+    and returned (e.g. the voice mode's expression tags)."""
     work_profile = get_work_profile(req.profile)
     explicit_roles: Optional[list[SpecialistRole]] = None
     if req.roles:
@@ -541,8 +543,9 @@ def iter_pipeline_sse(
                 event_queue.put(_format_sse("cancelled", {"message": "Generation cancelled by user."}))
                 return
 
+            final_answer = answer_filter(res.final_answer) if answer_filter else res.final_answer
             if memory is not None and req.session_id:
-                memory.record_turn(req.session_id, req.prompt, res.final_answer)
+                memory.record_turn(req.session_id, req.prompt, final_answer)
 
             compaction = memory.compaction_info(req.session_id) if memory is not None else {
                 "compacted_turns": 0,
@@ -553,7 +556,7 @@ def iter_pipeline_sse(
             }
 
             ui_artifacts = extract_artifacts_from_run(
-                final_answer=res.final_answer,
+                final_answer=final_answer,
                 step_outputs=[s.output for s in res.steps],
                 handoff_artifacts=res.handoff.artifacts,
             )
@@ -582,7 +585,7 @@ def iter_pipeline_sse(
                     store.append_message(
                         req.session_id,
                         "assistant",
-                        res.final_answer,
+                        final_answer,
                         telemetry=telemetry_payload,
                         artifacts=ui_artifacts_dicts,
                     )
@@ -592,7 +595,7 @@ def iter_pipeline_sse(
             _update_run_state(
                 {
                     "status": "done",
-                    "final_answer": res.final_answer,
+                    "final_answer": final_answer,
                     "ui_artifacts": ui_artifacts_dicts,
                     "telemetry": telemetry_payload,
                     "compaction": compaction,
@@ -603,7 +606,7 @@ def iter_pipeline_sse(
                 _format_sse(
                     "done",
                     {
-                        "final_answer": res.final_answer,
+                        "final_answer": final_answer,
                         "plan_steps": [r.value for r in res.plan.steps],
                         "rationale": res.plan.rationale,
                         "compressed_context": res.handoff.compressed_context,
@@ -2154,7 +2157,8 @@ def create_app(
                 "error": entry.get("error", ""),
             }
 
-    def _run_stream(req: StreamRunRequest, *, guidance: Optional[str] = None) -> tuple[Iterator[str], threading.Event]:
+    def _run_stream(req: StreamRunRequest, *, guidance: Optional[str] = None,
+                    answer_filter: Optional[Callable[[str], str]] = None) -> tuple[Iterator[str], threading.Event]:
         """Start a chat run: its SSE events and the event that cancels it (used by the chat and the voice mode)."""
         _ensure_external_reservation()
         cancel_ev = threading.Event()
@@ -2221,6 +2225,7 @@ def create_app(
                     run_state=run_entry,
                     run_state_lock=active_runs_lock,
                     guidance=guidance,
+                    answer_filter=answer_filter,
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"

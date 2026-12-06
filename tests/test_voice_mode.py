@@ -126,3 +126,66 @@ def test_speech_api_answers_with_a_local_voice_when_one_fits(tmp_path: Path) -> 
     # no local voice for the language, or another format: the speech server's job (none configured here)
     assert client.post("/v1/audio/speech", json={"input": "Hello.", "response_format": "wav", "language": "en"}).status_code == 404
     assert client.post("/v1/audio/speech", json={"input": "Ciao.", "response_format": "mp3", "language": "it"}).status_code == 404
+
+
+class TimedPiper(FakePiper):
+    """Answers like the real worker: WAV with half a second of voice between silences, and the phonemes."""
+
+    def synthesize_timed(self, text: str, voice: str) -> dict:
+        import io
+        import struct
+        import wave
+
+        rate = 1000
+        frames = [0] * 100 + [8000] * 500 + [0] * 100
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(struct.pack(f"<{len(frames)}h", *frames))
+        self.said.append((voice, text))
+        return {"wav": buf.getvalue(), "phonemes": ["m", "ˈ", "a", ",", " ", "s", "i"], "aligned": None}
+
+
+def test_visemes_follow_the_phonemes_over_the_voiced_audio() -> None:
+    from localmesh.runtime.visemes import timeline, viseme_of
+
+    assert [viseme_of(p) for p in ["m", "a", "ɛ", "i", "o", "u", "f", "s", "ʃ", "k", "n", "r", ",", " "]] == [
+        "PP", "aa", "E", "I", "O", "U", "FF", "SS", "CH", "kk", "nn", "RR", "sil", "sil"]
+    samples = [0] * 100 + [8000] * 500 + [0] * 100
+    tl = timeline(["m", "ˈ", "a", "a", ",", "s"], total_samples=700, sample_rate=1000, samples=samples)
+    assert [x["v"] for x in tl] == ["PP", "aa", "sil", "SS"]  # stress marks skipped, same shapes merged
+    assert tl[0]["t"] == 100 and abs(tl[-1]["t"] + tl[-1]["d"] - 600) <= 2  # over the voiced part only
+    exact = timeline(["p", "a"], total_samples=300, sample_rate=1000, aligned=[100, 200])
+    assert exact == [{"t": 0, "d": 100, "p": "p", "v": "PP"}, {"t": 100, "d": 200, "p": "a", "v": "aa"}]
+
+
+def test_face_turns_carry_the_emotion_before_the_words_and_the_mouth_shapes(tmp_path: Path, monkeypatch) -> None:
+    from localmesh.runtime.voice_text import emotion_of, strip_emotions
+
+    assert emotion_of("[Happy] Che bello!") == "happy" and emotion_of("niente") is None
+    assert strip_emotions("[happy] Che bello! [surprised] Davvero?") == "Che bello! Davvero?"
+    piper = TimedPiper()
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", piper=piper))
+    # the mock model does not tag, so feed tagged tokens through the real sentence path
+    import localmesh.routes_voice as rv
+
+    orig = rv.SentenceStream
+
+    class Tagged(orig):
+        def feed(self, token: str) -> list[str]:
+            if not getattr(self, "_tagged", False):
+                self._tagged = True
+                token = "[happy] " + token
+            return super().feed(token)
+
+    monkeypatch.setattr(rv, "SentenceStream", Tagged)
+    events = _turn(client, text="Ciao", lang="it", session_id="f1", face="1")
+    sentences = [e for e in events if e["type"] == "sentence"]
+    assert sentences[0]["emotion"] == "happy" and all(e["emotion"] for e in sentences)
+    first = sentences[0]
+    assert first["timing_source"] == "estimated" and first["duration_ms"] == 700
+    assert [v["v"] for v in first["visemes"]] == ["PP", "aa", "sil", "SS", "I"]
+    plain = _turn(client, text="Ciao", lang="it", session_id="f2")
+    assert all("visemes" not in e and "emotion" not in e for e in plain if e["type"] == "sentence")
