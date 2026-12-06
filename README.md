@@ -6,6 +6,22 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 
 ---
 
+## Highlights (v0.6.1)
+
+- **Characters.** A folder under `~/.localmesh/characters/` gives the voice mode a persona, its own voices and a
+  face the folder ships itself (`docs/CHARACTERS.md`); the face fills the panel, changes expression before each
+  sentence and moves its mouth with the words. `localmesh character-loops` renders a character's expression clips
+  ahead of time on the GPU node.
+- **Voice mode.** A dedicated button beside the dictation mic; the guidance is in the conversation's language;
+  Whisper's phantom "subtitles by..." transcripts count as silence.
+- **Video.** Image-to-video no longer doubles its memory (every image clip ran out of memory on 24 GB), clips asked
+  together take turns, the worker restarts itself after running out of memory, the first image is cropped instead
+  of stretched and any shape renders at about 720p; `/v1/videos` takes a negative prompt.
+- **One Stop.** Activity stops images, videos (also mid-render), parts, agent runs and answers being written;
+  restored chats put their images, videos and parts back where they were made.
+- **Under the hood.** The web app's shared state lives in one module (`ui/state.js`); licences and fit of the image
+  and video models are reviewed in `docs/MEDIA_MODELS.md`.
+
 ## Highlights (v0.6.0)
 
 - **Voice conversation.** Talk to any chat and hear the answer sentence by sentence while it is still being
