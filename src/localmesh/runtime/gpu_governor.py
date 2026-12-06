@@ -25,6 +25,7 @@ tested with fakes and the real services live in their own classes below.
 
 from __future__ import annotations
 
+import secrets
 import shlex
 import subprocess
 import sys
@@ -137,6 +138,8 @@ class GpuGovernor:
                 "idle_release_s": (round(self.idle_release_for(self.holder))
                                    if self.holder and self.holder != self.default else None),
                 "history": self.history[-10:],
+                # programs outside LocalMesh holding a lease (ExternalProgramTenant), shown instead of "external"
+                "external_programs": [p for t in self.tenants.values() for p in dict(getattr(t, "holders", {}) or {}).values()],
             }
 
     def holder_busy(self) -> bool:
@@ -311,6 +314,138 @@ class GpuGovernor:
                 self.tick()
             except Exception as exc:
                 self.log(f"tick failed: {exc}")
+
+    def close(self) -> None:
+        self._stop.set()
+
+
+# --------------------------------------------------------------------------------------------
+# Programs outside LocalMesh: leases over HTTP / MCP
+# --------------------------------------------------------------------------------------------
+
+
+class ExternalProgramTenant:
+    """A program LocalMesh does not run (a training job, another app's test) that takes the card with a lease.
+
+    The governor frees the card for it like for any tenant (the chat model is stopped, FLUX unloaded, Ollama
+    emptied); the program frees the card itself before it gives the lease back, so release/prepare do nothing.
+    """
+
+    def __init__(self, name: str = "external") -> None:
+        self.name = name
+        self.holders: dict[str, str] = {}  # lease id -> program name
+
+    def is_loaded(self) -> bool:
+        return bool(self.holders)
+
+    def busy(self) -> bool:
+        return bool(self.holders)
+
+    def release(self) -> None:
+        pass
+
+    def prepare(self) -> None:
+        pass
+
+
+class ExternalLeases:
+    """Leases on the card for programs outside LocalMesh, one program at a time, each with an expiry.
+
+    `acquire` blocks until the governor hands the card over (or `wait_s` passes). A lease lasts `ttl_s` and is
+    extended with `renew`; one that is neither renewed nor released expires and the card goes back to the
+    chat model, so a program that crashed cannot keep the GPU.
+    """
+
+    MAX_TTL_S = 3600.0
+    MAX_WAIT_S = 1800.0
+
+    def __init__(self, gov: GpuGovernor, tenant: str = "external", *, clock: Callable[[], float] = time.monotonic,
+                 background: bool = True) -> None:
+        if not isinstance(gov.tenants.get(tenant), ExternalProgramTenant):
+            raise ValueError(f"tenant '{tenant}' is not an ExternalProgramTenant")
+        self.gov = gov
+        self.tenant = tenant
+        self.clock = clock
+        self._one = threading.Lock()  # one program on the card at a time; released by whoever ends the lease
+        self._mu = threading.Lock()
+        self.leases: dict[str, dict] = {}
+        self._stop = threading.Event()
+        if background:
+            threading.Thread(target=self._loop, name="gpu-leases", daemon=True).start()
+
+    def _clamp(self, value: Optional[float], default: float, top: float) -> float:
+        try:
+            v = float(value) if value is not None else default
+        except (TypeError, ValueError):
+            v = default
+        return max(1.0, min(v, top))
+
+    def _view(self, lease_id: str, lease: dict) -> dict:
+        now = self.clock()
+        return {"lease_id": lease_id, "program": lease["program"], "held_s": round(now - lease["started"]),
+                "expires_in_s": max(0, round(lease["expires"] - now))}
+
+    def acquire(self, program: str, *, ttl_s: Optional[float] = None, wait_s: Optional[float] = None,
+                cancel: Optional[threading.Event] = None) -> dict:
+        program = (str(program or "").strip() or "external program")[:80]
+        ttl = self._clamp(ttl_s, 600.0, self.MAX_TTL_S)
+        wait = self._clamp(wait_s, 600.0, self.MAX_WAIT_S)
+        deadline = self.clock() + wait
+        if not self._one.acquire(timeout=wait):
+            with self._mu:
+                who = ", ".join(lease["program"] for lease in self.leases.values()) or "another program"
+            raise GpuBusy(f"the GPU stayed with {who} for {wait:.0f} s")
+        try:
+            self.gov.acquire(self.tenant, timeout_s=max(1.0, deadline - self.clock()), cancel=cancel)
+        except BaseException:
+            self._one.release()
+            raise
+        lease_id = secrets.token_hex(8)
+        now = self.clock()
+        lease = {"program": program, "started": now, "expires": now + ttl}
+        with self._mu:
+            self.leases[lease_id] = lease
+            self.gov.tenants[self.tenant].holders[lease_id] = program
+        self.gov.log(f"lease {lease_id} to {program} for {ttl:.0f} s")
+        return self._view(lease_id, lease)
+
+    def renew(self, lease_id: str, ttl_s: Optional[float] = None) -> dict:
+        ttl = self._clamp(ttl_s, 600.0, self.MAX_TTL_S)
+        with self._mu:
+            lease = self.leases.get(lease_id)
+            if lease is None:
+                raise KeyError(lease_id)
+            lease["expires"] = self.clock() + ttl
+            return self._view(lease_id, lease)
+
+    def release(self, lease_id: str, *, why: str = "released") -> bool:
+        with self._mu:
+            lease = self.leases.pop(lease_id, None)
+            if lease is None:
+                return False
+            self.gov.tenants[self.tenant].holders.pop(lease_id, None)
+        self.gov.release(self.tenant)
+        self._one.release()
+        self.gov.log(f"lease {lease_id} of {lease['program']} {why} after {self.clock() - lease['started']:.0f} s")
+        return True
+
+    def reap(self) -> None:
+        now = self.clock()
+        with self._mu:
+            expired = [lid for lid, lease in self.leases.items() if lease["expires"] <= now]
+        for lid in expired:
+            self.release(lid, why="expired")
+
+    def status(self) -> list[dict]:
+        with self._mu:
+            return [self._view(lid, lease) for lid, lease in self.leases.items()]
+
+    def _loop(self) -> None:
+        while not self._stop.wait(5.0):
+            try:
+                self.reap()
+            except Exception as exc:
+                self.gov.log(f"lease check failed: {exc}")
 
     def close(self) -> None:
         self._stop.set()

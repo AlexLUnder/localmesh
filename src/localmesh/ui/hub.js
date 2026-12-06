@@ -66,7 +66,8 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     }
     setBadge(data.running || 0);
     const gpu = data.gpu;
-    const gpuLine = gpu ? `<div class="hub-gpu">${icon("cpu", 14)} ${escapeHtml(t("GPU"))}: <strong>${escapeHtml(gpu.switching ? `${gpu.switching[0] || "–"} → ${gpu.switching[1]}` : (gpu.holder || t("free")))}</strong>${gpu.foreign_lock ? ` · ${escapeHtml(t("held by another program"))}: ${escapeHtml(gpu.foreign_lock)}` : ""}</div>` : "";
+    const holderName = (h) => (h === "external" && gpu.external_programs?.length ? gpu.external_programs.join(", ") : h);
+    const gpuLine = gpu ? `<div class="hub-gpu">${icon("cpu", 14)} ${escapeHtml(t("GPU"))}: <strong>${escapeHtml(gpu.switching ? `${gpu.switching[0] || "–"} → ${gpu.switching[1]}` : (holderName(gpu.holder) || t("free")))}</strong>${gpu.foreign_lock ? ` · ${escapeHtml(t("held by another program"))}: ${escapeHtml(gpu.foreign_lock)}` : ""}</div>` : "";
     if (!data.jobs.length) {
       body.innerHTML = `${gpuLine}<div class="hub-empty">${escapeHtml(t("Nothing running. Images, videos, printable parts and agent runs appear here."))}</div>`;
       return;
