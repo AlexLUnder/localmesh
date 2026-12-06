@@ -318,6 +318,14 @@ def test_video_jobs_run_in_a_video_turn(tmp_path) -> None:
     restarted = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov))
     assert restarted.get(f"/v1/videos/{vid}").json()["status"] == "completed"
     assert b"ftyp" in restarted.get(f"/v1/videos/{vid}/content").content
+    # what the clip must not show reaches the worker as its own list, on top of the usual quality negatives
+    r = client.post("/v1/videos", json={"prompt": "a smile", "seconds": "1", "negative_prompt": "teeth, open mouth"})
+    for _ in range(100):
+        if client.get(f"/v1/videos/{r.json()['id']}").json()["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.05)
+    assert video.bodies[-1]["negative_prompt"].startswith("teeth, open mouth, blurry")
+    assert "negative_prompt" not in video.bodies[0]  # not asked: the worker's default list
     assert restarted.get(f"/api/library/{vid}/files/video.mp4").headers["content-type"] == "video/mp4"
     plain = TestClient(create_app(mock=True, db_path=tmp_path / "db2.sqlite"))
     assert plain.post("/v1/videos", json={"prompt": "x"}).status_code == 404
