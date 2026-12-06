@@ -216,8 +216,9 @@ def anthropic_to_openai_messages(system: Any, messages: Iterable[Any]) -> list[d
                 continue
             btype = block.get("type")
             if btype == "tool_result":
-                result_text = flatten_text(block.get("content"))
-                images = [img for b in (block.get("content") if isinstance(block.get("content"), list) else [])
+                result_content = block.get("content")
+                result_text = flatten_text(result_content)
+                images = [img for b in (result_content if isinstance(result_content, list) else [])
                           if isinstance(b, dict) and b.get("type") == "image"
                           for img in [_anthropic_image_to_openai(b)] if img]
                 if images:

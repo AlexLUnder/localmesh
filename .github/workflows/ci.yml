@@ -23,10 +23,11 @@ jobs:
           # bubblewrap enables the sandbox tests (they skip if user namespaces are unavailable)
           sudo apt-get update -qq && sudo apt-get install -y -qq bubblewrap
 
-      - name: Lint (pyflakes + bugbear)
+      - name: Lint (pyflakes + bugbear) and type check (protocol modules)
         run: |
-          pip install ruff
+          pip install ruff mypy
           ruff check src tests
+          mypy
 
       - name: Run pytest suite
         run: pytest -v

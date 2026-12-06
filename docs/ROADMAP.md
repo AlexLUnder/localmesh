@@ -234,7 +234,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   failed unpack.
 - [x] App updates follow release tags instead of `main` (2026-12-06): the default `stable` channel fast-forwards to the newest `vX.Y.Z` tag; a build already past it stays put; `LOCALMESH_UPDATE_CHANNEL=main` (or `localmesh update --channel main`) follows every commit.
 - [x] CI: ruff (pyflakes + bugbear), Windows/macOS and Python 3.11–3.13 matrix; tag builds run the tests.
-- [ ] A type check on the protocol modules (compat, responses_api, pool).
+- [x] A type check on the protocol modules (2026-12-06): mypy in CI (`[tool.mypy]` in pyproject) on compat, responses_api, ollama_api, pool, the GPU governor, gpu-mcp and the updater. It found 9 spots where a value could be None without a check (none reachable in practice) and untyped hooks (the governor gate is now a Protocol).
 - [x] Windows and macOS CI failures fixed (2026-12-05). Two were real bugs: printable parts never rendered on
   Windows (the OpenSCAD WASM build's raw filesystem crashed on drive-letter paths, even for `--version`; a
   small shim presents the work dir as a POSIX path), and every matplotlib chart rebuilt the font cache (over the

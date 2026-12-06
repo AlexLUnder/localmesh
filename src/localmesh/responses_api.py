@@ -406,6 +406,12 @@ class ResponsesStreamTranslator:
                                part={"type": "output_text", "text": "", "annotations": []})
         return out
 
+    def _current(self) -> dict[str, Any]:
+        """The open output item (always set right after _open)."""
+        if self.current is None:
+            raise RuntimeError("no open output item")
+        return self.current
+
     def feed(self, chunk: dict[str, Any]) -> str:
         out = ""
         if isinstance(chunk.get("usage"), dict):
@@ -417,17 +423,19 @@ class ResponsesStreamTranslator:
                 if self.current is None or self.current["type"] != "reasoning":
                     out += self._open({"type": "reasoning", "id": _new_id("rs"), "summary": [], "status": "in_progress",
                                        "content": [{"type": "reasoning_text", "text": ""}]})
-                self.current["content"][0]["text"] += reasoning
-                out += self._event("response.reasoning_text.delta", item_id=self.current["id"],
-                                   output_index=self._index(self.current), content_index=0, delta=reasoning)
+                cur = self._current()
+                cur["content"][0]["text"] += reasoning
+                out += self._event("response.reasoning_text.delta", item_id=cur["id"],
+                                   output_index=self._index(cur), content_index=0, delta=reasoning)
             text = delta.get("content")
             if text:
                 if self.current is None or self.current["type"] != "message":
                     out += self._open({"type": "message", "id": _new_id("msg"), "status": "in_progress", "role": "assistant",
                                        "content": [{"type": "output_text", "text": "", "annotations": []}]})
-                self.current["content"][0]["text"] += text
-                out += self._event("response.output_text.delta", item_id=self.current["id"],
-                                   output_index=self._index(self.current), content_index=0, delta=text, logprobs=[])
+                cur = self._current()
+                cur["content"][0]["text"] += text
+                out += self._event("response.output_text.delta", item_id=cur["id"],
+                                   output_index=self._index(cur), content_index=0, delta=text, logprobs=[])
             for call in delta.get("tool_calls") or []:
                 key = int(call.get("index") or 0)
                 fn = call.get("function") or {}

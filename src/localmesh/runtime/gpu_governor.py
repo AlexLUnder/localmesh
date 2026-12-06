@@ -361,8 +361,10 @@ class ExternalLeases:
 
     def __init__(self, gov: GpuGovernor, tenant: str = "external", *, clock: Callable[[], float] = time.monotonic,
                  background: bool = True) -> None:
-        if not isinstance(gov.tenants.get(tenant), ExternalProgramTenant):
+        program_tenant = gov.tenants.get(tenant)
+        if not isinstance(program_tenant, ExternalProgramTenant):
             raise ValueError(f"tenant '{tenant}' is not an ExternalProgramTenant")
+        self.program_tenant = program_tenant
         self.gov = gov
         self.tenant = tenant
         self.clock = clock
@@ -405,7 +407,7 @@ class ExternalLeases:
         lease = {"program": program, "started": now, "expires": now + ttl}
         with self._mu:
             self.leases[lease_id] = lease
-            self.gov.tenants[self.tenant].holders[lease_id] = program
+            self.program_tenant.holders[lease_id] = program
         self.gov.log(f"lease {lease_id} to {program} for {ttl:.0f} s")
         return self._view(lease_id, lease)
 
@@ -423,7 +425,7 @@ class ExternalLeases:
             lease = self.leases.pop(lease_id, None)
             if lease is None:
                 return False
-            self.gov.tenants[self.tenant].holders.pop(lease_id, None)
+            self.program_tenant.holders.pop(lease_id, None)
         self.gov.release(self.tenant)
         self._one.release()
         self.gov.log(f"lease {lease_id} of {lease['program']} {why} after {self.clock() - lease['started']:.0f} s")
