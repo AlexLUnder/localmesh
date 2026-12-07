@@ -263,3 +263,43 @@ def test_whisper_phantoms_count_as_silence() -> None:
     for real in ["Ciao, come ti chiami?", "Mi piacciono i sottotitoli dei film in lingua originale, tu li usi?",
                  "Grazie, sei gentile"]:
         assert not is_whisper_phantom(real), real
+
+
+def test_reasoning_written_as_the_answer_is_never_spoken(tmp_path: Path, monkeypatch) -> None:
+    """Qwen4 sometimes thinks aloud in English instead of answering: retried once, then a request to repeat."""
+    from localmesh.runtime.voice_text import looks_like_reasoning
+
+    leak = 'The user wrote "Sá komist það í." which appears to be Icelandic, not Italian. '
+    assert looks_like_reasoning(leak, "it") and looks_like_reasoning("Okay, the user is asking about Ferrari.", "en")
+    assert not looks_like_reasoning("La canzone si chiama I Will Always Love You, la conosci?", "it")
+    assert not looks_like_reasoning("Let me tell you a story.", "en")
+    assert not looks_like_reasoning("Ah, il Gran Premio. Io in DOWNFORCE guidavo di notte.", "it")
+
+    import localmesh.routes_voice as rv
+
+    orig = rv.SentenceStream
+    leaks = {"left": 1}
+
+    class Leaky(orig):
+        def feed(self, token: str) -> list[str]:
+            if not getattr(self, "_started", False):
+                self._started = True
+                if leaks["left"] > 0:
+                    leaks["left"] -= 1
+                    token = leak + token
+            return super().feed(token)
+
+    monkeypatch.setattr(rv, "SentenceStream", Leaky)
+    piper = FakePiper()
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", piper=piper))
+    events = _turn(client, text="Cosa non hai capito?", lang="it", session_id="r1")
+    said = [e["text"] for e in events if e["type"] == "sentence"]
+    assert said and not any("user" in s for s in said) and not any("user" in t for _v, t in piper.said)
+    assert events[-1]["type"] == "done" and events[-1]["timing"]["reasoning_retry"] is True
+    saved = client.get("/api/sessions/r1").json()["messages"]
+    assert [m["role"] for m in saved] == ["user", "assistant"] and "user" not in saved[1]["content"]
+
+    leaks["left"] = 99  # it does it again: she asks to hear it again instead
+    events = _turn(client, text="Cosa non hai capito?", lang="it", session_id="r2")
+    said = [e["text"] for e in events if e["type"] == "sentence"]
+    assert said == [rv._ASK_AGAIN["it"]] and events[-1]["type"] == "done"
