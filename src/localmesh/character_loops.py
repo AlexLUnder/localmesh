@@ -45,6 +45,14 @@ EXPRESSIONS: dict[str, dict[str, str]] = {
                   "then she relaxes.",
         "negative": "talking, open mouth, teeth, screaming, closed eyes",
     },
+    # played while the character speaks, under the face's own mouth layer: the head, brows and eyes move like
+    # someone talking, the mouth stays almost still so the overlaid mouth is the only one that speaks
+    "talk": {
+        "prompt": "She tells a friend a short story, looking into the camera: lively eyebrows, small expressive head "
+                  "movements and tilts, eyes on the camera with natural short blinks, a slight shoulder shrug. "
+                  "Her mouth stays relaxed and almost closed.",
+        "negative": "wide open mouth, teeth, shouting, laughing, singing, closed eyes, hands, looking away",
+    },
 }
 STYLE = "Static camera, photorealistic, soft even light, plain light grey wall."
 
