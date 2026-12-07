@@ -64,6 +64,7 @@ export function initVoice(helpers) {
   function setState(next, statusText) {
     state = next;
     panel.dataset.state = next;
+    faceCall("setState", next); // a face made of video loops plays listening, thinking or talking ones
     $("voiceStatus").textContent = statusText || t(STATUS[next]);
     // the icon says what a press does: push-to-talk stops the recording; hands-free only ever stops the answer
     const handsFree = panel.dataset.handsfree === "1";

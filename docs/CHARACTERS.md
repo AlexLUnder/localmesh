@@ -36,6 +36,8 @@ the owner's disk.
     sentence that carries it;
   - `speak(visemes, startMs, durationMs)`: the mouth shapes of one sentence (`[{"t", "d", "p", "v"}]`, the 15
     Oculus visemes, times in ms from `startMs`, a `performance.now()` time). Sentences are queued ahead;
+  - `setState(name)` (optional): what the voice mode is doing, `idle`, `recording` (the user talks), `sending`,
+    `thinking` or `speaking`, so a face made of video loops can play listening, thinking or talking ones;
   - `stop()` (interrupted) and `destroy()` (another character, or the panel closed).
 
   The module and its files are served under `/characters/<id>/<key>/...`. The key is random, changes at every
@@ -54,10 +56,11 @@ remembered per device.
 ## Expression loops (video)
 
 `localmesh character-loops <id> --url http://<gpu-node>:8000` renders short clips of the character's
-expressions (listen, think, smile, nod, surprised), in a few variants each, from a reference photo, on a node
+expressions (listen, think, smile, nod, surprised, talk), in a few variants each, from a reference photo, on a node
 with the video model, and saves them as `face/loops/<expression>-<n>.mp4` with `face/loops/loops.json` (prompt,
 seed, size, render time; `chosen` to mark the keepers). The lips stay closed in every loop: the face's mouth layer
-does the talking. Settings in `character.json`:
+does the talking. `talk` is the one played while the character speaks: head, brows and eyes move like someone
+talking, the mouth stays almost still under the overlaid one. Settings in `character.json`:
 
 ```json
 "loops": {"reference": "face/claudia-front.jpg", "look": "A woman with a glossy black jaw-length bob, ...",
