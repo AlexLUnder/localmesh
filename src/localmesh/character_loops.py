@@ -102,7 +102,11 @@ def render_loops(
             say(f"{target.name}: rendering ({vid})")
             while True:
                 time.sleep(poll_s)
-                job = http.get(f"/v1/videos/{vid}").json()
+                resp = http.get(f"/v1/videos/{vid}")
+                if resp.status_code == 404:  # the node restarted: the job is gone, do not wait for it forever
+                    job = {"status": "lost", "error": "the GPU node no longer knows this clip (restarted?)"}
+                    break
+                job = resp.json()
                 if job.get("status") in {"completed", "failed", "cancelled"}:
                     break
             if job.get("status") != "completed":

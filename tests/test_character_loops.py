@@ -37,3 +37,21 @@ def test_loops_are_rendered_saved_and_skipped_when_already_there(tmp_path: Path)
     again = render_loops(char, "http://omen:8000", "tok", expressions=["listen", "smile"], variants=2, say=lambda m: None,
                          poll_s=0, client=client)
     assert again == [] and len(posted) == 4  # nothing rendered twice
+
+
+def test_a_job_the_gpu_node_forgot_is_skipped_not_waited_for_forever(tmp_path: Path) -> None:
+    char = tmp_path / "claudia"
+    (char / "face").mkdir(parents=True)
+    (char / "face" / "front.jpg").write_bytes(b"\xff\xd8photo")
+    (char / "character.json").write_text(json.dumps({"loops": {"reference": "face/front.jpg"}}), encoding="utf-8")
+    said: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            return httpx.Response(200, json={"id": "video_1", "status": "queued"})
+        return httpx.Response(404, json={"error": {"message": "not found"}})  # the node restarted meanwhile
+
+    client = httpx.Client(base_url="http://omen:8000", transport=httpx.MockTransport(handler))
+    done = render_loops(char, "http://omen:8000", "tok", expressions=["talk"], variants=1, say=said.append,
+                        poll_s=0, client=client)
+    assert done == [] and any("lost" in m for m in said) and not (char / "face" / "loops" / "talk-1.mp4").exists()
