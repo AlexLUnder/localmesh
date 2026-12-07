@@ -433,6 +433,17 @@ export function initVoice(helpers) {
     canvas.style.height = `${Math.floor(h)}px`;
     $("voiceCredits").style.right = `${Math.floor((r.width - w) / 2) + 12}px`; // the credit stays on the photo
   }
+  // with a face the subtitles float over its lower part (as in a video call), so the face can fill the screen;
+  // on a phone turned sideways the face takes the left side and the subtitles go beside it, with the controls
+  const sideBySide = window.matchMedia("(orientation: landscape) and (max-height: 600px)");
+  function placeSubtitles() {
+    const box = $("voiceFace");
+    const body = panel.querySelector(".voice-body");
+    const over = panel.classList.contains("has-face") && !sideBySide.matches;
+    if (over && body.parentElement !== box) box.appendChild(body);
+    if (!over && body.parentElement === box) panel.insertBefore(body, panel.querySelector(".voice-foot"));
+  }
+  sideBySide.addEventListener?.("change", placeSubtitles);
   async function loadFace(c) {
     faceCall("destroy");
     face = null;
@@ -443,9 +454,7 @@ export function initVoice(helpers) {
     const withFace = Boolean(c && c.face);
     box.hidden = !withFace;
     panel.classList.toggle("has-face", withFace);
-    // with a face the subtitles float over its lower part (as in a video call), so the face can fill the screen
-    if (withFace && body.parentElement !== box) box.appendChild(body);
-    if (!withFace && body.parentElement === box) panel.insertBefore(body, panel.querySelector(".voice-foot"));
+    placeSubtitles();
     $("voiceCredits").textContent = c?.credits || "";
     if (!withFace) return;
     const old = $("voiceFaceCanvas");
