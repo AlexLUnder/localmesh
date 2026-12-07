@@ -99,3 +99,39 @@ class SentenceStream:
 
     def flush(self) -> list[str]:
         return self._take(final=True)
+
+
+# The model thinking aloud instead of answering. Qwen4 does it now and then even with reasoning off, in English
+# whatever the conversation's language ("The user wrote ... which appears to be Icelandic. But the rules say ..."):
+# read aloud, it went on for a minute and a half.
+_REASONING_START_RE = re.compile(
+    r"^\W*(?:(?:okay|ok|alright|so|wait|hmm+|well)\b[\s,.:!-]*)*"
+    r"(?:the user\b|user (?:says|said|wrote|asks|asked|is)\b|according to (?:the )?(?:rules|instructions|system)\b|"
+    r"the (?:rules|instructions|system prompt)\b|my (?:answer|response|reply) should\b|let me re-?read\b)",
+    re.I,
+)
+_ENGLISH_WORDS = frozenset(
+    "the user which should would appears wrote asked asking seems means message response respond answer reply "
+    "they their this that what is are was i i'm i'll let we to of and it's previous current says said rules "
+    "instructions looking actually".split()
+)
+#: words about the conversation itself rather than to the person in it
+_META_WORDS = frozenset(
+    "user user's assistant respond responded responding response instructions rules request prompt exchange "
+    "history".split()
+)
+
+
+def looks_like_reasoning(sentence: str, lang: str) -> bool:
+    """A sentence that is the model's own reasoning, not words for the person: it starts by talking about "the
+    user" or the rules, or it is English talking about the user, the assistant, the rules (an English answer to an
+    Italian conversation can be wanted: "parlami in inglese")."""
+    text = sentence.strip()
+    if not text:
+        return False
+    if _REASONING_START_RE.search(text):
+        return True
+    words = re.findall(r"[a-z']+", text.lower())
+    english = sum(1 for w in words if w in _ENGLISH_WORDS)
+    meta = len({w for w in words if w in _META_WORDS})
+    return english >= 4 and english >= 0.3 * len(words) and meta >= 2

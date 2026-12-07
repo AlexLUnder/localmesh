@@ -28,7 +28,7 @@ from fastapi.responses import Response, StreamingResponse
 from localmesh.api import StreamRunRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 from localmesh.runtime.media import MediaError, parse_multipart
 from localmesh.runtime.visemes import timeline
-from localmesh.runtime.voice_text import EMOTIONS, SentenceStream, emotion_of, strip_emotions
+from localmesh.runtime.voice_text import EMOTIONS, SentenceStream, emotion_of, looks_like_reasoning, strip_emotions
 
 #: a spoken answer is short; a written part asked on purpose (code, a table) still fits
 VOICE_MAX_TOKENS = 1500
@@ -36,6 +36,14 @@ VOICE_MAX_TOKENS = 1500
 #: said (only with a fast local voice)
 FILLER_AFTER_S = 1.2
 _LANG_NAMES = {"it": "Italian", "en": "English", "es": "Spanish", "fr": "French", "de": "German", "pt": "Portuguese"}
+#: added to the guidance after the model wrote its reasoning instead of an answer (see looks_like_reasoning)
+_NO_REASONING = {
+    "it": " Rispondi subito con le parole da dire alla persona, in italiano: niente ragionamenti, niente commenti "
+          "su quello che ha scritto l'utente o sulle regole.",
+    "en": " Answer at once with the words to say to the person: no reasoning, no comments about what the user wrote "
+          "or about the rules.",
+}
+_ASK_AGAIN = {"it": "Scusa, mi sono persa un attimo. Me lo ripeti?", "en": "Sorry, I lost my thread. Could you say that again?"}
 _FILLERS = {"it": ["Mmh, fammi pensare.", "Vediamo un po'."], "en": ["Hmm, let me think.", "Let's see."]}
 _GUIDANCE = (
     "VOICE CONVERSATION. Your answer will be read aloud by a speech synthesizer. Answer in {language}, the way a "
@@ -279,17 +287,23 @@ def register(app, ctx) -> None:
         char = ctx.characters.get(character) if character else None
         guidance = _guidance(lang, face, char.persona(lang) if char else "")
         char_voice = char.voice(lang) if char else None
-        events, cancel = ctx._run_stream(req, guidance=guidance, answer_filter=strip_emotions if face else None)
-        pumped: queue.Queue[Optional[str]] = queue.Queue()
+        def start(extra: str = "") -> tuple[threading.Event, "queue.Queue[Optional[str]]"]:
+            events, cancel = ctx._run_stream(req, guidance=guidance + extra,
+                                             answer_filter=strip_emotions if face else None)
+            pumped: queue.Queue[Optional[str]] = queue.Queue()
 
-        def pump() -> None:  # the run goes on to its end (and cleans up) even if the listener leaves
-            try:
-                for chunk in events:
-                    pumped.put(chunk)
-            finally:
-                pumped.put(None)
+            def pump() -> None:  # the run goes on to its end (and cleans up) even if the listener leaves
+                try:
+                    for chunk in events:
+                        pumped.put(chunk)
+                finally:
+                    pumped.put(None)
 
-        threading.Thread(target=pump, name="voice-turn", daemon=True).start()
+            threading.Thread(target=pump, name="voice-turn", daemon=True).start()
+            return cancel, pumped
+
+        cancel, pumped = start()
+        retried = False
         sentences = SentenceStream()
         index = 0
         got_tokens = False
@@ -354,6 +368,22 @@ def register(app, ctx) -> None:
                     got_tokens = True
                     filler_at = None  # the answer is being written: its first sentence is about to be spoken
                     pieces = sentences.feed(str(data.get("text") or ""))
+                    if index == 0 and pieces and looks_like_reasoning(pieces[0], lang):
+                        # the model thinks aloud instead of answering: nothing of it is said (or saved, the run
+                        # is cancelled); once more with a reminder, then a request to say it again
+                        cancel.set()
+                        _log.warning("voice turn: the model wrote its reasoning as the answer (%s...)", pieces[0][:80])
+                        if retried:
+                            ask = _ASK_AGAIN.get(lang, _ASK_AGAIN["en"])
+                            yield spoken(ask, ask)
+                            finished = True
+                            yield line(type="done", reply=ask, compaction=None, timing=timing, voice_failed=tts_failed)
+                            return
+                        retried = True
+                        timing["reasoning_retry"] = True
+                        cancel, pumped = start(_NO_REASONING.get(lang, _NO_REASONING["en"]))
+                        sentences, got_tokens = SentenceStream(), False
+                        continue
                     for piece, raw in zip(pieces, sentences.raw):
                         yield spoken(piece, raw)
                 elif event == "step_start":
