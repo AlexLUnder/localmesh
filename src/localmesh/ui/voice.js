@@ -95,6 +95,21 @@ export function initVoice(helpers) {
       setState("idle", hf.on ? t("Listening… talk whenever you want") : undefined);
     }
   }
+  // how loud the sentence is every 10 ms (0..1, its loud parts near 1): the times of the mouth shapes are
+  // estimated for most Piper voices, the loudness is the audio itself, so a face can open the mouth with the voice
+  function loudness(buffer) {
+    const data = buffer.getChannelData(0);
+    const hop = Math.max(1, Math.round(buffer.sampleRate / 100));
+    const values = [];
+    for (let i = 0; i < data.length; i += hop) {
+      let sum = 0;
+      const end = Math.min(data.length, i + hop);
+      for (let j = i; j < end; j++) sum += data[j] * data[j];
+      values.push(Math.sqrt(sum / (end - i)));
+    }
+    const top = [...values].sort((a, b) => a - b)[Math.floor(values.length * 0.95)] || 1;
+    return { step: 10, values: values.map((v) => Math.min(1, v / top)) };
+  }
   function enqueue(b64, myTurn, span, ev = null) {
     myTurn.pending += 1;
     chain = chain.then(async () => {
@@ -114,7 +129,10 @@ export function initVoice(helpers) {
         if (span) setTimeout(() => { if (turn === myTurn) span.classList.add("said"); }, startIn);
         if (face && ev) { // the face changes before the words and moves its mouth with them
           setTimeout(() => { if (turn === myTurn && ev.emotion) faceCall("setExpression", ev.emotion); }, Math.max(0, startIn - 150));
-          faceCall("speak", ev.visemes || [], performance.now() + startIn, buffer.duration * 1000);
+          // the audio leaves the speaker a little later than it starts (output latency, Bluetooth even more)
+          const late = ((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) * 1000;
+          faceCall("speak", ev.visemes || [], performance.now() + startIn + late, buffer.duration * 1000,
+            loudness(buffer));
         }
         src.onended = () => { playing.delete(src); maybeIdle(myTurn); };
         src.start(at);
