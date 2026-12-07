@@ -34,8 +34,12 @@ the owner's disk.
   `createFace(canvas, baseUrl)`, which returns:
   - `setExpression(name)`: `neutral`, `happy`, `surprised`, `sad`, `thinking` or `angry`, set shortly before the
     sentence that carries it;
-  - `speak(visemes, startMs, durationMs)`: the mouth shapes of one sentence (`[{"t", "d", "p", "v"}]`, the 15
-    Oculus visemes, times in ms from `startMs`, a `performance.now()` time). Sentences are queued ahead;
+  - `speak(visemes, startMs, durationMs, loudness)`: the mouth shapes of one sentence (`[{"t", "d", "p", "v"}]`,
+    the 15 Oculus visemes, times in ms from `startMs`, a `performance.now()` time when the sound reaches the
+    speaker). Sentences are queued ahead. The times are estimated for most Piper voices (those without alignment
+    output, Paola and Cori included) and can drift by a syllable or two; `loudness` (`{step: 10, values}`, how loud
+    the audio is every 10 ms, 0..1) is exact: a face opens the mouth with it and takes only the shape (wide,
+    round) from the visemes;
   - `setState(name)` (optional): what the voice mode is doing, `idle`, `recording` (the user talks), `sending`,
     `thinking` or `speaking`, so a face made of video loops can play listening, thinking or talking ones;
   - `stop()` (interrupted) and `destroy()` (another character, or the panel closed).
