@@ -39,7 +39,8 @@ the owner's disk.
     speaker). Sentences are queued ahead. The times are estimated for most Piper voices (those without alignment
     output, Paola and Cori included) and can drift by a syllable or two; `loudness` (`{step: 10, values}`, how loud
     the audio is every 10 ms, 0..1) is exact: a face opens the mouth with it and takes only the shape (wide,
-    round) from the visemes;
+    round) from the visemes. The short "let me think" said while the model is late comes with no visemes, only
+    its loudness;
   - `setState(name)` (optional): what the voice mode is doing, `idle`, `recording` (the user talks), `sending`,
     `thinking` or `speaking`, so a face made of video loops can play listening, thinking or talking ones;
   - `stop()` (interrupted) and `destroy()` (another character, or the panel closed).

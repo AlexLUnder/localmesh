@@ -127,11 +127,13 @@ export function initVoice(helpers) {
         if (state !== "speaking") setState("speaking");
         const startIn = Math.max(0, (at - ctx.currentTime) * 1000);
         if (span) setTimeout(() => { if (turn === myTurn) span.classList.add("said"); }, startIn);
-        if (face && ev) { // the face changes before the words and moves its mouth with them
-          setTimeout(() => { if (turn === myTurn && ev.emotion) faceCall("setExpression", ev.emotion); }, Math.max(0, startIn - 150));
+        // the face changes before the words and moves its mouth with them; a filler ("Mmh, fammi pensare.") has no
+        // mouth shapes, only its loudness, so a face that speaks with the audio still moves the lips for it
+        if (face) {
+          if (ev?.emotion) setTimeout(() => { if (turn === myTurn) faceCall("setExpression", ev.emotion); }, Math.max(0, startIn - 150));
           // the audio leaves the speaker a little later than it starts (output latency, Bluetooth even more)
           const late = ((ctx.outputLatency || 0) + (ctx.baseLatency || 0)) * 1000;
-          faceCall("speak", ev.visemes || [], performance.now() + startIn + late, buffer.duration * 1000,
+          faceCall("speak", ev?.visemes || [], performance.now() + startIn + late, buffer.duration * 1000,
             loudness(buffer));
         }
         src.onended = () => { playing.delete(src); maybeIdle(myTurn); };
