@@ -537,6 +537,10 @@ export function initVoice(helpers) {
   // -- open / close ---------------------------------------------------------------------------------
   function open() {
     if (panel.classList.contains("open")) return;
+    if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
+      helpers.showToast(t("This browser does not let the page use the microphone. Open LocalMesh over HTTPS in Chrome or Samsung Internet (not inside another app)."));
+      return;
+    }
     $("voiceTitle").textContent = t("Voice conversation");
     $("voiceCloseBtn").title = t("Close");
     $("voiceCloseBtn").setAttribute("aria-label", t("Close"));

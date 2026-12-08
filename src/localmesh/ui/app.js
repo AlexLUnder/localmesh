@@ -243,10 +243,12 @@ function consumeOneShotMode(el) {
   renderActiveModeChips();
 }
 
+let mediaRetry = 0;
 async function loadMediaStatus() {
   try {
     const res = await apiFetch("/api/media");
-    if (!res.ok) return;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    mediaRetry = 0;
     const data = await res.json();
     media.images = Boolean(data.images);
     media.speech = Boolean(data.speech && data.speech.transcription);
@@ -256,15 +258,24 @@ async function loadMediaStatus() {
     // voice mode: needs transcription and a voice (a local Piper voice or the speech server)
     media.voice = Boolean(data.voice && data.voice.transcription && data.voice.tts);
     const voiceModeBtn = document.getElementById("voiceModeBtn");
-    const voiceOk = media.voice && navigator.mediaDevices && window.MediaRecorder;
+    // shown whenever the node can talk: a browser without the microphone (no HTTPS, an in-app browser) hears why
+    // when the button is tapped, instead of the button silently missing
+    const voiceOk = media.voice;
     if (voiceModeBtn) voiceModeBtn.style.display = voiceOk ? "" : "none";
     const voiceQuick = document.getElementById("voiceModeQuickBtn");
     if (voiceQuick) voiceQuick.style.display = voiceOk ? "" : "none";
     if (videoModeLabel) videoModeLabel.style.display = media.video ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
-  } catch (_) {}
+  } catch (_) {
+    // asked once at start: a failed answer (network waking up, the server restarting) hid voice and images
+    // until a reload, so it is asked again a few times
+    if (mediaRetry < 6) setTimeout(loadMediaStatus, 2000 * 2 ** mediaRetry++);
+  }
 }
 loadMediaStatus();
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && !media.voice) { mediaRetry = 0; loadMediaStatus(); }
+});
 
 /** One image from the server's FLUX worker, shown as a chat turn. Waits while the GPU changes hands. */
 async function sendImagePrompt(text) {
