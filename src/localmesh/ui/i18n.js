@@ -32,6 +32,8 @@ const IT = {
   "Voice only": "Solo voce",
   "The character's face could not be loaded:": "Impossibile caricare il volto del personaggio:",
   "Hands-free: talk without pressing": "Mani libere: parla senza premere",
+  "This browser does not let the page use the microphone. Open LocalMesh over HTTPS in Chrome or Samsung Internet (not inside another app).":
+    "Questo browser non concede il microfono alla pagina. Apri LocalMesh in HTTPS con Chrome o Samsung Internet (non dentro un'altra app).",
   "Listening… talk whenever you want": "Ti ascolto… parla quando vuoi",
   "Talk and listen: the answer is spoken sentence by sentence": "Parla e ascolta: la risposta viene detta frase per frase",
   "Talk": "Parla",
