@@ -1,4 +1,4 @@
-// Printable parts, videos and spoken replies started from the chat, split out of app.js; app.js binds the page
+// Printable parts, videos, music and spoken replies started from the chat, split out of app.js; app.js binds the page
 // helpers they use.
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
@@ -223,6 +223,71 @@ export async function sendVideoPrompt(text) {
       <div class="gen-image-meta">${escapeHtml(job.size)} · ${job.seconds} s · ${t("ready in")} ${Math.floor(secs / 60)} min ${secs % 60} s · <a href="${url}" download="localmesh-video.mp4">${escapeHtml(t("Download"))}</a></div>`;
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Video not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
+  } finally {
+    ribbon.remove();
+    app.scrollFeedToBottom(true);
+  }
+}
+
+/** A song or an instrumental from the server's music worker (ACE-Step): the chat model writes the lyrics, the GPU
+ * composes it in about a minute (plus the switch of the GPU). The lyrics come with it. */
+export async function sendMusicPrompt(text) {
+  app.setEmptyState("none");
+  const userEl = document.createElement("div");
+  userEl.className = "msg user";
+  userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div class="user-text">${icon("music", 13)} ${escapeHtml(text)}</div>`;
+  feedInner.appendChild(userEl);
+  const botEl = document.createElement("div");
+  botEl.className = "msg";
+  botEl.innerHTML = `<div class="msg-label"><span>LocalMesh</span></div>
+    <div class="status-ribbon"><div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">${escapeHtml(t("Writing the lyrics…"))}</span></div><div class="shimmer-bar"></div></div>
+    <div class="answer"></div>`;
+  feedInner.appendChild(botEl);
+  app.scrollFeedToBottom(true);
+  const ribbon = botEl.querySelector(".status-ribbon");
+  const ribbonText = botEl.querySelector(".ribbon-text");
+  const answer = botEl.querySelector(".answer");
+  const t0 = performance.now();
+  let job = null;
+  const stopBtn = document.createElement("button");
+  stopBtn.type = "button";
+  stopBtn.className = "msg-act-btn cad-stop-btn";
+  stopBtn.textContent = t("Stop");
+  stopBtn.addEventListener("click", async () => {
+    stopBtn.disabled = true;
+    if (job) { try { await apiFetch(`/api/music/${job.id}/cancel`, { method: "POST" }); } catch (_) {} }
+  });
+  botEl.querySelector(".ribbon-row").appendChild(stopBtn);
+  try {
+    const res = await apiFetch("/api/music", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, session_id: app.sessionId() }) });
+    if (!res.ok) throw new Error(await errorMessage(res));
+    job = await res.json();
+    while (["queued", "writing", "in_progress"].includes(job.status)) {
+      await new Promise((r) => setTimeout(r, 2000));
+      const r = await apiFetch(`/api/music/${job.id}`);
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      job = await r.json();
+      const secs = Math.round((performance.now() - t0) / 1000);
+      ribbonText.textContent = (job.status === "writing" ? t("Writing the lyrics…")
+        : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
+        : t("Composing the music…")) + ` · ${secs} s`;
+    }
+    if (job.status === "cancelled") throw new Error(t("stopped"));
+    if (job.status !== "completed") throw new Error(job.error?.message || job.status);
+    const blob = await (await apiFetch(`/api/music/${job.id}/content`)).blob();
+    const url = URL.createObjectURL(blob);
+    const secs = Math.round((performance.now() - t0) / 1000);
+    const ext = (job.file || "song.mp3").split(".").pop();
+    const fname = ((job.title || "localmesh-song").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "song") + "." + ext;
+    const instrumental = !job.lyrics || job.lyrics === "[Instrumental]";
+    answer.innerHTML = `<div class="song-title"></div>
+      <audio class="gen-audio" controls src="${url}"></audio>
+      <div class="gen-image-meta">${Math.round(job.duration || 0)} s · ${escapeHtml(instrumental ? t("Instrumental") : (job.language || "").toUpperCase())} · ${t("ready in")} ${Math.floor(secs / 60)} min ${secs % 60} s · <a href="${url}" download="${escapeHtml(fname)}">${escapeHtml(t("Download"))}</a></div>
+      ${instrumental ? "" : `<details class="song-lyrics"><summary>${escapeHtml(t("Lyrics"))}</summary><pre></pre></details>`}`;
+    answer.querySelector(".song-title").textContent = job.title || "";
+    if (!instrumental) answer.querySelector(".song-lyrics pre").textContent = job.lyrics;
+  } catch (err) {
+    answer.innerHTML = `<div class="error-text">${escapeHtml(t("Music not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
   } finally {
     ribbon.remove();
     app.scrollFeedToBottom(true);

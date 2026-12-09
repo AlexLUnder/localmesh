@@ -221,6 +221,8 @@ def register(app, ctx) -> None:
         if ctx.whisper is not None and ctx.whisper.installed():  # dictation also uses the local Whisper
             out["speech"] = {**(out["speech"] or {}), "transcription": ctx.whisper.model_id}
         out["video"] = {"model": "wan2.2-ti2v-5b"} if ctx._video_tenant() is not None else None
+        mt = ctx._music_tenant()
+        out["music"] = {"model": mt.model} if mt is not None else None
         from localmesh.routes_voice import voice_status
 
         out["voice"] = voice_status(ctx)  # the voice mode: transcription + a voice (Piper or the speech server)

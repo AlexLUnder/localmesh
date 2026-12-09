@@ -296,6 +296,34 @@ The worker runs only during its GPU turn. It loads the model, which takes a few 
 lock, and exits when the turn ends. It runs in its own Python environment with torch, diffusers 0.36 and the
 34 GB model. In the web app: **+ → Create video**.
 
+### Music
+
+`POST /api/music {"prompt": "una canzone pop allegra sull'estate al mare"}` makes a song with sung lyrics, or an
+instrumental, with **ACE-Step 1.5 XL turbo** (MIT) in LocalMesh's music worker. The chat model turns the request
+into what the music model needs: an English style caption, lyrics with `[Verse]`/`[Chorus]` tags in the user's
+language, a length and a tempo. A request can also give `caption`, `lyrics`, `instrumental`, `duration` (10-240 s),
+`bpm` or `seed` itself. The job is asynchronous: poll `GET /api/music/{id}` (`writing`, `queued`, `in_progress`,
+`completed`), then download `GET /api/music/{id}/content` (MP3, or FLAC when the worker cannot write MP3). Songs are
+kept in the media library with their lyrics.
+
+Measured on an RTX 4090 (2026-12-08), XL turbo with the 1.7B planner LM:
+- the model loads in about 50 s and holds about 16 GB;
+- a 60-second song takes 35-40 s and a 15-second jingle about 17 s, most of it the LM planning the song;
+- Whisper heard 94% of the Italian lyrics of a test song (the smaller 2B model: 45%, at the same speed).
+
+Setup on the GPU node: a checkout of [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) with `uv sync`
+and its checkpoints (`acestep-download`, then `acestep-download --model acestep-v15-xl-turbo --skip-main`; about
+30 GB), then
+
+```
+LOCALMESH_MUSIC_PYTHON=...\ACE-Step-1.5\.venv\Scripts\python.exe
+LOCALMESH_MUSIC_DIR=...\ACE-Step-1.5
+LOCALMESH_MUSIC_MODEL=acestep-v15-xl-turbo   # optional; acestep-v15-turbo needs ~11.5 GB
+```
+
+The worker runs only during its music turn of the GPU governor, like the video worker. In the web app:
+**+ → Create music**.
+
 ## Images and voice
 
 LocalMesh can broker two services that run beside it, so apps reach them with LocalMesh's token and OpenAI's

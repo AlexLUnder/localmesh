@@ -104,7 +104,7 @@ def test_worker_waits_through_a_gpu_turn(fake: str) -> None:
 def test_api_images_and_speech(fake: str, tmp_path: Path) -> None:
     client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", image_worker=fake,
                                    speech_url=fake + "/v1", speech_voice="if_sara"))
-    assert client.get("/health").json()["media"] == {"images": True, "speech": True, "video": False}
+    assert client.get("/health").json()["media"] == {"images": True, "speech": True, "video": False, "music": False}
     status = client.get("/api/media").json()
     assert status["images"]["reachable"] and status["speech"]["speech"].startswith("speaches-ai/Kokoro")
 
@@ -141,7 +141,7 @@ def test_api_without_services_says_how_to_enable(tmp_path: Path) -> None:
     r = client.post("/v1/images/generations", json={"prompt": "x"})
     assert r.status_code == 404 and "--image-worker" in r.json()["error"]["message"]
     assert client.post("/v1/audio/speech", json={"input": "x"}).status_code == 404
-    assert client.get("/health").json()["media"] == {"images": False, "speech": False, "video": False}
+    assert client.get("/health").json()["media"] == {"images": False, "speech": False, "video": False, "music": False}
 
 
 def test_speech_models_are_probed_even_right_after_boot(fake: str, monkeypatch) -> None:

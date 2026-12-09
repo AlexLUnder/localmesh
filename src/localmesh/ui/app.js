@@ -10,7 +10,7 @@ import {
   bindSettingsPanels, initAgentPanel, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
   loadKnowledgeBase,
 } from "/assets/settings-panels.js";
-import { bindMediaJobs, sendCadPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
+import { bindMediaJobs, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
 import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
 import { initVoice } from "/assets/voice.js";
@@ -48,6 +48,8 @@ const imageModeLabel = document.getElementById("imageModeLabel");
 const cadModeToggle = document.getElementById("cadModeToggle");
 const videoModeToggle = document.getElementById("videoModeToggle");
 const videoModeLabel = document.getElementById("videoModeLabel");
+const musicModeToggle = document.getElementById("musicModeToggle");
+const musicModeLabel = document.getElementById("musicModeLabel");
 // brokered services on the server (GET /api/media): FLUX images and Speaches voice
 const media = { images: false, speech: false };
 const onDeviceLabel = document.getElementById("onDeviceLabel");
@@ -210,6 +212,7 @@ function renderActiveModeChips() {
     { el: imageModeToggle, label: "Image" },
     { el: cadModeToggle, label: "3D print" },
     { el: videoModeToggle, label: "Video" },
+    { el: musicModeToggle, label: "Music" },
   ];
   activeModeChips.innerHTML = "";
   defs.forEach(({ el, label }) => {
@@ -225,12 +228,12 @@ function renderActiveModeChips() {
     activeModeChips.appendChild(chip);
   });
 }
-[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle, cadModeToggle, videoModeToggle].forEach((el) => {
+[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle, cadModeToggle, videoModeToggle, musicModeToggle].forEach((el) => {
   if (el) el.addEventListener("change", renderActiveModeChips);
 });
-// image / printable part / video are one choice at a time, and only for the next message: a later ordinary question
+// image / printable part / video / music are one choice at a time, and only for the next message: a later ordinary question
 // must not silently become another image or part job
-const ONE_SHOT_MODES = [imageModeToggle, cadModeToggle, videoModeToggle].filter(Boolean);
+const ONE_SHOT_MODES = [imageModeToggle, cadModeToggle, videoModeToggle, musicModeToggle].filter(Boolean);
 ONE_SHOT_MODES.forEach((el) => {
   el.addEventListener("change", () => {
     if (!el.checked) return;
@@ -265,6 +268,8 @@ async function loadMediaStatus() {
     const voiceQuick = document.getElementById("voiceModeQuickBtn");
     if (voiceQuick) voiceQuick.style.display = voiceOk ? "" : "none";
     if (videoModeLabel) videoModeLabel.style.display = media.video ? "" : "none";
+    media.music = Boolean(data.music);
+    if (musicModeLabel) musicModeLabel.style.display = media.music ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
   } catch (_) {
     // asked once at start: a failed answer (network waking up, the server restarting) hid voice and images
@@ -1828,7 +1833,7 @@ async function restoreLibraryItems(sid) {
 function renderLibraryItem(item) {
   const el = document.createElement("div");
   el.className = "msg";
-  const label = { image: t("Image"), video: t("Video"), part: t("Printable part") }[item.kind] || item.kind;
+  const label = { image: t("Image"), video: t("Video"), music: t("Music"), part: t("Printable part") }[item.kind] || item.kind;
   el.innerHTML = `<div class="msg-label"><span>LocalMesh · ${escapeHtml(label)}</span></div><div class="answer"><div class="lib-prompt"></div><div class="lib-media"></div></div>`;
   el.querySelector(".lib-prompt").textContent = item.prompt || "";
   const box = el.querySelector(".lib-media");
@@ -1847,6 +1852,22 @@ function renderLibraryItem(item) {
     v.className = "gen-video";
     load("video.mp4").then((u) => (v.src = u)).catch(() => {});
     box.appendChild(v);
+  } else if (item.kind === "music" && item.files.some((f) => f.startsWith("song."))) {
+    const name = item.files.find((f) => f.startsWith("song."));
+    const a = document.createElement("audio");
+    a.controls = true;
+    a.preload = "none";
+    a.className = "gen-audio";
+    load(name).then((u) => (a.src = u)).catch(() => {});
+    box.appendChild(a);
+    const lyrics = (item.extra && item.extra.lyrics) || "";
+    if (lyrics && lyrics !== "[Instrumental]") {
+      const d = document.createElement("details");
+      d.className = "song-lyrics";
+      d.innerHTML = `<summary>${escapeHtml(t("Lyrics"))}</summary><pre></pre>`;
+      d.querySelector("pre").textContent = lyrics;
+      box.appendChild(d);
+    }
   } else {
     for (const name of item.files) {
       const b = document.createElement("button");
@@ -2373,6 +2394,10 @@ async function sendPrompt(text) {
   if (videoModeToggle && videoModeToggle.checked && media.video) {
     consumeOneShotMode(videoModeToggle);
     return sendVideoPrompt(text.trim());
+  }
+  if (musicModeToggle && musicModeToggle.checked && media.music) {
+    consumeOneShotMode(musicModeToggle);
+    return sendMusicPrompt(text.trim());
   }
   setEmptyState("none");
 

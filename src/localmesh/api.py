@@ -838,6 +838,9 @@ def create_app(
     whisper_stt=None,
     video_python: Optional[str] = None,
     video_model: Optional[str] = None,
+    music_python: Optional[str] = None,
+    music_dir: Optional[str] = None,
+    music_model: Optional[str] = None,
     gpu_lock_path: Optional[str] = None,
     gpu_alt: Optional[str] = None,
     gpu_alt_cmd: Optional[str] = None,
@@ -962,6 +965,10 @@ def create_app(
             _tenants["flux"] = _gg.FluxTenant("flux", image_worker, token=image_worker_token)
         if video_python and video_model:
             _tenants["video"] = _gg.VideoTenant("video", video_python, video_model, lock_path=gpu_lock_path)
+        if music_python and music_dir:
+            # songs and instrumentals with ACE-Step 1.5 (its own checkout and Python environment, see README)
+            _tenants["music"] = _gg.MusicTenant("music", music_python, music_dir, model=music_model or "acestep-v15-xl-turbo",
+                                                lock_path=gpu_lock_path)
         if gpu_alt and gpu_alt_cmd:
             # a second chat model for the same GPU slot (LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"):
             # served only when a request names it, swapped in by the governor, handed back when idle
@@ -1604,7 +1611,8 @@ def create_app(
             # brokered services: /v1/images/generations (FLUX worker) and /v1/audio/* (Speaches)
             "variant": _variant_payload(),
             "media": {"images": images is not None, "speech": speech is not None,
-                      "video": gov is not None and "video" in gov.tenants},
+                      "video": gov is not None and "video" in gov.tenants,
+                      "music": gov is not None and "music" in gov.tenants},
         }
 
     @app.get("/api/metrics/dashboard")
@@ -2329,7 +2337,7 @@ def create_app(
                                       err_type="gpu_turn", extra={"holder": "llm-alt", "model": label, "retry_after_s": 30})
             if holder != "llm" and holder is not None and gov.holder_busy():
                 # another job is working on the card: say so at once (the phone shows "Omen busy")
-                retry = 300 if holder == "video" else 60
+                retry = 300 if holder == "video" else 90 if holder == "music" else 60
                 label = next(iter(external_map.values())).label
                 return _UpstreamError(503, f"The GPU is in use by {holder}, so {label} is paused. Retry in about {retry} s.",
                                       err_type="gpu_turn", extra={"holder": holder, "model": label, "retry_after_s": retry})
@@ -3032,10 +3040,16 @@ def create_app(
                 "prompt": meta.get("prompt"), "error": None, "library_id": video_id}
 
 
+    # -- music (ACE-Step 1.5 in LocalMesh's music worker, in governed GPU turns; see routes_music.py) --
+    music_jobs: dict[str, dict] = {}
+
+    def _music_tenant():
+        return gov.tenants.get("music") if gov is not None else None
+
     # route groups kept in their own modules; registered last, when every helper they use exists
     from types import SimpleNamespace as _NS
 
-    from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_tools, routes_voice
+    from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_music, routes_tools, routes_voice
 
     _ctx = _NS(**locals())
     app.state.ctx = _ctx  # the shared helpers of the route modules (tests swap services on it)
@@ -3045,5 +3059,6 @@ def create_app(
     routes_openai.register(app, _ctx)
     routes_media.register(app, _ctx)
     routes_voice.register(app, _ctx)
+    routes_music.register(app, _ctx)
 
     return app
