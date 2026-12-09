@@ -7,7 +7,25 @@ import time
 from localmesh.routes_music import MusicRequest, _clean, parse_song_json
 from localmesh.runtime.gpu_governor import GpuGovernor, MusicTenant
 
-from tests.test_gpu_governor import FakeTenant
+
+
+class FakeTenant:
+    def __init__(self, name: str, log: list, loaded: bool = False) -> None:
+        self.name, self.log, self.loaded = name, log, loaded
+
+    def is_loaded(self) -> bool:
+        return self.loaded
+
+    def busy(self) -> bool:
+        return False
+
+    def release(self) -> None:
+        self.log.append(f"release {self.name}")
+        self.loaded = False
+
+    def prepare(self) -> None:
+        self.log.append(f"prepare {self.name}")
+        self.loaded = True
 
 
 class FakeMusic(FakeTenant):
