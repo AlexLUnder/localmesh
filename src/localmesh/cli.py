@@ -690,6 +690,8 @@ def serve(
         gpu_lock_path=os.environ.get("LOCALMESH_GPU_LOCK") or None,
         gpu_alt=os.environ.get("LOCALMESH_GPU_ALT") or None,
         gpu_alt_cmd=os.environ.get("LOCALMESH_GPU_ALT_CMD") or None,
+        gpu_alts=[(os.environ[f"LOCALMESH_GPU_ALT_{n}"], os.environ[f"LOCALMESH_GPU_ALT_{n}_CMD"]) for n in range(2, 6)
+                  if os.environ.get(f"LOCALMESH_GPU_ALT_{n}") and os.environ.get(f"LOCALMESH_GPU_ALT_{n}_CMD")] or None,
     )
     uvicorn.run(fastapi_app, host=host, port=port)
 

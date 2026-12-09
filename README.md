@@ -253,7 +253,7 @@ LOCALMESH_VIDEO_MODEL=...\video\Wan2.2-TI2V-5B-Diffusers
 localmesh serve --real --external qwen4-35b-a3b=http://127.0.0.1:11450 --image-worker http://<ip>:11436
 ```
 
-### A second chat model in the same slot (e.g. an abliterated variant)
+### More chat models in the same slot (e.g. an abliterated variant)
 
 With the governor on, a second llama-server can share the chat model's GPU slot. It is listed in `/v1/models`
 and started only when a request names it; the governor waits for the main model to finish, stops it, starts the
@@ -265,6 +265,13 @@ Requests for the main model while the alternate one is answering get the 503 `gp
 LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"   # catalog id = URL it will answer on
 LOCALMESH_GPU_ALT_CMD='"C:\path\llama-server.exe" -m C:\path\Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf --port 11460 ...'
 ```
+
+Up to five models can share the slot: add `LOCALMESH_GPU_ALT_2` / `LOCALMESH_GPU_ALT_2_CMD`, `_3`, and so on. Each
+has its own governor turn (`llm-alt`, `llm-alt-2`, ...) and log (`engine-gpu-alt.log`, `engine-gpu-alt-2.log`), and
+only one of them holds the card at a time. The model setting below ("alt") always means the first one; the others
+are reached by naming them in a request. The catalog has `qwen4-cyber` (Qwen4 with refusals reduced on technical
+security prompts, Apache-2.0) for this: measured on an RTX 4090 at 128K context it takes 22.1 GB and runs at about
+100 tok/s. Its GGUF has no MTP layers, so it runs without speculative decoding.
 
 To make the alternate model answer for the main one everywhere (the web app's chat, and OpenAI, Anthropic, Ollama endpoints, agents, apps), pick it under Settings → Models → Chat model, or set `LOCALMESH_GPU_ALT_DEFAULT=1`, or `POST /api/gpu/variant {"default": "alt"}` (`"main"` to switch back); `GET /api/gpu` shows it. Requests with images stay on the main model (the alternate one has no vision).
 
