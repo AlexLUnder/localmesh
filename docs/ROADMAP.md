@@ -172,6 +172,9 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   renders on the CPU. The mesh is checked (closed solid, size, bed), errors go back to the model to fix, and
   the model confirms the measured size. Output: STL, 3MF, .scad and a rotatable preview in the web app.
 - [x] **Video generation.** `/v1/videos` with Wan 2.2 TI2V-5B in LocalMesh's video worker, in governed GPU turns.
+- [x] **Music.** `/api/music` with ACE-Step 1.5 XL turbo (MIT) in LocalMesh's music worker, in governed GPU turns:
+  the chat model writes caption and lyrics, a 60 s song takes 35-40 s. Chosen over the 2B model after a test on
+  omen (2026-12-08): same speed, lyrics far clearer (Whisper heard 94% vs 45% of an Italian song).
 
 ## Phase 8: LocalMesh governs the GPU (decided by the owner on 2026-12-05)
 

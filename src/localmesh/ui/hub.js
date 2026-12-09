@@ -9,8 +9,8 @@ import { icon } from "/assets/icons.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 
-const KIND_ICON = { image: "image", video: "film", part: "cube", agent: "terminal", chat: "chat" };
-const KIND_LABEL = { image: "Image", video: "Video", part: "Printable part", agent: "Project agent", chat: "Answer" };
+const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat" };
+const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Project agent", chat: "Answer" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
   discarded: "Discarded", applied: "Applied" };
 
@@ -69,7 +69,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     const holderName = (h) => (h === "external" && gpu.external_programs?.length ? gpu.external_programs.join(", ") : h);
     const gpuLine = gpu ? `<div class="hub-gpu">${icon("cpu", 14)} ${escapeHtml(t("GPU"))}: <strong>${escapeHtml(gpu.switching ? `${gpu.switching[0] || "–"} → ${gpu.switching[1]}` : (holderName(gpu.holder) || t("free")))}</strong>${gpu.foreign_lock ? ` · ${escapeHtml(t("held by another program"))}: ${escapeHtml(gpu.foreign_lock)}` : ""}</div>` : "";
     if (!data.jobs.length) {
-      body.innerHTML = `${gpuLine}<div class="hub-empty">${escapeHtml(t("Nothing running. Images, videos, printable parts and agent runs appear here."))}</div>`;
+      body.innerHTML = `${gpuLine}<div class="hub-empty">${escapeHtml(t("Nothing running. Images, videos, music, printable parts and agent runs appear here."))}</div>`;
       return;
     }
     body.innerHTML = gpuLine + `<ul class="hub-jobs"></ul>`;
@@ -106,8 +106,8 @@ export function initHub({ openChat, showToast, onOpenChange }) {
   // -- Library -------------------------------------------------------------------------------
   async function renderLibrary() {
     freeBlobs();
-    const chips = ["", "image", "video", "part"].map((k) =>
-      `<button type="button" class="hub-chip${k === filter ? " active" : ""}" data-kind="${k}">${escapeHtml(t({ "": "All", image: "Images", video: "Videos", part: "Printable parts" }[k]))}</button>`).join("");
+    const chips = ["", "image", "video", "music", "part"].map((k) =>
+      `<button type="button" class="hub-chip${k === filter ? " active" : ""}" data-kind="${k}">${escapeHtml(t({ "": "All", image: "Images", video: "Videos", music: "Music", part: "Printable parts" }[k]))}</button>`).join("");
     body.innerHTML = `<div class="hub-chips">${chips}</div><div class="hub-grid"></div>`;
     body.querySelectorAll(".hub-chip").forEach((c) => c.addEventListener("click", () => { filter = c.dataset.kind; renderLibrary(); }));
     const grid = body.querySelector(".hub-grid");
@@ -117,7 +117,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       if (res.ok) items = (await res.json()).items || [];
     } catch (_) {}
     if (!items.length) {
-      grid.outerHTML = `<div class="hub-empty">${escapeHtml(t("Nothing here yet. Images, videos and printable parts you create are kept here."))}</div>`;
+      grid.outerHTML = `<div class="hub-empty">${escapeHtml(t("Nothing here yet. Images, videos, music and printable parts you create are kept here."))}</div>`;
       return;
     }
     for (const item of items) {
@@ -131,7 +131,8 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       }
       thumb.addEventListener("click", () => openItem(item));
       const actions = card.querySelector(".hub-card-actions");
-      const main = item.kind === "image" ? "image.png" : item.kind === "video" ? "video.mp4" : (item.files.find((f) => f.endsWith(".stl")) || item.files[0]);
+      const main = item.kind === "image" ? "image.png" : item.kind === "video" ? "video.mp4"
+        : item.kind === "music" ? item.files.find((f) => f.startsWith("song.")) : (item.files.find((f) => f.endsWith(".stl")) || item.files[0]);
       if (main) actions.appendChild(button(t("Download"), "download", async () => {
         const a = document.createElement("a");
         a.href = await blobUrl(item, main);
@@ -162,6 +163,17 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       v.controls = true; v.autoplay = true; v.playsInline = true;
       v.src = await blobUrl(item, "video.mp4");
       box.appendChild(v);
+    } else if (item.kind === "music") {
+      const wrap = document.createElement("div");
+      wrap.className = "hub-lightbox-text";
+      const a = document.createElement("audio");
+      a.controls = true; a.autoplay = true;
+      a.src = await blobUrl(item, item.files.find((f) => f.startsWith("song.")));
+      const ex = item.extra || {};
+      const text = document.createElement("pre");
+      text.textContent = `${ex.title || item.prompt || ""}\n\n${ex.lyrics && ex.lyrics !== "[Instrumental]" ? ex.lyrics : t("Instrumental")}`;
+      wrap.append(a, text);
+      box.appendChild(wrap);
     } else {
       const p = document.createElement("div");
       p.className = "hub-lightbox-text";

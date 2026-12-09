@@ -734,7 +734,10 @@ class FluxTenant:
 
 class VideoTenant:
     """LocalMesh's video worker (runtime/video_worker.py in its own Python environment): started when it gets
-    the card, closed when it gives it back, so the VRAM is free for the others."""
+    the card, closed when it gives it back, so the VRAM is free for the others. MusicTenant reuses all of it."""
+
+    script_name = "video_worker.py"
+    what = "video"  # in messages and in the worker's GPU lock name (localmesh-<what>-<pid>-...)
 
     def __init__(self, name: str, python: str, model_dir: str, *, port: int = 11437, lock_path: Optional[str] = None,
                  load_timeout_s: float = 900.0) -> None:
@@ -745,12 +748,20 @@ class VideoTenant:
         self.model_dir = model_dir
         self.port = port
         self.lock_path = lock_path
-        self._render_turn = threading.Lock()  # one clip at a time on the worker
+        self._render_turn = threading.Lock()  # one job at a time on the worker
         self.load_timeout_s = load_timeout_s
         self.url = f"http://127.0.0.1:{port}"
-        self.script = str(Path(__file__).with_name("video_worker.py"))
+        self.script = str(Path(__file__).with_name(self.script_name))
         self.proc: Optional[subprocess.Popen] = None
         self.last_error = ""
+
+    def _argv(self) -> list[str]:
+        return [self.python, self.script, "--model", self.model_dir, "--port", str(self.port)]
+
+    def _log_file(self):
+        from pathlib import Path
+
+        return Path(self.model_dir).parent / "worker.log"
 
     def _health(self) -> dict:
         try:
@@ -774,7 +785,7 @@ class VideoTenant:
         for proc in psutil.process_iter(["pid", "cmdline"]):
             try:
                 cmd = " ".join(proc.info.get("cmdline") or [])
-                if "video_worker.py" in cmd and f"--port {self.port}" in cmd:
+                if self.script_name in cmd and f"--port {self.port}" in cmd:
                     proc.kill()
             except (psutil.Error, OSError):
                 continue
@@ -784,14 +795,12 @@ class VideoTenant:
             return
         self._kill_leftovers()
         self._clear_stale_lock()
-        argv = [self.python, self.script, "--model", self.model_dir, "--port", str(self.port)]
+        argv = self._argv()
         if self.lock_path:
             argv += ["--lock", self.lock_path]
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         # its output goes to a file next to the model: a pipe nobody reads fills up with progress bars and blocks
-        from pathlib import Path
-
-        self.log_path = Path(self.model_dir).parent / "worker.log"
+        self.log_path = self._log_file()
         self._log = open(self.log_path, "ab")
         env = {**__import__("os").environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
         self.proc = subprocess.Popen(argv, stdout=self._log, stderr=subprocess.STDOUT, creationflags=flags, env=env)
@@ -804,10 +813,10 @@ class VideoTenant:
                 err = h.get("error") or self.log_tail()
                 self.last_error = err
                 self.release()
-                raise RuntimeError(f"the video worker did not start: {err}")
+                raise RuntimeError(f"the {self.what} worker did not start: {err}")
             time.sleep(3.0)
         self.release()
-        raise RuntimeError(f"the video model did not load within {self.load_timeout_s:.0f} s")
+        raise RuntimeError(f"the {self.what} model did not load within {self.load_timeout_s:.0f} s")
 
     def release(self) -> None:
         try:
@@ -832,7 +841,7 @@ class VideoTenant:
             from pathlib import Path
 
             owner = Path(self.lock_path).read_text(encoding="utf-8").strip()
-            if owner.startswith("localmesh-video-") and (self.proc is None or self.proc.poll() is not None):
+            if owner.startswith(f"localmesh-{self.what}-") and (self.proc is None or self.proc.poll() is not None):
                 if not self._health():
                     Path(self.lock_path).unlink()
         except OSError:
@@ -858,14 +867,14 @@ class VideoTenant:
         try:
             r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"the video worker stopped while rendering ({exc}); its log ends with: "
+            raise RuntimeError(f"the {self.what} worker stopped while rendering ({exc}); its log ends with: "
                                f"{self.log_tail(600)}") from exc
         if r.status_code != 200:
             try:
                 detail = r.json().get("detail")
             except ValueError:
                 detail = r.text[:300]
-            raise RuntimeError(f"video worker HTTP {r.status_code}: {detail}")
+            raise RuntimeError(f"{self.what} worker HTTP {r.status_code}: {detail}")
         return r.content
 
     def cancel(self) -> None:
@@ -877,3 +886,46 @@ class VideoTenant:
 
     def progress(self) -> float:
         return float(self._health().get("progress") or 0.0)
+
+
+class MusicTenant(VideoTenant):
+    """LocalMesh's music worker (runtime/music_worker.py, run by ACE-Step 1.5's own Python environment): songs
+    with sung lyrics or instrumentals. Same life as the video worker: up in its GPU turn, gone after it."""
+
+    script_name = "music_worker.py"
+    what = "music"
+
+    def __init__(self, name: str, python: str, ace_dir: str, *, model: str = "acestep-v15-xl-turbo",
+                 lm: str = "acestep-5Hz-lm-1.7B", port: int = 11438, lock_path: Optional[str] = None,
+                 load_timeout_s: float = 600.0) -> None:
+        super().__init__(name, python, ace_dir, port=port, lock_path=lock_path, load_timeout_s=load_timeout_s)
+        self.model = model
+        self.lm = lm
+
+    def _argv(self) -> list[str]:
+        return [self.python, self.script, "--ace", self.model_dir, "--model", self.model, "--lm", self.lm,
+                "--port", str(self.port)]
+
+    def _log_file(self):
+        from pathlib import Path
+
+        return Path(self.model_dir).parent / "music-worker.log"
+
+    def generate_song(self, body: dict, timeout_s: float = 1800.0) -> tuple[bytes, str]:
+        """One song: (audio bytes, media type)."""
+        with self._render_turn:
+            if self.proc is not None and self.proc.poll() is not None:
+                self.proc = None
+                self.prepare()
+            try:
+                r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
+            except httpx.HTTPError as exc:
+                raise RuntimeError(f"the music worker stopped while composing ({exc}); its log ends with: "
+                                   f"{self.log_tail(600)}") from exc
+            if r.status_code != 200:
+                try:
+                    detail = r.json().get("detail")
+                except ValueError:
+                    detail = r.text[:300]
+                raise RuntimeError(f"music worker HTTP {r.status_code}: {detail}")
+            return r.content, r.headers.get("content-type", "audio/flac").split(";")[0]

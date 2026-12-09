@@ -4,7 +4,7 @@ Results used to live only in memory or in the page that asked for them: a 10-min
 was gone after a reload, a restart or a chat switch. Now each result is an item in ~/.localmesh/library:
 
     library/<item id>/meta.json   {id, kind, prompt, created, session_id, files, extra}
-    library/<item id>/<files>     image.png, video.mp4, part.stl, part.3mf, part.scad ...
+    library/<item id>/<files>     image.png, video.mp4, song.mp3, part.stl, part.3mf, part.scad ...
 
 The library is bounded (oldest items go first past `max_items` or `max_bytes`) so it never fills the disk.
 """
@@ -20,11 +20,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
-KINDS = ("image", "video", "part")
+KINDS = ("image", "video", "part", "music")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 MEDIA_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".webp": "image/webp", ".mp4": "video/mp4",
+    ".mp3": "audio/mpeg", ".flac": "audio/flac",
     ".stl": "model/stl", ".3mf": "model/3mf", ".scad": "text/plain; charset=utf-8", ".json": "application/json",
 }
 

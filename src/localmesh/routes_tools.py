@@ -204,7 +204,7 @@ def register(app, ctx) -> None:
 
     @app.get("/api/jobs")
     def jobs_overview() -> dict:
-        """Everything long-running in one list: images, videos, parts, agent runs, downloads, benchmark."""
+        """Everything long-running in one list: images, videos, songs, parts, agent runs, downloads, benchmark."""
         out: list[dict] = []
         for j in ctx.image_jobs.values():
             out.append({"id": j["id"], "kind": "image", "status": j["status"], "title": j["prompt"][:120],
@@ -217,6 +217,12 @@ def register(app, ctx) -> None:
                         "created_at": snap["created_at"], "progress": snap.get("progress", 0),
                         "session_id": snap.get("session_id"), "library_id": snap.get("library_id"),
                         "error": (snap.get("error") or {}).get("message") if snap.get("error") else None})
+        for j in ctx.music_jobs.values():
+            status = {"writing": "running", "in_progress": "running"}.get(j["status"], j["status"])
+            out.append({"id": j["id"], "kind": "music", "status": status,
+                        "title": (j.get("title") or j.get("prompt") or "music")[:120], "created_at": j["created_at"],
+                        "progress": None, "session_id": j.get("session_id"), "library_id": j.get("library_id"),
+                        "error": (j.get("error") or {}).get("message") if j.get("error") else None})
         for j in cad_jobs.values():
             snap = j.snapshot()
             status = {"done": "completed", "pending": "queued"}.get(snap.get("status"), snap.get("status"))
@@ -257,6 +263,15 @@ def register(app, ctx) -> None:
                 vt = ctx._video_tenant()
                 if vt is not None:
                     vt.cancel()
+        elif kind == "music":
+            job = ctx.music_jobs.get(job_id)
+            if job is None:
+                raise HTTPException(status_code=404, detail="No such music job.")
+            job["_cancel"].set()
+            if job.get("status") == "in_progress":
+                mt = ctx._music_tenant()
+                if mt is not None:
+                    mt.cancel()
         elif kind == "part":
             return cad_cancel(job_id)
         elif kind == "agent":
@@ -267,7 +282,7 @@ def register(app, ctx) -> None:
                 raise HTTPException(status_code=404, detail="No answer is being written for this chat.")
             ev.set()
         else:
-            raise HTTPException(status_code=400, detail="kind must be image, video, part, agent or chat.")
+            raise HTTPException(status_code=400, detail="kind must be image, video, music, part, agent or chat.")
         return {"status": "cancelling", "kind": kind, "id": job_id}
 
     def _agent_get(run_id: str) -> "AgentRun":
