@@ -844,6 +844,7 @@ def create_app(
     gpu_lock_path: Optional[str] = None,
     gpu_alt: Optional[str] = None,
     gpu_alt_cmd: Optional[str] = None,
+    gpu_alts: Optional[list[tuple[str, str]]] = None,
 ) -> FastAPI:
     """Create a configured LocalMesh FastAPI app with OpenAI/Anthropic/MCP API + Consumer Web UI."""
     if not mock:
@@ -950,7 +951,8 @@ def create_app(
     from localmesh.runtime import gpu_governor as _gg
 
     gov = governor
-    alt_filenames: set[str] = set()  # GGUFs of the alternate chat model (llm-alt tenant)
+    alt_filenames: set[str] = set()  # GGUFs of the alternate chat models (the llm-alt tenants)
+    alt_tenant_of: dict[str, str] = {}  # GGUF filename -> its tenant: "llm-alt", "llm-alt-2", ...
     #: "alt" makes the alternate model answer for the main chat model (LOCALMESH_GPU_ALT_DEFAULT=1, POST
     #: /api/gpu/variant or the setting in the web app): API clients and the web app's chat alike; images stay on the main
     alt_default = {"on": os.environ.get("LOCALMESH_GPU_ALT_DEFAULT", "").lower() in {"1", "true", "yes", "alt"}}
@@ -969,19 +971,25 @@ def create_app(
             # songs and instrumentals with ACE-Step 1.5 (its own checkout and Python environment, see README)
             _tenants["music"] = _gg.MusicTenant("music", music_python, music_dir, model=music_model or "acestep-v15-xl-turbo",
                                                 lock_path=gpu_lock_path)
-        if gpu_alt and gpu_alt_cmd:
-            # a second chat model for the same GPU slot (LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460"):
-            # served only when a request names it, swapped in by the governor, handed back when idle
+        # more chat models for the same GPU slot (LOCALMESH_GPU_ALT="qwen4-abliterated=http://127.0.0.1:11460" with
+        # LOCALMESH_GPU_ALT_CMD, then LOCALMESH_GPU_ALT_2 / _2_CMD, ...): each is served only when a request names it,
+        # swapped in by the governor and handed back when idle. The first one is the "alt" of the variant setting.
+        _alt_pairs = ([(gpu_alt, gpu_alt_cmd)] if gpu_alt and gpu_alt_cmd else []) + list(gpu_alts or [])
+        if _alt_pairs:
             from localmesh.logs import logs_dir
             from localmesh.runtime.external import parse_external_specs as _pes
 
-            _alt_map = _pes([gpu_alt], registry)
-            _alt_srv = next(iter(_alt_map.values()))
-            _tenants["llm-alt"] = _gg.ProcessLlmTenant(_alt_srv.label, _alt_srv.base_url, gpu_alt_cmd,
-                                                       log_path=str(logs_dir() / "engine-gpu-alt.log"))
-            for _fname, _srv2 in _alt_map.items():
-                external_map.setdefault(_fname, _srv2)
-                alt_filenames.add(_fname)
+            for _i, (_spec, _cmd) in enumerate(_alt_pairs, start=1):
+                _alt_map = _pes([_spec], registry)
+                _alt_srv = next(iter(_alt_map.values()))
+                _tname = "llm-alt" if _i == 1 else f"llm-alt-{_i}"
+                _tenants[_tname] = _gg.ProcessLlmTenant(
+                    _alt_srv.label, _alt_srv.base_url, _cmd,
+                    log_path=str(logs_dir() / ("engine-gpu-alt.log" if _i == 1 else f"engine-gpu-alt-{_i}.log")))
+                for _fname, _srv2 in _alt_map.items():
+                    external_map.setdefault(_fname, _srv2)
+                    alt_filenames.add(_fname)
+                    alt_tenant_of[_fname] = _tname
         if gpu_ollama:
             # models apps pick on Ollama, forwarded by LocalMesh's Ollama API, take the card like any other job
             _tenants["ollama"] = _gg.OllamaTenant("ollama", gpu_ollama[0])
@@ -996,7 +1004,7 @@ def create_app(
         def _tenant(self, model) -> Optional[str]:
             if gov is None or model is None or model.filename not in external_map:
                 return None
-            return "llm-alt" if model.filename in alt_filenames else "llm"
+            return alt_tenant_of.get(model.filename) or ("llm-alt" if model.filename in alt_filenames else "llm")
 
         def acquire(self, model) -> bool:
             tenant = self._tenant(model)
@@ -2330,11 +2338,11 @@ def create_app(
             if (spec is not None and spec.filename in alt_filenames) or (alt_default["on"] and alt_filenames and not has_images):
                 return None  # the alternate model: the lease waits for the chat model to finish and swaps it in
             holder = gov.holder
-            if holder == "llm-alt" and gov.holder_busy():
-                # the alternate model is answering: short retry (the bridge retries by itself up to 30 s)
+            if holder in alt_tenant_of.values() and gov.holder_busy():
+                # an alternate model is answering: short retry (the bridge retries by itself up to 30 s)
                 label = next(iter(external_map.values())).label
                 return _UpstreamError(503, f"The GPU is in use by the alternate model, so {label} is paused. Retry in about 30 s.",
-                                      err_type="gpu_turn", extra={"holder": "llm-alt", "model": label, "retry_after_s": 30})
+                                      err_type="gpu_turn", extra={"holder": holder, "model": label, "retry_after_s": 30})
             if holder != "llm" and holder is not None and gov.holder_busy():
                 # another job is working on the card: say so at once (the phone shows "Omen busy")
                 retry = 300 if holder == "video" else 90 if holder == "music" else 60
@@ -2406,7 +2414,10 @@ def create_app(
         return turns == ["user"]
 
     def _alt_spec():
-        return next((m for m in registry.models if m.filename in alt_filenames), None)
+        """The alternate model of the variant setting: the first one configured."""
+        first = next((f for f, t in alt_tenant_of.items() if t == "llm-alt"), None)
+        return next((m for m in registry.models if m.filename == first), None) if first else \
+            next((m for m in registry.models if m.filename in alt_filenames), None)
 
     def _variant_for(spec, has_images: bool):
         """The alternate chat model in place of the main one, when the owner switched to it (it has no vision)."""

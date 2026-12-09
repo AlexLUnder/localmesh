@@ -52,7 +52,7 @@ def register(app, ctx) -> None:
             return ctx._openai_upstream_response(ctx._UpstreamError(503, "The GPU is in use by another program.", err_type="gpu_turn",
                                                             extra={"holder": outsider.split()[0][:40], "retry_after_s": 300}))
         if ctx.gov.holder not in (None, "ollama") and ctx.gov.holder_busy():
-            retry = 300 if ctx.gov.holder == "video" else 30 if ctx.gov.holder in ("llm", "llm-alt") else 60
+            retry = 300 if ctx.gov.holder == "video" else 30 if (ctx.gov.holder == "llm" or str(ctx.gov.holder).startswith("llm-alt")) else 60
             return ctx._openai_upstream_response(ctx._UpstreamError(503, f"The GPU is in use by {ctx.gov.holder}. Retry in about {retry} s.",
                                                             err_type="gpu_turn", extra={"holder": ctx.gov.holder, "retry_after_s": retry}))
         return None

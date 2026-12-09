@@ -675,3 +675,41 @@ def test_one_stop_for_images_videos_and_answers(tmp_path) -> None:
     assert client.post("/api/jobs/video/nope/cancel").status_code == 404
     assert client.post("/api/jobs/chat/nope/cancel").status_code == 404
     assert client.post("/api/jobs/bogus/x/cancel").status_code == 400
+
+
+def test_two_alternate_models_share_the_chat_slot(tmp_path) -> None:
+    """Each alternate model has its own tenant: asking for one swaps the chat model (or the other alternate) out."""
+    from fastapi.testclient import TestClient
+
+    from localmesh.api import create_app
+    from localmesh.runtime.external import parse_external_specs
+
+    log: list[str] = []
+    tenants = {"llm": FakeTenant("llm", log, loaded=True), "llm-alt": FakeTenant("llm-alt", log),
+               "llm-alt-2": FakeTenant("llm-alt-2", log)}
+    gov = GpuGovernor(tenants, "llm", min_default_s=0, quiet_s=0, log=lambda m: None, background=False)
+    app = create_app(mock=True, db_path=tmp_path / "db.sqlite", governor=gov)
+    c, ctx = TestClient(app), app.state.ctx
+    abl, cyber = ctx.registry.get("qwen4-abliterated"), ctx.registry.get("qwen4-cyber")
+    assert cyber.explicit_only and cyber.filename != abl.filename
+    ctx.external_map.update(parse_external_specs(["qwen4-35b-a3b=http://127.0.0.1:9", "qwen4-abliterated=http://127.0.0.1:8",
+                                                  "qwen4-cyber=http://127.0.0.1:7"], ctx.registry))
+    for fname, tname in ((abl.filename, "llm-alt"), (cyber.filename, "llm-alt-2")):
+        ctx.alt_filenames.add(fname)
+        ctx.alt_tenant_of[fname] = tname
+    gate = ctx._GovernorGate()
+    main = ctx.registry.get("qwen4-35b-a3b-writer")
+    assert [gate._tenant(m) for m in (main, abl, cyber)] == ["llm", "llm-alt", "llm-alt-2"]
+    # the variant setting is about the first alternate model only
+    assert c.get("/api/system").json()["variant"]["alt_model"] == "qwen4-abliterated"
+    assert c.post("/api/gpu/variant", json={"default": "alt"}).json()["alt_model"] == "qwen4-abliterated"
+    pool = ctx.state["pool"]
+    assert pool.substitute(main, False) is abl and pool.substitute(cyber, False) is cyber
+    c.post("/api/gpu/variant", json={"default": "main"})
+    # the governor hands the card from one to the other, never two at once
+    with gov.lease("llm-alt"):
+        assert gov.holder == "llm-alt"
+    with gov.lease("llm-alt-2"):
+        assert gov.holder == "llm-alt-2" and log[-2:] == ["release llm-alt", "prepare llm-alt-2"]
+    with gov.lease("llm"):
+        assert gov.holder == "llm" and log[-2:] == ["release llm-alt-2", "prepare llm"]
