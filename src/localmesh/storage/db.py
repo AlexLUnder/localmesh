@@ -432,7 +432,8 @@ class SessionStore:
         where = ["s.archived = ?"]
         params: list = [1 if archived else 0]
         if project is None:
-            where.append("s.project_id IS NULL")
+            # a link to a project that no longer exists counts as no project (as search already does)
+            where.append("(s.project_id IS NULL OR s.project_id NOT IN (SELECT project_id FROM projects))")
         elif not isinstance(project, _Unset):
             where.append("s.project_id = ?")
             params.append(project)
@@ -515,7 +516,9 @@ class SessionStore:
             params.append(project_id)
         with self._connect() as conn:
             if project_id is not None and not isinstance(project_id, _Unset):
-                # checked in the same transaction as the move: a project deleted meanwhile is not linked to
+                # check and move in one write transaction (BEGIN IMMEDIATE: sqlite3 would only open it at the
+                # UPDATE), so a project deleted meanwhile is never linked to
+                conn.execute("BEGIN IMMEDIATE")
                 if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone() is None:
                     raise ProjectNotFound(project_id)
             if sets:
@@ -787,6 +790,7 @@ class SessionStore:
         does not exist."""
         deleted: list[str] = []
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # the check, the list of chats and the deletes see the same rows
             if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone() is None:
                 return None
             if delete_chats:

@@ -372,3 +372,42 @@ def test_only_owner_or_full_tokens_reach_the_project_routes(tmp_path) -> None:
             kw = {"json": body} if body is not None else {}
             assert getattr(c, method)(path, headers=h(token), **kw).status_code == 403, (token, method, path)
     assert c.get(f"/api/projects/{pid}", headers=h("owner-secret")).json()["project"]["name"] == "Owner's"
+
+
+def test_a_move_racing_a_project_delete_never_links_a_dead_project(tmp_path) -> None:
+    """The project check and the move are one write transaction; a dead link still lists under "no project"."""
+    import sqlite3
+    import threading
+
+    from localmesh.storage.db import ProjectNotFound, SessionStore
+
+    store = SessionStore(tmp_path / "sessions.db")
+    store.save_turn("c1", "hello", "hi", title="Hello")
+    pid = store.create_project(name="Kitchen")["project_id"]
+    # hold the write lock as a concurrent delete would: the move must wait for it, then see the project gone
+    blocker = sqlite3.connect(str(store.db_path), timeout=10)
+    blocker.execute("BEGIN IMMEDIATE")
+    blocker.execute("DELETE FROM projects WHERE project_id = ?", (pid,))
+    result: dict = {}
+
+    def move() -> None:
+        try:
+            store.update_session("c1", project_id=pid)
+            result["moved"] = True
+        except ProjectNotFound:
+            result["refused"] = True
+
+    t = threading.Thread(target=move)
+    t.start()
+    t.join(0.5)
+    blocker.commit()
+    blocker.close()
+    t.join(10)
+    assert result == {"refused": True}
+    assert store.get_session("c1")["project_id"] is None
+    # an old dead link (written by hand) shows under "no project"
+    conn = sqlite3.connect(str(store.db_path))
+    conn.execute("UPDATE sessions SET project_id = 'p_gone' WHERE session_id = 'c1'")
+    conn.commit()
+    conn.close()
+    assert [s["session_id"] for s in store.list_sessions(project=None)] == ["c1"]
