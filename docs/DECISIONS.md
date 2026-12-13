@@ -173,7 +173,7 @@ restarts (0.8.0), so an update cannot cut a render.
 be published (not left as a draft) for anyone to get it. Rules out: updating while a job runs, an updater that
 deletes or rewrites files it did not create, and a second "channel" for users.
 
-## D10 · 2026-12-13 · A benchmark result counts only for the key it was measured on
+## D11 · 2026-12-13 · A benchmark result counts only for the key it was measured on
 
 A model benchmark result is stored with its key: weights digest, engine build and backend (plus the external
 server, for a model another server holds), test version and node. Model selection uses a result only when every
