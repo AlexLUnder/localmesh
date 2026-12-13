@@ -72,11 +72,18 @@ Things only the owner can do; work does not wait for them.
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
 
+## Next: 0.10.0 (milestone 5), projects
+
+| Issue | Change | Status |
+|---|---|---|
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design done (PR #NNN) |
+| #153 | Cited sources with openable excerpts; Context used panel | design done (PR #NNN) |
+| #154 | Export archive with manifest and hashes; restore tested on a second install | design done (PR #NNN) |
+
 ## Later releases
 
 | Milestone | Issues |
 |---|---|
-| 0.10.0 | #152-#154 |
 | 0.11.0 | #155-#157 |
 | 1.0.0 | #158-#160 |
 
