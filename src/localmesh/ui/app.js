@@ -2324,10 +2324,6 @@ new MutationObserver(() => {
   if (cur && cur.title && appShell.classList.contains("has-messages") && cur.title !== state.chatTitle) setChatTitle(cur.title);
 }).observe(sessionListEl, { childList: true });
 
-/** A search result opens its chat at the matching message, highlighted for a moment. */
-
-/** Which model answered when the chat has its own (#149): a fallback to Auto is said, never silent (D4). */
-
 newChatBtn.addEventListener("click", () => startNewChat(true));
 
 attachBtn.addEventListener("click", () => {

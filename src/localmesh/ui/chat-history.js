@@ -24,6 +24,7 @@ export async function loadSessions() {
   if (!appShell.classList.contains("has-messages") && home_) home_.refresh();
 }
 
+/** A search result opens its chat at the matching message, highlighted for a moment. */
 export function highlightMessage(index) {
   const el = feedInner.querySelector(`[data-msg-index="${index}"]`);
   if (!el) return;
@@ -34,6 +35,7 @@ export function highlightMessage(index) {
   el.classList.add("msg-hit");
   setTimeout(() => el.classList.remove("msg-hit"), 2600);
 }
+/** Which model answered when the chat has its own (#149): a fallback to Auto is said, never silent (D4). */
 export function renderModelNotice(botEl, anchor, info, before = false) {
   if (!info || !botEl || !anchor) return;
   if (info.notice) {
