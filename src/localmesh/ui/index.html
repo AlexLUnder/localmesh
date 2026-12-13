@@ -40,6 +40,7 @@
         <button id="railNewChatBtn" class="rail-btn rail-primary" type="button" title="New chat" aria-label="New chat"><span data-ico="plus" data-ico-size="18"></span></button>
         <button id="railSearchBtn" class="rail-btn" type="button" title="Search and go (Ctrl+K)" aria-label="Search and go"><span data-ico="search" data-ico-size="18"></span></button>
         <button id="railChatsBtn" class="rail-btn" type="button" title="Chats" aria-label="Chats"><span data-ico="chat" data-ico-size="18"></span></button>
+        <button id="railProjectsBtn" class="rail-btn" type="button" title="Projects" aria-label="Projects"><span data-ico="folder" data-ico-size="18"></span></button>
         <button class="rail-btn" type="button" data-hub="library" title="Library" aria-label="Library"><span data-ico="grid" data-ico-size="18"></span></button>
         <button class="rail-btn" type="button" data-hub="activity" title="Activity" aria-label="Activity"><span data-ico="activity" data-ico-size="18"></span><span class="hub-badge" data-activity-badge hidden></span></button>
         <span class="rail-spacer"></span>
@@ -63,7 +64,7 @@
         </nav>
       </div>
 
-      <div class="sidebar-label">Conversation History</div>
+      <!-- the Projects section (projects.js) and the chats with no project (sessions.js) -->
       <div id="sessionList" class="session-list"></div>
 
       <div class="sidebar-footer">
@@ -85,12 +86,16 @@
       <header class="topbar">
         <div class="topbar-left">
           <button id="sidebarToggleBtn" class="btn-ghost btn-icon topbar-btn" type="button" title="Chats and menu" aria-label="Chats and menu" aria-expanded="false"><span data-ico="menu" data-ico-size="18"></span></button>
-          <button id="activeTargetPill" class="topbar-title" type="button" aria-haspopup="dialog" title="Node and model details">
-            <span class="node-dot" data-node-dot aria-hidden="true"></span>
-            <span id="topbarTitle" class="topbar-title-text" data-no-i18n>LocalMesh</span>
-            <span id="topbarSub" class="topbar-title-sub"></span>
-            <span class="topbar-title-chev" data-ico="chevronDown" data-ico-size="14"></span>
-          </button>
+          <div class="topbar-titles">
+            <!-- a chat in a project: the project above the title; it opens the project (#152) -->
+            <button id="topbarCrumb" class="topbar-crumb" type="button" hidden><span class="topbar-crumb-name" data-no-i18n></span><span aria-hidden="true">›</span></button>
+            <button id="activeTargetPill" class="topbar-title" type="button" aria-haspopup="dialog" title="Node and model details">
+              <span class="node-dot" data-node-dot aria-hidden="true"></span>
+              <span id="topbarTitle" class="topbar-title-text" data-no-i18n>LocalMesh</span>
+              <span id="topbarSub" class="topbar-title-sub"></span>
+              <span class="topbar-title-chev" data-ico="chevronDown" data-ico-size="14"></span>
+            </button>
+          </div>
         </div>
         <div class="topbar-right">
           <button id="paletteBtn" class="btn-ghost btn-icon topbar-btn" type="button" title="Search" aria-label="Search"><span data-ico="search" data-ico-size="18"></span></button>
@@ -117,6 +122,9 @@
               <div id="homeRecentList" class="home-recent-list"></div>
             </section>
           </div>
+          <!-- Projects (#152): the list of projects, and a project's home (the empty state of a new chat in it) -->
+          <div id="projectsPage" class="projects-page"></div>
+          <div id="projectHome" class="project-home"></div>
         </div>
       </div>
 
@@ -217,6 +225,7 @@
           <!-- where the next message runs (#150): shown only with several nodes, on-device, or a refusal -->
           <div id="routeLine" class="route-line" hidden></div>
           <div id="composerChips" class="composer-chips">
+            <div id="projectChip" class="project-chip-box"></div>
             <div id="activeModeChips" class="active-mode-chips"></div>
             <div id="attachments" class="attachments"></div>
           </div>

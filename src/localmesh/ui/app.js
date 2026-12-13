@@ -21,6 +21,7 @@ import { state } from "/assets/state.js";
 import { bindMenu, createDrafts } from "/assets/composer.js";
 import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce } from "/assets/layout.js";
 import { createModes, initHome } from "/assets/home.js";
+import { initProjects } from "/assets/projects.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -47,6 +48,7 @@ const ROLE_FRIENDLY = {
 
 const appShell = document.getElementById("appShell");
 let home_ = null; // the Home screen (home.js), set up at the end of this module
+let projects = null; // projects.js (#152), set up beside the chat list
 const feedInner = document.getElementById("feedInner");
 const feedEl = document.getElementById("feed");
 const emptyState = document.getElementById("emptyState");
@@ -463,6 +465,7 @@ function setEmptyState(display) {
   } else if (!state.chatTitle) {
     state.chatTitle = t("New chat");
   }
+  if (projects) projects.onEmptyState(home);
   renderTopbar();
 }
 
@@ -1448,7 +1451,8 @@ function renderTopbar() {
   document.querySelectorAll("[data-node-dot]").forEach((dot) => { dot.dataset.state = st.level; });
   const node = (state.lastSystemData && state.lastSystemData.node_name) || t("This computer");
   const home = !document.getElementById("appShell").classList.contains("has-messages");
-  const title = home ? node : state.chatTitle || t("New chat");
+  const viewTitle = home && projects ? projects.topbarTitle() : null;
+  const title = viewTitle || (home ? node : state.chatTitle || t("New chat"));
   topbarTitleEl.textContent = title;
   topbarSubEl.textContent = home && st.short ? `· ${st.short}` : "";
   topbarSubEl.hidden = !home || !st.short;
@@ -2227,11 +2231,32 @@ function renderConnectSnippets() {
 }
 renderConnectSnippets();
 
+// Projects (#152): the sidebar section, the Projects page, a project's home, the composer chip (projects.js)
+projects = initProjects({
+  appShell,
+  newChat: async ({ projectId = null, force = false } = {}) => {
+    if (!force && guardRunActive()) return false;
+    startNewChat(false, { projectId });
+    return true;
+  },
+  openSession: async (sid) => {
+    if ((await restoreSession(sid)) === "missing") showToast(t("This chat no longer exists."));
+  },
+  toast: showToast,
+  focusPrompt: () => promptInput.focus(),
+  renderTopbar: () => renderTopbar(),
+  getSessionList: () => sessionList,
+});
+document.getElementById("railProjectsBtn")?.addEventListener("click", () => projects.openList());
+
 // Sessions: the sidebar list (pages, server search, archive, the ⋯ menu) lives in sessions.js
 const sessionList = initSessionList({
   listEl: sessionListEl,
   searchEl: sessionSearchEl,
   toast: showToast,
+  renderTop: (el) => projects.renderNav(el),
+  moveSession: (s, opts) => projects.moveChat(s, opts),
+  onLoaded: () => projects.refresh(),
   openSession: async (sid, opts = {}) => {
     const out = await restoreSession(sid);
     if (out === "missing") {
@@ -2312,6 +2337,7 @@ async function restoreSession(sid, { keepTyped = false } = {}) {
   setOpenChatModel(data.model_pref || null);
   if (pendingModelPrefs.get(state.sessionId) !== undefined) settlePendingModel(state.sessionId, data.model_pref || null);
   state.chatTitle = String(data.title || "").trim();
+  projects.onChatOpened(data);
   state.attachedFiles = data.attached_files || [];
   renderAttachments();
   canvas.clear();
@@ -2468,9 +2494,10 @@ function createUserMessage(text) {
   return userEl;
 }
 
-async function startNewChat(notify = true) {
+async function startNewChat(notify = true, { projectId = null } = {}) {
   if (notify && guardRunActive()) return;
   state.sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+  projects.onNewChat(state.sessionId, projectId); // a project's home is the empty state of a new chat in it
   hideResend();
   drafts.switchTo(state.sessionId);
   setOpenChatModel(null); // a brand-new chat starts on Auto
@@ -2999,9 +3026,14 @@ canvas.onFixRequest = (prompt) => {
 /** A media request is a chat turn too: the server saves it in this chat (creating the chat if it is new), so the
  * chat list shows it once the job has started and again when it ends, and a reload comes back to it. */
 function mediaTurn(send, text) {
-  rememberSession(state.sessionId);
+  const sid = state.sessionId;
+  rememberSession(sid);
   setTimeout(loadSessions, 1500);
-  return Promise.resolve(send(text)).finally(loadSessions);
+  // a media job creates its chat on the server when it starts: a project chip moves it in once it exists
+  return Promise.resolve(send(text)).finally(() => {
+    if (projects.pendingProject(sid)) projects.settleByMove(sid).finally(loadSessions);
+    else loadSessions();
+  });
 }
 
 async function sendPrompt(text, opts = {}) {
@@ -3167,6 +3199,9 @@ async function sendChatPrompt(text, regenerate, previous) {
   // may have changed it). Regenerate goes the same way.
   const pendingPref = pendingModelPrefs.get(state.sessionId);
   if (pendingPref !== undefined) body.model_pref = pendingPref || null;
+  // the composer's project chip: the turn that creates the chat creates it inside the project (#152)
+  const chipProject = projects.pendingProject(state.sessionId);
+  if (chipProject) body.project_id = chipProject;
   // the chip as it was when this message left: the done event only corrects it if the user did not change it meanwhile
   const chipPrefAtSend = state.chatModelPref || null;
 
@@ -3351,6 +3386,7 @@ async function sendChatPrompt(text, regenerate, previous) {
           `;
           renderModelNotice(botEl, timeline, payload.model);
           if (payload.saved && "model_pref" in body) settlePendingModel(body.session_id, body.model_pref);
+          if (payload.saved && body.project_id) projects.settled(body.session_id);
           // the model the chat really has now (another device may have changed it): the chip follows it
           if ("model_pref" in payload && state.sessionId === body.session_id
               && pendingModelPrefs.get(body.session_id) === undefined && (state.chatModelPref || null) === chipPrefAtSend

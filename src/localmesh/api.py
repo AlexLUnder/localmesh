@@ -459,6 +459,7 @@ _ALLOWED_UI_ASSETS = {
     "dictation.js": "application/javascript; charset=utf-8",
     "palette.js": "application/javascript; charset=utf-8",
     "sessions.js": "application/javascript; charset=utf-8",
+    "projects.js": "application/javascript; charset=utf-8",
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",

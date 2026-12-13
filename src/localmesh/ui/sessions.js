@@ -1,6 +1,10 @@
 // The chat list in the sidebar: pages of chats (pinned first, more on scroll), full-text search over every
 // chat on the server (titles and messages, with snippets), an "Archived" section at the bottom, and a ⋯ menu
-// on each chat (rename, pin, archive, delete).
+// on each chat (rename, pin, move to project, archive, delete).
+//
+// Projects (#152): the list shows the chats with no project, under the Projects section that projects.js draws
+// at its top (`renderTop`). Search and the archive still list every chat, with the project as a tag. The project
+// home draws its own chats with `row()`, so they get the same ⋯ menu and inline rename.
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
@@ -37,7 +41,7 @@ function shortDate(iso) {
   return d.toLocaleDateString([], sameYear ? { day: "numeric", month: "short" } : { day: "numeric", month: "short", year: "numeric" });
 }
 
-export function initSessionList({ listEl, searchEl, openSession, deleteSession, toast }) {
+export function initSessionList({ listEl, searchEl, openSession, deleteSession, toast, renderTop = null, moveSession = null, onLoaded = null }) {
   const lists = {
     main: { items: [], cursor: null, loading: false },
     archived: { items: [], cursor: null, loading: false },
@@ -48,7 +52,9 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
   let searchTimer = 0;
   let searchSeq = 0;
   let renaming = null; // session_id being renamed
-  let menu = null; // { el, btn, s }
+  let menu = null; // { el, btn, s, root }
+  // other places that draw chat rows with row() (the project home): redrawn with the list
+  const views = new Map(); // container -> rerender()
   // the list is reloaded after every turn (loadSessions): while a rename or the ⋯ menu is open the rebuild waits
   // until it closes, so the text being typed, the half-done rename and the focus are not lost
   let pendingRender = false;
@@ -62,8 +68,9 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     render();
   }
 
-  function focusMore(sid) {
-    listEl.querySelector(`.session-item[data-sid="${CSS.escape(sid)}"] .session-more`)?.focus();
+  function focusMore(sid, root = listEl) {
+    const sel = `.session-item[data-sid="${CSS.escape(sid)}"] .session-more`;
+    (root.isConnected ? root.querySelector(sel) : null)?.focus() ?? listEl.querySelector(sel)?.focus();
   }
 
   const observer = "IntersectionObserver" in window
@@ -74,6 +81,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
 
   async function fetchPage(which, before, limit = PAGE) {
     const params = new URLSearchParams({ limit: String(limit), archived: which === "archived" ? "1" : "0" });
+    if (which === "main") params.set("project", "none"); // the chats in a project are listed under it
     if (before) params.set("before", before);
     const res = await apiFetch(`/api/sessions?${params}`);
     if (!res.ok) throw new Error(await errorMessage(res));
@@ -84,18 +92,34 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
   async function load() {
     try {
       const want = (l) => Math.min(200, Math.max(PAGE, l.items.length));
-      const data = await fetchPage("main", null, want(lists.main));
+      const [data, recent] = await Promise.all([
+        fetchPage("main", null, want(lists.main)),
+        // the latest chats of any project: Home "Recent" and the open chat's title follow them too
+        apiFetch(`/api/sessions?limit=12`).then((r) => (r.ok ? r.json() : { sessions: [] })).catch(() => ({ sessions: [] })),
+      ]);
       lists.main.items = data.sessions || [];
       lists.main.cursor = data.next_cursor || null;
+      state.recentSessions = recent.sessions || [];
       if (showArchived) {
         const arch = await fetchPage("archived", null, want(lists.archived));
         lists.archived.items = arch.sessions || [];
         lists.archived.cursor = arch.next_cursor || null;
       }
-      state.allSessions = lists.main.items;
+      syncAll();
       if (query) runSearch(query); // open search results follow too (a chat deleted, renamed, a new turn)
       else renderWhenIdle();
+      onLoaded?.();
     } catch (_) {}
+  }
+
+  /** state.allSessions: the listed chats with no project plus the latest chats of any project. */
+  function syncAll() {
+    const seen = new Set();
+    state.allSessions = [...lists.main.items, ...(state.recentSessions || [])].filter((s) => {
+      if (seen.has(s.session_id)) return false;
+      seen.add(s.session_id);
+      return true;
+    });
   }
 
   async function loadMore(which) {
@@ -107,7 +131,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       const seen = new Set(l.items.map((s) => s.session_id));
       l.items = l.items.concat((data.sessions || []).filter((s) => !seen.has(s.session_id)));
       l.cursor = data.next_cursor || null;
-      if (which === "main") state.allSessions = l.items;
+      if (which === "main") syncAll();
       renderWhenIdle();
     } catch (_) {
       // the button stays: the next scroll or click tries again
@@ -162,7 +186,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     return el;
   }
 
-  function sessionRow(s) {
+  function sessionRow(s, { root = listEl } = {}) {
     const row = document.createElement("div");
     row.className = "session-item" + (s.session_id === state.sessionId ? " active" : "") + (s.pinned ? " pinned" : "");
     row.dataset.sid = s.session_id;
@@ -178,9 +202,9 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
         done = true;
         renaming = null;
         const title = input.value.trim();
-        if (save && title && title !== s.title) await patch(s, { title }, t("Chat renamed"));
-        else render();
-        focusMore(s.session_id);
+        if (save && title && title !== s.title) await patch(s, { title }, t("Chat renamed"), root);
+        else render(); // redraws the other containers (the project home) too
+        focusMore(s.session_id, root);
       };
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") { e.preventDefault(); finish(true); }
@@ -196,7 +220,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
         ${s.pinned ? `<span class="session-pin">${icon("pin", 12)}</span>` : ""}
         <span class="session-title"></span>
       </button>
-      <span class="session-count">${Number(s.message_count) || 0}</span>
+      ${root === listEl ? `<span class="session-count">${Number(s.message_count) || 0}</span>` : `<span class="session-date">${escapeHtml(shortDate(s.updated_at))}</span>`}
       <button class="session-more" type="button" aria-haspopup="menu" aria-expanded="false">${icon("more", 15)}</button>
     `;
     const title = row.querySelector(".session-title");
@@ -208,7 +232,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     row.addEventListener("click", () => openSession(s.session_id));
     row.querySelector(".session-more").addEventListener("click", (e) => {
       e.stopPropagation();
-      toggleMenu(e.currentTarget, s);
+      toggleMenu(e.currentTarget, s, root);
     });
     return row;
   }
@@ -226,6 +250,14 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
         ${r.snippet ? `<span class="session-snippet" data-no-i18n>${markedHtml(r.snippet)}</span>` : ""}
       </button>
     `;
+    if (r.project_name) {
+      const tag = document.createElement("span");
+      tag.className = "session-badge session-proj";
+      tag.setAttribute("data-no-i18n", "");
+      tag.textContent = r.project_name;
+      tag.title = `${t("Project")}: ${r.project_name}`;
+      row.querySelector(".session-hit-top").appendChild(tag);
+    }
     if (r.archived) row.querySelector(".session-hit-top").insertAdjacentHTML("beforeend", `<span class="session-badge">${escapeHtml(t("Archived"))}</span>`);
     row.addEventListener("click", () => openSession(r.session_id, { messageIndex: r.message_index }));
     return row;
@@ -253,8 +285,9 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       results.forEach((r) => listEl.appendChild(resultRow(r)));
       return;
     }
+    renderTop?.(listEl);
     const main = lists.main;
-    if (!main.items.length) listEl.appendChild(note(t("No conversations yet.")));
+    if (!main.items.length) listEl.appendChild(note(renderTop ? t("No chats without a project.") : t("No conversations yet.")));
     main.items.forEach((s) => listEl.appendChild(sessionRow(s)));
     if (main.cursor) listEl.appendChild(moreButton("main"));
 
@@ -286,10 +319,12 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       if (arch.cursor) listEl.appendChild(moreButton("archived"));
     }
     listEl.scrollTop = keepScroll;
+    // a snapshot: a redraw registers its container again (a Map visits entries added while it is iterated)
+    [...views].forEach(([root, redraw]) => { if (root.isConnected) redraw(); else views.delete(root); });
   }
 
   // ---- changes ----
-  async function patch(s, body, okText) {
+  async function patch(s, body, okText, root = listEl) {
     try {
       const res = await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, {
         method: "PATCH",
@@ -302,7 +337,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       announce(`${t("Could not update the chat:")} ${exc.message || ""}`);
     }
     await load();
-    if (!document.activeElement || document.activeElement === document.body) focusMore(s.session_id);
+    if (!document.activeElement || document.activeElement === document.body) focusMore(s.session_id, root);
   }
 
   function announce(text) {
@@ -312,7 +347,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
   // ---- the ⋯ menu ----
   function closeMenu(returnFocus = true) {
     if (!menu) return;
-    const { el, btn } = menu;
+    const { el, btn, root } = menu;
     menu = null;
     el.remove();
     btn.setAttribute("aria-expanded", "false");
@@ -323,13 +358,13 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     if (pendingRender && !renaming) renderWhenIdle(); // a reload came while the menu was open
     if (returnFocus) {
       if (btn.isConnected) btn.focus();
-      else if (sid) focusMore(sid);
+      else if (sid) focusMore(sid, root);
     }
   }
   const onOutside = (e) => { if (menu && !menu.el.contains(e.target) && e.target.closest(".session-more") !== menu.btn) closeMenu(false); };
   const onResize = () => closeMenu(false);
 
-  function toggleMenu(btn, s) {
+  function toggleMenu(btn, s, root = listEl) {
     if (menu && menu.btn === btn) { closeMenu(); return; }
     closeMenu(false);
     const el = document.createElement("div");
@@ -337,8 +372,9 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     el.setAttribute("role", "menu");
     const items = [
       ["edit", t("Rename"), () => { renaming = s.session_id; render(); }],
-      ["pin", s.pinned ? t("Unpin") : t("Pin"), () => patch(s, { pinned: !s.pinned }, s.pinned ? t("Chat unpinned") : t("Chat pinned"))],
-      ["archive", s.archived ? t("Unarchive") : t("Archive"), () => patch(s, { archived: !s.archived }, s.archived ? t("Chat moved back to the list") : t("Chat archived"))],
+      ["pin", s.pinned ? t("Unpin") : t("Pin"), () => patch(s, { pinned: !s.pinned }, s.pinned ? t("Chat unpinned") : t("Chat pinned"), root)],
+      ...(moveSession ? [["folder", t("Move to project…"), () => moveSession(s, { returnTo: btn.isConnected ? btn : null })]] : []),
+      ["archive", s.archived ? t("Unarchive") : t("Archive"), () => patch(s, { archived: !s.archived }, s.archived ? t("Chat moved back to the list") : t("Chat archived"), root)],
       ["trash", t("Delete"), () => deleteSession(s)],
     ];
     items.forEach(([ico, label, run], idx) => {
@@ -347,11 +383,12 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       b.setAttribute("role", "menuitem");
       b.tabIndex = idx === 0 ? 0 : -1;
       b.className = "session-menu-item" + (ico === "trash" ? " danger" : "");
+      b.dataset.action = ico;
       b.innerHTML = `${icon(ico, 14)}<span></span>`;
       b.querySelector("span").textContent = label;
       b.addEventListener("click", (e) => {
         e.stopPropagation();
-        closeMenu(ico !== "edit");
+        closeMenu(ico !== "edit" && ico !== "folder");
         run();
       });
       el.appendChild(b);
@@ -376,7 +413,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     el.style.left = `${left}px`;
     el.style.top = `${top}px`;
     btn.setAttribute("aria-expanded", "true");
-    menu = { el, btn, s };
+    menu = { el, btn, s, root };
     document.addEventListener("pointerdown", onOutside, true);
     window.addEventListener("resize", onResize);
     listEl.addEventListener("scroll", onResize);
@@ -386,5 +423,12 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
   // other parts of the page (and tests) can ask for a reload without holding this module
   window.addEventListener("lm:sessions-changed", () => load());
 
-  return { load, render, closeMenu };
+  /** A chat row with the ⋯ menu for another container (the project home); `rerender` redraws that container. */
+  function row(s, { container, rerender }) {
+    if (container && rerender) views.set(container, rerender);
+    return sessionRow(s, { root: container || listEl });
+  }
+
+  // renderWhenIdle: a redraw that waits while the ⋯ menu or a rename is open (projects.js after its reload)
+  return { load, render, renderWhenIdle, closeMenu, row, focusMore };
 }
