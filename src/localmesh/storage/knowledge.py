@@ -681,6 +681,26 @@ class KnowledgeBase:
         with self._connect() as conn:
             return int(conn.execute("SELECT COUNT(*) FROM kb_chunks_fts WHERE source = ?", (source_id,)).fetchone()[0])
 
+    def excerpt_state(self, ref: str, chunk_index: Optional[int], content_hash: Optional[str]) -> str:
+        """Whether a saved excerpt (#153) still matches the index: `unchanged` (its chunk holds the same text),
+        `changed` (the source is still indexed, but that chunk's text is different or gone) or `removed` (the
+        source is no longer indexed). `ref` is the public ref the excerpt was saved with (public_source_ref)."""
+        with self._connect() as conn:
+            key: Optional[str] = ref
+            if ref.startswith("file:"):  # a file indexed on its own: its key is an absolute path, never sent out
+                key = next((str(r["source"]) for r in conn.execute("SELECT source FROM kb_sources")
+                            if public_source_ref(str(r["source"])) == ref), None)
+            if not key or conn.execute("SELECT 1 FROM kb_sources WHERE source = ?", (key,)).fetchone() is None:
+                return "removed"
+            if chunk_index is None or not content_hash:
+                return "changed"
+            row = conn.execute("SELECT content FROM kb_chunks_fts WHERE source = ? AND chunk_index = ?",
+                               (key, chunk_index)).fetchone()
+        if row is None:
+            return "changed"
+        now = hashlib.sha256(str(row["content"]).encode("utf-8")).hexdigest()
+        return "unchanged" if now == content_hash else "changed"
+
     def roots(self) -> list[dict]:
         """The indexed folders: identity, folder name (never the absolute path), files and chunks."""
         with self._connect() as conn:

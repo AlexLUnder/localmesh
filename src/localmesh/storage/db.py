@@ -9,7 +9,7 @@ import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional, Union
+from typing import Any, Iterable, Optional, Union
 
 from localmesh.runtime.downloader import default_localmesh_dir
 
@@ -1053,6 +1053,54 @@ class SessionStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def message_telemetry(self, message_id: int) -> Optional[dict]:
+        """The telemetry saved with one message (None when there is no such message)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT telemetry_json FROM messages WHERE id = ?", (message_id,)).fetchone()
+        if row is None:
+            return None
+        try:
+            data = json.loads(row["telemetry_json"] or "{}")
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
+    def _context_summaries(conn: sqlite3.Connection, session_id: str) -> dict[int, dict]:
+        """What a chat's history says about each answer's saved context (#153), without the excerpts' text: the
+        knowledge-base outcome and its citations, shaped like the chat's `done` event (`context`), and whether the
+        answer has any saved context at all (`has_context`, e.g. only the project's instructions)."""
+        out: dict[int, dict] = {}
+        rows = conn.execute(
+            "SELECT c.message_id, c.kind, c.status, c.cite_n, c.ref, c.label, c.chunk_index, c.detail"
+            " FROM message_context c JOIN messages m ON m.id = c.message_id WHERE m.session_id = ?"
+            " ORDER BY c.message_id, c.ord", (session_id,)).fetchall()
+        for r in rows:
+            entry = out.setdefault(int(r["message_id"]), {"has_context": True, "context": None})
+            if r["kind"] != "kb":
+                continue
+            if r["cite_n"] is None:
+                try:
+                    detail = json.loads(r["detail"] or "{}")
+                except ValueError:
+                    detail = {}
+                detail = detail if isinstance(detail, dict) else {}
+                kb: dict[str, Any] = {"status": r["status"], "scope": detail.get("scope") or r["label"] or "global",
+                                      "excerpts": 0, "citations": []}
+                if detail.get("reason"):
+                    kb["reason"] = detail["reason"]
+                if isinstance(detail.get("searched"), int):
+                    kb["searched"] = detail["searched"]
+                unreadable = detail.get("unreadable")
+                if isinstance(unreadable, list) and unreadable:
+                    kb["unreadable"] = [str(u.get("name") or "") if isinstance(u, dict) else str(u) for u in unreadable]
+                entry["context"] = kb
+            elif entry["context"] is not None:
+                entry["context"]["citations"].append({"n": int(r["cite_n"]), "ref": r["ref"], "label": r["label"],
+                                                      "chunk_index": r["chunk_index"]})
+                entry["context"]["excerpts"] = len(entry["context"]["citations"])
+        return out
+
     def get_session(self, session_id: str) -> Optional[dict]:
         with self._connect() as conn:
             s_row = conn.execute(
@@ -1065,6 +1113,7 @@ class SessionStore:
                 " ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
+            contexts = self._context_summaries(conn, session_id)
             original = None
             if s_row["variant_of"]:
                 original = conn.execute(
@@ -1081,6 +1130,8 @@ class SessionStore:
                     "telemetry": json.loads(m["telemetry_json"] or "{}"),
                     "artifacts": json.loads(m["artifacts_json"] or "[]"),
                     "created_at": m["created_at"],
+                    # #153: the answer's sources (as the done event gave them) and whether Context used has rows
+                    **contexts.get(int(m["id"]), {"has_context": False, "context": None}),
                 }
             )
         result = dict(s_row)

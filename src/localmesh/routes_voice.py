@@ -422,7 +422,8 @@ def register(app, ctx) -> None:
                     finished = True
                     yield line(type="done", reply=final, compaction=data.get("compaction"), timing=timing,
                                voice_failed=tts_failed, saved=data.get("saved"), project_id=data.get("project_id"),
-                               message_id=data.get("message_id"), context=data.get("context"))
+                               message_id=data.get("message_id"), context=data.get("context"),
+                               has_context=data.get("has_context"))
                 elif event in {"error", "cancelled"}:
                     finished = True
                     yield line(type=event, detail=data.get("message") or "")

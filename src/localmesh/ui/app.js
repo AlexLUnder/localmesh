@@ -24,6 +24,7 @@ import { createModes, initHome } from "/assets/home.js";
 import { initProjects, openDialog } from "/assets/projects.js";
 import { openExportDialog } from "/assets/export-dialog.js";
 import { loadMemoryPanel, showMemoryProposal } from "/assets/memory.js";
+import { initCitations } from "/assets/citations.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -687,7 +688,7 @@ nerdToggle.addEventListener("change", () => {
 // Below 1024 px the sidebar is a drawer over the chat; on desktop with the Canvas open it is a 56 px rail and the
 // menu button opens the full list over it; otherwise the menu button collapses it in place.
 function sidebarIsDrawer() {
-  return !isDesktop() || appShell.classList.contains("canvas-open");
+  return !isDesktop() || appShell.classList.contains("canvas-open") || appShell.classList.contains("cite-open");
 }
 function canvasIsSheet() {
   return !isDesktop() && appShell.classList.contains("canvas-open");
@@ -699,6 +700,7 @@ sidebarToggleBtn.addEventListener("click", () => {
 document.getElementById("drawerCloseBtn")?.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
 mobileBackdrop.addEventListener("click", () => {
   if (appShell.classList.contains("mobile-drawer-open")) appShell.classList.remove("mobile-drawer-open");
+  else if (!isDesktop() && citations.isOpen()) citations.close();
   else if (canvasIsSheet()) canvas.close();
 });
 // the rail (desktop with the Canvas open)
@@ -2290,6 +2292,14 @@ document.getElementById("exportAllBtn")?.addEventListener("click", (e) => openEx
   },
 }));
 
+// Citations, source chips, the excerpt viewer and Context used (#153): the panel takes the Canvas slot on desktop
+const citations = initCitations({
+  appShell,
+  getProjectId: () => state.chatProjectId || null,
+  openSources: (pid) => projects.openProject(pid, { tab: "sources" }),
+  closeCanvas: () => canvas.close(),
+});
+
 // Sessions: the sidebar list (pages, server search, archive, the ⋯ menu) lives in sessions.js
 const sessionList = initSessionList({
   listEl: sessionListEl,
@@ -2383,6 +2393,7 @@ async function restoreSession(sid, { keepTyped = false } = {}) {
   state.attachedFiles = data.attached_files || [];
   renderAttachments();
   canvas.clear();
+  citations.close({ restore: false });
 
   releaseChatMedia();
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
@@ -2421,6 +2432,7 @@ async function restoreSession(sid, { keepTyped = false } = {}) {
     if (m.telemetry && m.telemetry.model) renderModelNotice(card.botEl, card.answerEl, m.telemetry.model, true);
     card.botEl.dataset.msgIndex = String(msgIndex);
     feedInner.appendChild(stamp(card.botEl, m));
+    if (!media) citations.decorate(card, { sid: data.session_id, messageId: m.id, context: m.context, hasContext: m.has_context });
   });
   appShell.classList.remove("mobile-drawer-open");
   renderSessions();
@@ -2547,6 +2559,7 @@ async function startNewChat(notify = true, { projectId = null } = {}) {
   state.chatTranscript = [];
   renderAttachments();
   canvas.clear();
+  citations.close({ restore: false });
   updateContextMeter({ used_chars: 0 });
   releaseChatMedia();
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
@@ -2932,6 +2945,7 @@ async function attachToLiveRun(sid, existingEls = null) {
             els.answerEl.style.color = "var(--text)";
             els.answerEl.innerHTML = "";
             els.answerEl.appendChild(renderMarkdown(ans, showToast));
+            citations.decorate(els, { sid, messageId: d.message_id, context: d.context, hasContext: d.has_context });
             state.chatTranscript.push({ role: "assistant", content: ans });
             if (d.ui_artifacts && d.ui_artifacts.length) {
               canvas.register(d.ui_artifacts, true);
@@ -2978,6 +2992,7 @@ async function attachToLiveRun(sid, existingEls = null) {
                 els.answerEl.style.color = "var(--text)";
                 els.answerEl.innerHTML = "";
                 els.answerEl.appendChild(renderMarkdown(last.content || "", showToast));
+                citations.decorate(els, { sid, messageId: last.id, context: last.context, hasContext: last.has_context });
                 state.chatTranscript.push({ role: "assistant", content: last.content || "" });
                 if (last.artifacts && last.artifacts.length) {
                   canvas.register(last.artifacts, true);
@@ -3408,6 +3423,9 @@ async function sendChatPrompt(text, regenerate, previous) {
           botEls.setFinal(finalAnswerText);
           state.chatTranscript.push({ role: "assistant", content: finalAnswerText });
           answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
+          if (payload.saved) {
+            citations.decorate(botEls, { sid: body.session_id, messageId: payload.message_id, context: payload.context, hasContext: payload.has_context });
+          }
           // replaced: false = the chat changed meanwhile (e.g. a song's result arrived), so the server kept the
           // old exchange and added this one: show both
           if (payload.replaced === false && !previousSettled) {
@@ -3727,7 +3745,8 @@ if (mNavSystem) {
   const anyOverlay = () => systemModal.classList.contains("open") || hubPanel.classList.contains("open")
     || Boolean(paletteEl()?.classList.contains("open")) || Boolean(voiceEl()?.classList.contains("open"))
     || appShell.classList.contains("mobile-drawer-open")
-    || (isMobile() && appShell.classList.contains("canvas-open"));
+    || (isMobile() && appShell.classList.contains("canvas-open"))
+    || (isMobile() && appShell.classList.contains("cite-open"));
   let ignorePop = false;
   let wasOpen = false;
   const sync = () => {
@@ -3751,6 +3770,7 @@ if (mNavSystem) {
     else if (voiceEl()?.classList.contains("open")) document.getElementById("voiceCloseBtn").click();
     else if (hubPanel.classList.contains("open")) document.getElementById("hubCloseBtn").click();
     else if (systemModal.classList.contains("open")) closeModal();
+    else if (isMobile() && appShell.classList.contains("cite-open")) citations.close();
     else if (isMobile() && appShell.classList.contains("canvas-open")) { appShell.classList.remove("canvas-open"); setMobileNavActive(mNavChat); }
     else if (appShell.classList.contains("mobile-drawer-open")) appShell.classList.remove("mobile-drawer-open");
     if (anyOverlay()) { history.pushState({ lmOverlay: true }, ""); wasOpen = true; }
