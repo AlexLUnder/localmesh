@@ -199,7 +199,14 @@ class VideoRequest(BaseModel):
     size: Optional[str] = None
     quality: Optional[str] = None
     seed: Optional[int] = Field(default=None, ge=0, le=2**31 - 1)
-    input_reference_base64: Optional[str] = None
+    input_reference_base64: Optional[str] = Field(default=None, max_length=16 * 1024 * 1024)
+    #: photo to clip (#155): the format ("16:9", "9:16", "1:1", "source") and the part of the photo kept, as
+    #: fractions of its width and height ({"x", "y", "w", "h"}); checked in runtime/video_crop.py
+    aspect: Optional[str] = Field(default=None, max_length=16)
+    crop: Optional[Any] = None
+    #: the first frame from a Library image, or from a photo kept for an earlier clip (Retry, same settings again)
+    input_reference_library_id: Optional[str] = Field(default=None, max_length=80)
+    input_reference_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class CadJobRequest(BaseModel):
@@ -4552,6 +4559,10 @@ def create_app(
     video_jobs: dict[str, dict] = {}
     video_dir = (db_path.parent / "videos") if db_path is not None else (default_localmesh_dir() / "videos")
     _video_lock = threading.Lock()
+    from localmesh.runtime.video_crop import ReferenceStore as _ReferenceStore
+
+    #: the photos clips were made from (#155): Retry and "same settings again" use the same photo and crop
+    video_refs = _ReferenceStore(video_dir.parent / "video_refs")
 
     def _video_tenant():
         return gov.tenants.get("video") if gov is not None else None
@@ -4592,7 +4603,8 @@ def create_app(
             # kept in the library under the job's id: the clip outlives a restart and the job list
             stored = _library_add("video", job["prompt"], {"video.mp4": data}, item_id=job["id"],
                                   session_id=job.get("session_id"), origin=getattr(job, "_origin", None),
-                                  extra={"seconds": job["seconds"], "size": job["size"]})
+                                  extra={"seconds": job["seconds"], "size": job["size"],
+                                         **({"settings": job["settings"]} if job.get("settings") else {})})
             if stored is None:  # library unavailable: the old place
                 video_dir.mkdir(parents=True, exist_ok=True)
                 (video_dir / f"{job['id']}.mp4").write_bytes(data)
@@ -4620,7 +4632,8 @@ def create_app(
         ex = meta.get("extra") or {}
         return {"id": video_id, "object": "video", "model": "wan2.2-ti2v-5b", "status": "completed", "progress": 100,
                 "created_at": int(meta.get("created", 0)), "seconds": ex.get("seconds"), "size": ex.get("size"),
-                "prompt": meta.get("prompt"), "error": None, "library_id": video_id}
+                "prompt": meta.get("prompt"), "error": None, "library_id": video_id,
+                **({"settings": ex["settings"]} if isinstance(ex.get("settings"), dict) else {})}
 
 
     # -- music (ACE-Step 1.5 in LocalMesh's music worker, in governed GPU turns; see routes_music.py) --
