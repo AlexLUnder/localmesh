@@ -134,9 +134,27 @@ def test_stable_apply_fast_forwards_to_the_tag_not_main(tmp_path, monkeypatch):
         return run_git(repo_dir, args, timeout_s)
 
     monkeypatch.setattr(upd, "_run_git", wrapped)
+    monkeypatch.setattr(upd, "fetch_latest_release", lambda *a, **k: upd.Release(tag="v0.10.0"))
     res = upd.apply_app_update(tmp_path, channel="stable")
     assert res.updated and ["merge", "--ff-only", "v0.10.0"] in calls
     assert not any(c[0] == "pull" for c in calls)
+
+
+def test_stable_apply_never_moves_to_a_local_tag_when_github_gives_no_release(tmp_path, monkeypatch):
+    """Review of #204: a local tag may not be a published release yet (its release workflow still running or failed)."""
+    head, tag = "a" * 40, "b" * 40
+    run_git, calls = _stable_git(head=head, tag_sha=tag, ancestors={(head, tag)})
+
+    def wrapped(repo_dir, args, timeout_s=8.0):
+        if args[0] == "merge":
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return run_git(repo_dir, args, timeout_s)
+
+    monkeypatch.setattr(upd, "_run_git", wrapped)
+    monkeypatch.setattr(upd, "fetch_latest_release", lambda *a, **k: None)
+    res = upd.apply_app_update(tmp_path, channel="stable")
+    assert not res.updated and not any(c[0] == "merge" for c in calls)
 
 
 def test_channel_env_and_default(monkeypatch):

@@ -8,6 +8,7 @@
 $ErrorActionPreference = "Stop"
 
 $InstallDir = if ($env:LOCALMESH_HOME) { $env:LOCALMESH_HOME } else { Join-Path $env:USERPROFILE ".localmesh\app" }
+$InstallDir = $InstallDir.TrimEnd('\', '/')
 $DataDir = Join-Path $env:USERPROFILE ".localmesh"
 
 Write-Host "==> LocalMesh uninstaller" -ForegroundColor Cyan
@@ -19,6 +20,20 @@ if (-not (Test-Path $InstallDir)) {
     if (-not (Test-Path $Pyproject) -or -not (Select-String -Path $Pyproject -Pattern '^name = "localmesh"' -Quiet)) {
         Write-Error "$InstallDir is not a LocalMesh install (no LocalMesh pyproject.toml): not removing it."
         exit 1
+    }
+    $Item = Get-Item -LiteralPath $InstallDir -Force
+    if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        Write-Error "$InstallDir is a link or junction: not removing it (remove it, or the folder it points to, yourself)."
+        exit 1
+    }
+    # a developer's own checkout: never wipe work that is not committed and pushed
+    if ((Test-Path (Join-Path $InstallDir ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        $Dirty = git -C $InstallDir status --porcelain 2>$null
+        $Ahead = git -C $InstallDir log --oneline '@{u}..HEAD' 2>$null
+        if ($Dirty -or $Ahead) {
+            Write-Error "$InstallDir has uncommitted or unpushed changes: not removing it."
+            exit 1
+        }
     }
     $Venv = (Join-Path $InstallDir ".venv").ToLower()
     $Running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.ToLower().StartsWith($Venv) }

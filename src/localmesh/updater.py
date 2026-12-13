@@ -223,13 +223,15 @@ def _fetch_latest_commit(repo_dir: Optional[Path], timeout_s: float = 5.0) -> Op
     return None
 
 
-def _release_tag(target: Path, preferred: Optional[str]) -> Optional[tuple[str, str]]:
+def _release_tag(target: Path, preferred: Optional[str], *, allow_local: bool = False) -> Optional[tuple[str, str]]:
     """The tag to update to and its commit: the published release when its tag is in the checkout, otherwise (offline,
     or the API unreachable) the highest local ``vX.Y.Z`` tag."""
     if preferred and _TAG_RE.match(preferred):
         sha = _run_git(target, ["rev-parse", f"{preferred}^{{commit}}"], timeout_s=3.0)
         if sha.returncode == 0 and sha.stdout.strip():
             return preferred, sha.stdout.strip()
+    if not allow_local:
+        return None  # GitHub gave no published release: a local tag may not be one (release still building, failed)
     proc = _run_git(target, ["tag", "--list", "v*"], timeout_s=5.0)
     if proc.returncode != 0:
         return None
@@ -251,7 +253,7 @@ def _check_stable(target: Path, local_full: str, release: Optional[Release]) -> 
     """Compare HEAD with the release tag (tags fetched from origin first)."""
     local_short = local_full[:7]
     fetched = _run_git(target, ["fetch", "--quiet", "--tags", "origin"], timeout_s=15.0).returncode == 0
-    found = _release_tag(target, release.tag if release else None)
+    found = _release_tag(target, release.tag if release else None, allow_local=True)
     base: dict[str, Any] = {
         "installed_commit": local_short, "can_self_update": True, "repo_dir": str(target), "channel": "stable",
         "install_type": "git", "release_url": release.url if release else RELEASES_PAGE,
