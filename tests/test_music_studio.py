@@ -279,3 +279,19 @@ def test_keep_deletes_only_the_other_take(tmp_path) -> None:
     assert ids == {a["id"], other["id"]}
     # keeping again deletes nothing more
     assert client.post(f"/api/music/{a['id']}/keep").json()["deleted"] == []
+
+
+# -- the web app -------------------------------------------------------------------------------------------------
+
+def test_the_studio_module_is_served_cached_and_used(tmp_path) -> None:
+    from pathlib import Path
+
+    client, _ = _app(tmp_path)
+    r = client.get("/assets/music-studio.js")
+    assert r.status_code == 200 and "javascript" in r.headers["content-type"]
+    for name in ("openLyricsEditor", "composeTakes", "decorateSong", "checkLyrics"):
+        assert f"export function {name}" in r.text or f"export async function {name}" in r.text
+    ui = Path(__file__).resolve().parents[1] / "src" / "localmesh" / "ui"
+    assert '"/assets/music-studio.js"' in (ui / "sw.js").read_text(encoding="utf-8")
+    assert "openLyricsEditor(text.trim())" in (ui / "app.js").read_text(encoding="utf-8")  # music mode: lyrics first
+    assert "decorateSong(" in (ui / "hub.js").read_text(encoding="utf-8")  # the Library viewer has the actions

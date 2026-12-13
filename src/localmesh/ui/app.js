@@ -12,7 +12,8 @@ import {
   initPrivacySettings, loadKnowledgeBase, peerCatalogueHtml, renderSelfCaps, forwardControlsHtml, bindForwardControls,
 } from "/assets/settings-panels.js";
 import { createRouteLine } from "/assets/route-line.js";
-import { bindMediaJobs, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
+import { bindMediaJobs, musicStatus, pollMusic, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, songUrl, speakOnServer } from "/assets/media-jobs.js";
+import { bindMusicStudio, decorateSong, openLyricsEditor } from "/assets/music-studio.js";
 import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
 import { initSessionList } from "/assets/sessions.js";
@@ -201,7 +202,12 @@ const mNavMesh = document.getElementById("mNavMesh");
 const mNavSystem = document.getElementById("mNavSystem");
 
 // media-jobs.js and dictation.js read the live session id and media flags through these
-bindMediaJobs({ media, showToast, sessionId: () => state.sessionId, chatJobBody, scrollFeedToBottom, setEmptyState });
+bindMediaJobs({ media, showToast, sessionId: () => state.sessionId, chatJobBody, scrollFeedToBottom, setEmptyState, decorateSong });
+// the music studio (#156): the lyrics editor and the song actions follow their songs in this chat, like a music turn
+bindMusicStudio({
+  showToast, chatJobBody, scrollFeedToBottom, setEmptyState, pollMusic, songUrl, musicStatus,
+  composeSong: (start, label) => mediaTurn(() => sendMusicPrompt("", { start, label, showUser: false }), ""),
+});
 bindDictation({ media, showToast });
 // Session id of the run currently streaming (Stop must cancel THIS run even if the user navigated).
 
@@ -2532,6 +2538,7 @@ function renderLibraryItem(item) {
       d.querySelector("pre").textContent = lyrics;
       box.appendChild(d);
     }
+    decorateSong(box, { ...(item.extra || {}), id: item.id }, { context: "chat" });
   } else {
     for (const name of item.files) {
       const b = document.createElement("button");
@@ -3156,7 +3163,7 @@ async function sendPrompt(text, opts = {}) {
   }
   if (musicModeToggle && musicModeToggle.checked && media.music) {
     consumeOneShotMode(musicModeToggle);
-    return mediaTurn(sendMusicPrompt, text.trim());
+    return openLyricsEditor(text.trim()); // the lyrics first; the turn starts when the person composes
   }
   return sendChatPrompt(text, false, []);
 }
