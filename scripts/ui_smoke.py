@@ -7,7 +7,10 @@ Run against a live demo server:
 
 Checks: no JS errors, token prompt, streaming answer + canvas, copy feedback, Control Center tabs,
 Esc, OpenAI/PIN peer fields, mobile input size and horizontal overflow, the composer (grouped + menu, mode and
-attachment chips, work-mode chip, per-chat drafts, Resend). Exit code 1 on any failure.
+attachment chips, work-mode chip, per-chat drafts, Resend); the D7 shell (#142/#143): top bar
+(menu · title with the node dot · search · Canvas only with results), Home actions, the desktop Canvas rail and
+split handle, the Canvas sheet on the opened Fold, focus traps and focus return, visible keyboard focus, the one
+polite live region. Exit code 1 on any failure.
 """
 
 import glob
@@ -55,6 +58,42 @@ with sync_playwright() as p:
     title = page.locator("#statusPillTitle").inner_text()
     check("Detecting" not in title and title.strip() != "", f"system info loaded (status pill: {title!r})")
     check(page.locator("#onboardingBanner.show").count() == 1, "demo-mode banner visible")
+    check(page.locator("#onboardingBanner .onboarding-link").inner_text().strip() != "", "banner has one link")
+
+    # D7 top bar: menu · title (node dot) · search · Canvas only with results; Casual/Pro and Export are gone
+    check(page.locator("#uxCasualBtn, #uxProBtn, #exportChatBtn").count() == 0, "Casual/Pro and Export left the top bar")
+    check(page.locator(".topbar #profileSelect").count() == 0 and page.locator("#composer #profileSelect").count() == 1,
+          "one work-mode control, in the composer")
+    check(page.locator("#toggleCanvasBtn").is_hidden(), "no Canvas button before there is a result")
+    node = page.evaluate("fetch('/api/system').then(r => r.json()).then(d => d.node_name)")
+    check(page.locator("#topbarTitle").inner_text().strip() == (node or "This computer"), f"Home title shows the node ({node!r})")
+    check(page.locator("#activeTargetPill [data-node-dot][data-state=warn]").count() == 1, "node dot warns in demo mode")
+    label = page.get_attribute("#activeTargetPill", "aria-label") or ""
+    check("Demo mode" in label, f"title button spells out the node state ({label[:60]!r})")
+    acts = page.eval_on_selector_all("#homeActions .home-card", "els => els.map(e => e.dataset.action)")
+    check("create" in acts and page.locator("#emptyState .hero-badge, .example-btn").count() == 0,
+          f"Home shows actions from the node's capabilities, no marketing copy ({acts})")
+    # the voice conversation's subtitles are its own live text, inside its dialog
+    live = page.evaluate("[...document.querySelectorAll('[aria-live], [role=status], [role=alert]')]"
+                         ".filter(e => !e.closest('#voicePanel')).map(e => e.id + ':' + e.getAttribute('aria-live'))")
+    check(live == ["liveRegion:polite"], f"one polite live region ({live})")
+    # keyboard focus is visible on every top-bar control
+    page.keyboard.press("Tab")
+    page.focus("#sidebarToggleBtn")
+    ring = []
+    for _ in range(3):
+        ring.append(page.evaluate("""() => { const el = document.activeElement, cs = getComputedStyle(el);
+            return [el.id, el.matches(':focus-visible') && cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth) >= 2]; }"""))
+        page.keyboard.press("Tab")
+    check([r[0] for r in ring] == ["sidebarToggleBtn", "activeTargetPill", "paletteBtn"] and all(r[1] for r in ring),
+          f"Tab walks the top bar with a visible focus ring ({ring})")
+    page.focus("#paletteBtn")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    check(page.locator("#paletteBackdrop.open").count() == 1, "desktop search opens the Ctrl+K palette")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.evaluate("document.activeElement.id") == "paletteBtn", "closing the palette gives the focus back")
 
     # Send a prompt that produces an HTML mini-app
     page.fill("#promptInput", "Crea un gioco snake in HTML")
@@ -65,11 +104,37 @@ with sync_playwright() as p:
     check(page.locator(".msg:not(.user) .answer .cursor").count() == 0, "no leftover streaming cursor after done")
     check(page.locator("#appShell.canvas-open, .canvas-open").count() >= 1 or page.locator(".artifact-card").count() >= 1, "canvas/artifact produced")
     page.screenshot(path=f"{SHOTS}/chat.png")
+    count = page.locator("#toggleCanvasBtn .topbar-canvas-count").inner_text().strip()
+    check(page.locator("#toggleCanvasBtn").is_visible() and count.isdigit() and int(count) >= 1, f"Canvas button appears with a count ({count})")
+    check(page.locator("#topbarTitle").inner_text().strip() == "Crea un gioco snake in HTML", "top bar shows the chat title")
 
     # A crashing mini-app reports its error in the canvas with a "Fix it" button (the demo coder writes HTML)
     if page.locator(".app-shell.canvas-open").count() == 0:
         page.click("#toggleCanvasBtn")
         page.wait_for_timeout(800)
+    # desktop with the Canvas open: 56 px rail, resizable split kept per device
+    rail_w = page.evaluate("Math.round(document.querySelector('.sidebar').getBoundingClientRect().width)")
+    check(page.locator(".sidebar-rail").is_visible() and rail_w == 56 and page.locator("#sessionList").is_hidden(),
+          f"Canvas open collapses the sidebar to a 56 px rail ({rail_w}px)")
+    chat_w = "Math.round(document.querySelector('.center-stage').getBoundingClientRect().width)"
+    before = page.evaluate(chat_w)
+    page.focus("#splitHandle")
+    page.keyboard.press("ArrowLeft")
+    page.keyboard.press("ArrowLeft")
+    page.wait_for_timeout(100)
+    after = page.evaluate(chat_w)
+    saved = page.evaluate("localStorage.getItem('lm_split')")
+    check(after < before and saved is not None and page.get_attribute("#splitHandle", "role") == "separator",
+          f"split handle resizes with the arrow keys and is saved ({before} -> {after}px, lm_split={saved})")
+    page.dblclick("#splitHandle")
+    page.wait_for_timeout(100)
+    check(page.evaluate("localStorage.getItem('lm_split')") == "45.0", "double click resets the split")
+    page.click("#railChatsBtn")
+    page.wait_for_timeout(300)
+    check(page.locator("#sessionList").is_visible(), "the rail's Chats opens the full list over the rail")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+
     app_frames = [f for f in page.frames if f != page.main_frame]
     check(bool(app_frames), "HTML mini-app runs in the canvas iframe")
     sandbox = page.get_attribute("iframe.canvas-iframe", "sandbox") or ""
@@ -89,6 +154,10 @@ with sync_playwright() as p:
     page.wait_for_timeout(300)
     toasts = page.locator("#toastWrap .toast").all_inner_texts()
     check(any("copied" in t.lower() or "copy failed" in t.lower() for t in toasts), f"copy gives feedback ({toasts[-1:]})")
+
+    if page.locator(".app-shell.canvas-open").count():  # the full chat list is a rail while the Canvas is open
+        page.click("#canvasCloseBtn")
+        page.wait_for_timeout(300)
 
     # Chat list: server-side search with a snippet, the ⋯ menu (keyboard, Esc, focus return), pin, rename
     page.wait_for_selector("#sessionList .session-item .session-more", timeout=10000)
@@ -411,6 +480,16 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
     check(page.locator("#systemModal.open").count() == 0, "Esc closes control center")
+    check(page.evaluate("document.activeElement.id") == "statusPillBtn", "the control center gives the focus back")
+    page.locator("#statusPillBtn").click()
+    page.wait_for_timeout(300)
+    for _ in range(40):
+        page.keyboard.press("Tab")
+    check(page.evaluate("!!document.activeElement.closest('#systemModal .modal')"), "Tab stays inside the control center")
+    check(page.locator("#uxSelect").count() == 1 and page.locator("#workModeSelect").count() == 0,
+          "Settings hold the Casual/Pro switch; the work mode is only in the composer")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
 
     # Mobile layout
     mobile = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
@@ -434,6 +513,50 @@ with sync_playwright() as p:
     overflow = mobile.evaluate("document.documentElement.scrollWidth > window.innerWidth")
     check(not overflow, "no horizontal overflow on phone width")
     mobile.screenshot(path=f"{SHOTS}/mobile.png")
+    check(mobile.locator(".mobile-nav").is_visible() and mobile.locator(".sidebar-rail").is_hidden(), "cover: bottom navigation")
+    check(mobile.locator("#homeRecent .home-recent-row").count() >= 1, "cover: Home lists the recent chats")
+    check(mobile.locator("#homeActions [data-action=resume]").count() == 1, "cover: Home offers Resume")
+    mobile.locator("#paletteBtn").click()
+    mobile.wait_for_timeout(400)
+    check(mobile.evaluate("document.activeElement.id") == "sessionSearch", "cover: the top-bar search opens the chat list search")
+    mobile.keyboard.press("Escape")
+    mobile.wait_for_timeout(400)
+    mobile.close()
+
+    # Fold opened (820 px): bottom navigation centred, the drawer and the Canvas sheet trap the focus
+    opened = browser.new_page(viewport={"width": 820, "height": 900}, is_mobile=True, has_touch=True)
+    opened.on("pageerror", lambda e: errors.append(f"opened pageerror: {e}"))
+    opened.goto(BASE + "/", wait_until="networkidle")
+    opened.wait_for_timeout(1000)
+    nav_w = opened.evaluate("(() => { const b = document.querySelectorAll('.mobile-nav-btn');"
+                            " return Math.round(b[b.length - 1].getBoundingClientRect().right - b[0].getBoundingClientRect().left); })()")
+    check(nav_w <= 580, f"opened: bottom navigation at most 580 px wide ({nav_w})")
+    opened.locator("#sidebarToggleBtn").click()
+    opened.wait_for_timeout(400)
+    check(opened.evaluate("document.activeElement.id") == "drawerCloseBtn", "opened: the drawer takes the focus")
+    for _ in range(30):
+        opened.keyboard.press("Tab")
+    check(opened.evaluate("!!document.activeElement.closest('.sidebar')"), "opened: Tab stays inside the drawer")
+    opened.keyboard.press("Escape")
+    opened.wait_for_timeout(400)
+    check(opened.evaluate("document.activeElement.id") == "sidebarToggleBtn", "opened: closing the drawer gives the focus back")
+    opened.fill("#promptInput", "Crea un gioco snake in HTML")
+    opened.keyboard.press("Enter")
+    opened.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+    opened.wait_for_timeout(500)
+    if not opened.locator(".app-shell.canvas-open").count():
+        opened.locator("#toggleCanvasBtn").click()
+        opened.wait_for_timeout(400)
+    sheet = opened.evaluate("getComputedStyle(document.getElementById('canvasPane')).position")
+    check(sheet == "fixed" and opened.get_attribute("#canvasPane", "aria-modal") == "true", f"opened: the Canvas is a sheet ({sheet})")
+    check(opened.evaluate("!!document.activeElement.closest('#canvasPane')"), "opened: the sheet takes the focus")
+    check(opened.locator("#canvasCloseBtn").is_visible(), "opened: the sheet has a visible close")
+    opened.focus("#canvasCloseBtn")  # a mini-app in the iframe may take the focus (and its own Esc)
+    opened.keyboard.press("Escape")
+    opened.wait_for_timeout(300)
+    check(opened.locator(".app-shell.canvas-open").count() == 0, "opened: Esc closes the sheet")
+    opened.screenshot(path=f"{SHOTS}/opened.png")
+    opened.close()
 
     # Italian locale: UI translated, model output untouched
     it_ctx = browser.new_context(locale="it-IT", viewport={"width": 1280, "height": 860})

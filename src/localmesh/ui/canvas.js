@@ -694,8 +694,16 @@ export class CanvasController {
     return this.artifacts.find((a) => a.id === this.activeId) || this.artifacts[this.artifacts.length - 1];
   }
 
+  /** The top-bar Canvas button exists only while the chat has results, with their count (D7). */
   updateToggleLabel() {
-    this.els.toggleBtn.innerHTML = `${icon("panel", 14)} Canvas (${this.artifacts.length})`;
+    const btn = this.els.toggleBtn;
+    const n = this.artifacts.length;
+    btn.hidden = n === 0;
+    const count = btn.querySelector(".topbar-canvas-count");
+    if (count) count.textContent = String(n);
+    btn.setAttribute("aria-label", n === 1 ? t("Canvas, 1 result") : t(`Canvas, ${n} results`));
+    btn.title = t("Canvas");
+    btn.setAttribute("aria-expanded", String(this.els.shell.classList.contains("canvas-open")));
   }
 
   clear() {
@@ -727,12 +735,14 @@ export class CanvasController {
     if (artifactId) this.activeId = artifactId;
     if (!this.activeId && this.artifacts.length) this.activeId = this.artifacts[this.artifacts.length - 1].id;
     this.els.shell.classList.add("canvas-open");
+    this.els.toggleBtn.setAttribute("aria-expanded", "true");
     if (this.onStateChange) this.onStateChange(true);
     this.render();
   }
 
   close() {
     this.els.shell.classList.remove("canvas-open");
+    this.els.toggleBtn.setAttribute("aria-expanded", "false");
     if (this.onStateChange) this.onStateChange(false);
   }
 

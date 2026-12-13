@@ -19,7 +19,7 @@ export function initVoice(helpers) {
   panel.innerHTML = `
     <header class="voice-head">
       <h2 class="voice-title">${icon("mic", 17)} <span id="voiceTitle"></span></h2>
-      <button id="voiceCloseBtn" class="btn-ghost btn-icon" type="button">${icon("x", 16)}</button>
+      <button id="voiceCloseBtn" class="btn-ghost btn-icon" type="button" aria-label="Close" title="Close">${icon("x", 16)}</button>
     </header>
     <div id="voiceCharacters" class="voice-characters" role="radiogroup" hidden></div>
     <div id="voiceFace" class="voice-face" hidden><canvas id="voiceFaceCanvas"></canvas><div id="voiceCredits" class="voice-credits"></div></div>

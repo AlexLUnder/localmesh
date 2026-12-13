@@ -34,7 +34,11 @@
   --syn-kw: #34d399;
   --syn-str: #7dd3fc;
   --syn-num: #fbbf24;
-  --syn-com: #64748b;
+  --syn-com: #8494aa; /* >= 4.5:1 on --code-bg (was #64748b, 4.0:1) */
+  /* text and icons on an --accent fill (>= 4.5:1 in both themes) */
+  --on-accent: #061022;
+  /* desktop chat column with the Canvas open (the split handle sets it per device) */
+  --chat-w: 45%;
   --syn-fn: #22d3ee;
 }
 
@@ -57,6 +61,7 @@
   --err: #e11d48;
   --code-bg: #0b111a;
   --shadow: 0 14px 36px rgba(11, 19, 32, 0.08);
+  --on-accent: #ffffff;
 }
 
 * { box-sizing: border-box; }
@@ -109,20 +114,82 @@ body {
   position: relative;
   z-index: 1;
   display: grid;
-  grid-template-columns: 268px 1fr 0px;
+  grid-template-columns: 268px minmax(0, 1fr);
   height: 100vh;
   width: 100%;
-  transition: grid-template-columns 0.32s var(--ease);
-}
-.app-shell.canvas-open {
-  grid-template-columns: 256px minmax(360px, 1fr) minmax(420px, 44vw);
 }
 .app-shell.sidebar-collapsed {
-  grid-template-columns: 0px 1fr 0px;
+  grid-template-columns: 0px minmax(0, 1fr);
 }
-.app-shell.sidebar-collapsed.canvas-open {
-  grid-template-columns: 0px minmax(360px, 1fr) minmax(440px, 46vw);
+/* Desktop (>= 1024 px) with the Canvas open: 56 px rail · chat · resize handle · Canvas (D7).
+   The columns are placed explicitly so the full sidebar can open over the rail without moving the chat. */
+.split-handle { display: none; }
+.sidebar-rail { display: none; }
+@media (min-width: 1024px) {
+  .app-shell.canvas-open,
+  .app-shell.sidebar-collapsed.canvas-open {
+    grid-template-columns: 56px minmax(360px, var(--chat-w)) 12px minmax(420px, 1fr);
+  }
+  .app-shell.canvas-open .sidebar { grid-column: 1; grid-row: 1; }
+  .app-shell.canvas-open .center-stage { grid-column: 2; grid-row: 1; }
+  .app-shell.canvas-open .split-handle { display: block; grid-column: 3; grid-row: 1; }
+  .app-shell.canvas-open .canvas-pane { grid-column: 4; grid-row: 1; }
+  .app-shell.canvas-open:not(.mobile-drawer-open) .sidebar > :not(.sidebar-rail) { display: none; }
+  .app-shell.canvas-open:not(.mobile-drawer-open) .sidebar-rail { display: flex; }
+  /* the menu button (or the rail's Chats) opens the whole list over the rail */
+  .app-shell.canvas-open.mobile-drawer-open .sidebar {
+    position: fixed; top: 0; bottom: 0; left: 0; width: 300px; z-index: 40;
+    box-shadow: var(--shadow); animation: drawerIn 0.22s var(--ease);
+  }
+  .app-shell.canvas-open.mobile-drawer-open .mobile-backdrop { display: block; }
+  .app-shell.canvas-open.mobile-drawer-open .sidebar .drawer-close { display: inline-flex; }
+  .app-shell.canvas-open.mobile-drawer-open #themeToggleBtn { display: none; }
 }
+@keyframes drawerIn { from { transform: translateX(-24px); opacity: 0; } to { transform: none; opacity: 1; } }
+.sidebar-rail {
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 12px 0 14px;
+}
+.rail-logo { margin-bottom: 8px; }
+.rail-btn {
+  position: relative;
+  width: 40px;
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+.rail-btn:hover, .rail-btn.active { color: var(--text); background: var(--surface-2); }
+.rail-btn.active { color: var(--accent); }
+.rail-primary { background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: var(--on-accent); }
+.rail-primary:hover { color: var(--on-accent); filter: brightness(1.06); }
+.rail-spacer { flex: 1; }
+.rail-btn .hub-badge { position: absolute; top: 2px; right: 2px; }
+.rail-settings .node-dot { position: absolute; top: 7px; right: 7px; width: 7px; height: 7px; }
+.split-handle {
+  position: relative;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+}
+/* the grip line, and a 24 px wide hit area (WCAG 2.5.8) */
+.split-handle::before { content: ""; position: absolute; top: 0; bottom: 0; left: -6px; right: -6px; }
+.split-handle::after {
+  content: ""; position: absolute; top: 50%; left: 50%; width: 4px; height: 44px; transform: translate(-50%, -50%);
+  border-radius: var(--r-pill); background: var(--border-bright); transition: background 0.15s, height 0.15s;
+}
+.split-handle:hover::after, .split-handle:focus-visible::after, .app-shell.resizing .split-handle::after { background: var(--accent); height: 72px; }
+.split-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.app-shell.resizing { cursor: col-resize; user-select: none; }
+.app-shell.resizing iframe { pointer-events: none; }
 
 /* Zen Sidebar */
 .sidebar {
@@ -172,8 +239,9 @@ body {
   align-items: center;
   justify-content: center;
   gap: 8px;
+  min-height: 40px;
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #061022;
+  color: var(--on-accent);
   border: none;
   border-radius: var(--r-md);
   padding: 9px 12px;
@@ -429,6 +497,10 @@ body {
   flex-shrink: 0;
   animation: breathe 2.2s ease-in-out infinite;
 }
+/* the sidebar's node line follows the node state too (demo / no models: warn; unreachable: err) */
+.live-dot[data-state="warn"] { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+.live-dot[data-state="err"] { background: var(--err); box-shadow: 0 0 8px var(--err); animation: none; }
+.live-dot[data-state="pending"] { background: var(--muted); box-shadow: none; }
 @keyframes breathe {
   0%, 100% { opacity: 1; transform: scale(1); }
   50% { opacity: 0.45; transform: scale(0.84); }
@@ -445,11 +517,82 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 18px;
+  min-height: 56px;
+  padding: 8px 14px;
   border-bottom: 1px solid var(--border);
   background: rgba(7, 11, 22, 0.55);
   backdrop-filter: blur(16px);
-  gap: 10px;
+  gap: 8px;
+  position: relative;
+  z-index: 6;
+}
+/* menu · title (node dot, chat title or node on Home) · search · Canvas (D7) */
+.topbar-btn {
+  min-width: 40px;
+  min-height: 40px;
+  background: transparent;
+  border-color: transparent;
+  color: var(--text);
+}
+.topbar-btn:hover { background: var(--surface-2); border-color: var(--border); }
+.topbar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 40px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.topbar-title:hover { background: var(--surface-2); border-color: var(--border); }
+.topbar-title-text { min-width: 0; flex: 0 1 auto; font-size: var(--fs-base); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-title-sub { min-width: 0; flex: 0 4 auto; font-size: var(--fs-sm); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.topbar-title-sub[hidden] { display: none; }
+.topbar-title-chev { color: var(--muted); flex-shrink: 0; }
+.node-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--muted);
+}
+.node-dot[data-state="ok"] { background: var(--ok); box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 24%, transparent); }
+.node-dot[data-state="warn"] { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 24%, transparent); }
+.node-dot[data-state="err"] { background: var(--err); box-shadow: 0 0 0 3px color-mix(in srgb, var(--err) 24%, transparent); }
+.topbar-canvas {
+  min-height: 40px;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  border-color: var(--border-bright);
+  color: var(--accent);
+  font-weight: 700;
+}
+.topbar-canvas[hidden] { display: none; }
+.topbar-canvas[aria-expanded="true"] { background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.topbar-canvas-count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: var(--fs-2xs);
+  font-weight: 800;
+}
+.sidebar .drawer-close { display: none; }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
 }
 [data-theme="light"] .topbar { background: rgba(255, 255, 255, 0.78); }
 
@@ -473,23 +616,114 @@ body {
 .btn-ghost:hover, select:hover { border-color: var(--border-bright); }
 .btn-icon { padding: 6px 9px; font-size: var(--fs-base); line-height: 1; }
 
-/* Onboarding Banner */
+/* First run / demo notice: one line on Home (dot, short text, one link, dismiss) */
 .onboarding-banner {
-  margin: 14px auto 0;
-  max-width: 780px;
-  width: calc(100% - 28px);
-  background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(129, 140, 248, 0.12));
-  border: 1px solid var(--border-bright);
-  border-radius: var(--radius);
-  padding: 14px 16px;
   display: none;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 2px 10px;
+  padding: 6px 6px 6px 14px;
+  margin-bottom: 26px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  font-size: var(--fs-md);
+}
+.onboarding-banner.show { display: grid; }
+.onboarding-banner .node-dot { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 24%, transparent); }
+.onboarding-line { min-width: 0; color: var(--muted); line-height: 1.35; }
+.onboarding-line strong { color: var(--text); }
+.onboarding-link {
+  min-height: 36px;
+  padding: 4px 10px;
+  border: none;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.onboarding-link:hover { background: var(--surface-2); text-decoration: underline; }
+.onboarding-dismiss {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 36px; min-height: 36px;
+  background: transparent; border: none; color: var(--muted);
+  border-radius: var(--r-sm); cursor: pointer;
+}
+.onboarding-dismiss:hover { color: var(--text); background: var(--surface-2); }
+.onboarding-help { grid-column: 2 / -1; margin: 0 0 6px; font-size: var(--fs-sm); color: var(--muted); overflow-wrap: anywhere; }
+.onboarding-help[hidden] { display: none; }
+
+/* Home: greeting + up to four actions + (below 1024 px) the recent chats */
+.home {
+  margin: auto 0;
+  width: 100%;
+  padding: 8px 0 12px;
   animation: fadeSlideUp 0.35s var(--ease);
 }
-.onboarding-banner.show { display: flex; }
+.home-greeting { margin: 0; font-size: 1.85rem; font-weight: 800; letter-spacing: -0.02em; }
+.home-sub { margin: 4px 0 20px; font-size: var(--fs-base); color: var(--muted); }
+.home-actions { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+.home-actions[hidden] { display: none; }
+.home-actions[data-count="1"] { grid-template-columns: minmax(0, 1fr); max-width: 50%; }
+.home-actions[data-count="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.home-actions[data-count="3"] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.home-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-height: 120px;
+  padding: 14px;
+  text-align: left;
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--r-xl);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.2s var(--ease), transform 0.2s var(--ease);
+}
+.home-card:hover { border-color: var(--border-bright); transform: translateY(-1px); }
+.home-card[aria-expanded="true"] { border-color: var(--accent); }
+.home-card-ico {
+  display: inline-grid; place-items: center; width: 36px; height: 36px; margin-bottom: 10px;
+  border-radius: var(--r-md); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.home-card-title { font-size: var(--fs-base); font-weight: 700; }
+.home-card-sub {
+  font-size: var(--fs-sm); color: var(--muted); line-height: 1.4;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere;
+}
+.home-create { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.home-create[hidden] { display: none; }
+.home-create-btn {
+  display: inline-flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 16px;
+  border: 1px solid var(--border-bright); border-radius: var(--r-pill); background: var(--surface-2);
+  color: var(--text); font: inherit; font-size: var(--fs-md); font-weight: 600; cursor: pointer;
+}
+.home-create-btn svg { color: var(--accent); }
+.home-create-btn:hover { border-color: var(--accent); }
+.home-recent { margin-top: 26px; }
+.home-recent[hidden] { display: none; }
+.home-recent-title {
+  margin: 0 0 6px 2px; font-size: var(--fs-2xs); font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted);
+}
+.home-recent-list { display: flex; flex-direction: column; }
+.home-recent-row {
+  display: flex; align-items: center; gap: 12px; min-height: 48px; padding: 6px 10px;
+  border: none; border-radius: var(--r-md); background: transparent; color: var(--text);
+  font: inherit; font-size: var(--fs-lg); text-align: left; cursor: pointer;
+}
+.home-recent-row:hover { background: var(--surface-2); }
+.home-recent-row svg { color: var(--muted); flex-shrink: 0; }
+.home-recent-name { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.home-recent-when { flex-shrink: 0; font-size: var(--fs-xs); color: var(--muted); }
+/* phones and the opened Fold: Home starts at the top (the recent chats follow); desktop centres it */
+@media (max-width: 1023px) { .home { margin: 0; } }
+/* desktop has the sidebar: no recent list on Home */
+@media (min-width: 1024px) { .home-recent { display: none !important; } }
 
 /* Feed */
 .feed {
@@ -499,13 +733,14 @@ body {
   overflow-x: hidden;
   overscroll-behavior-y: contain;
   -webkit-overflow-scrolling: touch;
+  scroll-padding: 16px 0;
   padding: 16px 16px 12px;
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
 .feed-inner {
-  max-width: 780px;
+  max-width: 760px;
   width: 100%;
   min-width: 0;
   margin: 0 auto;
@@ -514,61 +749,6 @@ body {
   gap: 14px;
   flex: 1 0 auto;
 }
-
-.empty {
-  margin: auto;
-  text-align: center;
-  max-width: 640px;
-  padding: 20px 10px;
-  animation: fadeSlideUp 0.45s var(--ease);
-}
-.hero-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 12px;
-  border-radius: var(--r-pill);
-  background: rgba(56, 189, 248, 0.12);
-  border: 1px solid rgba(56, 189, 248, 0.3);
-  color: var(--accent);
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  margin-bottom: 12px;
-}
-.empty h1 {
-  font-size: 1.9rem;
-  font-weight: 800;
-  letter-spacing: -0.03em;
-  margin: 0 0 10px 0;
-}
-.empty p {
-  color: var(--muted);
-  font-size: var(--fs-base);
-  line-height: 1.6;
-  margin: 0 0 22px 0;
-}
-.examples {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
-  gap: 10px;
-}
-.example-btn {
-  text-align: left;
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--r-xl);
-  padding: 13px 14px;
-  cursor: pointer;
-  transition: all 0.22s var(--ease);
-}
-.example-btn:hover {
-  border-color: var(--accent);
-  transform: translateY(-2px);
-  box-shadow: var(--shadow);
-}
-.example-title { font-size: var(--fs-lg); font-weight: 700; margin-bottom: 4px; }
-.example-sub { font-size: var(--fs-xs); color: var(--muted); line-height: 1.35; }
 
 /* Messages */
 .msg {
@@ -883,7 +1063,7 @@ details.think-block summary {
 }
 .composer {
   position: relative;
-  max-width: 780px;
+  max-width: 760px; /* the reading column (.feed-inner) */
   margin: 0 auto;
   background: var(--surface);
   backdrop-filter: blur(18px);
@@ -1166,8 +1346,8 @@ details.think-block summary {
   .tools-popover, .work-mode-menu { width: 100%; }
   .att-name { max-width: 160px; }
 }
-/* touch: 44 px targets for the composer's controls and menu items */
-@media (hover: none), (max-width: 599px) {
+/* touch (cover and opened, < 1024 px, or no hover): 44 px targets for the composer's controls and menu items */
+@media (hover: none), (max-width: 1023px) {
   .composer-row .composer-circle-btn, .composer-row .btn-send { width: 44px; height: 44px; min-width: 44px; padding: 0; }
   .work-mode-chip { height: 44px; }
   .tool-row { min-height: 44px; }
@@ -1434,7 +1614,7 @@ textarea:focus { outline: none; }
 .badge-ok { font-size: var(--fs-xs); font-weight: 700; color: var(--ok); }
 .btn-pull {
   background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #061022; border: none; border-radius: var(--r-pill);
+  color: var(--on-accent); border: none; border-radius: var(--r-pill);
   padding: 4px 10px; font-size: var(--fs-xs); font-weight: 700; cursor: pointer;
 }
 .dl-bar-wrap { margin-top: 8px; display: none; }
@@ -1459,26 +1639,49 @@ textarea:focus { outline: none; }
   background: rgba(3, 7, 18, 0.6);
   z-index: 35;
 }
-@media (max-width: 900px) {
+/* Cover and opened (< 1024 px): the chat list is a drawer over the chat (hidden, so not focusable, when
+   closed) and the Canvas is a full-height sheet over the chat and the bottom navigation, with a scrim. */
+.canvas-grab { display: none; }
+@media (max-width: 1023px) {
   .app-shell, .app-shell.canvas-open, .app-shell.sidebar-collapsed {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
   .sidebar {
     position: fixed;
     top: 0; bottom: 0; left: 0;
-    width: 280px;
+    width: min(380px, 88vw);
     z-index: 40;
     transform: translateX(-100%);
+    visibility: hidden;
+    transition: transform 0.26s var(--ease), visibility 0s linear 0.26s;
+    padding-top: env(safe-area-inset-top, 0px);
   }
-  .app-shell.mobile-drawer-open .sidebar { transform: translateX(0); }
+  .app-shell.mobile-drawer-open .sidebar { transform: translateX(0); visibility: visible; transition: transform 0.26s var(--ease); }
+  /* the drawer and the Canvas sheet cover the bottom navigation (body level, z-index 38) too */
+  .app-shell.mobile-drawer-open, .app-shell.canvas-open { z-index: 39; }
   .app-shell.mobile-drawer-open .mobile-backdrop { display: block; }
+  .sidebar .drawer-close { display: inline-flex; min-width: 44px; min-height: 44px; }
+  #themeToggleBtn { display: none; }
   .app-shell.canvas-open .canvas-pane {
     position: fixed;
-    inset: 0;
+    left: 0; right: 0; bottom: 0;
+    top: calc(env(safe-area-inset-top, 0px) + 44px);
     z-index: 45;
-    height: 100dvh;
+    height: auto;
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: 20px 20px 0 0;
+    box-shadow: 0 -18px 50px rgba(0, 0, 0, 0.45);
+    animation: sheetUp 0.26s var(--ease);
   }
+  .app-shell.canvas-open:not(.mobile-drawer-open) .mobile-backdrop { display: block; z-index: 44; }
+  .canvas-grab { display: block; width: 40px; height: 4px; margin: 8px auto 0; border-radius: var(--r-pill); background: var(--border-bright); flex-shrink: 0; }
+  .canvas-header { padding: 6px 10px 10px 14px; }
+  .canvas-actions .btn-icon { min-width: 44px; min-height: 44px; }
+  .canvas-close { border-color: var(--border-bright); }
 }
+@media (max-width: 599px) { .sidebar { width: min(340px, 88vw); } }
+@keyframes sheetUp { from { transform: translateY(40px); opacity: 0.4; } to { transform: none; opacity: 1; } }
 
 /* Toast */
 .toast-wrap {
@@ -1501,31 +1704,6 @@ textarea:focus { outline: none; }
 body[data-ux="casual"] .pro-only { display: none !important; }
 body[data-ux="pro"] .nerd-only { display: block; }
 body[data-ux="pro"] .nerd-flex { display: flex; }
-
-.ux-switch {
-  display: inline-flex;
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: var(--r-pill);
-  padding: 2px;
-  gap: 2px;
-}
-.ux-pill {
-  background: transparent;
-  color: var(--muted);
-  border: none;
-  border-radius: var(--r-pill);
-  padding: 4px 11px;
-  font-size: var(--fs-xs);
-  font-weight: 700;
-  cursor: pointer;
-  transition: all 0.2s var(--ease);
-}
-.ux-pill.active {
-  background: linear-gradient(135deg, var(--accent), var(--accent-2));
-  color: #04120c;
-  box-shadow: 0 2px 10px rgba(16, 185, 129, 0.28);
-}
 
 /* Visual SVG Telemetry Gauges, Sparkline & Mesh Topology */
 .gauges-grid {
@@ -1614,7 +1792,7 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
 .mobile-nav {
   display: none;
 }
-@media (max-width: 900px) {
+@media (max-width: 1023px) {
   .center-stage {
     height: 100dvh;
     padding-bottom: calc(58px + env(safe-area-inset-bottom, 0px));
@@ -1623,7 +1801,7 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
   .toast-wrap { bottom: 72px; right: 12px; left: 12px; }
   .mobile-nav {
     display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     position: fixed;
     left: 0; right: 0; bottom: 0;
     z-index: 38;
@@ -1633,6 +1811,7 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
     backdrop-filter: blur(18px);
   }
   .mobile-nav-btn {
+    position: relative;
     background: transparent;
     border: none;
     color: var(--muted);
@@ -1650,6 +1829,11 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
   }
   .mobile-nav-btn .ico { font-size: 1.05rem; line-height: 1; }
   .mobile-nav-btn.active { color: var(--accent); background: rgba(16, 185, 129, 0.12); }
+  .mobile-nav-btn:focus-visible { outline-offset: -2px; }
+}
+/* opened Fold and tablets: the four destinations centred, at most 580 px wide (D7) */
+@media (min-width: 600px) and (max-width: 1023px) {
+  .mobile-nav { grid-template-columns: repeat(4, minmax(0, 145px)); justify-content: center; }
 }
 
 /* Crisp Vector SVG Icon Alignment */
@@ -1673,11 +1857,6 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
   justify-content: center;
   gap: 6px;
 }
-.example-title {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
 .think-block summary {
   display: flex;
   align-items: center;
@@ -1688,39 +1867,28 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
    Foldable Optimization (Samsung Galaxy Z Fold 8 / Dual-Screen / Flex)
    ===================================================================== */
 
-/* Cover Screen (folded narrow display <= 420px) */
-@media (max-width: 420px) {
-  .topbar { padding: 8px 10px; gap: 6px; }
+/* Cover Screen (Fold closed ~411 px and every phone: < 600 px) */
+@media (max-width: 599px) {
+  .topbar { padding: 6px 8px; gap: 4px; }
   .composer-wrap { padding: 4px 10px 8px; }
   .composer { padding: 6px 8px; border-radius: 20px; }
   .btn-ghost { padding: 5px 8px; font-size: var(--fs-xs); }
-  .ux-pill { padding: 3px 8px; font-size: var(--fs-2xs); }
+  /* the Canvas button shows only the icon and the count; the node line under the title is dropped */
+  .topbar-canvas-label { display: none; }
+  .topbar-title { padding: 4px 6px; gap: 7px; }
+  .home-greeting { font-size: 1.6rem; }
+  .home-sub { margin-bottom: 16px; }
+  .home-actions, .home-actions[data-count="3"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .home-actions[data-count="1"] { grid-template-columns: minmax(0, 1fr); max-width: none; }
+  .home-card { min-height: 112px; padding: 12px; }
+}
+/* Fold opened / tablets (600-1023 px): one reading column (<= 760 px, .feed-inner) */
+@media (min-width: 600px) and (max-width: 1023px) {
+  .topbar { padding: 8px 16px; }
 }
 
-/* Wide screens that are still too narrow for sidebar + chat + canvas (≈901-1199 CSS px:
-   Galaxy Z Fold 8 / Fold 8 Ultra main screen in landscape). With the canvas open, chat and canvas
-   share the width 50/50 and the sidebar becomes an overlay drawer (previously the sidebar stayed a
-   grid item and pushed the canvas off-screen). */
-@media (min-width: 901px) and (max-width: 1199px) {
-  /* the sidebar is out of flow here (fixed drawer), so only chat + canvas are grid items */
-  .app-shell.canvas-open,
-  .app-shell.sidebar-collapsed.canvas-open {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  }
-  .app-shell.canvas-open .sidebar {
-    position: fixed;
-    top: 0; bottom: 0; left: 0;
-    width: 280px;
-    z-index: 40;
-    transform: translateX(-100%);
-    transition: transform 0.28s var(--ease);
-  }
-  .app-shell.canvas-open.mobile-drawer-open .sidebar { transform: translateX(0); }
-  .app-shell.canvas-open.mobile-drawer-open .mobile-backdrop { display: block; }
-  .app-shell.canvas-open .canvas-pane { border-left: 1px solid var(--border-bright); }
-}
-
-/* Hinge-Aware Dual-Screen Spanning (W3C CSS Viewport Segments on Galaxy Z Fold) */
+/* Hinge-Aware Dual-Screen Spanning (W3C CSS Viewport Segments on Galaxy Z Fold): chat on one segment,
+   Canvas on the other (the sheet becomes a column again) */
 @media (horizontal-viewport-segments: 2) {
   .app-shell.canvas-open {
     display: grid !important;
@@ -1731,8 +1899,10 @@ body[data-ux="pro"] .nerd-flex { display: flex; }
     position: relative !important;
     inset: auto !important;
     height: 100dvh !important;
+    border-radius: 0 !important;
     border-left: 1px solid var(--border-bright);
   }
+  .app-shell.canvas-open:not(.mobile-drawer-open) .mobile-backdrop, .canvas-grab { display: none !important; }
 }
 
 /* Flex Mode (Z Fold bent horizontally at 90 deg: top = Feed/Canvas, bottom = Composer) */
@@ -1764,62 +1934,23 @@ html, body, .app-shell, .center-stage {
   box-sizing: border-box;
 }
 
-/* Topbar Layout Stability (prevent overlap between Mesh pill, Casual/Pro switch & Canvas button) */
+/* Top bar layout: the title shrinks (ellipsis), menu / search / Canvas never do */
 .topbar-left {
   flex: 1 1 0;
   min-width: 0;
-  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 4px;
   flex-wrap: nowrap;
 }
 .topbar-right {
   flex: 0 0 auto;
-  flex-shrink: 0;
-  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
   flex-wrap: nowrap;
 }
-.topbar .ux-switch, .topbar .ux-pill, #toggleCanvasBtn, #exportChatBtn, #sidebarToggleBtn {
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-#profileSelect {
-  flex: 0 1 auto;
-  min-width: 68px;
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-#activeTargetPill.target-pill {
-  display: block;
-  flex: 0 1 220px;
-  min-width: 72px; /* below that it is an unreadable sliver: hidden instead (see canvas-open below) */
-  max-width: 220px;
-  font-size: var(--fs-xs);
-  padding: 5px 9px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  text-align: left;
-}
-@media (max-width: 1180px) {
-  .app-shell.canvas-open #activeTargetPill.target-pill {
-    max-width: 120px;
-  }
-}
-/* opened Fold in landscape with the canvas open: the chat column is too narrow for the device pill */
-@media (max-width: 1000px) {
-  .app-shell.canvas-open #activeTargetPill.target-pill { display: none; }
-}
-@media (max-width: 720px) {
-  #activeTargetPill.target-pill {
-    display: none !important;
-  }
-  #exportChatBtn {
-    display: none !important;
-  }
-  #profileSelect {
-    max-width: 108px;
-  }
-}
+#toggleCanvasBtn, #sidebarToggleBtn, #paletteBtn { white-space: nowrap; flex-shrink: 0; }
 
 
 /* ---- Accessibility & mobile baseline ---- */
@@ -1827,10 +1958,13 @@ html, body, .app-shell, .center-stage {
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 textarea:focus-visible, .search-input:focus-visible { outline: none; }
 /* iOS Safari zooms into inputs with font-size < 16px */
-@media (max-width: 900px) {
+@media (max-width: 1023px) {
   textarea, input, select { font-size: 16px; }
   /* Touch devices cannot hover: keep the delete button visible and tappable at 44px */
   .msg-act-btn, .btn-icon { min-height: 36px; min-width: 36px; }
+  /* primary touch targets: the top bar at 44 px */
+  .topbar .topbar-btn, .topbar .topbar-title, .topbar .topbar-canvas { min-height: 44px; }
+  .topbar .topbar-btn { min-width: 44px; }
 }
 @media (hover: none) {
   .session-more { opacity: 1; }
@@ -1860,55 +1994,35 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   .msg-label { gap: 6px; }
 }
 
-/* Welcome / onboarding banner: compact, dismissible, never covers the conversation. */
-.onboarding-banner { position: relative; flex-shrink: 0; }
-.onboarding-dismiss {
-  position: absolute; top: 6px; right: 6px;
-  min-width: 32px; min-height: 32px;
-  background: transparent; border: none; color: var(--muted);
-  border-radius: var(--r-sm); cursor: pointer; font-size: 1.1rem; line-height: 1;
-}
-.onboarding-dismiss:hover { color: var(--text); background: var(--surface-2); }
-.onboarding-banner > div:first-child { padding-right: 28px; }
-.app-shell.has-messages .onboarding-banner { margin-top: 8px; padding: 8px 12px; }
-.app-shell.has-messages .onboarding-banner strong { font-size: var(--fs-lg); }
-.app-shell.has-messages #onboardingText { display: none; }
-
 /* Short viewports: Fold 8 cover screen and any screen with the on-screen keyboard open
    (the viewport meta uses interactive-widget=resizes-content, so the layout shrinks with it). */
-@media (max-height: 760px) and (max-width: 900px) {
-  .onboarding-banner { margin-top: 8px; padding: 9px 12px; }
-  #onboardingText { font-size: var(--fs-xs) !important; }
-  .empty-state h1, .hero-title { font-size: 1.5rem; }
+@media (max-height: 760px) and (max-width: 1023px) {
+  .onboarding-banner { margin-bottom: 16px; }
+  .home-greeting { font-size: 1.45rem; }
+  .home-sub { margin-bottom: 12px; }
+  .home-card { min-height: 100px; }
+  .home-card-ico { margin-bottom: 4px; }
 }
 @media (max-height: 520px) {
   /* keyboard open: give every pixel to the conversation and the composer */
-  .mobile-nav, .onboarding-banner.show, .empty-state .examples, .example-grid { display: none !important; }
+  .mobile-nav, .onboarding-banner.show, .home-recent { display: none !important; }
   .center-stage { padding-bottom: 0 !important; }
   .topbar { padding-top: 4px; padding-bottom: 4px; }
   .toast-wrap { bottom: 12px !important; }
 }
 
 /* Touch targets (no hover = finger): at least 36px for every control in the top bar and canvas. */
-@media (hover: none), (max-width: 900px) {
-  .ux-pill { min-height: 32px; padding-left: 12px; padding-right: 12px; }
-  #toggleCanvasBtn, #sidebarToggleBtn, .btn-icon { min-height: 36px; }
-  #onboardingBtn { min-height: 34px; padding: 6px 14px; }
+@media (hover: none), (max-width: 1023px) {
+  .btn-icon { min-height: 36px; }
+  #onboardingBtn, .onboarding-dismiss { min-height: 44px; }
+  .onboarding-dismiss { min-width: 44px; }
   .copy-btn { min-height: 32px; padding: 6px 10px; }
   .canvas-tab, .seg-btn, .modal-tab-btn { min-height: 36px; }
 }
 
-/* Up to 900px (Fold 8 cover, Fold 8 main in portrait, Ultra cover) chat + canvas side by side is too
-   cramped: the canvas opens as a full-height sheet that leaves the bottom navigation visible,
-   so "Chat" is always one tap away. */
-@media (max-width: 900px) {
-  .app-shell.canvas-open .canvas-pane {
-    bottom: calc(58px + env(safe-area-inset-bottom, 0px));
-    height: auto;
-  }
-}
-@media (max-width: 900px) and (max-height: 520px) {
-  .app-shell.canvas-open .canvas-pane { bottom: 0; }
+/* landscape phone / keyboard open: the Canvas sheet takes the whole height */
+@media (max-width: 1023px) and (max-height: 520px) {
+  .app-shell.canvas-open .canvas-pane { top: 0; border-radius: 0; }
 }
 
 
@@ -1928,10 +2042,6 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .settings-row > span:first-child { flex: 1; min-width: 0; }
 .settings-row select { max-width: 60%; min-height: 36px; }
 
-/* banner: keep the dismiss button clear of the setup button */
-.onboarding-banner { padding-right: 44px !important; }
-.onboarding-dismiss { top: 50%; transform: translateY(-50%); }
-.app-shell:not(.has-messages) .onboarding-dismiss { top: 8px; transform: none; }
 
 
 /* ---- First-run wizard ---- */
@@ -1977,15 +2087,14 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .wiz-ready p { color: var(--muted); font-size: var(--fs-lg); }
 .wiz-examples { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
 .wiz-example { min-height: 44px; justify-content: flex-start; text-align: left; }
-@media (max-width: 600px) {
+@media (max-width: 599px) {
   .modal.wizard { width: 100%; max-height: 100dvh; height: 100dvh; border-radius: 0; }
 }
 
 /* Touch targets inside the Control Center and the chat list (finger-sized on any width) */
-@media (hover: none), (max-width: 900px) {
+@media (hover: none), (max-width: 1023px) {
   .modal .btn-pull, .modal .btn-ghost, .modal select { min-height: 36px; }
   .msg-act-btn { min-height: 36px; min-width: 36px; }
-  #activeTargetPill { min-height: 36px; }
   /* phones and touch screens: the ⋯ button always visible, every chat-list target 44px */
   .session-more { opacity: 1; min-width: 44px; min-height: 44px; }
   .session-item { min-height: 44px; }
@@ -1999,7 +2108,7 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 
 /* Touch screens of any width (Fold 8 main screen in landscape is > 900px): inputs and selects finger-sized */
 @media (hover: none) {
-  .search-input, select, #profileSelect { min-height: 36px; }
+  .search-input, select { min-height: 36px; }
 }
 
 /* Other apps hold the GPU: LocalMesh fell back to small models */
@@ -2116,15 +2225,14 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 /* light theme: dark text on the darker accent was 3.5:1; white text on it is above 4.5:1 */
 [data-theme="light"] .btn-new-chat,
 [data-theme="light"] .btn-send,
-[data-theme="light"] .btn-pull,
-[data-theme="light"] .ux-pill.active { color: #ffffff; }
+[data-theme="light"] .btn-pull { color: #ffffff; }
 /* message actions were at 40% opacity (about 2:1) and touch screens have no hover to reveal them */
 .msg-actions { opacity: 1; }
 .msg-act-btn { color: var(--muted); }
 .msg-act-btn:hover { color: var(--text); }
 @media (hover: none) { .msg-act-btn { min-height: 36px; } }
 /* notches and rounded corners (viewport-fit=cover): keep the top bar and the sides clear */
-.topbar { padding-top: max(10px, env(safe-area-inset-top)); }
+.topbar { padding-top: max(8px, env(safe-area-inset-top)); }
 .app-shell { padding-left: env(safe-area-inset-left); padding-right: env(safe-area-inset-right); }
 /* media kept in the library, shown again in restored chats */
 .lib-prompt { color: var(--muted); font-size: var(--fs-lg); margin-bottom: 8px; }
@@ -2241,12 +2349,12 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .lib-play-video { min-height: 120px; width: 100%; max-width: 560px; justify-content: center; border-radius: var(--r-lg); }
 .gen-video { display: block; max-width: 100%; border-radius: var(--r-lg); }
 .hub-lightbox-text { background: var(--surface-solid); color: var(--text); padding: 18px; border-radius: var(--r-lg); white-space: pre-wrap; max-width: 560px; }
-@media (max-width: 900px) {
-  .hub-panel { width: 100vw; border-left: none; bottom: calc(60px + env(safe-area-inset-bottom)); }
+@media (max-width: 1023px) {
+  .hub-panel { width: 100vw; border-left: none; bottom: calc(58px + env(safe-area-inset-bottom)); }
   .hub-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 }
 /* opened Fold / tablets: three columns, not two huge tiles */
-@media (min-width: 600px) and (max-width: 900px) {
+@media (min-width: 600px) and (max-width: 1023px) {
   .hub-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 }
 
@@ -2278,7 +2386,7 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 #systemModal .modal-tab-btn { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; }
 .modal-tab-group { display: none; }
 /* side nav from 700px: also the Galaxy Z Fold main screen opened (about 750-880 px wide), where a scrolling tab
-   row would hide half the sections; full screen there, framed modal only from 900px */
+   row would hide half the sections; full screen there, framed modal only from 1024px (desktop) */
 @media (min-width: 700px) {
   #systemModal .modal { display: grid; grid-template-columns: 200px 1fr; grid-template-rows: auto 1fr; }
   #systemModal .modal-head { grid-column: 1 / -1; }
@@ -2290,13 +2398,13 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
   #systemModal .modal-body { min-height: 0; }
   .modal-tab-group { display: block; margin: 14px 12px 4px; font-size: var(--fs-xs); text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 }
-@media (min-width: 900px) { #systemModal .modal { grid-template-columns: 240px 1fr; } }
+@media (min-width: 1024px) { #systemModal .modal { grid-template-columns: 240px 1fr; } }
 @media (max-width: 699px) {
   /* fade on the right edge: there are more sections than fit, swipe to see them */
   #systemModal .modal-tabs { -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent);
     mask-image: linear-gradient(90deg, #000 85%, transparent); scroll-padding-inline: 16px; }
 }
-@media (max-width: 899px) {
+@media (max-width: 1023px) {
   #systemModal { padding: 0; }
   #systemModal .modal { width: 100%; height: 100%; border-radius: 0; border: none; padding-top: env(safe-area-inset-top); }
 }

@@ -6,6 +6,7 @@
 
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { t } from "/assets/i18n.js";
+import { trapFocus } from "/assets/layout.js";
 
 const DONE_KEY = "lm_wizard_done";
 
@@ -85,6 +86,7 @@ function fmtEta(s) {
 
 export function createOnboarding({ getSystemData, reloadSystem, onSendExample, toast }) {
   let root = null;
+  let releaseFocus = null; // the focus trap of the open wizard
   let running = false;
   let cancelled = false;
   let currentModel = null;
@@ -96,6 +98,7 @@ export function createOnboarding({ getSystemData, reloadSystem, onSendExample, t
     if (markAsDone) markDone();
     root?.remove();
     root = null;
+    if (releaseFocus) { releaseFocus(); releaseFocus = null; }
   }
 
   function shell(stepIndex, bodyHtml, footerHtml) {
@@ -125,6 +128,8 @@ export function createOnboarding({ getSystemData, reloadSystem, onSendExample, t
       root.addEventListener("keydown", (e) => {
         if (e.key === "Escape") close(false);
       });
+      // a dialog: Tab stays inside, the focus goes back to where it was when the wizard closes
+      releaseFocus = trapFocus(root);
     }
     root.innerHTML = html;
     root.querySelector(".wiz-close")?.addEventListener("click", () => close(false));

@@ -2,6 +2,7 @@
 // section, Activity, Library, a recent chat. It drives the buttons that already exist, so it holds no app state.
 import { t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
+import { trapFocus } from "/assets/layout.js";
 
 const $ = (sel, root = document) => root.querySelector(sel);
 const norm = (s) => (s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
@@ -17,13 +18,17 @@ function openSettings(tab) {
 }
 
 /** Everything the palette can do right now, built from the live page (labels already translated). */
-function commands() {
+function commands(extra) {
   const out = [
     { group: t("Actions"), label: t("New chat"), ico: "plus", run: () => click("#newChatBtn"), keys: "new nuova chat" },
     { group: t("Actions"), label: t("Activity"), ico: "activity", run: () => click('[data-hub="activity"]'), keys: "jobs lavori" },
     { group: t("Actions"), label: t("Library"), ico: "grid", run: () => click('[data-hub="library"]'), keys: "images video immagini" },
-    { group: t("Actions"), label: t("Canvas"), ico: "panel", run: () => click("#toggleCanvasBtn"), keys: "tela" },
   ];
+  // the Canvas only when the chat has results (its top-bar button exists only then)
+  if ($("#toggleCanvasBtn") && !$("#toggleCanvasBtn").hidden) {
+    out.push({ group: t("Actions"), label: t("Canvas"), ico: "panel", run: () => click("#toggleCanvasBtn"), keys: "tela" });
+  }
+  out.push(...(extra ? extra() : []));
   const voiceBtn = $("#voiceModeBtn");
   if (voiceBtn && voiceBtn.style.display !== "none") {
     out.splice(1, 0, { group: t("Actions"), label: t("Voice conversation"), ico: "mic", run: () => voiceBtn.click(), keys: "voice voce parla talk" });
@@ -48,7 +53,7 @@ function score(cmd, q) {
   return q.split(/\s+/).every((w) => hay.includes(w)) ? 1 : 0;
 }
 
-export function initPalette() {
+export function initPalette({ extraCommands = null } = {}) {
   const back = document.createElement("div");
   back.id = "paletteBackdrop";
   back.className = "palette-backdrop";
@@ -67,7 +72,7 @@ export function initPalette() {
 
   const render = () => {
     const q = norm(input.value.trim());
-    shown = commands().map((c) => [c, score(c, q)]).filter(([, s]) => s > 0)
+    shown = commands(extraCommands).map((c) => [c, score(c, q)]).filter(([, s]) => s > 0)
       .sort((a, b) => b[1] - a[1]).map(([c]) => c).slice(0, 40);
     active = Math.min(active, Math.max(0, shown.length - 1));
     if (!shown.length) {
@@ -88,9 +93,11 @@ export function initPalette() {
     list.querySelector(".palette-item.active")?.scrollIntoView({ block: "nearest" });
   };
 
-  const close = () => {
+  let release = null; // the focus trap: Tab stays in the palette, the focus goes back where it was on close
+  const close = (restore = true) => {
     back.classList.remove("open");
-    input.blur();
+    if (release) { release(restore); release = null; }
+    else input.blur();
   };
   const open = () => {
     if (back.classList.contains("open")) return;
@@ -99,12 +106,12 @@ export function initPalette() {
     active = 0;
     render();
     back.classList.add("open");
-    setTimeout(() => input.focus(), 0);
+    release = trapFocus($(".palette", back), { initial: input });
   };
   const runActive = (i = active) => {
     const cmd = shown[i];
     if (!cmd) return;
-    close();
+    close(); // the focus goes back first, so a dialog the command opens returns it there too
     cmd.run();
   };
 
@@ -126,6 +133,6 @@ export function initPalette() {
       back.classList.contains("open") ? close() : open();
     }
   }, true);
-  document.getElementById("paletteBtn")?.addEventListener("click", open);
+  // the top-bar search button (#paletteBtn) opens it on desktop: app.js wires that, since phones open the chat list
   return { open, close, isOpen: () => back.classList.contains("open") };
 }

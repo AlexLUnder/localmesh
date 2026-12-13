@@ -401,6 +401,8 @@ _ALLOWED_UI_ASSETS = {
     "dictation.js": "application/javascript; charset=utf-8",
     "palette.js": "application/javascript; charset=utf-8",
     "sessions.js": "application/javascript; charset=utf-8",
+    "layout.js": "application/javascript; charset=utf-8",
+    "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
     "state.js": "application/javascript; charset=utf-8",
     "library-media.js": "application/javascript; charset=utf-8",
@@ -1692,7 +1694,11 @@ def create_app(
     def system_info() -> dict:
         from localmesh import build_info
 
-        return {**_build_system_payload(), "build": build_info(), "variant": _variant_payload()}
+        import platform
+
+        # node_name: the top bar shows it on Home ("minisforum · 6 models ready")
+        return {**_build_system_payload(), "build": build_info(), "variant": _variant_payload(),
+                "node_name": (platform.node() or "").split(".")[0][:40]}
 
     @app.post("/api/models/import-local")
     def import_local_models() -> dict:

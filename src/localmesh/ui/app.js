@@ -18,6 +18,8 @@ import { initSessionList } from "/assets/sessions.js";
 import { initVoice } from "/assets/voice.js";
 import { state } from "/assets/state.js";
 import { bindMenu, createDrafts } from "/assets/composer.js";
+import { announce, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce } from "/assets/layout.js";
+import { createModes, initHome } from "/assets/home.js";
 
 // object URLs of the restored chat's media: revoked when another chat opens (releaseChatMedia)
 const chatMediaPool = createUrlPool();
@@ -40,12 +42,15 @@ const ROLE_FRIENDLY = {
 };
 
 const appShell = document.getElementById("appShell");
+let home_ = null; // the Home screen (home.js), set up at the end of this module
 const feedInner = document.getElementById("feedInner");
 const feedEl = document.getElementById("feed");
 const emptyState = document.getElementById("emptyState");
 const onboardingBanner = document.getElementById("onboardingBanner");
 const onboardingText = document.getElementById("onboardingText");
 const onboardingBtn = document.getElementById("onboardingBtn");
+const onboardingTitle = document.getElementById("onboardingTitle");
+const onboardingHelp = document.getElementById("onboardingHelp");
 
 const promptInput = document.getElementById("promptInput");
 const sendBtn = document.getElementById("sendBtn");
@@ -70,14 +75,29 @@ const useRouterModel = document.getElementById("useRouterModel");
 const webSearchToggle = document.getElementById("webSearchToggle");
 const onDeviceToggle = document.getElementById("onDeviceToggle");
 const imageModeToggle = document.getElementById("imageModeToggle");
-const imageModeLabel = document.getElementById("imageModeLabel");
 const cadModeToggle = document.getElementById("cadModeToggle");
 const videoModeToggle = document.getElementById("videoModeToggle");
-const videoModeLabel = document.getElementById("videoModeLabel");
 const musicModeToggle = document.getElementById("musicModeToggle");
-const musicModeLabel = document.getElementById("musicModeLabel");
 // brokered services on the server (GET /api/media): FLUX images and Speaches voice
 const media = { images: false, speech: false };
+// demo answers always work; real mode needs at least one downloaded chat model (the 3D part is written by it)
+const chatReady = () => !state.lastSystemData || state.lastSystemData.mode !== "real" || (state.readyModels || 0) > 0;
+/**
+ * Home and the composer's + menu offer the same Create list (home.js createModes): a tile whose mode is not
+ * available is hidden and its mode switched off, not left on with the tile gone.
+ */
+function applyCreateModes() {
+  const ok = new Set(createModes(media, { chatReady: chatReady() }).map((m) => m.toggle));
+  document.querySelectorAll('#toolsGroupCreateWrap [data-toggle]').forEach((tile) => {
+    const on = ok.has(tile.dataset.toggle);
+    tile.style.display = on ? "" : "none";
+    const input = document.getElementById(tile.dataset.toggle);
+    if (!on && input && input.checked) input.checked = false;
+  });
+  if (typeof renderActiveModeChips === "function") renderActiveModeChips();
+  if (typeof syncToolsMenu === "function") syncToolsMenu();
+  window.dispatchEvent(new Event("lm:media-changed")); // the Home's Create and Talk follow what the node can do
+}
 const onDeviceLabel = document.getElementById("onDeviceLabel");
 const onDeviceModelSelect = document.getElementById("onDeviceModelSelect");
 const onDeviceLoadBtn = document.getElementById("onDeviceLoadBtn");
@@ -160,10 +180,7 @@ const nerdToggle = document.getElementById("nerdToggle");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
 const unloadVramBtn = document.getElementById("unloadVramBtn");
 const updateEngineBtn = document.getElementById("updateEngineBtn");
-const exportChatBtn = document.getElementById("exportChatBtn");
 const toastWrap = document.getElementById("toastWrap");
-const uxCasualBtn = document.getElementById("uxCasualBtn");
-const uxProBtn = document.getElementById("uxProBtn");
 const importLocalBtn = document.getElementById("importLocalBtn");
 const downloadAllBtn = document.getElementById("downloadAllBtn");
 const mNavChat = document.getElementById("mNavChat");
@@ -324,7 +341,6 @@ async function loadMediaStatus() {
     media.images = Boolean(data.images);
     media.speech = Boolean(data.speech && data.speech.transcription);
     media.tts = Boolean(data.speech && data.speech.speech);
-    if (imageModeLabel) imageModeLabel.style.display = media.images ? "" : "none";
     media.video = Boolean(data.video);
     // voice mode: needs transcription and a voice (a local Piper voice or the speech server)
     media.voice = Boolean(data.voice && data.voice.transcription && data.voice.tts);
@@ -335,15 +351,9 @@ async function loadMediaStatus() {
     if (voiceModeBtn) voiceModeBtn.style.display = voiceOk ? "" : "none";
     const voiceQuick = document.getElementById("voiceModeQuickBtn");
     if (voiceQuick) voiceQuick.style.display = voiceOk ? "" : "none";
-    if (videoModeLabel) videoModeLabel.style.display = media.video ? "" : "none";
     media.music = Boolean(data.music);
-    if (musicModeLabel) musicModeLabel.style.display = media.music ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
-    // a Create mode whose model went away is switched off, not left on with its tile hidden
-    [[imageModeToggle, media.images], [videoModeToggle, media.video], [musicModeToggle, media.music]].forEach(([el, ok]) => {
-      if (el && el.checked && !ok) el.checked = false;
-    });
-    renderActiveModeChips();
+    applyCreateModes();
   } catch (_) {
     // asked once at start: a failed answer (network waking up, the server restarting) hid voice and images
     // until a reload, so it is asked again a few times
@@ -371,7 +381,8 @@ async function loadCadStatus() {
       cadModeToggle.checked = false;
       renderActiveModeChips();
     }
-    syncToolsMenu();
+    media.cad = usable; // the tile stays (disabled, with the hint); Home lists the same modes
+    applyCreateModes();
   } catch (_) { /* keep the tile: the job explains what is missing */ }
 }
 loadCadStatus();
@@ -437,13 +448,21 @@ function buildPeerPayload(name, url, engine) {
 // Empty state <-> conversation: also lets CSS compact the welcome banner once messages exist.
 function setEmptyState(display) {
   if (emptyState) emptyState.style.display = display;
-  appShell.classList.toggle("has-messages", display === "none");
+  const home = display !== "none";
+  appShell.classList.toggle("has-messages", !home);
+  if (home) {
+    state.chatTitle = "";
+    if (home_) home_.refresh();
+  } else if (!state.chatTitle) {
+    state.chatTitle = t("New chat");
+  }
+  renderTopbar();
 }
 
 // Welcome / demo banner can be dismissed (remembered per banner text, so new warnings still show).
 const onboardingDismissBtn = document.getElementById("onboardingDismissBtn");
 function bannerKey() {
-  return "lm_banner_dismissed:" + (onboardingText?.textContent || "").slice(0, 80);
+  return "lm_banner_dismissed:" + (onboardingBanner?.dataset.state || "");
 }
 if (onboardingDismissBtn) {
   onboardingDismissBtn.addEventListener("click", () => {
@@ -472,6 +491,8 @@ function showToast(msg) {
   t.className = "toast";
   t.textContent = msg;
   toastWrap.appendChild(t);
+  // the toast is translated by the i18n observer right after it is added: announce the text shown
+  setTimeout(() => announce(t.textContent), 0);
   setTimeout(() => {
     t.style.opacity = "0";
     t.style.transition = "opacity 0.3s";
@@ -503,6 +524,9 @@ const canvas = new CanvasController(
     }
   }
 );
+// desktop with the Canvas open: the chat/Canvas split handle (arrow keys, drag, double click; kept per device)
+const splitHandle = document.getElementById("splitHandle");
+initSplit({ shell: appShell, handle: splitHandle, prefGet: (k, d) => prefGet(k, d), prefSet: (k, v) => prefSet(k, v) });
 
 // Theme, Experience Mode (Casual | Pro) & Telemetry Persistence
 function setUxMode(mode, notify = false) {
@@ -510,8 +534,6 @@ function setUxMode(mode, notify = false) {
   document.body.dataset.ux = ux;
   syncCompactMenuItem();
   localStorage.setItem("lm_ux", ux);
-  if (uxCasualBtn) uxCasualBtn.classList.toggle("active", ux === "casual");
-  if (uxProBtn) uxProBtn.classList.toggle("active", ux === "pro");
   const nerd = ux === "pro";
   nerdToggle.checked = nerd;
   localStorage.setItem("lm_nerd", nerd ? "1" : "0");
@@ -548,6 +570,8 @@ function applyTheme(pref) {
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute("content", getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() || "#0b111a");
   themeToggleBtn.innerHTML = icon(theme === "light" ? "moon" : "sun", 16);
+  const railTheme = document.getElementById("railThemeBtn");
+  if (railTheme) railTheme.innerHTML = icon(theme === "light" ? "moon" : "sun", 18);
   const sel = document.getElementById("themeSelect");
   if (sel) sel.value = pref;
 }
@@ -568,14 +592,14 @@ function initPreferences() {
     setUxMode(nerd ? "pro" : "casual", false);
   }
 }
-if (uxCasualBtn) uxCasualBtn.addEventListener("click", () => setUxMode("casual", true));
-if (uxProBtn) uxProBtn.addEventListener("click", () => setUxMode("pro", true));
-themeToggleBtn.addEventListener("click", () => {
+function toggleTheme() {
   const cur = document.documentElement.getAttribute("data-theme") || "dark";
   const next = cur === "dark" ? "light" : "dark";
   prefSet("lm_theme", next);
   applyTheme(next);
-});
+}
+themeToggleBtn.addEventListener("click", toggleTheme);
+document.getElementById("railThemeBtn")?.addEventListener("click", toggleTheme);
 
 // Settings tab wiring
 const themeSelect = document.getElementById("themeSelect");
@@ -626,31 +650,92 @@ nerdToggle.addEventListener("change", () => {
 });
 
 // Sidebar & Mobile Drawer
-// The sidebar is an overlay drawer on phones/foldables (<= 900px) and, while the canvas is open,
-// up to 1199px (Fold 8 / Fold 8 Ultra main screen in landscape); otherwise it collapses in place.
+// Below 1024 px the sidebar is a drawer over the chat; on desktop with the Canvas open it is a 56 px rail and the
+// menu button opens the full list over it; otherwise the menu button collapses it in place.
 function sidebarIsDrawer() {
-  return window.innerWidth <= 900 || (window.innerWidth < 1200 && appShell.classList.contains("canvas-open"));
+  return !isDesktop() || appShell.classList.contains("canvas-open");
+}
+function canvasIsSheet() {
+  return !isDesktop() && appShell.classList.contains("canvas-open");
 }
 sidebarToggleBtn.addEventListener("click", () => {
   if (sidebarIsDrawer()) appShell.classList.toggle("mobile-drawer-open");
   else appShell.classList.toggle("sidebar-collapsed");
 });
-mobileBackdrop.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
+document.getElementById("drawerCloseBtn")?.addEventListener("click", () => appShell.classList.remove("mobile-drawer-open"));
+mobileBackdrop.addEventListener("click", () => {
+  if (appShell.classList.contains("mobile-drawer-open")) appShell.classList.remove("mobile-drawer-open");
+  else if (canvasIsSheet()) canvas.close();
+});
+// the rail (desktop with the Canvas open)
+document.getElementById("railNewChatBtn")?.addEventListener("click", () => newChatBtn.click());
+document.getElementById("railChatsBtn")?.addEventListener("click", () => appShell.classList.add("mobile-drawer-open"));
+document.getElementById("railSearchBtn")?.addEventListener("click", () => palette.open());
+document.getElementById("railSettingsBtn")?.addEventListener("click", () => statusPillBtn.click());
+
+// Drawer and Canvas sheet are modal layers: focus moves in, Tab stays in, focus goes back on close.
+// They are opened and closed from many places (class changes on the shell), so one observer handles them.
+const sidebarEl = document.querySelector(".sidebar");
+const canvasPaneEl = document.getElementById("canvasPane");
+const layers = { drawer: null, sheet: null };
+function syncLayers() {
+  const drawerOpen = appShell.classList.contains("mobile-drawer-open");
+  sidebarToggleBtn.setAttribute("aria-expanded", String(drawerOpen || (!sidebarIsDrawer() && !appShell.classList.contains("sidebar-collapsed"))));
+  if (drawerOpen && !layers.drawer) {
+    layers.drawer = trapFocus(sidebarEl, { initial: () => document.getElementById("drawerCloseBtn"), returnTo: sidebarToggleBtn });
+  } else if (!drawerOpen && layers.drawer) {
+    layers.drawer();
+    layers.drawer = null;
+  }
+  const sheet = canvasIsSheet() && !drawerOpen;
+  canvasPaneEl.setAttribute("role", sheet ? "dialog" : "region");
+  if (sheet) canvasPaneEl.setAttribute("aria-modal", "true");
+  else canvasPaneEl.removeAttribute("aria-modal");
+  if (sheet && !layers.sheet) {
+    layers.sheet = trapFocus(canvasPaneEl, { initial: () => document.getElementById("canvasCloseBtn") });
+  } else if (!sheet && layers.sheet) {
+    layers.sheet();
+    layers.sheet = null;
+  }
+}
+new MutationObserver(syncLayers).observe(appShell, { attributes: true, attributeFilter: ["class"] });
+onLayoutChange(() => {
+  appShell.classList.remove("mobile-drawer-open");
+  syncLayers();
+});
+// swipe the sheet down by its grab bar or header to close it
+(() => {
+  let startY = null;
+  const grabZone = (el) => el && (el.closest(".canvas-grab") || el.closest(".canvas-header"));
+  canvasPaneEl.addEventListener("touchstart", (e) => {
+    startY = canvasIsSheet() && grabZone(e.target) && e.touches.length === 1 ? e.touches[0].clientY : null;
+  }, { passive: true });
+  canvasPaneEl.addEventListener("touchend", (e) => {
+    if (startY === null) return;
+    const dy = (e.changedTouches[0]?.clientY ?? startY) - startY;
+    startY = null;
+    if (dy > 80) canvas.close();
+  }, { passive: true });
+})();
 
 // System & Models Modal
-let modalReturnFocus = null;
+let releaseModal = null;
 function openModal(tabName = "models") {
   if (document.getElementById("hubPanel")?.classList.contains("open")) document.getElementById("hubCloseBtn").click();
-  modalReturnFocus = document.activeElement;
+  const opener = document.activeElement;
+  appShell.classList.remove("mobile-drawer-open");
   systemModal.classList.add("open");
   switchModalTab(tabName);
-  const closeBtn = document.getElementById("modalCloseBtn");
-  if (closeBtn) setTimeout(() => closeBtn.focus(), 0);
+  if (!releaseModal) {
+    // a control in the closed drawer cannot take the focus back: the menu button does
+    const back = opener && opener.closest && opener.closest(".sidebar") && !isDesktop() ? sidebarToggleBtn : opener;
+    releaseModal = trapFocus(systemModal.querySelector(".modal"), { initial: () => document.getElementById("modalCloseBtn"), returnTo: back });
+  }
 }
 function closeModal() {
+  const wasOpen = systemModal.classList.contains("open");
   systemModal.classList.remove("open");
-  if (modalReturnFocus && typeof modalReturnFocus.focus === "function") modalReturnFocus.focus();
-  modalReturnFocus = null;
+  if (releaseModal) { releaseModal(wasOpen); releaseModal = null; }
   if (typeof setMobileNavActive === "function") {
     setMobileNavActive(appShell.classList.contains("canvas-open") ? mNavCanvas : mNavChat);
   }
@@ -755,20 +840,11 @@ function applySystemData(data) {
   statusPillTitle.textContent = `${gpuShort} · Tier ${hw.tier}`;
   statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${state.budgetGb} GB${data.gpu_busy ? " · GPU busy" : ""}`;
 
-  // Onboarding check for new users in real mode
-  if (data.mode === "real" && (!data.engine_installed || readyCount === 0)) {
-    onboardingText.textContent = !data.engine_installed
-      ? "First run: open 'System & Models' or run `localmesh pull` to download the engine and models."
-      : "No models downloaded for this Tier yet: click here for 1-click specialist setup.";
-    onboardingBanner.classList.toggle("show", !bannerDismissed());
-  } else if (data.mode !== "real") {
-    // Simulated backend: make it impossible to mistake canned demo answers for real model output.
-    onboardingText.textContent =
-      "Demo mode: answers are simulated. Restart with `localmesh serve --real` (or `localmesh app`) to use your local models.";
-    onboardingBanner.classList.toggle("show", !bannerDismissed());
-  } else {
-    onboardingBanner.classList.remove("show");
-  }
+  // First run and demo: one line on Home with one link; the link says what to do next
+  renderBanner(data, readyCount);
+  state.readyModels = readyCount;
+  renderTopbar();
+  applyCreateModes(); // re-renders Home too (the 3D part follows whether a chat model is ready)
 
   document.getElementById("hwGrid").innerHTML = `
     <div class="hw-stat"><div class="hw-stat-k">CPU</div><div class="hw-stat-v">${hw.cpu_cores_physical}C / ${hw.cpu_cores_logical}T</div></div>
@@ -909,11 +985,42 @@ const onboarding = createOnboarding({
   onSendExample: (text) => sendPrompt(text),
   toast: (msg) => showToast(msg),
 });
-// Real mode: the banner opens the guided setup; demo mode: the model list (downloads are real files).
+// Real mode: the banner's link opens the guided setup; demo mode: it says how to start with the real models.
 onboardingBtn.addEventListener("click", () => {
-  if (state.lastSystemData && state.lastSystemData.mode === "real") onboarding.open();
-  else openModal("models");
+  if (onboardingBanner.dataset.state === "demo") {
+    onboardingHelp.hidden = !onboardingHelp.hidden;
+    onboardingBtn.setAttribute("aria-expanded", String(!onboardingHelp.hidden));
+    return;
+  }
+  onboarding.open();
 });
+const BANNERS = {
+  demo: { title: "Demo mode", text: ": simulated answers.", link: "Use the real models",
+    help: "Restart with `localmesh serve --real` (or open the `localmesh app`) to answer with the models on this computer." },
+  engine: { title: "First run", text: ": the engine and the models are not installed yet.", link: "Set up" },
+  models: { title: "No models yet", text: ": download them to start chatting.", link: "Set up" },
+};
+function renderBanner(data, readyCount) {
+  let key = "";
+  if (data.mode !== "real") key = "demo";
+  else if (!data.engine_installed) key = "engine";
+  else if (readyCount === 0) key = "models";
+  onboardingBanner.dataset.state = key;
+  if (!key) {
+    onboardingBanner.classList.remove("show");
+    return;
+  }
+  const b = BANNERS[key];
+  onboardingTitle.textContent = t(b.title);
+  onboardingText.textContent = t(b.text);
+  onboardingBtn.textContent = t(b.link);
+  onboardingHelp.textContent = b.help ? t(b.help) : "";
+  if (!b.help) onboardingHelp.hidden = true;
+  // the demo link shows the help line below it; the setup link opens the guided setup
+  if (b.help) onboardingBtn.setAttribute("aria-expanded", String(!onboardingHelp.hidden));
+  else onboardingBtn.removeAttribute("aria-expanded");
+  onboardingBanner.classList.toggle("show", !bannerDismissed());
+}
 
 async function pullModelInUI(modelId, btn, cardEl) {
   const filename = btn.dataset.filename || "";
@@ -1077,8 +1184,13 @@ async function resumeRunningDownloads() {
 async function loadSystemInfo() {
   try {
     const res = await apiFetch("/api/system");
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.nodeOffline = false;
     applySystemData(await res.json());
-  } catch (_) {}
+  } catch (_) {
+    state.nodeOffline = true;
+    renderTopbar();
+  }
   loadDiskModels();
 }
 
@@ -1283,8 +1395,50 @@ if (activeTargetPill) {
   activeTargetPill.addEventListener("click", () => openModal("mesh"));
 }
 
+// Top bar: menu · title button (node status dot + chat title, or the node on Home) · search · Canvas.
+// The dot is ok / warn / err for the node, and the button's label spells the state out.
+let lastNodeState = "";
+function nodeStatus() {
+  const d = state.lastSystemData;
+  if (state.nodeOffline) return { level: "err", text: t("Node not reachable"), short: t("offline") };
+  if (!d) return { level: "pending", text: t("Connecting to the node…"), short: "" };
+  const ready = state.readyModels || 0;
+  const models = ready === 1 ? t("1 model ready") : t(`${ready} models ready`);
+  if (d.mode !== "real") return { level: "warn", text: t("Demo mode: simulated answers"), short: t("demo") };
+  if (!d.engine_installed || ready === 0) return { level: "warn", text: t("No models ready"), short: t("no models") };
+  if (state.targetNote) return { level: "warn", text: state.targetNote, short: models };
+  return { level: "ok", text: models, short: models };
+}
+function renderTopbar() {
+  const pill = document.getElementById("activeTargetPill");
+  const topbarTitleEl = document.getElementById("topbarTitle");
+  const topbarSubEl = document.getElementById("topbarSub");
+  if (!pill || !topbarTitleEl) return;
+  const st = nodeStatus();
+  document.querySelectorAll("[data-node-dot]").forEach((dot) => { dot.dataset.state = st.level; });
+  const node = (state.lastSystemData && state.lastSystemData.node_name) || t("This computer");
+  const home = !document.getElementById("appShell").classList.contains("has-messages");
+  const title = home ? node : state.chatTitle || t("New chat");
+  topbarTitleEl.textContent = title;
+  topbarSubEl.textContent = home && st.short ? `· ${st.short}` : "";
+  topbarSubEl.hidden = !home || !st.short;
+  pill.setAttribute("aria-label", `${title}. ${home ? "" : `${node}: `}${st.text}. ${t("Node and model details")}`);
+  pill.title = `${node}: ${st.text}${state.targetDetail ? ` · ${state.targetDetail}` : ""}`;
+  const railSettings = document.getElementById("railSettingsBtn");
+  if (railSettings) railSettings.setAttribute("aria-label", `${t("Settings")} · ${node}: ${st.text}`);
+  // a change of the node's state (not the first reading) is announced
+  const key = `${st.level}|${st.text}`;
+  if (lastNodeState && key !== lastNodeState && st.level !== "pending") announce(`${node}: ${st.text}`);
+  lastNodeState = st.level === "pending" ? lastNodeState : key;
+}
+function setChatTitle(title) {
+  state.chatTitle = String(title || "").replace(/\s+/g, " ").trim().slice(0, 80);
+  renderTopbar();
+}
+
 function updateActiveTargetPill(meshData = null) {
   if (!activeTargetPill) return;
+  state.targetNote = "";
   const hw = state.lastSystemData?.hardware;
   const localGpu = hw?.gpus?.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : hw ? `CPU · T${hw.tier}` : "Local";
   const localCoder = (state.lastSystemData?.specialists || []).find((s) => s.role === "coder");
@@ -1295,12 +1449,13 @@ function updateActiveTargetPill(meshData = null) {
   if (pref !== "auto" && pref !== "local") {
     const forced = onlinePeers.find((p) => p.name.toLowerCase() === pref.toLowerCase());
     if (forced) {
-      activeTargetPill.innerHTML = `<span class="text-ok">●</span> <span>Mesh → ${escapeHtml(forced.name)} (${escapeHtml(forced.tier_label || "Remote")})</span>`;
-      activeTargetPill.style.borderColor = "var(--accent)";
+      state.targetDetail = `Mesh → ${forced.name} (${forced.tier_label || "Remote"})`;
+      renderTopbar();
       return;
     }
-    activeTargetPill.innerHTML = `<span style="color:var(--warn);">●</span> <span>${escapeHtml(pref)} offline → Local (${escapeHtml(localGpu)})</span>`;
-    activeTargetPill.style.borderColor = "";
+    state.targetNote = t(`${pref} offline: running on this computer`);
+    state.targetDetail = `${pref} offline → Local (${localGpu})`;
+    renderTopbar();
     return;
   }
 
@@ -1312,14 +1467,14 @@ function updateActiveTargetPill(meshData = null) {
         ((p.tier_level ?? 0) === localTier && ((p.vram_free_gb || 0) >= 8 || (p.loaded_roles || []).length > 0))
     );
     if (better) {
-      activeTargetPill.innerHTML = `<span class="text-ok">●</span> <span>Mesh Auto → ${escapeHtml(better.name)}</span>`;
-      activeTargetPill.style.borderColor = "var(--accent)";
+      state.targetDetail = `Mesh Auto → ${better.name}`;
+      renderTopbar();
       return;
     }
   }
 
-  activeTargetPill.innerHTML = `<span style="color:var(--accent);">●</span> <span>Local · ${escapeHtml(localGpu)}${localModel ? ` · ${escapeHtml(localModel)}` : ""}</span>`;
-  activeTargetPill.style.borderColor = "";
+  state.targetDetail = `Local · ${localGpu}${localModel ? ` · ${localModel}` : ""}`;
+  renderTopbar();
 }
 
 async function loadMeshInfo() {
@@ -1939,7 +2094,14 @@ function renderSessions() {
 
 async function loadSessions() {
   await sessionList.load();
+  if (!appShell.classList.contains("has-messages") && home_) home_.refresh();
 }
+// the server's title (first message, or a rename from the ⋯ menu) is the one the top bar shows: the list
+// re-renders after each of those
+new MutationObserver(() => {
+  const cur = (state.allSessions || []).find((x) => x.session_id === state.sessionId);
+  if (cur && cur.title && appShell.classList.contains("has-messages") && cur.title !== state.chatTitle) setChatTitle(cur.title);
+}).observe(sessionListEl, { childList: true });
 
 /** A search result opens its chat at the matching message, highlighted for a moment. */
 function highlightMessage(index) {
@@ -1964,6 +2126,7 @@ async function restoreSession(sid, { keepTyped = false } = {}) {
   updateContextMeter(data.compaction || { used_chars: 0 });
   profileSelect.value = data.profile || "general";
   renderWorkModeChip();
+  state.chatTitle = String(data.title || "").trim();
   state.attachedFiles = data.attached_files || [];
   renderAttachments();
   canvas.clear();
@@ -2707,6 +2870,7 @@ async function sendChatPrompt(text, regenerate, previous) {
   const userEl = createUserMessage(text);
   feedInner.appendChild(userEl);
   rememberSession(state.sessionId);
+  if (!state.chatTranscript.length && !regenerate) setChatTitle(text);
   state.chatTranscript.push({ role: "user", content: text });
 
   const botEls = createBotMessageCard(text);
@@ -2718,7 +2882,7 @@ async function sendChatPrompt(text, regenerate, previous) {
   const wantsVisual = /grafico|grafici|plot|chart|graph|draw|disegna|istogramma|histogram|mini-app|html|game|gioco|playable|giocabile|dashboard|widget|interactive|interattiv/i.test(text);
   // on a phone the canvas covers the chat: opening it before the answer exists hid the streaming text and Stop,
   // so there it opens when an artifact arrives
-  if (wantsVisual && window.innerWidth > 900) canvas.showLoading("Preparing Canvas...");
+  if (wantsVisual && isDesktop()) canvas.showLoading("Preparing Canvas...");
 
   state.sseSuperseded = false;
   state.activeRunSid = state.sessionId;
@@ -2929,9 +3093,9 @@ async function sendChatPrompt(text, regenerate, previous) {
           if (payload.notice) {
             const note = document.createElement("div");
             note.className = "step-notice";
-            note.setAttribute("role", "status");
             note.textContent = `⚠ ${payload.notice}`;
             timeline.after(note);
+            setTimeout(() => announce(note.textContent), 0); // read once translated, through the one live region
           }
           if (payload.tuning_notes && payload.tuning_notes.length) {
             const warn = document.createElement("span");
@@ -2955,6 +3119,7 @@ async function sendChatPrompt(text, regenerate, previous) {
           const totalSec = ((payload.total_generation_time_ms + payload.total_swap_time_ms) / 1000).toFixed(1);
           ribbonRow.classList.add("done");
           ribbonRow.innerHTML = `<span>✓</span><span>Completed in ${totalSec}s</span>`;
+          announce(t("Answer ready"));
 
           answerEl.style.color = "var(--text)";
           answerEl.innerHTML = "";
@@ -3103,6 +3268,7 @@ function offerResend(text, reason, els, { status = 0, network = false } = {}) {
   pendingResend = { text, els, sid: state.sessionId, network };
   if (resendText) resendText.textContent = `${t("Not sent:")} ${reason || t("connection error")}`;
   if (resendBar) resendBar.hidden = false;
+  if (resendText) announce(resendText.textContent); // the one live region (#143)
 }
 function dropFailedExchange(p) {
   p.els.forEach((el) => el.remove());
@@ -3168,13 +3334,15 @@ const drafts = createDrafts(promptInput, state.sessionId, {
     if (text.trim() && sid === state.sessionId && !state.chatTranscript.length && lastSession() !== sid) rememberSession(sid);
   },
 });
-// Esc closes the topmost overlay (modal, then mobile drawer)
+// Esc closes the topmost overlay (modal, then the chat drawer, then the Canvas sheet)
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (systemModal.classList.contains("open")) {
     closeModal();
   } else if (appShell.classList.contains("mobile-drawer-open")) {
     appShell.classList.remove("mobile-drawer-open");
+  } else if (canvasIsSheet() && !e.defaultPrevented) {
+    canvas.close();
   }
 });
 
@@ -3199,29 +3367,24 @@ promptInput.addEventListener("paste", async (e) => {
     }
   }
 });
-if (exportChatBtn) {
-  exportChatBtn.addEventListener("click", () => {
-    if (!state.chatTranscript.length) {
-      showToast("No messages to export yet");
-      return;
-    }
-    const md = state.chatTranscript
-      .map((m) => (m.role === "user" ? `## You\n\n${m.content}` : `## LocalMesh\n\n${m.content}`))
-      .join("\n\n---\n\n");
-    const blob = new Blob([`# LocalMesh Conversation Export\n\n${md}\n`], { type: "text/markdown;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `localmesh_${state.sessionId}.md`;
-    a.click();
-    URL.revokeObjectURL(url);
-    showToast("Conversation exported as Markdown");
-  });
+// Export the chat as Markdown: from the command palette (the top bar keeps only menu, title, search, Canvas)
+function exportChat() {
+  if (!state.chatTranscript.length) {
+    showToast("No messages to export yet");
+    return;
+  }
+  const md = state.chatTranscript
+    .map((m) => (m.role === "user" ? `## You\n\n${m.content}` : `## LocalMesh\n\n${m.content}`))
+    .join("\n\n---\n\n");
+  const blob = new Blob([`# LocalMesh Conversation Export\n\n${md}\n`], { type: "text/markdown;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `localmesh_${state.sessionId}.md`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast("Conversation exported as Markdown");
 }
-document.querySelectorAll(".example-btn").forEach((btn) => {
-  // example prompts are sent in the UI language so the answer comes back in it too
-  btn.addEventListener("click", () => sendPrompt(t(btn.dataset.prompt)));
-});
 
 // Mobile Bottom Navigation Bar (PWA)
 function setMobileNavActive(activeBtn) {
@@ -3264,7 +3427,7 @@ if (mNavSystem) {
 // Android back button / browser back: closes the open panel (settings, canvas, chat list) instead of leaving the app.
 // Any overlay that opens adds one history entry; closing it from the UI removes that entry again.
 (() => {
-  const isMobile = () => window.innerWidth <= 900;
+  const isMobile = () => !isDesktop();
   const hubPanel = document.getElementById("hubPanel");
   const paletteEl = () => document.getElementById("paletteBackdrop");
   const voiceEl = () => document.getElementById("voicePanel");
@@ -3316,8 +3479,18 @@ document.getElementById("voiceModeBtn")?.addEventListener("click", () => setTool
 // the dedicated button next to the dictation mic: the microphone types, the waveform talks
 document.getElementById("voiceModeQuickBtn")?.addEventListener("click", () => document.getElementById("voiceModeBtn")?.click());
 
-// Command palette (Ctrl+K / the search button): jump to a new chat, a settings section, Activity, Library, a chat
-initPalette();
+// Command palette (Ctrl+K; the top-bar search on desktop): jump to a new chat, a settings section, Activity, Library, a chat
+const palette = initPalette({
+  extraCommands: () => (state.chatTranscript.length
+    ? [{ group: t("Actions"), label: t("Export chat as Markdown"), ico: "download", run: exportChat, keys: "export esporta markdown" }]
+    : []),
+});
+// The top-bar search: the palette on desktop; below 1024 px the chat list opens with its search field focused
+document.getElementById("paletteBtn")?.addEventListener("click", () => {
+  if (isDesktop()) { palette.open(); return; }
+  appShell.classList.add("mobile-drawer-open");
+  setTimeout(() => sessionSearchEl.focus(), 30);
+});
 
 // Activity (jobs) and Library (everything made), in a panel over the chat
 const hub = initHub({
@@ -3342,8 +3515,8 @@ if ("serviceWorker" in navigator) {
     const bar = document.createElement("div");
     bar.id = "updateBanner";
     bar.className = "update-banner";
-    bar.setAttribute("role", "status");
     bar.innerHTML = `<span>${escapeHtml(t("A new version of LocalMesh is ready."))}</span>`;
+    announce(t("A new version of LocalMesh is ready."));
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn-pull";
@@ -3492,8 +3665,21 @@ window.addEventListener("localmesh:run-blender", async (e) => {
   window.visualViewport && window.visualViewport.addEventListener("resize", render);
 })();
 
+// Home: greeting + actions from what the node can do (home.js); refreshed when the chat list or media change
+home_ = initHome({
+  media,
+  openSession: async (sid) => {
+    if ((await restoreSession(sid)) === "missing") showToast(t("This chat no longer exists."));
+  },
+  startVoice: () => document.getElementById("voiceModeBtn")?.click(),
+  focusPrompt: () => promptInput.focus(),
+  chatReady,
+});
+window.addEventListener("lm:media-changed", () => home_.render());
+
 initOnDeviceUI();
 hydrateIcons();
+watchAnnounce();
 startI18n();
 initPreferences();
 renderActiveModeChips();

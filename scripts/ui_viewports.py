@@ -3,10 +3,13 @@
     localmesh serve --port 8765 &
     python scripts/ui_viewports.py http://127.0.0.1:8765 OUT_DIR
 
-For every viewport it captures: empty chat, answered chat, canvas open, drawer open, control center,
+For every viewport it captures: empty chat (Home), answered chat, canvas open, drawer open, control center,
 and a "keyboard open" variant (reduced height). It also prints automatic layout checks:
-horizontal overflow, controls narrower than 40px tap size, elements clipped off-screen,
-overlap between the composer and the bottom navigation.
+horizontal overflow, controls narrower than 32px, elements clipped off-screen,
+overlap between the composer and the bottom navigation, and the D7 layout per breakpoint
+(cover < 600 px, opened 600-1023 px: bottom navigation, Canvas as a sheet; desktop >= 1024 px: sidebar,
+Canvas beside the chat with a 56 px rail and a resize handle), primary touch targets of 44 px below 1024 px,
+and focused controls never hidden behind the top bar or the bottom navigation (WCAG 2.4.11).
 """
 
 from __future__ import annotations
@@ -39,7 +42,14 @@ VIEWPORTS = {
     "fold8ultra-cover": (412, 960),
     "fold8ultra-main-landscape": (954, 859),
     "fold8ultra-main-portrait": (859, 954),
+    # the D7 reference frames: Fold closed, Fold opened, the smallest desktop, a laptop
+    "fold8-cover-d7": (411, 880),
+    "fold8-opened-d7": (820, 900),
+    "fold8-opened-wide": (884, 1000),
+    "desktop-1024": (1024, 768),
+    "desktop-1440": (1440, 900),
 }
+DESKTOP_MIN = 1024
 
 AUDIT_JS = r"""
 () => {
@@ -56,7 +66,7 @@ AUDIT_JS = r"""
     if (!visible(el)) continue;
     const r = el.getBoundingClientRect();
     if (r.right < 0 || r.left > vw || r.bottom < 0 || r.top > vh) continue;  // off-screen drawers
-    if (el.closest('.sidebar') && !document.querySelector('.app-shell.mobile-drawer-open') && vw <= 900) continue;
+    if (el.closest('.sidebar') && !document.querySelector('.app-shell.mobile-drawer-open') && vw < 1024) continue;
     if (Math.min(r.width, r.height) < 32) out.smallTargets.push(label(el) + ` ${Math.round(r.width)}x${Math.round(r.height)}`);
     if ((r.right > vw + 1 || r.left < -1) && !inScroller(el)) out.offscreen.push(label(el));
   }
@@ -72,7 +82,58 @@ AUDIT_JS = r"""
     if (el.scrollHeight > el.clientHeight + 1) out.squashed.push(label(el) + ` ${el.clientHeight}px of ${el.scrollHeight}px`);
   }
   out.smallTargets = [...new Set(out.smallTargets)].slice(0, 12);
+  // D7 layout: which pieces are on screen at this width
+  const shell = document.querySelector('.app-shell');
+  const canvasOpen = shell.classList.contains('canvas-open');
+  const pane = document.getElementById('canvasPane'), handle = document.getElementById('splitHandle');
+  const rail = document.querySelector('.sidebar-rail');
+  out.layout = {
+    nav: Boolean(nav && visible(nav)),
+    canvasOpen,
+    sheet: canvasOpen && getComputedStyle(pane).position === 'fixed',
+    rail: Boolean(rail && visible(rail)) ? Math.round(rail.parentElement.getBoundingClientRect().width) : 0,  // the sidebar column
+    handle: Boolean(handle && visible(handle)),
+    sidebarInFlow: getComputedStyle(document.querySelector('.sidebar')).position !== 'fixed',
+    navWidth: nav && visible(nav) ? Math.round(nav.lastElementChild.getBoundingClientRect().right - nav.firstElementChild.getBoundingClientRect().left) : 0,
+    feedWidth: Math.round(document.getElementById('feedInner').getBoundingClientRect().width),
+  };
+  // primary touch targets below 1024 px: 44 px (top bar and bottom navigation); 24 px minimum everywhere
+  out.touch = [];
+  for (const el of document.querySelectorAll('.topbar-btn, #activeTargetPill, #toggleCanvasBtn, .mobile-nav-btn')) {
+    if (!visible(el) || el.closest('[inert]')) continue;
+    const r = el.getBoundingClientRect();
+    const need = vw < 1024 ? 44 : 24;
+    if (r.top > vh || r.bottom < 0) continue;
+    if (Math.min(r.width, r.height) < need - 0.5) out.touch.push(label(el) + ` ${Math.round(r.width)}x${Math.round(r.height)} < ${need}`);
+  }
   return out;
+}
+"""
+
+# Focus every control of the page (not inside a closed layer) and check it is not covered by the top bar or the
+# bottom navigation when focused (WCAG 2.4.11 Focus Not Obscured). Returns the covered ones.
+OBSCURED_JS = r"""
+() => {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const bars = [...document.querySelectorAll('.topbar, .mobile-nav')].filter((b) => b.getClientRects().length && getComputedStyle(b).display !== 'none');
+  const out = [];
+  const sel = 'button:not([disabled]), a[href], input:not([type=hidden]), select, textarea, [tabindex="0"]';
+  const prev = document.activeElement;
+  for (const el of [...document.querySelectorAll(sel)].slice(0, 160)) {
+    if (bars.some((b) => b.contains(el))) continue;
+    const cs = getComputedStyle(el);
+    if (!el.getClientRects().length || cs.visibility === 'hidden' || el.closest('[hidden], [inert], .sidebar') && !document.querySelector('.mobile-drawer-open')) continue;
+    el.focus({ preventScroll: false });
+    if (document.activeElement !== el) continue;
+    const r = el.getBoundingClientRect();
+    if (r.bottom <= 0 || r.top >= vh || r.width === 0) continue;
+    const cx = Math.min(vw - 1, Math.max(0, r.left + r.width / 2)), cy = Math.min(vh - 1, Math.max(0, r.top + r.height / 2));
+    const hit = document.elementFromPoint(cx, cy);
+    const bar = hit && bars.find((b) => b.contains(hit));
+    if (bar) out.push(((el.id && '#' + el.id) || el.className || el.tagName) + ' under ' + (bar.className.split(' ')[0]));
+  }
+  if (prev && prev.focus) prev.focus();
+  return [...new Set(out)].slice(0, 8);
 }
 """
 
@@ -94,13 +155,18 @@ with sync_playwright() as p:
             path = f"{OUT}/{name}--{state}.png"
             page.screenshot(path=path)
             shots[state] = page.evaluate(AUDIT_JS)
+            if state in {"1-empty", "2-answer"}:
+                shots[state]["obscured"] = page.evaluate(OBSCURED_JS)
 
         snap("1-empty")
         page.fill("#promptInput", "Crea un gioco snake in HTML")
         page.keyboard.press("Enter")
         page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
         page.wait_for_timeout(500)
-        # the app may auto-open the canvas; close it to see the chat first
+        # the app may auto-open the canvas; open it otherwise (its top-bar button exists once there is a result)
+        if not page.locator(".app-shell.canvas-open").count() and page.locator("#toggleCanvasBtn:not([hidden])").count():
+            page.evaluate("document.getElementById('toggleCanvasBtn').click()")
+            page.wait_for_timeout(400)
         if page.locator(".app-shell.canvas-open").count():
             snap("3-canvas")
             page.evaluate("document.getElementById('canvasCloseBtn').click()")
@@ -143,6 +209,27 @@ for vp, data in report.items():
             problems.append(f"{vp}/{state}: squashed {a['squashed'][:3]}")
         if state in {"1-empty", "2-answer", "3-canvas"} and a["smallTargets"]:
             problems.append(f"{vp}/{state}: small targets {a['smallTargets'][:3]}")
+        if state in {"1-empty", "2-answer"} and a.get("touch"):
+            problems.append(f"{vp}/{state}: touch targets {a['touch'][:3]}")
+        if a.get("obscured"):
+            problems.append(f"{vp}/{state}: focus obscured {a['obscured'][:3]}")
+        # D7 breakpoints (the keyboard state shrinks the height, which hides the navigation on purpose)
+        w = VIEWPORTS[vp][0]
+        lay = a.get("layout") or {}
+        if state in {"1-empty", "2-answer"}:
+            if w < DESKTOP_MIN and (not lay.get("nav") or lay.get("sidebarInFlow")):
+                problems.append(f"{vp}/{state}: below {DESKTOP_MIN}px expected the bottom navigation and the sidebar as a drawer")
+            if w >= DESKTOP_MIN and (lay.get("nav") or not lay.get("sidebarInFlow")):
+                problems.append(f"{vp}/{state}: from {DESKTOP_MIN}px expected the sidebar and no bottom navigation")
+            if 600 <= w < DESKTOP_MIN and lay.get("navWidth", 0) > 581:
+                problems.append(f"{vp}/{state}: bottom navigation {lay['navWidth']}px wide (max 580)")
+            if lay.get("feedWidth", 0) > 761:
+                problems.append(f"{vp}/{state}: reading column {lay['feedWidth']}px (max 760)")
+        if state == "3-canvas":
+            if w < DESKTOP_MIN and not lay.get("sheet"):
+                problems.append(f"{vp}/{state}: below {DESKTOP_MIN}px the Canvas should be a sheet over the chat")
+            if w >= DESKTOP_MIN and (lay.get("sheet") or lay.get("rail") != 56 or not lay.get("handle")):
+                problems.append(f"{vp}/{state}: desktop Canvas expects a 56px rail and the split handle ({lay})")
 for line in problems:
     print("FAIL", line)
 print(f"RESULT: {'OK' if not problems else str(len(problems)) + ' problem(s)'} on {len(report)} viewports")
