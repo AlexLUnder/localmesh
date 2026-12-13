@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from localmesh.hardware.profiler import HardwareProfiler
-from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerStreamBroken
+from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerDecision, PeerStreamBroken
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import MockBackend
@@ -77,7 +77,8 @@ def _pipeline(monkeypatch, order: list[MeshPeer]):
     def select(role, tier, exclude=None, **_k):
         return next((p for p in order if p.name not in (exclude or set())), None)
 
-    monkeypatch.setattr(mesh, "select_remote_peer", select)
+    # the pipeline asks decide_peer (the decision the route preview shares)
+    monkeypatch.setattr(mesh, "decide_peer", lambda role, tier, **k: PeerDecision(select(role, tier, **k), "test"))
     return CollaborationPipeline(ModelRegistry.load_default(), profile, ModelPoolManager(MockBackend(), profile), mesh=mesh)
 
 

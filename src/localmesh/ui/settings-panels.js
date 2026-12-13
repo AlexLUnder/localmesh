@@ -326,6 +326,97 @@ export function initCustomModels() {
   loadCustomModels();
 }
 
+// ---- Capability catalogue (#148): each node's state and what it can do (Settings -> Network and devices) ----
+const PEER_STATE = {
+  configured: () => t("Not reached yet"),
+  reachable: () => t("Reachable, nothing ready"),
+  ready: () => t("Ready"),
+  busy: () => t("Busy"),
+  unauthorized: () => t("Access refused"),
+  offline: () => t("Offline"),
+  incompatible: () => t("Incompatible version"),
+  limited: () => t("Older version, limited info"),
+};
+const PEER_STATE_HINT = {
+  configured: () => t("Saved, not contacted yet: the first check runs in the background."),
+  unauthorized: () => t("It refuses this node's token: pair the two nodes again with a PIN."),
+  incompatible: () => t("It speaks another LocalMesh protocol: update both nodes."),
+  limited: () => t("An older LocalMesh: it works, but tells less about what it can do."),
+  offline: () => t("No answer: it may be off, asleep or on another network."),
+};
+const FUNCTION_LABEL = {
+  chat: () => t("Chat"),
+  images: () => t("Images"),
+  video: () => t("Video"),
+  music: () => t("Music"),
+  parts: () => t("3D part"),
+  speech: () => t("Voice"),
+  embeddings: () => t("Search by meaning"),
+};
+const FUNCTION_STATE = {
+  busy: () => t("busy"),
+  configured: () => t("not ready"),
+  missing: () => t("missing"),
+};
+
+export function peerStateLabel(state) {
+  return (PEER_STATE[state] || PEER_STATE.configured)();
+}
+
+/** One chip per function the node has (off ones are left out): name, the chat model, limits, readiness. */
+export function capabilityChips(functions) {
+  const out = [];
+  for (const [name, label] of Object.entries(FUNCTION_LABEL)) {
+    const fn = functions?.[name];
+    if (!fn || fn.state === "off") continue;
+    let text = label();
+    if (name === "chat") {
+      const main = (fn.models || []).find((m) => (m.roles || []).some((r) => r !== "vision")) || (fn.models || [])[0];
+      if (main?.name) text += ` · ${main.name}`;
+    }
+    if (name === "video" && fn.max_seconds) text += ` · ≤${fn.max_seconds} s`;
+    if (name === "music" && fn.max_seconds) text += ` · ≤${Math.round(fn.max_seconds / 60)} min`;
+    if (name === "images" && fn.max_size) text += ` · ${fn.max_size}`;
+    const st = FUNCTION_STATE[fn.state];
+    if (st) text += ` (${st()}${fn.missing ? `: ${fn.missing}` : ""})`;
+    out.push(`<span class="cap-chip" data-state="${escapeHtml(fn.state)}" data-no-i18n>${escapeHtml(text)}</span>`);
+  }
+  return out.join("");
+}
+
+/** The catalogue part of a peer row: state badge, what it can do, version. */
+export function peerCatalogueHtml(entry) {
+  if (!entry) return "";
+  const state = entry.state || "configured";
+  const hint = PEER_STATE_HINT[state] ? PEER_STATE_HINT[state]() : "";
+  const version = entry.app_version ? `LocalMesh ${entry.app_version}` : "";
+  const chips = capabilityChips(entry.functions);
+  return `<div class="device-cat">
+      <span class="device-state" data-state="${escapeHtml(state)}">${escapeHtml(peerStateLabel(state))}</span>
+      ${version ? `<span class="hint" data-no-i18n>${escapeHtml(version)}</span>` : ""}
+    </div>
+    ${chips ? `<div class="cap-chips">${chips}</div>` : ""}
+    ${hint ? `<div class="hint">${escapeHtml(hint)}</div>` : ""}`;
+}
+
+/** This node's own capabilities, above the peers. */
+export function renderSelfCaps(el, self) {
+  if (!el) return;
+  if (!self) { el.innerHTML = ""; return; }
+  const state = self.status === "ready" ? "ready" : self.status === "busy" ? "busy" : "reachable";
+  el.innerHTML = `<div class="mesh-row device-row">
+      <div class="device-main">
+        <div class="row"><strong data-no-i18n>${escapeHtml(self.node_name || t("This node"))}</strong>
+          <span class="hint">${escapeHtml(t("This node"))}</span></div>
+        <div class="device-cat">
+          <span class="device-state" data-state="${state}">${escapeHtml(peerStateLabel(state))}</span>
+          <span class="hint" data-no-i18n>LocalMesh ${escapeHtml(self.app_version || "")}</span>
+        </div>
+        <div class="cap-chips">${capabilityChips(self.functions)}</div>
+      </div>
+    </div>`;
+}
+
 // Device tokens: one revocable access link per device (owner only; hidden when the server has no token).
 export function renderDeviceList(data) {
   const card = document.getElementById("deviceCard");

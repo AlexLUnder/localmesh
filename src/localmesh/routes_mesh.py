@@ -23,6 +23,11 @@ from localmesh.updater import apply_app_update, check_app_update
 
 
 def register(app, ctx) -> None:
+    from localmesh.node_caps import CachedCapabilities
+
+    #: this node's capabilities, a few seconds of cache (the route preview asks often; the image worker is probed)
+    ctx.node_capabilities = CachedCapabilities(lambda: ctx)
+
     @app.get("/api/devices")
     def list_devices(request: Request) -> dict:
         ctx._require_owner(request)
@@ -68,6 +73,23 @@ def register(app, ctx) -> None:
             "preferred_node": coord.preferred_node,
             "peers": [p.model_dump() for p in probed],
             "advice": advice.model_dump(),
+        }
+
+    @app.get("/api/node/capabilities")
+    def node_capabilities() -> dict:
+        """What this node can do, for the other mesh nodes (peer scope). Never a token, a worker URL or a path."""
+        return ctx.node_capabilities()
+
+    @app.get("/api/mesh/catalogue")
+    def mesh_catalogue() -> dict:
+        """This node and every peer with its state and what it can do, from the background-refreshed cache (a
+        peer is never asked on this request: one not fetched yet shows as "configured")."""
+        coord: MeshCoordinator = ctx.state["mesh"]
+        return {
+            "self": ctx.node_capabilities(),
+            "preferred_node": coord.preferred_node,
+            "peers": ctx.peer_catalogue.snapshot(),
+            "ttl_s": ctx.peer_catalogue.ttl_s,
         }
 
     @app.get("/api/mesh/advice")

@@ -12,13 +12,13 @@ from pydantic import BaseModel
 from localmesh.hardware.profiler import HardwareProfile
 from localmesh.orchestrator.handoff import HandoffPacket, StepResult, extract_best_html_block, extract_best_python_block
 from localmesh.orchestrator.router import RoutePlan, TaskRouter, detect_3d_intent, detect_diagram_intent, _kw
-from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.registry.catalog import ModelRegistry, ModelSpec, SpecialistRole
 from localmesh.runtime.code_exec import execute_python_in_tempdir, validate_html_js
 from localmesh.runtime.pool import ModelPoolManager, PoolStats
 
 if TYPE_CHECKING:
     from localmesh.mcp.client import MCPClientManager
-    from localmesh.mesh.coordinator import MeshCoordinator
+    from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
 
 
 _MCP_CALL_RE = re.compile(r"<mcp_call>\s*(\{.*?\})\s*</mcp_call>", re.DOTALL | re.IGNORECASE)
@@ -35,6 +35,30 @@ class PipelineRunResult(BaseModel):
     pool_stats: PoolStats
     total_generation_time_ms: float
     total_swap_time_ms: float
+
+
+class StepRoute:
+    """One step of a route: `peer` (None = this node, with `local_model`), the reason code, or a refusal."""
+
+    __slots__ = ("role", "peer", "reason", "refusal", "local_model")
+
+    def __init__(self, *, role: SpecialistRole, peer: Optional[MeshPeer] = None, reason: str = "",
+                 refusal: Optional[str] = None, local_model: Optional[ModelSpec] = None) -> None:
+        self.role = role
+        self.peer = peer
+        self.reason = reason
+        self.refusal = refusal
+        self.local_model = local_model
+
+
+class RoutePreview:
+    """Where a request would run: its steps in order, or the refusal a send would get."""
+
+    def __init__(self, *, steps: list[StepRoute], refusal: Optional[str] = None, estimated_plan: bool = False) -> None:
+        self.steps = steps
+        self.refusal = refusal
+        #: the specialists were guessed by the keyword router (the router model picks them at send time)
+        self.estimated_plan = estimated_plan
 
 
 StepStartCallback = Callable[[int, int, SpecialistRole, str], None]
@@ -198,6 +222,72 @@ class CollaborationPipeline:
             except Exception as exc:
                 handoff.artifacts["mcp_error"] = str(exc)
 
+    # -- routing: one set of functions for the scheduler (run) and the route preview ------------------------
+    def plan_steps(
+        self,
+        user_request: str,
+        *,
+        routing_prompt: Optional[str] = None,
+        has_images: bool = False,
+        use_router_model: bool = True,
+        explicit_roles: Optional[list[SpecialistRole]] = None,
+    ) -> RoutePlan:
+        """The specialists a request goes through, in order (what `run` executes and the preview shows)."""
+        if explicit_roles:
+            return RoutePlan(
+                steps=explicit_roles,
+                rationale="Explicitly specified specialist sequence.",
+                used_router_model=False,
+            )
+        if has_images:
+            return RoutePlan(
+                steps=[SpecialistRole.VISION],
+                rationale="Image attached; routing directly to the multimodal Vision specialist.",
+                used_router_model=False,
+            )
+        return self.router.plan(routing_prompt or user_request, use_model=use_router_model)
+
+    def route_step(self, role: SpecialistRole, *, exclude: Optional[set[str]] = None,
+                   preferred: Optional[str] = None) -> StepRoute:
+        """Where one step runs: a mesh peer, or this node (`peer` None), or a refusal for a forced peer that cannot
+        be used. `run` and `preview_route` both call this, so the preview is the scheduler's own decision."""
+        if self.mesh is None:
+            return StepRoute(role=role, peer=None, reason="single_node")
+        decision = self.mesh.decide_peer(role, int(self.profile.tier), exclude=exclude, preferred=preferred)
+        return StepRoute(role=role, peer=decision.peer, reason=decision.reason, refusal=decision.refusal)
+
+    def local_model_for(self, role: SpecialistRole) -> ModelSpec:
+        """The model this node uses for a step it runs itself."""
+        return self.registry.select_best_model(role, self.profile, prefer_available=True)
+
+    def preview_route(
+        self,
+        user_request: str,
+        *,
+        routing_prompt: Optional[str] = None,
+        has_images: bool = False,
+        use_router_model: bool = False,
+        explicit_roles: Optional[list[SpecialistRole]] = None,
+        preferred: Optional[str] = None,
+    ) -> RoutePreview:
+        """Where a request would run, without running it. With the router model on, the specialists come from the
+        keyword router (asking the model would cost a generation); the node decision is the scheduler's own."""
+        plan = self.plan_steps(user_request, routing_prompt=routing_prompt, has_images=has_images,
+                               use_router_model=False, explicit_roles=explicit_roles)
+        steps: list[StepRoute] = []
+        for role in plan.steps:
+            route = self.route_step(role, preferred=preferred)
+            if route.refusal:
+                return RoutePreview(steps=[route], refusal=route.refusal,
+                                    estimated_plan=bool(use_router_model and not explicit_roles and not has_images))
+            if route.peer is None:
+                try:
+                    route.local_model = self.local_model_for(role)
+                except (RuntimeError, ValueError):
+                    route.local_model = None
+            steps.append(route)
+        return RoutePreview(steps=steps, estimated_plan=bool(use_router_model and not explicit_roles and not has_images))
+
     def run(
         self,
         user_request: str,
@@ -217,20 +307,8 @@ class CollaborationPipeline:
         on_token: Optional[StepTokenCallback] = None,
     ) -> PipelineRunResult:
         """Route, execute specialists sequentially with hot-swapping, and return the result."""
-        if explicit_roles:
-            plan = RoutePlan(
-                steps=explicit_roles,
-                rationale="Explicitly specified specialist sequence.",
-                used_router_model=False,
-            )
-        elif attached_images:
-            plan = RoutePlan(
-                steps=[SpecialistRole.VISION],
-                rationale="Image attached; routing directly to the multimodal Vision specialist.",
-                used_router_model=False,
-            )
-        else:
-            plan = self.router.plan(routing_prompt or user_request, use_model=use_router_model)
+        plan = self.plan_steps(user_request, routing_prompt=routing_prompt, has_images=bool(attached_images),
+                               use_router_model=use_router_model, explicit_roles=explicit_roles)
 
         handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
         total_steps = len(plan.steps)
@@ -378,7 +456,12 @@ class CollaborationPipeline:
 
                 tried: set[str] = set()
                 for _attempt in range(3):
-                    remote_peer = self.mesh.select_remote_peer(role, int(self.profile.tier), exclude=set(tried))
+                    route = self.route_step(role, exclude=set(tried))
+                    if route.refusal:
+                        from localmesh.mesh.coordinator import ForcedPeerUnavailable
+
+                        raise ForcedPeerUnavailable(route.refusal)
+                    remote_peer = route.peer
                     if remote_peer is None or remote_peer.name in tried:
                         break
                     tried.add(remote_peer.name)
@@ -426,7 +509,7 @@ class CollaborationPipeline:
                     )
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                model = self.registry.select_best_model(role, self.profile, prefer_available=True)
+                model = self.local_model_for(role)
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
 

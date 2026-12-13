@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx
 
 from localmesh.hardware.profiler import HardwareProfiler
-from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
+from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerDecision
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.backend import MockBackend
@@ -19,7 +19,8 @@ def _pipeline_with_failing_peer(monkeypatch, status: int | None):
     registry = ModelRegistry.load_default()
     peer = MeshPeer(name="alexlunder", url="http://100.96.72.125:8000", engine="localmesh", tier=2)
     mesh = MeshCoordinator(peers=[peer])
-    monkeypatch.setattr(mesh, "select_remote_peer", lambda role, tier, **k: peer if role == SpecialistRole.CODER else None)
+    monkeypatch.setattr(mesh, "decide_peer",
+                        lambda role, tier, **k: PeerDecision(peer if role == SpecialistRole.CODER else None, "test"))
 
     def failing(*a, **k):
         if status is None:

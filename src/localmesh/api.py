@@ -36,7 +36,7 @@ from localmesh.compat import (
 )
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.mcp.client import MCPClientManager
-from localmesh.mesh.coordinator import MeshCoordinator, is_self_url, local_addresses
+from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, is_self_url, local_addresses
 from localmesh.mesh.discovery import LANDiscoveryResponder, PairingManager
 from localmesh.orchestrator.artifacts import UIArtifact, extract_artifacts_from_run
 from localmesh.orchestrator.doc_parser import parse_binary_document
@@ -225,6 +225,23 @@ class StreamRunRequest(BaseModel):
     regenerate: bool = False
 
 
+class RoutePreviewRequest(BaseModel):
+    """POST /api/route/preview: the inputs of a send, to say where it would run."""
+
+    #: chat (the pipeline), a Create mode (image / video / music / part), or on_device (the browser's own model)
+    mode: Literal["chat", "image", "video", "music", "part", "on_device"] = "chat"
+    profile: str = "general"
+    roles: Optional[list[str]] = None
+    use_router_model: bool = False
+    #: the text typed so far (the keyword router picks the specialists from it); may be empty
+    prompt: str = Field(default="", max_length=20000)
+    session_id: Optional[str] = None
+    #: what is attached: images go to the vision specialist on this node
+    attachments: Literal["none", "files", "images"] = "none"
+    #: a what-if execution target ("auto", "local" or a peer name); default: the saved one, as a send uses
+    node: Optional[str] = Field(default=None, max_length=80)
+
+
 class BenchRunRequest(BaseModel):
     #: catalog model ids to measure; default: every usable text model (one run per weights file)
     model_ids: Optional[list[str]] = None
@@ -407,6 +424,7 @@ _ALLOWED_UI_ASSETS = {
     "state.js": "application/javascript; charset=utf-8",
     "library-media.js": "application/javascript; charset=utf-8",
     "composer.js": "application/javascript; charset=utf-8",
+    "route-line.js": "application/javascript; charset=utf-8",
     "qrcode.js": "application/javascript; charset=utf-8",
     "marked.min.js": "application/javascript; charset=utf-8",
     "purify.min.js": "application/javascript; charset=utf-8",
@@ -421,6 +439,18 @@ _ALLOWED_UI_ASSETS = {
 
 def _format_sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def resolve_explicit_roles(roles: Optional[list[str]], profile: str) -> Optional[list[SpecialistRole]]:
+    """The specialists a send names (its pipeline preset), else its work mode's own, else None (the router picks).
+    Shared by the chat run and the route preview."""
+    if roles:
+        try:
+            return [SpecialistRole(r.strip().lower()) for r in roles if r.strip()]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid specialist role: {exc}") from exc
+    work_profile = get_work_profile(profile)
+    return list(work_profile.preferred_roles) if work_profile.preferred_roles else None
 
 
 def iter_pipeline_sse(
@@ -445,14 +475,7 @@ def iter_pipeline_sse(
     saved chat and the memory keep the person's own words. `answer_filter` cleans the answer before it is saved
     and returned (e.g. the voice mode's expression tags)."""
     work_profile = get_work_profile(req.profile)
-    explicit_roles: Optional[list[SpecialistRole]] = None
-    if req.roles:
-        try:
-            explicit_roles = [SpecialistRole(r.strip().lower()) for r in req.roles if r.strip()]
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid specialist role: {exc}") from exc
-    elif work_profile.preferred_roles:
-        explicit_roles = list(work_profile.preferred_roles)
+    explicit_roles = resolve_explicit_roles(req.roles, req.profile)
 
     base_prompt = f"{work_profile.guidance}\n\n{req.prompt}" if work_profile.guidance else req.prompt
     if guidance:
@@ -798,7 +821,8 @@ def _scope_allows(scope: str, method: str, path: str) -> bool:
     if scope == "api":  # the model APIs: OpenAI (/v1), the image worker (/flux), Ollama's chat endpoints, GPU leases
         return path.startswith("/flux/") or path in _OLLAMA_PATHS or path == "/api/gpu" or path.startswith("/api/gpu/leases")
     if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs
-        return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender"}) or (
+        return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender",
+                                             "/api/node/capabilities"}) or (
             method == "POST" and path == "/api/tools/blender/run")
     return False
 
@@ -1176,6 +1200,12 @@ def create_app(
             mesh_coord.save_state(mesh_state_path)
         except Exception:
             _log.exception("could not save the mesh state")
+    # what each peer can do (GET /api/node/capabilities on each), fetched in the background; the scheduler reads
+    # its states (a peer refusing our token is never picked, a forced one is refused with the reason)
+    from localmesh.mesh.catalogue import PeerCatalogue
+
+    peer_catalogue = PeerCatalogue(mesh_coord)
+    mesh_coord.peer_states = peer_catalogue.state_of
     mcp_mgr = mcp_client if mcp_client is not None else MCPClientManager.load_default()
     def _issue_peer_token(joiner: Optional[str]) -> Optional[str]:
         """A paired node gets its own revocable token with the peer scope, never the owner's main token."""
@@ -1309,6 +1339,8 @@ def create_app(
         install_access_log_redaction()  # after uvicorn configured its loggers
         if lan_responder is not None:
             lan_responder.start()
+        if mesh_coord.peers:
+            peer_catalogue.refresh_in_background()  # the first catalogue, so Devices does not start "configured"
         try:
             yield
         finally:
@@ -2286,6 +2318,101 @@ def create_app(
                 "error": entry.get("error", ""),
             }
 
+    def _node_name() -> str:
+        import platform
+
+        return (platform.node() or "").split(".")[0][:40] or "this node"
+
+    _ROUTE_WHY = {
+        "forced_peer": "Execution target: {peer}.",
+        "auto_peer": "Auto: {peer} is the best node for this right now.",
+        "local_only": "Execution target: this device only.",
+        "vision_local": "Images are answered on this node (they are not sent to other nodes yet).",
+        "no_better_peer": "Auto: no other node is better for this right now.",
+        "no_peer": "No other node is configured.",
+        "single_node": "No other node is configured.",
+        "forced_failed": "The pinned node failed this step.",
+        "media_local": "Images, video, music and parts are made on this node.",
+        "on_device": "Runs in this browser, on your device.",
+    }
+
+    def _peer_model_label(peer: MeshPeer, role: SpecialistRole) -> str:
+        """The model a peer uses for a role: from its catalogue entry when known, else what is sent to it."""
+        if peer.engine == "openai":
+            return str(peer.model_map.get(role.value) or "localmesh-auto")
+        entry = peer_catalogue.entry_of(peer.name) or {}
+        chat = (entry.get("functions") or {}).get("chat") or {}
+        for m in chat.get("models") or []:
+            if role.value in (m.get("roles") or []):
+                return str(m.get("name") or m.get("id") or role.value)
+        return role.value
+
+    def _media_route(kind: str) -> dict[str, Any]:
+        caps = app.state.ctx.node_capabilities()  # routes_mesh sets it (GET /api/node/capabilities, cached)
+        fn = (caps.get("functions") or {}).get({"image": "images", "part": "parts"}.get(kind, kind)) or {}
+        return {"where": "local", "node": _node_name(), "model": fn.get("model"), "reason": "media_local",
+                "function_state": fn.get("state", "off"), "missing": fn.get("missing")}
+
+    def _route_preview(req: "RoutePreviewRequest") -> dict[str, Any]:
+        """Where a send with these inputs would run (the scheduler's own decision, see CollaborationPipeline.
+        preview_route). Never runs anything."""
+        mesh_on = bool(mesh_coord.peers)
+        pref = (req.node or mesh_coord.preferred_node or "auto").strip() or "auto"
+        base: dict[str, Any] = {"mesh": mesh_on, "preferred_node": pref, "refused": False, "refusal": None,
+                                "steps": [], "estimated_plan": False, "node_state": None}
+        if req.mode == "on_device":
+            out = {**base, "where": "device", "node": None, "model": None, "reason": "on_device"}
+        elif req.mode != "chat":
+            out = {**base, **_media_route(req.mode)}
+        else:
+            explicit_roles = resolve_explicit_roles(req.roles, req.profile)
+            sid = req.session_id
+            has_images = req.attachments == "images" or bool(memory.get_images(sid) if sid else [])
+            routing = memory.build_routing_context(sid, req.prompt) if sid else req.prompt
+            preview = state["pipeline"].preview_route(
+                req.prompt, routing_prompt=routing, has_images=has_images, use_router_model=req.use_router_model,
+                explicit_roles=explicit_roles, preferred=req.node)
+            steps = []
+            for st in preview.steps:
+                if st.refusal:
+                    steps.append({"role": st.role.value, "where": "refused", "node": pref, "model": None,
+                                  "reason": st.reason})
+                elif st.peer is not None:
+                    steps.append({"role": st.role.value, "where": "peer", "node": st.peer.name,
+                                  "model": _peer_model_label(st.peer, st.role), "reason": st.reason})
+                else:
+                    steps.append({"role": st.role.value, "where": "local", "node": _node_name(),
+                                  "model": st.local_model.name if st.local_model is not None else None,
+                                  "reason": st.reason})
+            if preview.refusal:
+                out = {**base, "where": "refused", "node": pref, "model": None,
+                       "reason": steps[0]["reason"] if steps else "refused", "refused": True,
+                       "refusal": preview.refusal, "steps": steps}
+            else:
+                last = steps[-1] if steps else {"where": "local", "node": _node_name(), "model": None,
+                                                "reason": "single_node"}
+                out = {**base, "where": last["where"], "node": last["node"], "model": last["model"],
+                       "reason": last["reason"], "steps": steps, "estimated_plan": preview.estimated_plan}
+                if last["where"] == "peer":
+                    out["node_state"] = peer_catalogue.state_of(str(last["node"]))
+        why = _ROUTE_WHY.get(out.get("reason") or "", "")
+        out["message"] = out["refusal"] or why.format(peer=out.get("node") or "")
+        return out
+
+    def _forced_refusal(req: StreamRunRequest) -> Optional[str]:
+        """The refusal a send gets when it is pinned to a peer that cannot be used (same text as the preview)."""
+        pref = (mesh_coord.preferred_node or "auto").strip().lower()
+        if pref in ("auto", "local"):
+            return None
+        preview = _route_preview(RoutePreviewRequest(mode="chat", profile=req.profile, roles=req.roles,
+                                                     use_router_model=req.use_router_model, prompt=req.prompt[:20000],
+                                                     session_id=req.session_id))
+        return preview["refusal"]
+
+    @app.post("/api/route/preview")
+    def route_preview(req: RoutePreviewRequest) -> dict:
+        return _route_preview(req)
+
     def _run_stream(req: StreamRunRequest, *, guidance: Optional[str] = None,
                     answer_filter: Optional[Callable[[str], str]] = None,
                     exclusive: bool = False) -> tuple[Iterator[str], threading.Event]:
@@ -2294,6 +2421,10 @@ def create_app(
         `exclusive` (the chat): one generating turn per chat. A second send while one runs (another device or
         tab) gets 409 instead of overwriting the first turn's state and cancel; the other device can follow the
         running answer with /api/run/status."""
+        refusal = _forced_refusal(req)
+        if refusal:
+            # the route preview said so with the same words: nothing is run elsewhere without saying so (D4)
+            raise HTTPException(status_code=503, detail=refusal)
         _ensure_external_reservation()
         cancel_ev = threading.Event()
         run_entry: Optional[dict[str, Any]] = None

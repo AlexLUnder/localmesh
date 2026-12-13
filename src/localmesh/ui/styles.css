@@ -1327,6 +1327,27 @@ details.think-block summary {
 #toolsMenuBtn[aria-expanded="true"] .ui-ico { transform: rotate(45deg); } /* + becomes × while the menu is open */
 #toolsMenuBtn[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
 /* a send that failed: the prompt is kept and can be sent again */
+/* the route line (#150): where the next message runs; one quiet line above the chips, ellipsis when long */
+.route-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 4px 4px;
+  font-size: var(--fs-xs);
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.route-line[hidden] { display: none; }
+.route-line > span { overflow: hidden; text-overflow: ellipsis; }
+.route-line .route-node { color: var(--text); flex: 0 0 auto; max-width: 45%; }
+.route-line .route-model { flex: 1 1 auto; min-width: 0; }
+.route-line svg { flex: 0 0 auto; }
+.route-line[data-state="peer"] svg { color: var(--accent); }
+.route-line[data-state="refused"] { color: var(--err); white-space: normal; }
+.route-line[data-state="refused"] > span { overflow: visible; }
+
 .composer-resend {
   display: flex;
   align-items: center;
@@ -1630,6 +1651,28 @@ textarea:focus { outline: none; }
   display: flex; align-items: center; justify-content: space-between;
   padding: 9px 12px; border-radius: var(--r-md); background: var(--surface-2); border: 1px solid var(--border);
 }
+
+/* capability catalogue (#148) in Network and devices */
+.device-self { margin-bottom: 8px; }
+.device-row { align-items: flex-start; gap: 10px; }
+.device-main { min-width: 0; flex: 1; }
+.device-cat { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 5px; }
+.device-state {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 8px; border-radius: var(--r-pill); border: 1px solid var(--border);
+  font-size: var(--fs-2xs); font-weight: 700; color: var(--muted);
+}
+.device-state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+.device-state[data-state="ready"] { color: var(--ok); }
+.device-state[data-state="busy"], .device-state[data-state="limited"], .device-state[data-state="reachable"] { color: var(--warn); }
+.device-state[data-state="offline"], .device-state[data-state="unauthorized"], .device-state[data-state="incompatible"] { color: var(--err); }
+.cap-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.cap-chip {
+  padding: 1px 8px; border-radius: var(--r-pill); background: var(--surface); border: 1px solid var(--border);
+  font-size: var(--fs-2xs); color: var(--text); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cap-chip[data-state="busy"], .cap-chip[data-state="configured"] { color: var(--warn); }
+.cap-chip[data-state="missing"] { color: var(--muted); }
 
 /* Mobile Drawer & Fullscreen Canvas */
 .mobile-backdrop {
