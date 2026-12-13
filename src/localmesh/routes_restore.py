@@ -30,6 +30,7 @@ from localmesh.storage import restore as restore_mod
 from localmesh.storage.restore import RestoreCancelled, RestoreError, Restorer
 
 _MAX_JOBS = 20
+_WRITE_CHUNK = 1024 * 1024
 
 
 class ApplyRequest(BaseModel):
@@ -79,21 +80,31 @@ def register(app: Any, ctx: Any) -> None:
         declared = request.headers.get("content-length", "").strip()
         if declared.isdigit() and int(declared) > restore_mod.MAX_ARCHIVE_BYTES:
             return _fail(RestoreError(413, "The archive is too large.", "too_large"))
-        inspect_id, path = r.begin()
+        inspect_id, path = await asyncio.to_thread(r.begin)
         size = 0
         try:
-            with path.open("wb") as fh:
+            # the disk writes run off the event loop (a slow disk never stalls the other requests), 1 MiB at a time
+            fh = await asyncio.to_thread(path.open, "wb")
+            try:
+                buf = bytearray()
                 async for part in request.stream():
                     size += len(part)
                     if size > restore_mod.MAX_ARCHIVE_BYTES:
                         raise RestoreError(413, "The archive is too large.", "too_large")
-                    fh.write(part)
+                    buf += part
+                    if len(buf) >= _WRITE_CHUNK:
+                        await asyncio.to_thread(fh.write, bytes(buf))
+                        buf.clear()
+                if buf:
+                    await asyncio.to_thread(fh.write, bytes(buf))
+            finally:
+                await asyncio.to_thread(fh.close)
             if size == 0:
                 raise RestoreError(400, "Send the archive as the request body.", "not_zip")
         except RestoreError as exc:
-            r.discard(inspect_id)
+            await asyncio.to_thread(r.discard, inspect_id)
             return _fail(exc)
-        except BaseException:
+        except BaseException:  # a dropped connection (cancelled): no await here
             r.discard(inspect_id)
             raise
         try:
@@ -166,7 +177,7 @@ def register(app: Any, ctx: Any) -> None:
                 job["error"] = f"Nothing was restored ({type(exc).__name__}: {str(exc)[:200]})."
                 job["status"] = "failed"
                 return
-            job["result"] = {k: res[k] for k in ("total", "adds", "same", "skipped", "projects")}
+            job["result"] = {k: res[k] for k in ("total", "adds", "same", "skipped", "not_restored", "projects")}
             # the sources are read again after the commit (a Stop now only stops the reading)
             if res["reindex"]:
                 job.phase("index", "")

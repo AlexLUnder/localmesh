@@ -419,6 +419,29 @@ def test_a_zip_bomb_is_refused(two, monkeypatch) -> None:
     assert not any((two["db"] / "restore").iterdir())
 
 
+def _assert_canary_nowhere(root: Path, canary: bytes) -> None:
+    """No regular file under root holds the canary. The databases are read through sqlite (a closed connection):
+    on Windows a database, its -wal/-shm or a log the server keeps open cannot be read directly (PermissionError)."""
+    for p in root.rglob("*"):
+        if not p.is_file() or p.is_symlink():
+            continue
+        if p.name.endswith(("-wal", "-shm", "-journal")):
+            continue  # what they hold is read through the database below
+        if p.suffix == ".db":
+            conn = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True)
+            try:
+                dump = "\n".join(conn.iterdump()).encode("utf-8", "replace")
+            finally:
+                conn.close()
+            assert canary not in dump, p
+            continue
+        try:
+            raw = p.read_bytes()
+        except PermissionError:  # held open by the running server (Windows): never a file a restore writes
+            continue
+        assert canary not in raw, p
+
+
 @pytest.mark.parametrize("secret", ["token", "devices.json", "mesh_state.json", "mcp.yaml", "custom_models.yaml",
                                     "files/attachments/chat_a1/token", "files/media/image_x1/mcp.yaml"])
 def test_a_credential_file_is_never_written(two, secret) -> None:
@@ -426,9 +449,7 @@ def test_a_credential_file_is_never_written(two, secret) -> None:
     blob = _rezip(two["blob"], {secret: canary}, fix_hashes=True)
     r = _inspect(two["cb"], blob)
     assert r.status_code == 400 and r.json()["code"] == "credentials", r.text
-    for p in two["db"].parent.rglob("*"):
-        if p.is_file():
-            assert canary not in p.read_bytes(), p
+    _assert_canary_nowhere(two["db"].parent, canary)
     name = secret.rsplit("/", 1)[-1]
     assert not (two["db"] / name).exists() or name in ("devices.json",) and canary not in (two["db"] / name).read_bytes()
 
@@ -540,3 +561,268 @@ def test_a_damaged_entry_is_refused_not_a_server_error(two) -> None:
     r = _inspect(two["cb"], bytes(blob))
     assert r.status_code in (400, 422) and r.json()["code"] in ("hash_mismatch", "not_zip"), r.text
     assert not any((two["db"] / "restore").iterdir())
+
+
+# ---- review of #196: the security fixes, one regression test each ---------------------------------------------
+
+
+def _upload_files(data: Path, key: str) -> list[str]:
+    d = data / "uploads" / key
+    return sorted(p.name for p in d.iterdir()) if d.is_dir() else []
+
+
+def test_a_new_chat_never_shares_another_chats_uploads_folder(tmp_path, monkeypatch) -> None:
+    """B has chat "x.y" (uploads/x_y/mine.txt); the archive brings a new chat "x_y" with evil.txt. The archive's chat
+    gets a new id and its own folder: x.y never sees evil.txt, and deleting the restored chat keeps mine.txt."""
+    ca, xa, _home_a = _node(tmp_path / "A", monkeypatch)
+    _chat(xa, "x_y", None, "dall'archivio")
+    xa.store.save_session_file("x_y", "evil.txt", "from the archive")
+    blob = _export(ca)
+    cb, xb, _home_b = _node(tmp_path / "B", monkeypatch)
+    _chat(xb, "x.y", None, "la chat di B")
+    xb.store.save_session_file("x.y", "mine.txt", "di B")
+    data_b = xb.store.db_path.parent
+    assert _upload_files(data_b, "x_y") == ["mine.txt"]
+    report, job = _restore(cb, blob)
+    assert job["status"] == "completed", job
+    assert report["conflicts"] == [] and report["adds"]["sessions"] == 1 and report["adds"]["attachments"] == 1
+    with sqlite3.connect(xb.store.db_path) as conn:
+        sids = sorted(r[0] for r in conn.execute("SELECT session_id FROM sessions"))
+        assert "x.y" in sids and "x_y" not in sids and len(sids) == 2
+        new_sid = next(s for s in sids if s != "x.y")
+        contents = [r[0] for r in conn.execute("SELECT content FROM messages WHERE session_id = ?", (new_sid,))]
+        assert contents[0] == "dall'archivio"
+    assert _upload_files(data_b, "x_y") == ["mine.txt"]
+    assert _upload_files(data_b, new_sid) == ["evil.txt"]
+    xb.store.delete_session(new_sid)
+    assert (data_b / "uploads" / "x_y" / "mine.txt").read_text() == "di B"
+    # an uploads folder left on disk with no chat is never shared either
+    (data_b / "uploads" / "orphan").mkdir()
+    (data_b / "uploads" / "orphan" / "keep.txt").write_text("k")
+    ca2, xa2, _ = _node(tmp_path / "A2", monkeypatch)
+    _chat(xa2, "orphan", None, "o")
+    xa2.store.save_session_file("orphan", "new.txt", "n")
+    _report, job = _restore(cb, _export(ca2))
+    assert job["status"] == "completed"
+    assert _upload_files(data_b, "orphan") == ["keep.txt"]
+
+
+def test_a_full_library_never_rotates_out_what_is_there(two) -> None:
+    """B's library is at its limit: the archive's items are left out and listed, never B's own items deleted."""
+    xb, cb = two["xb"], two["cb"]
+    xb.library.max_items = 2
+    mine = [xb.library.add("image", f"di B {i}", {"image.png": b"B" * (i + 1)})["id"] for i in range(2)]
+    report = _inspect(cb, two["blob"]).json()
+    notes = {n["id"]: n for n in report["notes"]}
+    assert notes["library_full"]["count"] == 2 and not report["adds"].get("media")
+    assert sorted(x["reason"] for x in report["not_restored"]) == ["library_full", "library_full"]
+    assert report["skipped"]["library_full"] == 2
+    job = _apply(cb, report["inspect_id"])
+    assert job["status"] == "completed" and len(job["result"]["not_restored"]) == 2
+    xb.library.prune()  # what rotation would do at the next add or startup
+    assert sorted(m["id"] for m in xb.library.select()) == sorted(mine)
+    # the media item filed in the project is not filed without its item
+    with sqlite3.connect(xb.store.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM project_items WHERE kind = 'media'").fetchone()[0] == 0
+
+
+def test_a_library_with_room_for_one_takes_the_newest(tmp_path, monkeypatch) -> None:
+    ca, xa, home_a = _node(tmp_path / "A", monkeypatch)
+    _fill(ca, xa, home_a)
+    blob = _export(ca)
+    cb, xb, _ = _node(tmp_path / "B", monkeypatch)
+    xb.library.max_items = 3
+    mine = [xb.library.add("image", f"di B {i}", {"image.png": b"B"})["id"] for i in range(2)]
+    report, job = _restore(cb, blob)
+    assert report["adds"]["media"] == 1 and len(report["not_restored"]) == 1 and job["status"] == "completed"
+    xb.library.prune()
+    ids = {m["id"] for m in xb.library.select()}
+    assert set(mine) <= ids and len(ids) == 3
+    newest = max(xa.library.select(), key=lambda m: m["created"])
+    assert newest["id"] in ids
+    # the byte limit counts too
+    cc, xc, _ = _node(tmp_path / "C", monkeypatch)
+    xc.library.max_bytes = 3
+    report = _inspect(cc, blob).json()
+    assert not report["adds"].get("media") and len(report["not_restored"]) == 2
+
+
+def _with_rows(blob: bytes, table: str, extra_lines: list[dict] | None = None, replace: list[dict] | None = None) -> bytes:
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        raw = zf.read(f"data/{table}.jsonl")
+    lines = [json.dumps(r) for r in replace] if replace is not None else raw.decode().splitlines()
+    lines += [json.dumps(r) for r in extra_lines or []]
+    return _rezip(blob, {f"data/{table}.jsonl": ("\n".join(lines) + "\n").encode()}, fix_hashes=True)
+
+
+def test_crafted_item_refs_never_crash(two) -> None:
+    """An '@' ref on a non-Canvas item is kept as it is (only Canvas items the plan made are rewritten), and a
+    Canvas ref with a non-ASCII digit ('²'.isdigit() is True) is left out, not a server error."""
+    a = two["ids"]["a"]
+    extra = [{"item_ref": "pi_crafted00000001", "project_id": a, "kind": "agent", "ref": "@x:y", "title": "t",
+              "data_json": "{}", "created_at": "2026-01-01T00:00:00Z"},
+             {"item_ref": "pi_crafted00000002", "project_id": a, "kind": "canvas", "ref": "²:0", "title": "t",
+              "data_json": "{}", "created_at": "2026-01-01T00:00:00Z"}]
+    report, job = _restore(two["cb"], _with_rows(two["blob"], "project_items", extra))
+    assert job["status"] == "completed", job
+    with sqlite3.connect(two["xb"].store.db_path) as conn:
+        refs = {r[0]: r[1] for r in conn.execute("SELECT item_ref, ref FROM project_items")}
+    assert refs["pi_crafted00000001"] == "@x:y" and "pi_crafted00000002" not in refs
+
+
+@pytest.mark.parametrize("value", [[1, 2], {"a": 1}, 2**64])
+def test_a_column_that_is_not_text_or_a_number_is_refused_at_inspect(two, value) -> None:
+    with zipfile.ZipFile(io.BytesIO(two["blob"])) as zf:
+        rows = [json.loads(x) for x in zf.read("data/sessions.jsonl").decode().splitlines() if x.strip()]
+    rows[0]["model_pref"] = value
+    r = _inspect(two["cb"], _with_rows(two["blob"], "sessions", replace=rows))
+    assert r.status_code == 422 and r.json()["code"] == "bad_data", r.text
+    assert not any((two["db"] / "restore").iterdir())
+
+
+def test_names_that_differ_only_in_case_are_refused(two) -> None:
+    blob = _rezip(two["blob"], {"files/attachments/chat_a1/A.txt": b"1", "files/attachments/chat_a1/a.txt": b"2"},
+                  fix_hashes=True)
+    r = _inspect(two["cb"], blob)
+    assert r.status_code == 400 and r.json()["code"] == "bad_layout", r.text
+
+
+def test_an_unexpected_error_at_inspect_is_a_refusal_not_a_500(two, monkeypatch) -> None:
+    def boom(*_a, **_k):
+        raise KeyError("crafted")
+
+    monkeypatch.setattr(restore_mod.Restorer, "_plan", boom)
+    r = _inspect(two["cb"], two["blob"])
+    assert r.status_code == 422 and r.json()["code"] == "bad_data", r.text
+    assert not any((two["db"] / "restore").iterdir())
+
+
+@pytest.mark.parametrize("name", ["CON", "con.txt", "Nul.tar.gz", "COM1.log", "lpt9", "aux", "prn.md", "com¹",
+                                  "note.", "note ", "a<b", "a>b", "a:b", 'a"b', "a|b", "a?b", "a*b"])
+def test_names_windows_cannot_hold_are_refused(two, name) -> None:
+    assert restore_mod.windows_unsafe(name)
+    r = _inspect(two["cb"], _rezip(two["blob"], {f"files/attachments/chat_a1/{name}": b"x"}, fix_hashes=True))
+    assert r.status_code == 400 and r.json()["code"] in ("bad_layout", "unsafe_path"), (name, r.text)
+
+
+def test_ordinary_names_are_fine_on_windows() -> None:
+    for name in ["lista.txt", "console.log", "conto.pdf", "COM10.txt", "nul_file", ".hidden", "a b.txt"]:
+        assert not restore_mod.windows_unsafe(name), name
+
+
+def test_a_stale_staging_folder_is_gone_for_report_and_apply(two) -> None:
+    import os
+
+    cb = two["cb"]
+    report = _inspect(cb, two["blob"]).json()
+    staging = two["db"] / "restore" / report["inspect_id"]
+    old = time.time() - restore_mod.KEEP_STAGING_S - 10
+    os.utime(staging, (old, old))
+    r = cb.get(f"/api/restore/inspect/{report['inspect_id']}")
+    assert r.status_code == 404 and r.json()["code"] == "gone"
+    assert not staging.exists()
+    report = _inspect(cb, two["blob"]).json()
+    staging = two["db"] / "restore" / report["inspect_id"]
+    os.utime(staging, (old, old))
+    r = cb.post("/api/restore/apply", json={"inspect_id": report["inspect_id"]})
+    assert r.status_code == 404 and r.json()["code"] == "gone"
+    # and a report sweeps the other old ones
+    other = _inspect(cb, two["blob"]).json()["inspect_id"]
+    keep = _inspect(cb, two["blob"]).json()["inspect_id"]
+    os.utime(two["db"] / "restore" / other, (old, old))
+    assert cb.get(f"/api/restore/inspect/{keep}").status_code == 200
+    assert not (two["db"] / "restore" / other).exists()
+
+
+def test_the_database_is_not_locked_while_files_are_placed(two, monkeypatch) -> None:
+    """The files take their names before the transaction: a chat can write meanwhile (a short busy timeout)."""
+    xb = two["xb"]
+    real = restore_mod._rename
+    wrote = []
+
+    def rename_and_write(src, dst):
+        conn = sqlite3.connect(xb.store.db_path, timeout=0.2, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("ROLLBACK")
+            wrote.append(dst)
+        finally:
+            conn.close()
+        real(src, dst)
+
+    monkeypatch.setattr(restore_mod, "_rename", rename_and_write)
+    _report, job = _restore(two["cb"], two["blob"])
+    assert job["status"] == "completed" and wrote
+    assert _files(two["db"]) == _files(two["da"])
+
+
+def test_a_media_item_of_a_chat_outside_the_archive_belongs_to_no_chat(two) -> None:
+    """B has chat "ghost"; an archive item names "ghost" but the archive has no such chat: it is not given to B's."""
+    xb, cb = two["xb"], two["cb"]
+    _chat(xb, "ghost", None, "di B")
+    with zipfile.ZipFile(io.BytesIO(two["blob"])) as zf:
+        metas = {n: json.loads(zf.read(n)) for n in zf.namelist() if n.startswith("files/media/") and n.endswith("meta.json")}
+    name, meta = next((n, m) for n, m in metas.items() if m["prompt"] == "fuori progetto")
+    meta["session_id"] = "ghost"
+    _report, job = _restore(cb, _rezip(two["blob"], {name: json.dumps(meta).encode()}, fix_hashes=True))
+    assert job["status"] == "completed"
+    item = next(m for m in xb.library.select() if m["prompt"] == "fuori progetto")
+    assert item["session_id"] is None
+    assert not xb.library.select(session_id="ghost")
+
+
+@pytest.mark.parametrize("bad_sid", ["x" * 201, "chat\x07bell"])
+def test_a_chat_id_this_node_cannot_hold_is_left_out_not_the_archive(two, bad_sid) -> None:
+    extra = [{"session_id": bad_sid, "title": "t", "created_at": "2026-01-01T00:00:00Z",
+              "updated_at": "2026-01-01T00:00:00Z"}]
+    report, job = _restore(two["cb"], _with_rows(two["blob"], "sessions", extra))
+    assert report["adds"]["sessions"] == 4 and report["skipped"]["sessions"] == 1
+    assert {n["id"]: n["count"] for n in report["notes"]}["bad_sessions"] == 1
+    assert job["status"] == "completed"
+    with sqlite3.connect(two["xb"].store.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 4
+
+
+def test_the_total_counts_attachments(two) -> None:
+    report = _inspect(two["cb"], two["blob"]).json()
+    assert report["adds"]["attachments"] == 1
+    assert report["total"] == sum(report["adds"].get(k, 0) for k in
+                                  ("projects", "sessions", "sources", "items", "media", "memory", "attachments"))
+    # a chat already here whose attachment is missing: restoring only the attachment is still "1 item"
+    _restore(two["cb"], two["blob"])
+    (two["db"] / "uploads" / "chat_a1" / "lista.txt").unlink()
+    report = _inspect(two["cb"], two["blob"]).json()
+    assert report["total"] == 1 and report["adds"] == {"attachments": 1}
+
+
+def test_personal_memory_round_trip(tmp_path, monkeypatch) -> None:
+    """Personal memory (#152, step 8) exists on both nodes: its items come back, the project's own with its project,
+    and a second restore changes nothing."""
+    ca, xa, home_a = _node(tmp_path / "A", monkeypatch)
+    ids = _fill(ca, xa, home_a)
+    for body in ({"text": "Preferisco risposte brevi."}, {"text": "La cucina è lunga 3,20 m.", "project_id": ids["a"]}):
+        r = ca.post("/api/memory", json=body)
+        assert r.status_code == 200, r.text
+    opts = {"uploaded_files": True, "media": True, "results": True, "folder_copies": False, "memory": True}
+    blob = _export(ca, options=opts)
+    cb, xb, _ = _node(tmp_path / "B", monkeypatch)
+    report, job = _restore(cb, blob)
+    assert report["adds"]["memory"] == 2 and job["status"] == "completed", (report, job)
+
+    def mem(db: Path) -> list:
+        with sqlite3.connect(db) as conn:
+            return sorted(conn.execute("SELECT memory_id, text, project_id, origin, created_at, updated_at"
+                                       " FROM memory_items").fetchall())
+
+    assert mem(xb.store.db_path) == mem(xa.store.db_path)
+    items = cb.get("/api/memory").json()["items"]
+    assert {i["text"] for i in items} == {"Preferisco risposte brevi.", "La cucina è lunga 3,20 m."}
+    report = _inspect(cb, blob).json()
+    assert report["same"]["memory"] == 2 and report["total"] == 0 and report["conflicts"] == []
+    # a changed item is a conflict; keep both adds a copy, never replaces
+    with sqlite3.connect(xb.store.db_path) as conn:
+        conn.execute("UPDATE memory_items SET text = 'cambiato su B' WHERE project_id IS NULL")
+    report, job = _restore(cb, blob)
+    assert [c["kind"] for c in report["conflicts"]] == ["memory"] and job["status"] == "completed"
+    texts = sorted(t for _m, t, *_r in mem(xb.store.db_path))
+    assert texts == ["La cucina è lunga 3,20 m.", "Preferisco risposte brevi.", "cambiato su B"]

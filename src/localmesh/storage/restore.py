@@ -19,15 +19,17 @@ Then the rows are compared with this node's: what will be **added**, what is alr
 the default: new ids, the name gets "(restored)"), `merge` (projects only: add what is missing, change nothing) or
 `skip`. There is no "replace": a restore never deletes or overwrites anything.
 
-**Apply.** The files are copied to temporary names next to their final ones (each checked against its hash again),
-the rows are written in one transaction on sessions.db (the only database a restore writes; the search index is
-rebuilt afterwards by reading the sources again), the temporary files are renamed, and only then is the transaction
-committed. Any failure or a Stop rolls the transaction back and removes every file it copied: the install is left
-as it was. Ids are kept unless they are taken; a new id goes through one mapping, so every reference (`session_id`,
+**Apply.** The files are copied to temporary names next to their final ones (each checked against its hash again)
+and renamed; then the rows, prepared beforehand, are written in one short transaction on sessions.db (the only
+database a restore writes; the search index is rebuilt afterwards by reading the sources again), so a live chat is
+not kept waiting for the database. Any failure or a Stop before the commit rolls the transaction back and removes
+every file it placed: the install is left as it was. Ids are kept unless they are taken; a new id goes through one mapping, so every reference (`session_id`,
 `project_id`, `variant_of`, message ids in `message_context` and Canvas items, library ids) follows it.
 
 Files are only ever written under the chats' uploads folder, the library and the projects' uploads folder of this
-node, and never under a name an export never opens.
+node, and never under a name an export never opens. A new chat never shares another chat's uploads folder (the
+folder is a lossy key of the id: such a chat gets a new id), and library items that would push the library past
+its limits are left out and listed (rotation would otherwise delete the oldest items already there).
 """
 
 from __future__ import annotations
@@ -83,6 +85,16 @@ _MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 _MEDIA_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _MEDIA_KINDS = ("image", "video", "part", "music")
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+#: a message id as a canvas ref holds it: ASCII digits only ("²".isdigit() is True, int("²") fails)
+_DIGITS_RE = re.compile(r"^[0-9]{1,18}$")
+#: names Windows cannot hold (one node runs Windows): devices whatever the extension, a trailing dot or space, and
+#: the characters <>:"|?*
+_WIN_DEVICES = frozenset(["con", "prn", "aux", "nul", *(f"com{c}" for c in "123456789\u00b9\u00b2\u00b3"),
+                          *(f"lpt{c}" for c in "123456789\u00b9\u00b2\u00b3")])
+_WIN_BAD_CHARS = re.compile(r'[<>:"|?*]')
+#: a column value a restore writes: text, a number or nothing (never a list or an object)
+_SCALARS = (str, int, float, type(None))
+_INT64 = 2**63
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 #: every name an archive may hold (export.py's layout); anything else is refused
 _LAYOUT = re.compile(
@@ -128,6 +140,14 @@ def unsafe_name(name: str) -> Optional[str]:
     if any(p in ("", ".", "..") for p in parts):
         return "a '..' or empty path part"
     return None
+
+
+def windows_unsafe(part: str) -> bool:
+    """A path part Windows cannot hold: a device name (CON, NUL, COM1, LPT1 ... with any extension, any case), a
+    name ending in a dot or a space, or one of <>:"|?*."""
+    if not part or part[-1] in ". " or _WIN_BAD_CHARS.search(part):
+        return True
+    return part.split(".", 1)[0].rstrip(" ").lower() in _WIN_DEVICES
 
 
 def _is_link(info: zipfile.ZipInfo) -> bool:
@@ -179,15 +199,21 @@ class Archive:
     rows: dict[str, list[dict[str, Any]]]
     media: list[dict[str, Any]]  # clean meta.json of each library item
     attachments: dict[str, list[str]]  # uploads key -> file names
+    bad_sessions: int = 0  # chats left out: an id this node cannot hold (over 200 characters, control characters)
 
 
 def _row_error(table: str, line: int, what: str) -> RestoreError:
     return RestoreError(422, f"data/{table}.jsonl, line {line}: {what}.", "bad_data")
 
 
-def _check_row(table: str, line: int, r: dict[str, Any]) -> dict[str, Any]:
-    """Only the allowlisted columns, with the types the tables need; RestoreError for a row that cannot be one."""
+def _check_row(table: str, line: int, r: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """Only the allowlisted columns, with the types the tables need; RestoreError for a row that cannot be one.
+    None: a chat whose id this node cannot hold (left out and reported, the rest of the archive is restored)."""
     out = {k: r[k] for k in COLUMNS[table] if k in r}
+    for k, v in out.items():  # every column a scalar: a list or an object would fail the insert, not the check
+        if not isinstance(v, _SCALARS) or (isinstance(v, int) and not -_INT64 <= v < _INT64) \
+                or (isinstance(v, float) and v != v):
+            raise _row_error(table, line, f"'{k}' is not text or a number")
 
     def need_text(*keys: str) -> None:
         for k in keys:
@@ -201,8 +227,10 @@ def _check_row(table: str, line: int, r: dict[str, Any]) -> dict[str, Any]:
     elif table == "sessions":
         need_text("session_id", "created_at", "updated_at")
         sid = out["session_id"]
-        if not sid.strip() or len(sid) > 200 or _CTRL_RE.search(sid):
+        if not sid.strip():
             raise _row_error(table, line, "not a chat id")
+        if len(sid) > 200 or _CTRL_RE.search(sid):
+            return None
         out["title"] = _text(out.get("title"))
         if out.get("project_id") is not None and not _PROJECT_ID_RE.match(_text(out.get("project_id"))):
             out["project_id"] = None
@@ -250,6 +278,7 @@ class Plan:
     media: list[tuple[dict[str, Any], str]] = field(default_factory=list)  # (meta with target id, archive id)
     files: list[tuple[str, Path]] = field(default_factory=list)  # (archive path, destination)
     media_map: dict[str, str] = field(default_factory=dict)
+    not_restored: list[dict[str, Any]] = field(default_factory=list)  # left out, with why (the library is full)
 
     def add(self, what: str, n: int = 1) -> None:
         self.adds[what] = self.adds.get(what, 0) + n
@@ -290,10 +319,7 @@ class Restorer:
         self.library = library
         self.sources = sources
         self._lock = threading.Lock()  # one apply at a time
-        try:
-            self.sweep()
-        except OSError:
-            pass
+        self._sweep_quietly()
 
     # ---- staging ----
 
@@ -308,6 +334,8 @@ class Restorer:
                         shutil.rmtree(d, ignore_errors=True)
                 except OSError:
                     continue
+        if self._lock.locked():  # an apply is running: its temporary files are not leftovers
+            return
         bases = [self.store.uploads_dir, self.projects_root]
         if self.library is not None:
             bases.append(self.library.root)
@@ -331,13 +359,29 @@ class Restorer:
         return inspect_id, d / "archive.zip"
 
     def _dir(self, inspect_id: str) -> Path:
+        """The staging folder of an inspect id; one older than KEEP_STAGING_S is gone (and removed now), whether
+        or not a sweep has run since."""
         if not _INSPECT_RE.match(inspect_id or ""):
             raise RestoreError(404, "No such restore: upload the archive again.", "gone")
         d = self.staging_root / inspect_id
-        if not d.is_dir():
+        gone = not d.is_dir() or d.is_symlink()
+        if not gone:
+            try:
+                gone = time.time() - d.stat().st_mtime > KEEP_STAGING_S
+            except OSError:
+                gone = True
+            if gone:
+                shutil.rmtree(d, ignore_errors=True)
+        if gone:
             raise RestoreError(404, "This restore is no longer on this node (over 24 hours old, or done): upload the "
                                     "archive again.", "gone")
         return d
+
+    def _sweep_quietly(self) -> None:
+        try:
+            self.sweep()
+        except OSError:
+            pass
 
     def discard(self, inspect_id: str) -> bool:
         try:
@@ -357,21 +401,35 @@ class Restorer:
             manifest, hashes = self._unpack(d / "archive.zip", d / "x")
             ar = self._load(d / "x", manifest, hashes)
             plan = self._plan(ar, {}, DEFAULT_SUFFIX)
+            size = (d / "archive.zip").stat().st_size
+            (d / "archive.zip").unlink()  # the unpacked copy is what a restore reads
+            info = {"name": (name or "archive.zip")[:200], "bytes": size}
+            (d / "info.json").write_text(json.dumps(info), encoding="utf-8")
+            return self._report(inspect_id, info, ar, plan)
+        except RestoreError:
+            shutil.rmtree(d, ignore_errors=True)
+            raise
+        except Exception as exc:  # a crafted archive the checks above missed: refused, never a server error
+            shutil.rmtree(d, ignore_errors=True)
+            raise RestoreError(422, f"The archive cannot be read ({type(exc).__name__}): it is refused.",
+                               "bad_data") from None
         except BaseException:
             shutil.rmtree(d, ignore_errors=True)
             raise
-        size = (d / "archive.zip").stat().st_size
-        (d / "archive.zip").unlink()  # the unpacked copy is what a restore reads
-        info = {"name": (name or "archive.zip")[:200], "bytes": size}
-        (d / "info.json").write_text(json.dumps(info), encoding="utf-8")
-        return self._report(inspect_id, info, ar, plan)
 
     def report(self, inspect_id: str) -> dict[str, Any]:
         """The report again (the dialog going back a step), against this node as it is now."""
+        self._sweep_quietly()
         d = self._dir(inspect_id)
-        ar = self._reload(d)
-        info = json.loads((d / "info.json").read_text(encoding="utf-8"))
-        return self._report(inspect_id, info, ar, self._plan(ar, {}, DEFAULT_SUFFIX))
+        try:
+            ar = self._reload(d)
+            info = json.loads((d / "info.json").read_text(encoding="utf-8"))
+            return self._report(inspect_id, info, ar, self._plan(ar, {}, DEFAULT_SUFFIX))
+        except RestoreError:
+            raise
+        except Exception as exc:
+            raise RestoreError(422, f"The archive cannot be read ({type(exc).__name__}): upload it again.",
+                               "bad_data") from None
 
     def _reload(self, d: Path) -> Archive:
         x = d / "x"
@@ -389,6 +447,7 @@ class Restorer:
             if len(infos) > MAX_ENTRIES:
                 raise RestoreError(413, f"The archive holds more than {MAX_ENTRIES} files.", "too_large")
             names: set[str] = set()
+            folded: set[str] = set()
             total = 0
             files: list[zipfile.ZipInfo] = []
             for info in infos:
@@ -404,6 +463,12 @@ class Restorer:
                 if info.filename in names:
                     raise RestoreError(400, "The archive holds a file twice.", "bad_layout")
                 names.add(info.filename)
+                # A.txt and a.txt are one file on Windows and macOS: such an archive is refused, wherever it is opened
+                key = info.filename.rstrip("/").casefold()
+                if key in folded:
+                    raise RestoreError(400, "The archive holds two files whose names differ only in case: it is "
+                                            "refused.", "bad_layout")
+                folded.add(key)
                 if info.is_dir():
                     continue
                 total += info.file_size
@@ -436,6 +501,9 @@ class Restorer:
                 if not _LAYOUT.match(info.filename):
                     raise RestoreError(400, f"The archive holds a file a LocalMesh export never has ({info.filename[:120]}).",
                                        "bad_layout")
+                if any(windows_unsafe(part) for part in info.filename.split("/")):
+                    raise RestoreError(400, f"The archive holds a name Windows cannot hold ({info.filename[:120]}): it is "
+                                            "refused.", "bad_layout")
             if "checksums.sha256" not in names:
                 raise RestoreError(422, "The archive has no checksums.sha256.", "bad_format")
             listed: dict[str, str] = {}
@@ -497,6 +565,7 @@ class Restorer:
 
     def _load(self, x: Path, manifest: dict[str, Any], hashes: dict[str, str]) -> Archive:
         rows: dict[str, list[dict[str, Any]]] = {}
+        bad_sessions = 0
         for table in COLUMNS:
             p = x / "data" / f"{table}.jsonl"
             out: list[dict[str, Any]] = []
@@ -511,7 +580,11 @@ class Restorer:
                             raise _row_error(table, n, "not JSON") from None
                         if not isinstance(r, dict):
                             raise _row_error(table, n, "not an object")
-                        out.append(_check_row(table, n, r))
+                        row = _check_row(table, n, r)
+                        if row is None:
+                            bad_sessions += 1
+                        else:
+                            out.append(row)
             rows[table] = out
         for table, key in (("projects", "project_id"), ("sessions", "session_id"), ("messages", "id"),
                            ("project_sources", "source_ref"), ("project_items", "item_ref"), ("memory_items", "memory_id")):
@@ -550,7 +623,8 @@ class Restorer:
             for d in sorted(aroot.iterdir()):
                 if d.is_dir():
                     attachments[d.name] = sorted(p.name for p in d.iterdir() if p.is_file())
-        return Archive(root=x, manifest=manifest, hashes=hashes, rows=rows, media=media, attachments=attachments)
+        return Archive(root=x, manifest=manifest, hashes=hashes, rows=rows, media=media, attachments=attachments,
+                       bad_sessions=bad_sessions)
 
     # ---- comparing with this node ----
 
@@ -612,8 +686,15 @@ class Restorer:
             out.append((str(n), h.hexdigest()))
         return sorted(out)
 
+    def _library_usage(self) -> tuple[int, int]:
+        if self.library is None:
+            return 0, 0
+        u = self.library.usage()
+        return int(u.get("items") or 0), int(u.get("bytes") or 0)
+
     def _plan(self, ar: Archive, decisions: dict[str, str], suffix: str, db: Optional[_Db] = None,
-              lib_fp: Optional[dict[str, Optional[list[tuple[str, str]]]]] = None) -> Plan:
+              lib_fp: Optional[dict[str, Optional[list[tuple[str, str]]]]] = None,
+              lib_usage: Optional[tuple[int, int]] = None) -> Plan:
         """What a restore with these decisions writes. Conflicts not in `decisions` take their default (copy)."""
         db = db or self._read_db(ar)
         if lib_fp is None:
@@ -668,7 +749,7 @@ class Restorer:
             if it["kind"] == "canvas":
                 head, _sep, tail = it["ref"].partition(":")
                 for mp in same_map.values():
-                    if head.isdigit() and int(head) in mp:
+                    if _DIGITS_RE.match(head) and int(head) in mp:
                         return f"{mp[int(head)]}:{tail}"
             return it["ref"]
 
@@ -693,6 +774,17 @@ class Restorer:
 
         taken_p = set(db.all_project_ids) | arch_pids
         taken_s = set(db.all_session_ids) | set(sess_state)
+        # the uploads folder keys in use (a chat's folder is a lossy key of its id: "x.y" and "x_y" share
+        # uploads/x_y): every chat here, and every folder already on disk; a new chat whose key is taken gets a new id
+        used_keys = {_safe_key(sid) for sid in db.all_session_ids}
+        if self.store.uploads_dir.is_dir():
+            used_keys |= {p.name for p in self.store.uploads_dir.iterdir()}
+
+        def fresh_session_id() -> str:
+            while True:
+                out = _new_id("c_", taken_s)
+                if _safe_key(out) not in used_keys:
+                    return out
         taken_src = set(db.source_refs) | {s["source_ref"] for s in rows["project_sources"]}
         taken_items = set(db.item_refs) | {i["item_ref"] for i in rows["project_items"]}
         taken_media = {m["id"] for m in ar.media} | ({p.name for p in self.library.root.iterdir()}
@@ -768,7 +860,10 @@ class Restorer:
                 plan.same_("sessions")
                 plan.same_msgs.update(same_map.get(sid, {}))
                 continue
-            target = sid if act == "add" else _new_id("c_", taken_s)
+            if act == "add" and _safe_key(sid) in used_keys:  # another chat's uploads folder: never shared
+                act = sact[sid] = "renew"
+            target = sid if act == "add" else fresh_session_id()
+            used_keys.add(_safe_key(target))
             smap[sid] = target
             row = {**s, "session_id": target, "project_id": pmap.get(pid) if pid else None}
             if act == "renew_titled":
@@ -817,9 +912,34 @@ class Restorer:
             plan.media_map[m["id"]] = target
             meta = {k: v for k, v in m.items() if k != "_hashes"}
             meta["id"] = target
-            meta["session_id"] = smap.get(owner, m["session_id"]) if owner else m["session_id"]
+            # its chat as written here; a chat not in the archive is not this node's chat of the same id
+            meta["session_id"] = smap.get(owner) if owner else None
             plan.media.append((meta, m["id"]))
             plan.add("media")
+
+        # the library's limits: a restore never makes it rotate out what is already there (rotation removes the
+        # oldest items past max_items or max_bytes on the next add and at startup). What does not fit is left out,
+        # newest kept first, and the report lists it ("not restored: the library is full").
+        if plan.media and self.library is not None:
+            count, used = lib_usage if lib_usage is not None else self._library_usage()
+            room_items = self.library.max_items - count
+            room_bytes = self.library.max_bytes - used
+            fits: set[str] = set()
+            for meta, arch_id in sorted(plan.media, key=lambda e: -float(e[0].get("created") or 0)):
+                size = sum((ar.root / "files" / "media" / arch_id / n).stat().st_size for n in meta["files"])
+                if room_items >= 1 and size <= room_bytes:
+                    fits.add(arch_id)
+                    room_items -= 1
+                    room_bytes -= size
+                    continue
+                plan.media_map.pop(arch_id, None)
+                plan.adds["media"] -= 1
+                plan.skip("library_full")
+                plan.not_restored.append({"id": arch_id, "kind": meta["kind"], "name": meta["prompt"][:120],
+                                          "reason": "library_full"})
+            plan.media = [e for e in plan.media if e[1] in fits]
+            if not plan.adds["media"]:
+                del plan.adds["media"]
 
         # sources and items of the projects written or merged
         arch_media = {m["id"] for m in ar.media}
@@ -848,6 +968,7 @@ class Restorer:
             for it in items_by_pid.get(pid, []):
                 ref = it["ref"]
                 key_ref = ref
+                late: Optional[tuple[int, str]] = None  # a Canvas item of a message this plan writes
                 if it["kind"] == "media":
                     if ref in arch_media and ref not in plan.media_map:
                         plan.skip("items")
@@ -855,24 +976,25 @@ class Restorer:
                     ref = key_ref = plan.media_map.get(ref, ref)
                 elif it["kind"] == "canvas":
                     head, _sep, tail = ref.partition(":")
-                    owner_sid = msg_sid.get(int(head)) if head.isdigit() else None
+                    owner_sid = msg_sid.get(int(head)) if _DIGITS_RE.match(head) else None
                     if owner_sid is None or owner_sid not in smap:
                         plan.skip("items")
                         continue
                     if sact[owner_sid] == "same":  # its message is the one already here
                         ref = key_ref = item_ref_same(it)
-                    else:  # resolved after the messages are written (their new ids)
-                        ref = f"@{head}:{tail}"
+                    else:  # resolved after the messages are written (their new ids): see _write
+                        late = (int(head), tail)
                         key_ref = ""
                 if key_ref and (tpid, it["kind"], key_ref) in db.item_keys:
                     plan.same_("items")
                     continue
                 iref = it["item_ref"] if it["item_ref"] not in db.item_refs else _new_id("pi_", taken_items)
-                plan.items.append({**it, "item_ref": iref, "project_id": tpid, "ref": ref})
+                plan.items.append({**it, "item_ref": iref, "project_id": tpid, "ref": ref, "_late": late})
                 plan.add("items")
 
         # personal memory: only when both the archive and this node have it
         if db.memory is not None:
+            taken_mem = set(db.memory) | {m["memory_id"] for m in rows["memory_items"]}
             for mem in rows["memory_items"]:
                 pid = mem.get("project_id")
                 if isinstance(pid, str) and pid in arch_pids:
@@ -904,13 +1026,16 @@ class Restorer:
                 if act == "same":
                     plan.same_("memory")
                     continue
-                mid = mem["memory_id"] if act == "add" else _new_id("m_", set(db.memory))
+                mid = mem["memory_id"] if act == "add" else _new_id("m_", taken_mem)
                 origin = mem.get("origin")
                 plan.memory.append({**mem, "memory_id": mid, "project_id": mpid,
                                     "origin": smap.get(origin, origin) if isinstance(origin, str) else ""})
                 plan.add("memory")
         elif rows["memory_items"]:
             plan.skip("memory", len(rows["memory_items"]))
+
+        if ar.bad_sessions:
+            plan.skip("sessions", ar.bad_sessions)
 
         # attachments follow their chat; a file already there is never overwritten
         key_to_sid: dict[str, Optional[str]] = {}
@@ -931,23 +1056,26 @@ class Restorer:
                     continue
                 plan.files.append((f"files/attachments/{key}/{n}", target))
                 plan.add("attachments")
-        plan.total = sum(plan.adds.get(k, 0) for k in ("projects", "sessions", "sources", "items", "media", "memory"))
+        plan.total = sum(plan.adds.get(k, 0) for k in ("projects", "sessions", "sources", "items", "media", "memory",
+                                                         "attachments"))
         return plan
 
     def _report(self, inspect_id: str, info: dict[str, Any], ar: Archive, plan: Plan) -> dict[str, Any]:
         db = self._read_db(ar)
         lib_fp = {m["id"]: self._library_fp(m["id"]) for m in ar.media}
+        lib_usage = self._library_usage()
         for c in plan.conflicts:  # what each choice adds, against the default (the dialog's running total)
             deltas = {}
             for ch in c["choices"]:
                 if ch == c["default"]:
                     deltas[ch] = 0
                     continue
-                other = self._plan(ar, {c["id"]: ch}, DEFAULT_SUFFIX, db=db, lib_fp=lib_fp)
+                other = self._plan(ar, {c["id"]: ch}, DEFAULT_SUFFIX, db=db, lib_fp=lib_fp, lib_usage=lib_usage)
                 deltas[ch] = other.total - plan.total
             c["delta"] = deltas
         # what is added whatever the choices (the "To add" card): every conflict skipped
-        base = self._plan(ar, {c["id"]: "skip" for c in plan.conflicts}, DEFAULT_SUFFIX, db=db, lib_fp=lib_fp)
+        base = self._plan(ar, {c["id"]: "skip" for c in plan.conflicts}, DEFAULT_SUFFIX, db=db, lib_fp=lib_fp,
+                          lib_usage=lib_usage)
         m = ar.manifest
         folder_files = sum(len(r.get("files") or []) for r in self._raw_sources(ar) if r.get("kind") == "folder")
         notes = []
@@ -957,6 +1085,11 @@ class Restorer:
             notes.append({"id": "folders", "count": folder_files})
         if ar.rows["memory_items"] and db.memory is None:
             notes.append({"id": "memory_unavailable", "count": len(ar.rows["memory_items"])})
+        if plan.not_restored:
+            notes.append({"id": "library_full", "count": len(plan.not_restored),
+                          "max_items": self.library.max_items if self.library is not None else 0})
+        if ar.bad_sessions:
+            notes.append({"id": "bad_sessions", "count": ar.bad_sessions})
         return {
             "inspect_id": inspect_id,
             "archive": {**info, "app_version": _text(m.get("app_version")), "created_at": _text(m.get("created_at")),
@@ -967,7 +1100,7 @@ class Restorer:
                        {"id": "credentials", "ok": True}],
             "adds": plan.adds, "base": {"adds": base.adds, "total": base.total}, "same": plan.same,
             "skipped": plan.skipped,
-            "conflicts": plan.conflicts, "total": plan.total, "notes": notes,
+            "conflicts": plan.conflicts, "total": plan.total, "notes": notes, "not_restored": plan.not_restored,
             "choices": list(CHOICES),
         }
 
@@ -1003,7 +1136,12 @@ class Restorer:
             if cancel is not None and cancel.is_set():
                 raise RestoreCancelled()
 
+        self._sweep_quietly()
         d = self._dir(inspect_id)
+        try:
+            os.utime(d)  # in use: not "over 24 hours old" while it runs
+        except OSError:
+            pass
         with self._lock:
             phase("check", "")
             ar = self._reload(d)
@@ -1013,7 +1151,8 @@ class Restorer:
         shutil.rmtree(d, ignore_errors=True)
         reindex = [(s["project_id"], s["source_ref"]) for s in plan.sources]
         return {"total": plan.total, "adds": plan.adds, "same": plan.same, "skipped": plan.skipped,
-                "projects": [p["project_id"] for p in plan.projects], "reindex": reindex}
+                "not_restored": plan.not_restored, "projects": [p["project_id"] for p in plan.projects],
+                "reindex": reindex}
 
     def reindex(self, refs: Iterable[tuple[str, str]], check: Callable[[], None] = lambda: None) -> int:
         """Read the restored sources again (the search index is never in an archive). Returns how many."""
@@ -1087,61 +1226,11 @@ class Restorer:
                         clean["protected"] = True
                     (tmp / "meta.json").write_text(json.dumps(clean, ensure_ascii=False), encoding="utf-8")
             check()
-            phase("write", "")
-            conn = sqlite3.connect(str(self.store.db_path), timeout=30.0, isolation_level=None)
-            conn.execute("BEGIN IMMEDIATE")
-            cols = {t: [str(r[1]) for r in conn.execute(f"PRAGMA table_info({t})").fetchall()] for t in COLUMNS}
-
-            def insert(table: str, row: dict[str, Any], skip: tuple[str, ...] = ()) -> int:
-                keys = [k for k in COLUMNS[table] if k in cols[table] and k in row and k not in skip]
-                cur = conn.execute(f"INSERT INTO {table} ({', '.join(keys)}) VALUES ({', '.join('?' * len(keys))})",
-                                   [row[k] for k in keys])
-                return int(cur.lastrowid or 0)
-
-            for p in plan.projects:
-                insert("projects", {**p, "color": p.get("color") or "em", "instructions": p.get("instructions") or "",
-                                    "pinned": _int(p.get("pinned")), "archived": _int(p.get("archived"))})
-            msgs_by_sid: dict[str, list[dict[str, Any]]] = {}
-            for m in ar.rows["messages"]:
-                msgs_by_sid.setdefault(m["session_id"], []).append(m)
-            ctx_by_mid: dict[int, list[dict[str, Any]]] = {}
-            for c in ar.rows["message_context"]:
-                ctx_by_mid.setdefault(c["message_id"], []).append(c)
-            mmap: dict[int, int] = dict(plan.same_msgs)
-            for row, arch_sid in plan.sessions:
-                insert("sessions", {**row, "title": row.get("title") or "", "profile": row.get("profile") or "general",
-                                    "compacted_turns": _int(row.get("compacted_turns")),
-                                    "compacted_summary": row.get("compacted_summary") or "",
-                                    "pinned": _int(row.get("pinned")), "archived": _int(row.get("archived"))})
-                for m in sorted(msgs_by_sid.get(arch_sid, []), key=lambda m: m["id"]):
-                    new = insert("messages", {**m, "session_id": row["session_id"],
-                                              "telemetry_json": m.get("telemetry_json") or "{}",
-                                              "artifacts_json": m.get("artifacts_json") or "[]"}, skip=("id",))
-                    mmap[m["id"]] = new
-                    for c in ctx_by_mid.get(m["id"], []):
-                        insert("message_context", {**c, "message_id": new, "status": c.get("status") or "ok",
-                                                   "ref": c.get("ref") or "", "label": c.get("label") or "",
-                                                   "excerpt": c.get("excerpt") or "", "detail": c.get("detail") or "",
-                                                   "tokens": _int(c.get("tokens"))})
-                check()
-            for s in plan.sources:
-                insert("project_sources", s)
-            for it in plan.items:
-                ref = it["ref"]
-                if ref.startswith("@"):
-                    head, _sep, tail = ref[1:].partition(":")
-                    new_mid = mmap.get(int(head))
-                    if new_mid is None:
-                        continue
-                    ref = f"{new_mid}:{tail}"
-                    if conn.execute("SELECT 1 FROM project_items WHERE project_id = ? AND kind = ? AND ref = ?",
-                                    (it["project_id"], it["kind"], ref)).fetchone():
-                        continue
-                insert("project_items", {**it, "ref": ref, "title": it.get("title") or "",
-                                         "data_json": it.get("data_json") or "{}"})
-            for mem in plan.memory:
-                insert("memory_items", mem)
-            check()
+            # The files take their final names before the transaction, so the database is locked only while the
+            # rows are inserted (prepared here, written with executemany): a live chat's append_message (5 s busy
+            # timeout) is not kept waiting by a large restore. Until the commit no row refers to the new files (a
+            # library item or an attachment may show a moment early); a failure removes them again. The restore's
+            # own connection waits up to 60 s for the write lock.
             phase("place", "")
             for tmp, final in temps:
                 if final.exists():  # appeared meanwhile: never overwritten
@@ -1149,6 +1238,81 @@ class Restorer:
                     continue
                 _rename(tmp, final)
                 placed.append(final)
+            check()
+            phase("write", "")
+            msgs_by_sid: dict[str, list[dict[str, Any]]] = {}
+            for m in ar.rows["messages"]:
+                msgs_by_sid.setdefault(m["session_id"], []).append(m)
+            ctx_by_mid: dict[int, list[dict[str, Any]]] = {}
+            for c in ar.rows["message_context"]:
+                ctx_by_mid.setdefault(c["message_id"], []).append(c)
+            project_rows = [{**p, "color": p.get("color") or "em", "instructions": p.get("instructions") or "",
+                             "pinned": _int(p.get("pinned")), "archived": _int(p.get("archived"))} for p in plan.projects]
+            session_rows = []
+            msg_rows: list[tuple[int, dict[str, Any]]] = []  # (archive id, row without its id)
+            for row, arch_sid in plan.sessions:
+                session_rows.append({**row, "title": row.get("title") or "", "profile": row.get("profile") or "general",
+                                     "compacted_turns": _int(row.get("compacted_turns")),
+                                     "compacted_summary": row.get("compacted_summary") or "",
+                                     "pinned": _int(row.get("pinned")), "archived": _int(row.get("archived"))})
+                for m in sorted(msgs_by_sid.get(arch_sid, []), key=lambda m: m["id"]):
+                    msg_rows.append((m["id"], {**m, "session_id": row["session_id"],
+                                               "telemetry_json": m.get("telemetry_json") or "{}",
+                                               "artifacts_json": m.get("artifacts_json") or "[]"}))
+            check()
+            conn = sqlite3.connect(str(self.store.db_path), timeout=60.0, isolation_level=None)
+            cols = {t: [str(r[1]) for r in conn.execute(f"PRAGMA table_info({t})").fetchall()] for t in COLUMNS}
+
+            def insert_many(table: str, rows: list[dict[str, Any]]) -> None:
+                groups: dict[tuple[str, ...], list[list[Any]]] = {}  # rows by the columns they carry (the
+                for r in rows:  # others take the table's defaults)
+                    keys = tuple(k for k in COLUMNS[table] if k in cols[table] and k in r)
+                    groups.setdefault(keys, []).append([r[k] for k in keys])
+                for keys, values in groups.items():
+                    conn.executemany(f"INSERT INTO {table} ({', '.join(keys)}) VALUES ({', '.join('?' * len(keys))})",
+                                     values)
+
+            conn.execute("BEGIN IMMEDIATE")
+            insert_many("projects", project_rows)
+            insert_many("sessions", session_rows)
+            # message ids are given here, after the highest one in use (and AUTOINCREMENT's own counter)
+            top = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0])
+            try:
+                seq = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'messages'").fetchone()
+                top = max(top, int(seq[0]) if seq else 0)
+            except sqlite3.OperationalError:  # no AUTOINCREMENT table on this node
+                pass
+            mmap: dict[int, int] = dict(plan.same_msgs)
+            ctx_rows = []
+            for i, (arch_mid, m) in enumerate(msg_rows, 1):
+                m["id"] = top + i
+                mmap[arch_mid] = top + i
+                for c in ctx_by_mid.get(arch_mid, []):
+                    ctx_rows.append({**c, "message_id": top + i, "status": c.get("status") or "ok",
+                                     "ref": c.get("ref") or "", "label": c.get("label") or "",
+                                     "excerpt": c.get("excerpt") or "", "detail": c.get("detail") or "",
+                                     "tokens": _int(c.get("tokens"))})
+            insert_many("messages", [m for _a, m in msg_rows])
+            insert_many("message_context", ctx_rows)
+            insert_many("project_sources", plan.sources)
+            item_rows = []
+            seen_items: set[tuple[str, str, str]] = set()
+            for it in plan.items:
+                ref = it["ref"]
+                late = it.get("_late")
+                if late is not None:  # only a Canvas item of a message this restore writes
+                    new_mid = mmap.get(late[0])
+                    if new_mid is None:
+                        continue
+                    ref = f"{new_mid}:{late[1]}"
+                key = (it["project_id"], it["kind"], ref)
+                if key in seen_items:
+                    continue
+                seen_items.add(key)
+                item_rows.append({**it, "ref": ref, "title": it.get("title") or "",
+                                  "data_json": it.get("data_json") or "{}"})
+            insert_many("project_items", item_rows)
+            insert_many("memory_items", plan.memory)
             check()
             conn.execute("COMMIT")
         except BaseException:

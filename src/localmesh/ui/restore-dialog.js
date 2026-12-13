@@ -358,6 +358,12 @@ export function openRestoreDialog({ returnTo = null, openDialog, toast = () => {
         missing_files: n.count === 1 ? t("1 file was missing when the archive was made.") : t(`${num(n.count)} files were missing when the archive was made.`),
         folders: t("Linked folders come back by name only: link them again on this node."),
         memory_unavailable: t("The personal memory in the archive is not restored: this node has no personal memory."),
+        library_full: n.count === 1
+          ? t("1 library item is not restored: the library is full (nothing you have is removed to make room).")
+          : t(`${num(n.count)} library items are not restored: the library is full (nothing you have is removed to make room).`),
+        bad_sessions: n.count === 1
+          ? t("1 chat is not restored: its id cannot be used on this node.")
+          : t(`${num(n.count)} chats are not restored: their ids cannot be used on this node.`),
       }[n.id];
       if (!text) return;
       const p = document.createElement("p");
