@@ -67,7 +67,8 @@ with sync_playwright() as p:
     check(page.locator(".topbar #profileSelect").count() == 0 and page.locator("#composer #profileSelect").count() == 1,
           "one work-mode control, in the composer")
     check(page.locator("#toggleCanvasBtn").is_hidden(), "no Canvas button before there is a result")
-    node = page.evaluate("fetch('/api/system').then(r => r.json()).then(d => d.node_name)")
+    node = page.evaluate("fetch('/api/system', {headers: {Authorization: 'Bearer ' + (localStorage.getItem('localmesh_token') || '')}})"
+                         ".then(r => r.json()).then(d => d.node_name)")
     check(page.locator("#topbarTitle").inner_text().strip() == (node or "This computer"), f"Home title shows the node ({node!r})")
     check(page.locator("#activeTargetPill [data-node-dot][data-state=warn]").count() == 1, "node dot warns in demo mode")
     label = page.get_attribute("#activeTargetPill", "aria-label") or ""
@@ -560,6 +561,7 @@ with sync_playwright() as p:
     # Fold opened (820 px): bottom navigation centred, the drawer and the Canvas sheet trap the focus
     opened = browser.new_page(viewport={"width": 820, "height": 900}, is_mobile=True, has_touch=True)
     opened.on("pageerror", lambda e: errors.append(f"opened pageerror: {e}"))
+    opened.on("dialog", on_dialog)  # with a token the new page is asked for it, like the others
     opened.goto(BASE + "/", wait_until="networkidle")
     opened.wait_for_timeout(1000)
     nav_w = opened.evaluate("(() => { const b = document.querySelectorAll('.mobile-nav-btn');"
