@@ -161,7 +161,7 @@ export function createOnboarding({ getSystemData, reloadSystem, onSendExample, t
       })
       .join("");
     const body = `
-      <p class="wiz-lead">${escapeHtml(t("LocalMesh picked the best models for this machine. Everything runs on your hardware; nothing is sent to the cloud."))}</p>
+      <p class="wiz-lead">${escapeHtml(t("LocalMesh picked the best models for this machine. They run on your hardware; the models are downloaded once, and nothing else leaves your devices unless you choose an external service."))}</p>
       <div class="wiz-hw">
         <div><span>${escapeHtml(t("Graphics"))}</span><strong>${escapeHtml(gpu)}</strong></div>
         <div><span>${escapeHtml(t("Memory"))}</span><strong>${escapeHtml(String(hw.ram_total_gb))} GB RAM</strong></div>

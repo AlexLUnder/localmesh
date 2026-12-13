@@ -30,7 +30,7 @@ owner goes under "For the owner" below, and work moves to the next issue.
 | #135 | No silent failures (song fallback, search errors, Stop, eviction, document coverage) | done (PR #164) |
 | #136 | Release 0.6.2: backups, versions, notes, tag | done (this release) |
 
-## In progress: 0.7.0 (milestone 2)
+## Released: 0.7.0 (milestone 2)
 
 | Issue | Change | Status |
 |---|---|---|
@@ -42,6 +42,14 @@ owner goes under "For the owner" below, and work moves to the next issue.
 | #142 | Adaptive home, top bar, first run | done (PR #173) |
 | #143 | Fold opened and desktop-with-Canvas layouts, accessibility pass | done (PR #173) |
 | #144 | Site and installer refresh; Settings switch to revoke browser dictation | done (PR #171) |
+
+## Next: 0.8.0 (milestone 3), long jobs that survive restarts
+
+| Issue | Change | Status |
+|---|---|---|
+| #145 | Persistent job log reconciled after restart, Interrupted - Retry | next |
+| #146 | Idempotent resubmit and Stop requested/confirmed/failed | next |
+| #147 | Job phases timed separately, estimates only when measured | next |
 
 ## For the owner
 
@@ -56,7 +64,6 @@ Things only the owner can do; work does not wait for them.
 
 | Milestone | Issues |
 |---|---|
-| 0.8.0 | #145-#147 |
 | 0.9.0 | #148-#151 |
 | 0.10.0 | #152-#154 |
 | 0.11.0 | #155-#157 |
@@ -73,3 +80,5 @@ Things only the owner can do; work does not wait for them.
   shell PRs found no blockers; their findings (search dominated by one chat, migration race, unprotect deleting at
   once, rotation races, drafts of deleted chats, double Resend, focus/Esc traps) were fixed before merge. Verified
   backups before the sessions.db migration (`~/.localmesh/backups/pre-0.7.0a-*`).
+- 2026-12-13: 0.7.0 released (versions, README highlights, site); the setup wizard no longer claims that
+  nothing is sent to the cloud (models are downloaded once).

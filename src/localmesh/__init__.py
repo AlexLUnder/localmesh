@@ -6,7 +6,7 @@ import functools
 import subprocess
 from pathlib import Path
 
-__version__ = "0.6.2"
+__version__ = "0.7.0"
 
 
 @functools.lru_cache(maxsize=1)

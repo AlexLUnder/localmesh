@@ -624,8 +624,8 @@ const IT = {
   "Set up LocalMesh": "Configura LocalMesh",
   "Your hardware": "Il tuo hardware",
   "Install": "Installa",
-  "LocalMesh picked the best models for this machine. Everything runs on your hardware; nothing is sent to the cloud.":
-    "LocalMesh ha scelto i modelli migliori per questa macchina. Tutto gira sul tuo hardware: nulla viene inviato al cloud.",
+  "LocalMesh picked the best models for this machine. They run on your hardware; the models are downloaded once, and nothing else leaves your devices unless you choose an external service.":
+    "LocalMesh ha scelto i modelli migliori per questa macchina. Girano sul tuo hardware: i modelli si scaricano una volta, e nient'altro lascia i tuoi dispositivi se non scegli un servizio esterno.",
   "No dedicated GPU (CPU / unified memory)": "Nessuna GPU dedicata (CPU / memoria unificata)",
   "Graphics": "Grafica",
   "Memory": "Memoria",

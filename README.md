@@ -14,6 +14,29 @@ in Settings), and downloads of models and the engine.
 
 ---
 
+## Highlights (v0.7.0)
+
+The interface release of the [1.0 plan](docs/PLAN_1.0.md), designed for the Fold closed (~411 px), the Fold
+opened (~750-884 px) and the desktop ([D7](docs/DECISIONS.md), [mockups](docs/design/0.7.0.md)), to WCAG 2.2 AA.
+
+- **Find any chat.** Full-text search over every title and message, with the matching snippet; opening a result
+  jumps to that message. The chat list is paginated, and each chat has a ⋯ menu to rename, pin, archive or delete.
+- **A composer that shows what it will do.** The + menu is grouped (Attach, Search, Create, Tools) and lists only
+  what your node can make; active modes and attachments are chips you can remove; the "Auto ▾" chip picks the work
+  mode and the model. Drafts are kept per chat, and a failed send keeps your prompt with a Resend that never sends
+  twice.
+- **A home that starts work.** A greeting and up to four actions built from what the node can do (Resume, Ask your
+  files, Create, Talk) instead of marketing copy. The top bar is menu · chat title with the node status · search;
+  the Canvas button appears only when there is a result.
+- **Layouts for every screen.** Bottom navigation on phones and the opened Fold (with the Canvas as a full sheet);
+  on desktop the sidebar folds to a rail when the Canvas is open, and the split is resizable, also by keyboard.
+- **Accessible.** Visible focus everywhere, 44 px touch targets, dialogs that hold and give back the focus, one
+  polite live region for status changes, 4.5:1 contrast in both themes, reduced motion honoured.
+- **A library that scales.** Thumbnails made once, pages of 40, audio and video loaded only when played, items you
+  can protect from automatic rotation, and the space used.
+- **Privacy you can revoke.** Settings → Privacy turns browser dictation off again; the site now says plainly what
+  stays on your devices and what is external.
+
 ## Highlights (v0.6.2)
 
 First release of the [1.0 plan](docs/PLAN_1.0.md): protect the user's work.
