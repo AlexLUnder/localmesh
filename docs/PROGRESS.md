@@ -12,8 +12,8 @@ Read this first when resuming work in a new conversation. Plan: [PLAN_1.0.md](PL
    verify on the live nodes.
 4. Update the table below in the same PR or right after.
 
-The owner is asked only for product decisions, irreversible changes, new costs or real risks to data. The 0.7.0
-UI work starts only after mockups are agreed.
+Since 2026-12-13 the owner has delegated every decision, the 0.7.0 design included (D7). What really needs the
+owner goes under "For the owner" below, and work moves to the next issue.
 
 ## Released: 0.6.2 (milestone 1)
 
@@ -30,16 +30,32 @@ UI work starts only after mockups are agreed.
 | #135 | No silent failures (song fallback, search errors, Stop, eviction, document coverage) | done (PR #164) |
 | #136 | Release 0.6.2: backups, versions, notes, tag | done (this release) |
 
-## Next: 0.7.0 (milestone 2), starting with the UI mockups (#137)
+## In progress: 0.7.0 (milestone 2)
 
-The owner reviews mockups of home, top bar, composer, Activity, library and settings on desktop, Fold cover and
-Fold opened before any 0.7.0 implementation.
+| Issue | Change | Status |
+|---|---|---|
+| #137 | Mockups and decision (D7, [design/0.7.0.md](design/0.7.0.md)) | PR open |
+| #138 | Full-text search over all chats, paginated list | PR open |
+| #139 | Rename, pin, archive | PR open |
+| #140 | Library: pagination, thumbnails, media on demand, protect, space used | PR open |
+| #141 | Composer: grouped + menu, removable chips, per-chat drafts, resend | next |
+| #142 | Adaptive home, top bar, first run | next |
+| #143 | Fold opened and desktop-with-Canvas layouts, accessibility pass | next |
+| #144 | Site and installer refresh; Settings switch to revoke browser dictation | PR open |
+
+## For the owner
+
+Things only the owner can do; work does not wait for them.
+
+- Try 0.7.0 on the real phone (Fold closed and opened): chat list, search, ⋯ menu, library, composer.
+- Judge voice and music quality after any change to those engines.
+- Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
+- Usability sessions with people who have never seen the app (1.0 criterion).
 
 ## Later releases
 
 | Milestone | Issues |
 |---|---|
-| 0.7.0 | #137-#144 (mockups first: #137) |
 | 0.8.0 | #145-#147 |
 | 0.9.0 | #148-#151 |
 | 0.10.0 | #152-#154 |

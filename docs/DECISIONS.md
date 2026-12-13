@@ -71,4 +71,11 @@ viewer with a visible close and focus return, protect-from-rotation, and the spa
 (2.5.8; 44 px for primary touch targets), text contrast 4.5:1 in both themes, `prefers-reduced-motion` honoured,
 status changes announced through one polite live region, dialogs trap focus and give it back.
 
+**Adjustments after the mockups.** The composer chip is the work mode (`#profileSelect`: Auto, Data Analyst,
+Developer, Writer); its menu also holds the model (`#variantSelect` and its node); the pipeline stays in Settings.
+On desktop the top-bar search opens the Ctrl+K palette and the sidebar field filters chats. Between 600 and
+1023 px the bottom navigation is centred at most 580 px wide. Below 600 px the mode and attachment chips sit on
+one line that scrolls sideways; one Create mode at a time, Search and Tools toggles combine. Home and composer
+build the same Create list from the node's capabilities (3D part included).
+
 Rules out: a new visual identity, a component framework, separate phone and desktop apps.
