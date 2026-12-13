@@ -64,9 +64,9 @@ owner goes under "For the owner" below, and work moves to the next issue.
 
 | Issue | Change | Status |
 |---|---|---|
-| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design |
-| #153 | Cited sources with openable excerpts; Context used panel | design |
-| #154 | Export archive with manifest and hashes; restore tested on a second install | design |
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design done (PR #183) |
+| #153 | Cited sources with openable excerpts; Context used panel | design done (PR #183) |
+| #154 | Export archive with manifest and hashes; restore tested on a second install | design done (PR #183) |
 
 ## For the owner
 

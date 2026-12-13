@@ -96,3 +96,44 @@ never a success. After a restart it resumes polling instead of marking the job i
 status (an older version) is "limited": only its existing media routes, labelled. On the GPU node a peer-scope
 token sees, stops and downloads only the jobs and library items it started (they record it as their origin), and
 a chat id it sends is ignored. Rules out automatic offloading and results that live only on the GPU node.
+
+## D9 · 2026-12-13 · Projects, citations and portable archives (0.10.0, decided by Claude, delegated by the owner)
+
+Design and mockups: [design/0.10.0.md](design/0.10.0.md). Principles as in D7: mobile-first, one primary action
+per screen, show what the model saw, WCAG 2.2 AA, no new visual identity.
+
+**Decision.** A project is a container in `sessions.db`. It has a name, a colour, optional instructions and its
+own sources. A chat joins it through a nullable `sessions.project_id`; NULL means "no project", and every existing
+chat starts that way with no migration of its rows. Media, Canvas work and agent results are filed through the
+chat they came from, plus explicit links. Projects live in a section at the top of the drawer and sidebar, above
+"Chat senza progetto". A project chat searches only its project's sources. Every answer saves the context it was
+given (`message_context`: instructions, memory, history, attachments, numbered excerpts, web, each with a status),
+and the "Contesto usato" panel and the citations read only that record. Citations are numbers in the text, drawn
+only for excerpts that were really given, plus a row of source chips listing every excerpt. Retrieval reports
+`no_results`, `unreachable` and `unreadable` as three separate states. Export is a zip with `manifest.json` and
+`checksums.sha256` (SHA-256 per file), written from an allowlist so that credentials cannot get in. Restore is
+always a dry run first, and it never replaces or deletes existing data: a conflict is kept as a copy, merged
+(only what is missing is added), or skipped. Personal memory is optional and off by default; an item is saved
+only when the user confirms it, and it can be read, edited and deleted.
+
+**Alternatives considered.** Navigation: a fifth bottom-nav tab (it splits the chats in two places and crowds 411
+px), or a top-bar project switcher (it hides where you are behind a menu that already shows node details).
+Citations: footnotes under the answer with no markers (calmer, but the sentence-to-source link is lost and it is
+long on phones). Data: a separate `projects.db` (projects and chats could not commit together), or a many-to-many
+chat-project link (more than one home for a chat makes move, delete and export ambiguous). Restore with a
+"Replace" option (one wrong tap loses newer work). Automatic memory (the model saving facts on its own breaks
+D4's "nothing without saying so").
+
+**Why.** This is what people already know from current assistants (projects next to chats, chats inside
+projects), at no cost to the single-laptop case: no project is still the default. Small local models emit
+citation markers unreliably, so the dependable part is the server's record of what was given, and the markers
+are only drawn when they match it. Saving the context with the turn keeps the panel and the excerpts true after a
+restart, on a second device and after files change (D6). Allowlisting what the exporter reads is safer than
+filtering secrets out afterwards.
+
+**Consequences.** `sessions.db` goes to schema 2: new tables and two nullable columns, an idempotent step
+(`user_version` can drop to 0 on a SQLite without FTS5), and explicit deletes of `message_context` where messages
+are deleted. `KnowledgeBase.search()`/`format_context()` gain a scope and return a status object. The Settings
+"Project agent" is renamed "Code agent". Export and restore are owner-only and run as jobs. Rules out: chats in
+several projects, citations the server cannot back with a saved excerpt, credentials or search indexes in an
+archive, and a restore that overwrites.
