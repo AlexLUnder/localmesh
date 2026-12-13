@@ -467,6 +467,9 @@ with sync_playwright() as p:
     page.focus("#promptInput")
     page.keyboard.press("Enter")  # the kept prompt, sent again with Enter
     page.wait_for_timeout(300)
+    # the chat already has finished replies: wait for this run to end (the send button leaves stop mode), or the
+    # next step's New chat is refused while it is still running
+    page.wait_for_selector("#sendBtn:not(.stop-mode)", timeout=30000)
     page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
     sent = page.locator(".msg.user .user-text", has_text="enter again please").count()
     check(sent == 1, f"Enter after a failure replaces the failed exchange ({sent})")
