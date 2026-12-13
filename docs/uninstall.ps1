@@ -34,6 +34,7 @@ if (-not (Test-Path $InstallDir)) {
         $Dirty = git -C $InstallDir status --porcelain 2>$null
         $Ahead = git -C $InstallDir log --oneline '@{u}..HEAD' 2>$null
         if ($LASTEXITCODE -ne 0) { $Ahead = $null }  # no upstream (a release tag checked out): nothing unpushed to lose
+        $global:LASTEXITCODE = 0  # that expected git failure must not become the script's exit code
         $ErrorActionPreference = $Prev
         if ($Dirty -or $Ahead) {
             Write-Error "$InstallDir has uncommitted or unpushed changes: not removing it."
