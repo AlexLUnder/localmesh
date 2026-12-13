@@ -11,10 +11,12 @@ import { speakOnServer } from "/assets/media-jobs.js";
 import { showMemoryProposal } from "/assets/memory.js";
 import { state } from "/assets/state.js";
 import {
-  bumpContextMeter, canvas, citations, createUserMessage, deepThinkToggle, feedInner, hideResend,
-  loadDiagnostics, loadOnDeviceModel, loadSessions, media, offerResend, onDevice, onDeviceToggle,
-  pendingModelPrefs, presetSelect, profileSelect, projects, rememberSession, renderModelNotice,
-  renderThroughputSpark, renderWorkModeChip, restoreSession, ROLE_FRIENDLY, scrollFeedToBottom, sendBtn,
+  createUserMessage, loadSessions, rememberSession, renderModelNotice, restoreSession,
+} from "/assets/chat-history.js";
+import {
+  bumpContextMeter, canvas, citations, deepThinkToggle, feedInner, hideResend, loadDiagnostics,
+  loadOnDeviceModel, media, offerResend, onDevice, onDeviceToggle, pendingModelPrefs, presetSelect,
+  profileSelect, projects, renderThroughputSpark, renderWorkModeChip, ROLE_FRIENDLY, scrollFeedToBottom, sendBtn,
   sendPrompt, setChatTitle, setEmptyState, settlePendingModel, showToast, updateContextMeter, useKbToggle,
   useRouterModel, webSearchToggle,
 } from "/assets/app.js";
