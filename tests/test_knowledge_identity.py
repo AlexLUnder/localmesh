@@ -168,9 +168,11 @@ def test_old_schema_database_opens_and_still_searches(tmp_path: Path) -> None:
     flags = {s["source"]: s["needs_reindex"] for s in st["sources"]}
     assert flags == {"docs/file.txt": True, abs_key: False}
 
-    kb.index_folder(a)  # different text under the same name: the ambiguous old row is kept
-    assert kb.search("quokkalite") and kb.status()["needs_reindex"] == 1
-    kb.index_folder(b)  # identical text now lives under the new identity: the old row is redundant
+    # after a complete scan of a "docs" folder its pre-migration rows are re-indexed or gone: dropped (the
+    # same-name folder elsewhere gets its text back on its own rescan)
+    kb.index_folder(a)
+    assert kb.status()["needs_reindex"] == 0 and not _kw(kb, "quokkalite")
+    kb.index_folder(b)
     st = kb.status()
     assert st["needs_reindex"] == 0 and st["files"] == 3
     assert [h.source_id for h in kb.search("quokkalite")] != ["docs/file.txt"]
@@ -178,3 +180,26 @@ def test_old_schema_database_opens_and_still_searches(tmp_path: Path) -> None:
 
     KnowledgeBase(db)  # opening again is a no-op
     assert KnowledgeBase(db).status()["files"] == 3
+
+
+def test_old_rows_of_edited_or_deleted_files_go_after_a_complete_scan(tmp_path: Path) -> None:
+    root = tmp_path / "notes"
+    root.mkdir()
+    (root / "kept.txt").write_text("fresh text about wombatite", encoding="utf-8")
+    (root / "big.txt").write_text("x", encoding="utf-8")
+    db = tmp_path / "old.db"
+    _old_schema_db(db, [("notes/kept.txt", "stale text about dingoite"), ("notes/gone.txt", "deleted emuite"),
+                        ("notes/big.txt", "older index of koalaite")])
+    kb = KnowledgeBase(db)
+    import localmesh.storage.knowledge as kmod
+
+    real = kmod._MAX_FILE_BYTES
+    kmod._MAX_FILE_BYTES = 0  # every file "too big" this time: nothing re-indexed, so nothing old is dropped
+    try:
+        kb.index_folder(root)
+    finally:
+        kmod._MAX_FILE_BYTES = real
+    assert _kw(kb, "koalaite") and _kw(kb, "dingoite")
+    kb.index_folder(root)
+    assert _kw(kb, "wombatite") and not _kw(kb, "dingoite")  # the edited file's old text is gone
+    assert not _kw(kb, "emuite")  # the deleted file's old row is gone

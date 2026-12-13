@@ -297,6 +297,7 @@ class KnowledgeBase:
         files_emptied = 0
         files_skipped = 0
         failed: list[str] = []
+        kept_names: set[str] = set()  # skipped or unreadable this time: their older index stays
         walk_errors: list[str] = []
         seen: set[str] = set()
         scanned = 0
@@ -327,10 +328,12 @@ class KnowledgeBase:
                 try:
                     if p.stat().st_size > _MAX_FILE_BYTES:
                         files_skipped += 1  # too big to index now; an older index of it is kept
+                        kept_names.add(shown)
                         continue
                     n = self.index_file(p, display_name=shown, source_id=key, _root=(root_id, str(root), rel))
                 except Exception:
                     failed.append(shown)  # unreadable this time: its previous chunks are kept
+                    kept_names.add(shown)
                     continue
                 if n > 0:
                     files_indexed += 1
@@ -351,6 +354,20 @@ class KnowledgeBase:
                     if str(r["source"]) not in seen:
                         self._delete_source(conn, str(r["source"]))
                         removed.append(str(r["display_name"] or r["source"]))
+                # Rows indexed before the migration were keyed "<folder name>/<rel>": after a complete scan
+                # of this folder they are either indexed again under the new identity (an edited file would
+                # otherwise keep its old text searchable) or gone from disk. Drop them, except the files that
+                # could not be read this time. A same-name folder elsewhere gets its rows back on its rescan.
+                prefix = f"{root.name}/"
+                legacy = conn.execute(
+                    "SELECT source FROM kb_sources WHERE root_id IS NULL AND needs_reindex = 1"
+                    " AND substr(source, 1, ?) = ?",
+                    (len(prefix), prefix),
+                ).fetchall()
+                for r in legacy:
+                    name = str(r["source"])
+                    if name not in kept_names:
+                        self._delete_source(conn, name)
 
         return {
             "files_indexed": files_indexed,
