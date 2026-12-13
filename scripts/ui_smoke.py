@@ -667,6 +667,73 @@ with sync_playwright() as p:
     page.wait_for_timeout(300)
     page.locator("#phTab-chat").click()
 
+    # Export (#154): ⋯ → Export… opens the dialog with its switches (role=switch, the chats one locked, Results
+    # off by default), the fixed "never in the archive" note; Tab stays inside, Esc gives the focus back to ⋯
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="export"]').click()
+    try:
+        page.wait_for_selector(".pdlg-export .exp-row", timeout=8000)
+        check(True, "Export dialog: it opens from the project's ⋯ menu with its switches")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Export dialog: it opens from the project's ⋯ menu ({exc})")
+    page.wait_for_timeout(150)
+    check(page.evaluate("!!document.activeElement.closest('.pdlg-export')"), "Export dialog: it takes the focus")
+    sw = page.evaluate("""[...document.querySelectorAll('.pdlg-export .exp-switch')].map((b) => ({
+        key: b.closest('.exp-row').dataset.key, role: b.getAttribute('role'), on: b.getAttribute('aria-checked'),
+        locked: b.getAttribute('aria-disabled') }))""")
+    by_key = {x["key"]: x for x in sw}
+    check(all(x["role"] == "switch" for x in sw) and by_key.get("chats", {}).get("locked") == "true"
+          and by_key.get("chats", {}).get("on") == "true", f"Export dialog: role=switch, the chats one locked on ({sw})")
+    check(by_key.get("results", {}).get("on") == "false" and by_key.get("uploaded_files", {}).get("on") == "true",
+          "Export dialog: Results (code agent) is off by default, uploaded files on")
+    check(page.locator(".pdlg-export .exp-never").count() == 1 and page.locator(".pdlg-export .exp-total").inner_text().strip() != "",
+          "Export dialog: the fixed 'never in the archive' note and the total size")
+    page.locator('.pdlg-export .exp-row[data-key="chats"] .exp-switch').click(force=True)
+    check(page.get_attribute('.pdlg-export .exp-row[data-key="chats"] .exp-switch', "aria-checked") == "true",
+          "Export dialog: the locked switch does not turn off")
+    for _ in range(20):
+        page.keyboard.press("Tab")
+    check(page.evaluate("!!document.activeElement.closest('.pdlg-export')"), "Export dialog: Tab stays inside")
+    for vw, vh in ((411, 880), (820, 900), (1440, 900)):
+        page.set_viewport_size({"width": vw, "height": vh})
+        page.wait_for_timeout(250)
+        over = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+        out = page.evaluate("""(() => { const r = document.querySelector('.pdlg-export').getBoundingClientRect();
+            return r.left < 0 || r.right > window.innerWidth + 0.5; })()""")
+        small = page.evaluate("""[...document.querySelectorAll('.pdlg-export button')].filter((b) => b.getClientRects().length)
+            .map((b) => b.getBoundingClientRect()).filter((r) => r.height < 44 || r.width < 44).length""")
+        check(not over and not out and small == 0,
+              f"Export dialog at {vw} px: no overflow, inside the screen, 44 px targets ({over}, {out}, {small} small)")
+        page.screenshot(path=f"{SHOTS}/export-{vw}.png")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.wait_for_timeout(200)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg-export").count() == 0 and page.evaluate("document.activeElement.classList.contains('ph-more')"),
+          "Export dialog: Esc closes it and the focus goes back to ⋯")
+    # the header's Export button (desktop) makes the archive: a job, then Download and its SHA-256
+    page.locator(".project-home .ph-export").click()
+    page.wait_for_selector('.pdlg-export [data-action="create"]', timeout=8000)
+    page.locator('.pdlg-export [data-action="create"]').click()
+    try:
+        page.wait_for_selector('.pdlg-export [data-action="download"]', timeout=20000)
+        page.wait_for_timeout(300)  # the live region speaks after a short delay
+        sha = page.input_value(".pdlg-export .exp-sha")
+        check(len(sha) == 64 and all(c in "0123456789abcdef" for c in sha), "Export: the archive is made, with its SHA-256")
+        check(page.evaluate("document.activeElement.dataset.action") == "download", "Export: the focus goes to Download")
+        check("archive" in page.inner_text("#liveRegion").lower() or "archivio" in page.inner_text("#liveRegion").lower(),
+              "Export: the result is announced in the live region")
+        with page.expect_download(timeout=10000) as dl:
+            page.locator('.pdlg-export [data-action="download"]').click()
+        name = dl.value.suggested_filename
+        check(name.startswith("localmesh-smoke-project-") and name.endswith(".zip"), f"Export: Download saves {name}")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Export: the archive is made and downloaded ({exc})")
+    jobs = page.evaluate(api_json, "/api/jobs").get("jobs", [])
+    check(any(j.get("kind") == "export" and j.get("status") == "completed" for j in jobs), "Export: Activity lists the job")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+
     # move a chat in from its ⋯ menu: it leaves "Chats without a project" and is listed in the project
     page.locator(f'#sessionList .session-item[data-sid="{move_sid}"] .session-more').click()
     page.locator('.session-menu-item[data-action="folder"]').click()
@@ -922,6 +989,21 @@ with sync_playwright() as p:
     check(page.evaluate("!!document.activeElement.closest('#systemModal .modal')"), "Tab stays inside the control center")
     check(page.locator("#uxSelect").count() == 1 and page.locator("#workModeSelect").count() == 0,
           "Settings hold the Casual/Pro switch; the work mode is only in the composer")
+    # Settings → Data: Export everything opens the same dialog over Settings, and Esc returns to its button
+    page.locator('.modal-tab-btn[data-tab="settings"]').click()
+    page.locator("#exportAllBtn").click()
+    try:
+        page.wait_for_selector(".pdlg-export .exp-row", timeout=8000)
+        check("everything" in page.locator(".pdlg-export .pdlg-title").inner_text().lower()
+              or "tutto" in page.locator(".pdlg-export .pdlg-title").inner_text().lower(),
+              "Settings → Data: Export everything opens the export dialog")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Settings → Data: Export everything opens the export dialog ({exc})")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg-export").count() == 0 and page.locator("#systemModal.open").count() == 1
+          and page.evaluate("document.activeElement.id") == "exportAllBtn",
+          "Export everything: Esc closes only the dialog and the focus goes back to its button")
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
 

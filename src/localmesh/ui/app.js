@@ -21,7 +21,8 @@ import { state } from "/assets/state.js";
 import { bindMenu, createDrafts } from "/assets/composer.js";
 import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce, watchKeyboard } from "/assets/layout.js";
 import { createModes, initHome } from "/assets/home.js";
-import { initProjects } from "/assets/projects.js";
+import { initProjects, openDialog } from "/assets/projects.js";
+import { openExportDialog } from "/assets/export-dialog.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -2278,6 +2279,14 @@ projects = initProjects({
   openLibraryItem: (item, opener) => hub.openItem(item, opener),
 });
 document.getElementById("railProjectsBtn")?.addEventListener("click", () => projects.openList());
+// Settings → Data (#154): everything as one checked archive
+document.getElementById("exportAllBtn")?.addEventListener("click", (e) => openExportDialog({
+  scope: "all", returnTo: e.currentTarget, openDialog, toast: showToast,
+  openSession: async (sid) => {
+    closeModal();
+    if ((await restoreSession(sid)) === "missing") showToast(t("This chat no longer exists."));
+  },
+}));
 
 // Sessions: the sidebar list (pages, server search, archive, the ⋯ menu) lives in sessions.js
 const sessionList = initSessionList({
