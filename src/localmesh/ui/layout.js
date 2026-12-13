@@ -234,5 +234,8 @@ export function watchKeyboard() {
   // the resize that follows updates the class. Updating on that focus change would bring the navigation back and
   // move the composer under the finger between the tap's touchstart and its click.
   document.addEventListener("focusin", () => { if (typing()) update(); });
+  // ...but a keyboard can also close without a resize (a pop-up or split window shorter than the screen): a late
+  // check after the focus leaves, once the tap's click has landed, brings the navigation back
+  document.addEventListener("focusout", () => setTimeout(update, 400));
   update();
 }

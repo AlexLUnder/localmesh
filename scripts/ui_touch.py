@@ -324,6 +324,25 @@ with sync_playwright() as p:
             if errors:
                 fail(name, f"JS errors {errors[:2]}")
             ctx.close()
+    # a pop-up / split window shorter than the screen: the keyboard closes without a resize, so leaving the text
+    # field must bring the bottom navigation back on its own
+    ctx = browser.new_context(viewport={"width": 884, "height": 640}, screen={"width": 884, "height": 1000},
+                              is_mobile=True, has_touch=True, device_scale_factor=DPR, user_agent=UA)
+    page = ctx.new_page()
+    install_routes(page)
+    page.goto(BASE + "/", wait_until="networkidle")
+    page.wait_for_timeout(600)
+    page.locator("#promptInput").focus()
+    page.wait_for_timeout(200)
+    hid = page.evaluate("document.documentElement.classList.contains('kb-open')")
+    page.evaluate("document.activeElement.blur()")
+    page.wait_for_timeout(700)
+    back = page.evaluate("!document.documentElement.classList.contains('kb-open')"
+                         " && !!document.querySelector('.mobile-nav')?.getClientRects().length")
+    report["popup-window"] = {"hidden_while_typing": hid, "nav_back_after_blur": back}
+    if not back:
+        fail("popup-window", "the bottom navigation stays hidden after the text field loses the focus")
+    ctx.close()
     browser.close()
 
 if not CHECK:
