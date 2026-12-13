@@ -1,13 +1,15 @@
 // Activity and Library: what is running on this node, and everything it made.
 //
 // Activity polls /api/jobs (images, videos, printable parts, agent runs, and who holds the GPU) while it is open
-// and keeps a badge with the number of running jobs. Library is a gallery of /api/library: images, videos and
-// parts kept on disk, filterable, with "open the chat" and delete.
+// and keeps a badge with the number of running jobs. Library is a paginated gallery of /api/library: images,
+// videos, music and parts kept on disk, filterable, with the space used, a viewer (protect from rotation),
+// "open the chat" and delete.
 
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { icon } from "/assets/icons.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
+import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat" };
 const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Project agent", chat: "Answer" };
@@ -32,15 +34,9 @@ export function initHub({ openChat, showToast, onOpenChange }) {
   let view = null;
   let timer = null;
   let filter = "";
-  const blobUrls = [];
+  const pool = createUrlPool(); // thumbnails and downloads of the Library view, released when it changes
 
-  const freeBlobs = () => { while (blobUrls.length) URL.revokeObjectURL(blobUrls.pop()); };
-  const fileUrl = (item, name) => `/api/library/${encodeURIComponent(item.id)}/files/${encodeURIComponent(name)}`;
-  async function blobUrl(item, name) {
-    const u = URL.createObjectURL(await (await apiFetch(fileUrl(item, name))).blob());
-    blobUrls.push(u);
-    return u;
-  }
+  const freeBlobs = () => pool.release();
 
   function setBadge(n) {
     badges.forEach((b) => { b.textContent = n ? String(n) : ""; b.hidden = !n; });
@@ -116,84 +112,247 @@ export function initHub({ openChat, showToast, onOpenChange }) {
   }
 
   // -- Library -------------------------------------------------------------------------------
+  // 40 items a page with the server's cursor (next_before); the next page loads when the end of the grid comes
+  // into view, or with "Load more". Thumbnails and media are read on demand (library-media.js).
+  const PAGE = 40;
+  let libGen = 0; // a newer render (another filter) makes older page loads drop their results
+
   async function renderLibrary() {
     freeBlobs();
+    resetLazy(body);
+    const gen = ++libGen;
     const chips = ["", "image", "video", "music", "part"].map((k) =>
-      `<button type="button" class="hub-chip${k === filter ? " active" : ""}" data-kind="${k}">${escapeHtml(t({ "": "All", image: "Images", video: "Videos", music: "Music", part: "Printable parts" }[k]))}</button>`).join("");
-    body.innerHTML = `<div class="hub-chips">${chips}</div><div class="hub-grid"></div>`;
-    body.querySelectorAll(".hub-chip").forEach((c) => c.addEventListener("click", () => { filter = c.dataset.kind; renderLibrary(); }));
+      `<button type="button" class="hub-chip${k === filter ? " active" : ""}" data-kind="${k}" aria-pressed="${k === filter}">${escapeHtml(t({ "": "All", image: "Images", video: "Videos", music: "Music", part: "Printable parts" }[k]))}</button>`).join("");
+    body.innerHTML = `<div class="hub-usage" hidden></div><div class="hub-chips" role="group">${chips}</div><div class="hub-grid"></div><div class="hub-more"><button type="button" class="msg-act-btn hub-more-btn" hidden></button></div>`;
+    body.querySelector(".hub-chips").setAttribute("aria-label", t("Filter by kind"));
+    body.querySelectorAll(".hub-chip").forEach((c) => c.addEventListener("click", () => {
+      filter = c.dataset.kind;
+      renderLibrary().then(() => body.querySelector(`.hub-chip[data-kind="${filter}"]`)?.focus());
+    }));
+    renderUsage();
     const grid = body.querySelector(".hub-grid");
-    let items = [];
-    try {
-      const res = await apiFetch(`/api/library?limit=120${filter ? `&kind=${filter}` : ""}`);
-      if (res.ok) items = (await res.json()).items || [];
-    } catch (_) {}
-    if (!items.length) {
-      grid.outerHTML = `<div class="hub-empty">${escapeHtml(t("Nothing here yet. Images, videos, music and printable parts you create are kept here."))}</div>`;
-      return;
-    }
-    for (const item of items) {
-      const card = document.createElement("figure");
-      card.className = `hub-card kind-${item.kind}`;
-      card.innerHTML = `<div class="hub-thumb">${icon(KIND_ICON[item.kind] || "file", 28)}</div><figcaption><span class="hub-card-title"></span><span class="hub-card-meta">${escapeHtml(ago(item.created))}${item.session_exists === false ? ` · ${escapeHtml(t("Chat deleted"))}` : ""}</span></figcaption><div class="hub-card-actions"></div>`;
-      card.querySelector(".hub-card-title").textContent = item.prompt || item.id;
-      const thumb = card.querySelector(".hub-thumb");
-      if (item.kind === "image" && item.files.includes("image.png")) {
-        blobUrl(item, "image.png").then((u) => { thumb.innerHTML = ""; const img = new Image(); img.src = u; img.alt = item.prompt || ""; img.loading = "lazy"; thumb.appendChild(img); }).catch(() => {});
+    const moreBtn = body.querySelector(".hub-more-btn");
+    moreBtn.textContent = t("Load more");
+    let cursor = null;
+    let loading = false;
+    let shown = 0;
+
+    async function loadPage() {
+      if (loading || gen !== libGen) return;
+      loading = true;
+      moreBtn.disabled = true;
+      let data = null;
+      try {
+        const q = new URLSearchParams({ limit: String(PAGE) });
+        if (filter) q.set("kind", filter);
+        if (cursor !== null) q.set("before", String(cursor));
+        const res = await apiFetch(`/api/library?${q}`);
+        if (res.ok) data = await res.json();
+      } catch (_) {}
+      loading = false;
+      if (gen !== libGen) return;
+      moreBtn.disabled = false;
+      if (!data) {
+        if (!shown) grid.outerHTML = `<div class="hub-empty">${escapeHtml(t("Could not load the library."))}</div>`;
+        else showToast(t("Could not load the library."));
+        return;
       }
-      thumb.addEventListener("click", () => openItem(item));
-      const actions = card.querySelector(".hub-card-actions");
-      const main = item.kind === "image" ? "image.png" : item.kind === "video" ? "video.mp4"
-        : item.kind === "music" ? item.files.find((f) => f.startsWith("song.")) : (item.files.find((f) => f.endsWith(".stl")) || item.files[0]);
-      if (main) actions.appendChild(button(t("Download"), "download", async () => {
-        const a = document.createElement("a");
-        a.href = await blobUrl(item, main);
-        a.download = main;
-        a.click();
-      }));
-      if (item.session_id) actions.appendChild(chatButton(item));
-      actions.appendChild(button(t("Delete"), "trash", async () => {
-        if (!window.confirm(t("Delete this item from the library?"))) return;
-        const res = await apiFetch(`/api/library/${encodeURIComponent(item.id)}`, { method: "DELETE" });
-        if (res.ok) { card.remove(); showToast(t("Deleted")); }
-      }));
-      grid.appendChild(card);
+      const items = data.items || [];
+      if (!shown && !items.length) {
+        grid.outerHTML = `<div class="hub-empty">${escapeHtml(t("Nothing here yet. Images, videos, music and printable parts you create are kept here."))}</div>`;
+        moreBtn.hidden = true;
+        return;
+      }
+      items.forEach((item) => grid.appendChild(libraryCard(item)));
+      shown += items.length;
+      cursor = data.next_before ?? null;
+      moreBtn.hidden = cursor === null;
+      if (cursor !== null) whenNearEnd();
     }
+
+    // infinite scroll: the "Load more" button doubles as the sentinel
+    function whenNearEnd() {
+      if (typeof IntersectionObserver === "undefined") return;
+      const io = new IntersectionObserver((entries) => {
+        if (entries.some((e) => e.isIntersecting)) { io.disconnect(); loadPage(); }
+      }, { root: body, rootMargin: "400px 0px" });
+      io.observe(moreBtn);
+    }
+    moreBtn.addEventListener("click", loadPage);
+    await loadPage();
   }
 
-  async function openItem(item) {
+  async function renderUsage() {
+    const box = body.querySelector(".hub-usage");
+    if (!box) return;
+    try {
+      const res = await apiFetch("/api/library/usage");
+      if (!res.ok) return;
+      const u = await res.json();
+      box.hidden = false;
+      box.classList.toggle("over", Boolean(u.over_limit));
+      const line = t(`${formatBytes(u.bytes)} of ${formatBytes(u.max_bytes)} · ${u.items} ${u.items === 1 ? "item" : "items"}`);
+      box.innerHTML = `<span class="hub-usage-line">${icon("grid", 13)} <span></span></span>`;
+      box.querySelector(".hub-usage-line span").textContent = line;
+      if (u.protected) {
+        const p = document.createElement("span");
+        p.className = "hub-usage-prot";
+        p.textContent = t(`${u.protected} protected`);
+        box.appendChild(p);
+      }
+      if (u.over_limit) {
+        const w = document.createElement("div");
+        w.className = "hub-usage-warn";
+        w.setAttribute("role", "alert");
+        w.textContent = t("The library is over its limit and only protected items are left, so nothing more is removed. Unprotect or delete items to free space.");
+        box.appendChild(w);
+      }
+    } catch (_) {}
+  }
+
+  const mainFile = (item) => (item.kind === "image" ? "image.png" : item.kind === "video" ? "video.mp4"
+    : item.kind === "music" ? item.files.find((f) => f.startsWith("song.")) : (item.files.find((f) => f.endsWith(".stl")) || item.files[0]));
+
+  function libraryCard(item) {
+    const card = document.createElement("div");
+    card.className = `hub-card kind-${item.kind}`;
+    card.dataset.id = item.id;
+    const label = item.prompt || item.id;
+    card.innerHTML = `<button type="button" class="hub-thumb"><span class="hub-kind-ico">${icon(KIND_ICON[item.kind] || "file", 28)}</span><span class="hub-prot-badge" hidden>${icon("lock", 12)}</span></button><div class="hub-card-cap"><span class="hub-card-title"></span><span class="hub-card-meta">${escapeHtml(t(KIND_LABEL[item.kind] || item.kind))} · ${escapeHtml(ago(item.created))}${item.session_exists === false ? ` · ${escapeHtml(t("Chat deleted"))}` : ""}</span></div><div class="hub-card-actions"></div>`;
+    card.querySelector(".hub-card-title").textContent = label;
+    const thumb = card.querySelector(".hub-thumb");
+    thumb.setAttribute("aria-label", `${t("Open")}: ${label}`);
+    syncProtected(card, item);
+    if (item.kind === "image" && item.files.includes("image.png")) {
+      const img = document.createElement("img");
+      img.alt = item.prompt || "";
+      img.addEventListener("load", () => thumb.querySelector(".hub-kind-ico")?.remove(), { once: true });
+      thumb.prepend(img);
+      lazyImage(img, item, pool, { root: body });
+    }
+    thumb.addEventListener("click", () => openItem(item, thumb));
+    const actions = card.querySelector(".hub-card-actions");
+    const main = mainFile(item);
+    if (main) actions.appendChild(button(t("Download"), "download", () => download(item, main)));
+    if (item.session_id) actions.appendChild(chatButton(item));
+    actions.appendChild(button(t("Delete"), "trash", async () => {
+      if (!window.confirm(t("Delete this item from the library?"))) return;
+      const res = await apiFetch(`/api/library/${encodeURIComponent(item.id)}`, { method: "DELETE" });
+      if (res.ok) {
+        const next = card.nextElementSibling || card.previousElementSibling;
+        card.remove();
+        showToast(t("Deleted"));
+        (next?.querySelector(".hub-thumb") || body.querySelector(".hub-chip.active"))?.focus();
+        renderUsage();
+      } else {
+        showToast(t("Could not delete the item:") + " " + await errorMessage(res));
+      }
+    }));
+    return card;
+  }
+
+  function syncProtected(card, item) {
+    const badge = card?.querySelector(".hub-prot-badge");
+    if (!badge) return;
+    badge.hidden = !item.protected;
+    badge.title = t("Protected from rotation");
+  }
+
+  async function download(item, name) {
+    const a = document.createElement("a");
+    a.href = needsAuth() ? await pool.fetch(libFileUrl(item, name)) : libFileUrl(item, name);
+    a.download = name;
+    a.click();
+  }
+
+  // the viewer: a modal dialog with a visible close, Esc, focus kept inside and given back to the tile
+  async function openItem(item, opener) {
     const box = document.createElement("div");
     box.className = "hub-lightbox";
-    box.addEventListener("click", (e) => { if (e.target === box) box.remove(); });
-    document.addEventListener("keydown", function esc(e) { if (e.key === "Escape") { box.remove(); document.removeEventListener("keydown", esc); } });
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-modal", "true");
+    box.setAttribute("aria-label", item.prompt || t(KIND_LABEL[item.kind] || item.kind));
+    box.innerHTML = `<div class="hub-lightbox-bar"><button type="button" class="hub-lb-btn hub-lb-protect"></button><button type="button" class="hub-lb-btn hub-lb-close">${icon("x", 18)}<span></span></button></div><div class="hub-lightbox-stage"></div>`;
+    box.querySelector(".hub-lb-close span").textContent = t("Close");
+    const stage = box.querySelector(".hub-lightbox-stage");
+    const viewPool = createUrlPool();
+    const closeBox = () => {
+      box.querySelectorAll("video, audio").forEach((m) => m.pause());
+      box.remove();
+      viewPool.release();
+      document.removeEventListener("keydown", onKey, true);
+      if (opener && opener.isConnected) opener.focus();
+    };
+    const focusables = () => [...box.querySelectorAll("button, [href], audio, video, [tabindex]:not([tabindex='-1'])")]
+      .filter((el) => !el.disabled && el.offsetParent !== null);
+    function onKey(e) {
+      if (!box.isConnected) return;
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeBox(); return; }
+      if (e.key !== "Tab") return;
+      const f = focusables();
+      if (!f.length) return;
+      const first = f[0];
+      const last = f[f.length - 1];
+      if (!box.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+      else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+    document.addEventListener("keydown", onKey, true);
+    box.addEventListener("click", (e) => { if (e.target === box || e.target === stage) closeBox(); });
+    box.querySelector(".hub-lb-close").addEventListener("click", closeBox);
+
+    const protBtn = box.querySelector(".hub-lb-protect");
+    const paintProt = () => {
+      protBtn.innerHTML = `${icon(item.protected ? "unlock" : "lock", 16)}<span></span>`;
+      protBtn.querySelector("span").textContent = item.protected ? t("Unprotect") : t("Protect");
+      protBtn.setAttribute("aria-pressed", String(Boolean(item.protected)));
+      protBtn.title = t("A protected item is never removed to make room");
+    };
+    paintProt();
+    protBtn.addEventListener("click", async () => {
+      protBtn.disabled = true;
+      try {
+        const res = await apiFetch(`/api/library/${encodeURIComponent(item.id)}`, {
+          method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ protected: !item.protected }),
+        });
+        if (!res.ok) throw new Error(await errorMessage(res));
+        item.protected = Boolean((await res.json()).protected);
+        paintProt();
+        syncProtected(body.querySelector(`.hub-card[data-id="${CSS.escape(item.id)}"]`), item);
+        showToast(item.protected ? t("Protected: it will not be removed to make room") : t("No longer protected"));
+        renderUsage();
+      } catch (err) {
+        showToast(t("Could not change the protection:") + " " + (err.message || err));
+      }
+      protBtn.disabled = false;
+      protBtn.focus();
+    });
+
     if (item.kind === "image") {
       const img = new Image();
-      img.src = await blobUrl(item, "image.png");
-      box.appendChild(img);
+      img.alt = item.prompt || "";
+      stage.appendChild(img);
+      if (needsAuth()) viewPool.fetch(libFileUrl(item, "image.png")).then((u) => { img.src = u; }).catch(() => {});
+      else img.src = libFileUrl(item, "image.png");
     } else if (item.kind === "video") {
-      const v = document.createElement("video");
-      v.controls = true; v.autoplay = true; v.playsInline = true;
-      v.src = await blobUrl(item, "video.mp4");
-      box.appendChild(v);
+      stage.appendChild(onDemandMedia("video", item, "video.mp4", viewPool, { autoplay: true }));
     } else if (item.kind === "music") {
       const wrap = document.createElement("div");
       wrap.className = "hub-lightbox-text";
-      const a = document.createElement("audio");
-      a.controls = true; a.autoplay = true;
-      a.src = await blobUrl(item, item.files.find((f) => f.startsWith("song.")));
       const ex = item.extra || {};
       const text = document.createElement("pre");
       text.textContent = `${ex.title || item.prompt || ""}\n\n${ex.notice ? `${t(ex.notice)}\n\n` : ""}${ex.lyrics && ex.lyrics !== "[Instrumental]" ? ex.lyrics : t("Instrumental")}`;
-      wrap.append(a, text);
-      box.appendChild(wrap);
+      wrap.append(onDemandMedia("audio", item, item.files.find((f) => f.startsWith("song.")), viewPool, { autoplay: true }), text);
+      stage.appendChild(wrap);
     } else {
       const p = document.createElement("div");
       p.className = "hub-lightbox-text";
       const rep = (item.extra && item.extra.report) || {};
       p.textContent = `${item.prompt || ""}\n\n${rep.size_mm ? `${t("Size")}: ${rep.size_mm.join(" × ")} mm` : ""}\n${item.files.join(" · ")}`;
-      box.appendChild(p);
+      stage.appendChild(p);
     }
     document.body.appendChild(box);
+    box.querySelector(".hub-lb-close").focus();
   }
 
   // "Open chat" on something whose chat was deleted says so instead of opening nothing
@@ -239,7 +398,9 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     clearInterval(timer);
     timer = null;
     view = null;
+    libGen += 1;
     freeBlobs();
+    resetLazy(body);
     document.querySelectorAll("[data-hub]").forEach((b) => b.classList.remove("active"));
     onOpenChange && onOpenChange(false);
   }

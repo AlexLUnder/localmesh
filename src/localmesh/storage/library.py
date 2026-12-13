@@ -7,6 +7,11 @@ was gone after a reload, a restart or a chat switch. Now each result is an item 
     library/<item id>/<files>     image.png, video.mp4, song.mp3, part.stl, part.3mf, part.scad ...
 
 The library is bounded (oldest items go first past `max_items` or `max_bytes`) so it never fills the disk.
+Protected items (`meta.protected`) are never rotated out: when only protected items are left over the limits,
+rotation stops and `usage()` says so (over_limit) instead of deleting them.
+
+Images get a small thumbnail (`.thumb.webp`, at most THUMB_SIZE px a side) made once, on first request, next to
+the item; it needs Pillow, which is optional (no Pillow: no thumbnail, the UI shows the original lazily).
 """
 
 from __future__ import annotations
@@ -28,6 +33,11 @@ MEDIA_TYPES = {
     ".mp3": "audio/mpeg", ".flac": "audio/flac",
     ".stl": "model/stl", ".3mf": "model/3mf", ".scad": "text/plain; charset=utf-8", ".json": "application/json",
 }
+
+
+THUMB_SIZE = 320
+THUMB_NAME = ".thumb.webp"  # a dot name: never one of the item's files, never served by file_path()
+_THUMB_SOURCES = ("image.png", "image.webp", "image.jpg")
 
 
 class LibraryError(ValueError):
@@ -89,7 +99,7 @@ class MediaLibrary:
         with self._lock:
             shutil.rmtree(d, ignore_errors=True)
             tmp.replace(d)
-        self.prune()
+        self.prune(keep=item_id)
         return meta
 
     def list(self, *, kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
@@ -123,6 +133,58 @@ class MediaLibrary:
             raise LibraryError("No such file.")
         return self._dir(item_id) / name
 
+    def set_protected(self, item_id: str, protected: bool) -> dict:
+        """Mark an item as kept (rotation skips it) or not; returns the updated metadata."""
+        d = self._dir(item_id)
+        with self._lock:
+            meta = self._read_meta(d)
+            if meta is None:
+                raise LibraryError("No such item.")
+            meta["protected"] = bool(protected)
+            tmp = d / ".meta.json.tmp"
+            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(d / "meta.json")
+        if not protected:
+            self.prune()
+        return meta
+
+    def thumb_path(self, item_id: str) -> Optional[Path]:
+        """The item's thumbnail, made once and kept next to it; None for kinds without one or without Pillow."""
+        meta = self.get(item_id)
+        if meta is None or meta.get("kind") != "image":
+            return None
+        d = self._dir(item_id)
+        thumb = d / THUMB_NAME
+        if thumb.is_file():
+            return thumb
+        source = next((d / n for n in _THUMB_SOURCES if n in meta.get("files", [])), None)
+        if source is None or not source.is_file():
+            return None
+        try:
+            from PIL import Image
+        except ImportError:
+            return None
+        tmp = d / f".thumb-{uuid.uuid4().hex[:8]}.webp"
+        try:
+            with Image.open(source) as im:
+                im.thumbnail((THUMB_SIZE, THUMB_SIZE))
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+                im.save(tmp, "WEBP", quality=80)
+            tmp.replace(thumb)
+        except (OSError, ValueError):
+            tmp.unlink(missing_ok=True)
+            return None
+        return thumb
+
+    def usage(self) -> dict:
+        """Space used against the limits; over_limit when only protected items keep the library over them."""
+        items = self._all() if self.root.is_dir() else []
+        total = sum(int(m.get("bytes") or 0) for m in items)
+        return {"items": len(items), "bytes": total, "max_items": self.max_items, "max_bytes": self.max_bytes,
+                "protected": sum(1 for m in items if m.get("protected")),
+                "over_limit": len(items) > self.max_items or total > self.max_bytes}
+
     def delete(self, item_id: str) -> bool:
         d = self._dir(item_id)
         if not d.is_dir():
@@ -131,8 +193,11 @@ class MediaLibrary:
             shutil.rmtree(d, ignore_errors=True)
         return True
 
-    def prune(self) -> int:
-        """Drop the oldest items beyond the count or size limit; also leftovers of interrupted writes."""
+    def prune(self, *, keep: Optional[str] = None) -> int:
+        """Drop the oldest unprotected items beyond the count or size limit; also leftovers of interrupted writes.
+
+        Protected items and `keep` (the item just added: a new result is never thrown away on arrival) stay; when
+        nothing else is left, rotation stops over the limits (usage() reports over_limit)."""
         removed = 0
         if not self.root.is_dir():
             return 0
@@ -141,10 +206,13 @@ class MediaLibrary:
                 shutil.rmtree(d, ignore_errors=True)
         items = self._all()
         total = sum(int(m.get("bytes") or 0) for m in items)
-        while items and (len(items) > self.max_items or total > self.max_bytes):
-            oldest = items.pop()
-            total -= int(oldest.get("bytes") or 0)
+        count = len(items)
+        candidates = [m for m in items if not m.get("protected") and m.get("id") != keep]
+        while candidates and (count > self.max_items or total > self.max_bytes):
+            oldest = candidates.pop()
             if self.delete(oldest["id"]):
+                count -= 1
+                total -= int(oldest.get("bytes") or 0)
                 removed += 1
         return removed
 
