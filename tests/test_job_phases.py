@@ -1,5 +1,6 @@
 """Timed job phases (#147): prompt writing, queue (and what it waits for), GPU switch, load, generation, transfer,
-save; durations stored; an estimate only from at least 3 measured runs of the same kind and parameters bucket."""
+save; durations stored; an estimate only from at least 5 measured runs of the same kind and parameters bucket (D12;
+the estimator itself is in tests/test_job_estimates.py)."""
 
 from __future__ import annotations
 
@@ -100,11 +101,11 @@ def _measured(jl: JobLog, job_id: str, *, kind="music", bucket="60s/sung", state
     jl.update(job_id, state=state, stop_state=stop)
 
 
-def test_no_estimate_under_three_measured_runs(tmp_path) -> None:
+def test_no_estimate_under_five_measured_runs(tmp_path) -> None:
     jl = JobLog(tmp_path / "jobs.db")
-    assert ESTIMATE_MIN_RUNS == 3
-    _measured(jl, "a", seconds=(5, 40, 2))
-    _measured(jl, "b", seconds=(50, 44, 2))
+    assert ESTIMATE_MIN_RUNS == 5
+    for i, secs in enumerate(((5, 40, 2), (50, 44, 2), (1, 45, 1), (3, 48, 2))):
+        _measured(jl, f"a{i}", seconds=secs)
     # runs that do not count: another bucket, another kind, stopped, failed, interrupted, still open
     _measured(jl, "c", bucket="120s/sung", seconds=(1, 90, 2))
     _measured(jl, "d", kind="video", seconds=(1, 90, 2))
@@ -117,11 +118,11 @@ def test_no_estimate_under_three_measured_runs(tmp_path) -> None:
     assert jl.estimate("music", "") is None
     _measured(jl, "i", seconds=(9, 50, 3))
     est = jl.estimate("music", "60s/sung")
-    # the queue is left out (it depends on the other jobs): 42, 46, 53 s of work
-    assert est == {"low_s": 42, "high_s": 53, "runs": 3, "without": ["queue", "gpu_switch", "load"]}
+    # the queue is left out (it depends on the other jobs): 42 to 53 s of work, rounded outwards to 5 s
+    assert est == {"low_s": 40, "high_s": 55, "samples": 5, "covers": "render"}
 
 
-def test_the_estimate_appears_in_activity_only_once_measured(tmp_path) -> None:
+def test_the_estimate_is_given_when_the_job_starts_and_kept_to_be_scored(tmp_path) -> None:
     log: list[str] = []
     tenants = {"llm": FakeTenant("llm", log, loaded=True), "music": TimedMusic(log)}
     gov = GpuGovernor(tenants, "llm", min_default_s=0, quiet_s=0, log=lambda m: None, background=False)
@@ -136,19 +137,28 @@ def test_the_estimate_appears_in_activity_only_once_measured(tmp_path) -> None:
     app = _app(tmp_path, gov, writer)
     client = TestClient(app)
     jl: JobLog = app.state.ctx.job_log
-    for i in range(2):
+    for i in range(4):
         _measured(jl, f"m{i}", bucket="30s/instrumental")
+    first = client.post("/api/music", json={"prompt": "piano"}).json()["id"]
+    assert _until(lambda: client.get(f"/api/music/{first}").json()["status"] == "completed")
+    assert client.get(f"/api/music/{first}").json()["estimate"] is None  # four comparable jobs: no number
+    jl._exec("DELETE FROM jobs WHERE id = ?", (first,))  # its fake-fast run is not one of the samples below
+    _measured(jl, "m4", bucket="30s/instrumental")
     mid = client.post("/api/music", json={"prompt": "slow piano"}).json()["id"]
     assert started.wait(5)
-    jl.update(mid, bucket="30s/instrumental")  # what the plan will give; known early here to look at Activity
-    app.state.ctx.music_jobs[mid]._bucket = "30s/instrumental"
     entry = next(j for j in client.get("/api/jobs").json()["jobs"] if j["id"] == mid)
-    assert entry["phase"] == "prompt" and entry["estimate"] is None
-    _measured(jl, "m2", bucket="30s/instrumental")
-    entry = next(j for j in client.get("/api/jobs").json()["jobs"] if j["id"] == mid)
-    assert entry["estimate"] == {"low_s": 40, "high_s": 40, "runs": 3, "without": ["queue", "gpu_switch", "load"]}
+    assert entry["phase"] == "prompt" and entry["estimate"] is None  # the song's length is not known yet
     release.set()
     assert _until(lambda: client.get(f"/api/music/{mid}").json()["status"] == "completed")
+    shown = {"low_s": 40, "high_s": 45, "samples": 5, "covers": "render"}  # five runs of 40 s
+    assert client.get(f"/api/music/{mid}").json()["estimate"] == shown
+    assert client.get(f"/api/jobs/music/{mid}").json()["estimate"] == shown
+    assert jl.get(mid)["estimate"] == shown  # kept with the job
+    scored = client.get("/api/jobs/estimates", params={"limit": 10}).json()
+    assert [j["id"] for j in scored["jobs"]] == [mid]
+    job = scored["jobs"][0]
+    assert job["estimate"] == shown and job["took_s"] is not None and job["took_s"] < 40
+    assert job["inside"] is False and scored == {**scored, "counted": 1, "inside": 0}
 
 
 def test_the_worker_transfer_is_its_own_phase() -> None:
@@ -287,15 +297,15 @@ def test_generate_starts_once_the_worker_turn_is_held_and_transfer_only_on_succe
         srv.shutdown()
 
 
-def test_the_estimate_needs_every_phase_and_leaves_out_switch_and_load(tmp_path) -> None:
+def test_the_estimate_needs_every_phase_and_counts_the_switch_and_the_load(tmp_path) -> None:
     jl = JobLog(tmp_path / "jobs.db")
 
-    def run(job_id: str, phases: tuple[tuple[str, float], ...]) -> None:
+    def run(job_id: str, phases: tuple[tuple[str, float], ...], detail: str = "") -> None:
         now = [1000.0]
         jl.create(job_id, "video", state="running", bucket="b")
         clock = PhaseClock(jl, job_id, clock=lambda: now[0], mono=lambda: now[0])
         for name, dur in phases:
-            clock.start(name)
+            clock.start(name, detail if name == "queue" else "")
             now[0] += dur
         clock.end()
         jl.update(job_id, state="completed")
@@ -303,13 +313,14 @@ def test_the_estimate_needs_every_phase_and_leaves_out_switch_and_load(tmp_path)
     cold = (("queue", 50), ("gpu_switch", 20), ("load", 90), ("generate", 100), ("save", 2))
     warm = (("queue", 1), ("generate", 100), ("save", 2))
     run("a", cold)
-    run("b", warm)
-    run("c", warm)
-    # warm and cold runs agree once the switch and the load are left out
-    assert jl.estimate("video", "b") == {"low_s": 102, "high_s": 102, "runs": 3,
-                                         "without": ["queue", "gpu_switch", "load"]}
+    for x in "bcde":
+        run(x, warm)
+    run("lent", cold, detail="GPU lent to Blender")  # waited for a lent GPU: not a sample
+    # the person waits for the switch and the load too: a cold run widens the interval (1 min 42 s to 3 min 32 s)
+    assert sorted(jl.samples("video", "b")) == [102.0, 102.0, 102.0, 102.0, 212.0]
+    assert jl.estimate("video", "b") == {"low_s": 60, "high_s": 240, "samples": 5, "covers": "render"}
     jl._exec("DELETE FROM job_phases WHERE job_id = 'c' AND seq = 1")  # a lost write: its generate is missing
-    assert jl.estimate("video", "b") is None  # two complete runs only: no number
+    assert jl.estimate("video", "b") is None  # four complete runs only: no number
 
 
 def test_activity_durations_follow_a_monotonic_clock(tmp_path) -> None:

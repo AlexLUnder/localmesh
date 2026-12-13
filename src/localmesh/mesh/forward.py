@@ -123,6 +123,19 @@ def safe_name(name: Any, kind: str) -> Optional[str]:
     return base
 
 
+def _estimate(raw: Any) -> Optional[dict[str, Any]]:
+    """A peer's estimate (D12) in its known shape, or None: {low_s, high_s, samples, covers}."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        lo, hi, n = int(raw["low_s"]), int(raw["high_s"]), int(raw.get("samples") or 0)
+    except (KeyError, TypeError, ValueError):
+        return None
+    if lo < 0 or hi < lo or hi > 7 * 86400:
+        return None
+    return {"low_s": lo, "high_s": hi, "samples": n, "covers": "queue" if raw.get("covers") == "queue" else "render"}
+
+
 def _short(text: Any, limit: int = 300) -> str:
     return " ".join(str(text or "").split())[:limit]
 
@@ -228,6 +241,7 @@ class ForwardedJob(StopMixin):
         self.error = ""
         self.library_ids: list[str] = []
         self.extra: dict[str, Any] = {}
+        self.estimate: Optional[dict[str, Any]] = None  # the peer's estimate of its render (D12)
         self.files: list[str] = []
         self.inline: list[bytes] = []  # a limited peer's image answer (the bytes came with it)
         self.phases = PhaseClock(fw.job_log, job_id)
@@ -682,7 +696,8 @@ class MediaForwarder:
                     "detail": _short(raw.get("phase_detail"), 120), "progress": raw.get("progress"),
                     "stop": raw.get("stop") if isinstance(raw.get("stop"), dict) else None,
                     "error": _short(raw.get("error"), 300), "files": files,
-                    "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {}}
+                    "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {},
+                    "estimate": _estimate(raw.get("estimate"))}
         if job.kind == "image":
             raise _CopyError(f"an older LocalMesh on {job.peer} cannot send the image again")
         path = {"video": f"/v1/videos/{rid}", "music": f"/api/music/{rid}", "part": f"/api/cad/jobs/{rid}"}[job.kind]
@@ -701,12 +716,15 @@ class MediaForwarder:
         extra = {k: raw.get(k) for k in EXTRA_KEYS[job.kind] if raw.get(k) is not None}
         return {"state": state, "phase": _short(raw.get("phase"), 30), "detail": _short(raw.get("phase_detail"), 120),
                 "progress": raw.get("progress"), "stop": raw.get("stop") if isinstance(raw.get("stop"), dict) else None,
-                "error": _short(err_text, 300), "files": names, "extra": extra}
+                "error": _short(err_text, 300), "files": names, "extra": extra,
+                "estimate": _estimate(raw.get("estimate"))}
 
     def _mirror(self, job: ForwardedJob, snap: dict[str, Any]) -> None:
         if snap["phase"]:
             detail = f"on {job.peer}" + (f": {snap['detail']}" if snap["detail"] else "")
             job.phases.start(snap["phase"], detail)
+        if snap.get("estimate"):
+            job.estimate = snap["estimate"]
         prog = snap.get("progress")
         if isinstance(prog, (int, float)) and not isinstance(prog, bool):
             job.progress = max(0, min(100, int(prog)))
@@ -1069,7 +1087,7 @@ class MediaForwarder:
                 "title": job.title(), "created_at": int(job.created_at), "progress": job.progress,
                 "session_id": job.session_id, "library_id": job.library_ids[0] if job.library_ids else None,
                 "error": job.error or None, "stop": job.stop, "node": job.peer, "forwarded": job.view(),
-                "estimate": None}
+                "estimate": job.estimate}
             if entry["status"] in ("running", "queued", "stop_requested", "stop_failed"):
                 entry.update(view)
             else:
@@ -1090,7 +1108,7 @@ class MediaForwarder:
         lib = job.library_ids[0] if job.library_ids else None
         common = {"id": job.id, "created_at": int(job.created_at), "session_id": job.session_id, "library_id": lib,
                   "stop": job.stop, "phase": view["phase"], "phase_detail": view["phase_detail"],
-                  "forwarded": job.view(), "node": job.peer}
+                  "forwarded": job.view(), "node": job.peer, "estimate": job.estimate}
         if job.kind == "video":
             word = {"running": "in_progress", "copying": "in_progress"}.get(status, status)
             return {**common, "object": "video", "status": word, "progress": job.progress or 0,

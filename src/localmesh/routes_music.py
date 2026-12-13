@@ -391,6 +391,7 @@ def register(app: Any, ctx: Any) -> None:
             phase = job.phase if isinstance(job, LoggedJob) else None
             if isinstance(job, LoggedJob):  # songs of about the same length and kind are comparable
                 job.set_bucket(f"{int(round(song['duration'] / 30) * 30)}s/{'instrumental' if song['instrumental'] else 'sung'}")
+                ctx._give_estimate("music", job)  # the song's length is known now: its estimate is shown from here
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
             job["status"] = "queued"

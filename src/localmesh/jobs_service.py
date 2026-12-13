@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse
 
 from localmesh.api import _REQUEST_ORIGIN, _log  # noqa: F401  (api is loaded: create_app calls register)
 from localmesh.runtime.downloader import default_localmesh_dir
+from localmesh.storage import estimates as _est
 from localmesh.storage.jobs import LoggedJob
 from localmesh.storage.jobs import job_state as _job_state
 from localmesh.storage.library import sweep_old_dirs
@@ -174,7 +175,62 @@ def register(app: Any, ctx: Any) -> None:
         logged = LoggedJob(job, log=ctx.job_log, kind=kind)
         logged._bucket = bucket
         logged._origin = origin
+        if kind in _GPU_KINDS:
+            _give_estimate(kind, logged)
         return logged
+
+    #: the media jobs that wait for the GPU in one queue (a part uses the chat model)
+    _GPU_KINDS = ("image", "video", "music")
+
+    def _queue_ahead(job: dict) -> Optional[list[tuple[float, float, float]]]:
+        """What is left of each media job ahead of `job` in the GPU queue, from their own estimates: [(low_s,
+        high_s, seconds it has worked)]. None when the wait cannot be told: a job ahead without an estimate, a part
+        or a chat answer that needs the GPU, or a GPU lent to another program (D12)."""
+        gov = getattr(ctx, "gov", None)
+        try:
+            st = gov.status() if gov is not None else {}
+        except Exception:
+            return None
+        if st.get("foreign_lock") or st.get("external_programs"):
+            return None
+        if any(getattr(r, "status", "") == "running" for r in getattr(ctx, "cad_jobs", {}).values()):
+            return None
+        with ctx.active_runs_lock:
+            if any(r.get("status") == "running" for r in ctx.active_runs.values()):
+                return None
+        ahead = []
+        for store in (ctx.image_jobs, ctx.video_jobs, ctx.music_jobs):
+            for other in list(store.values()):
+                if other is job or other.get("id") == job.get("id") or not isinstance(other, LoggedJob):
+                    continue
+                if _job_state(other._kind, other.get("status")) not in ("queued", "running"):
+                    continue
+                if (other.get("created_at") or 0) > (job.get("created_at") or 0):
+                    continue
+                est = other.get("estimate")
+                if not est:
+                    return None
+                lo, hi = est.get("render") or (est["low_s"], est["high_s"])
+                worked = sum(p["seconds"] for p in other.phases_view()["phases"] if p["phase"] not in _est.NOT_COVERED)
+                ahead.append((float(lo), float(hi), float(worked)))
+        return ahead
+
+    def _give_estimate(kind: str, job: Any) -> Optional[dict]:
+        """The estimate this job is shown, computed once when it starts (or when its settings are known: a song's
+        length comes with its lyrics) and kept with it, so it can be scored against the real time (D12)."""
+        bucket = getattr(job, "_bucket", "")
+        est = ctx.job_log.estimate(kind, bucket) if bucket else None
+        if est is not None and kind in _GPU_KINDS:
+            ahead = _queue_ahead(job)
+            if ahead:
+                est = _est.with_queue(est, ahead)
+        if isinstance(job, LoggedJob):
+            job.set_estimate(est)
+        else:
+            job.estimate = est
+            if est is not None:
+                ctx.job_log.update(job.id, estimate=est)
+        return est
 
     import inspect as _inspect
 
@@ -224,5 +280,6 @@ def register(app: Any, ctx: Any) -> None:
     ctx._idempotent = _idempotent
     ctx._stop_job = _stop_job
     ctx._track_job = _track_job
+    ctx._give_estimate = _give_estimate
     ctx._with_phases = _with_phases
     ctx._library_add = _library_add

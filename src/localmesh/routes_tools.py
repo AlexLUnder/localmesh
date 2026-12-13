@@ -97,6 +97,7 @@ def register(app, ctx) -> None:
     from localmesh.runtime import cad as cad_mod
 
     cad_jobs: dict[str, Any] = {}
+    ctx.cad_jobs = cad_jobs  # the GPU queue estimate looks at them (D12)
     cad_dir = (ctx.db_path.parent / "cad") if ctx.db_path is not None else (default_localmesh_dir() / "cad")
     _CAD_FILES = {"part.scad": "text/plain; charset=utf-8", "part.stl": "model/stl", "part.3mf": "model/3mf"}
 
@@ -133,7 +134,8 @@ def register(app, ctx) -> None:
                                    stop_state=str(stop.get("state") or ""), stop_reason=str(stop.get("reason") or ""))
 
         def snapshot(self, *a: Any, **kw: Any) -> dict:
-            return {**super().snapshot(*a, **kw), "stop": self.__dict__.get("stop")}
+            return {**super().snapshot(*a, **kw), "stop": self.__dict__.get("stop"),
+                    "estimate": self.__dict__.get("estimate")}
 
     def _cad_from_log(job_id: str) -> Optional[dict]:
         row = ctx.job_log.get(job_id)
@@ -218,6 +220,7 @@ def register(app, ctx) -> None:
         job._logged = True
         job._bucket = bucket
         job._phases = PhaseClock(ctx.job_log, job_id)
+        ctx._give_estimate("part", job)  # how long such a part usually takes here, kept to be scored (D12)
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
         if not ctx._in_retry():  # a retry: the request is already in its chat
             media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part",
@@ -588,18 +591,15 @@ def register(app, ctx) -> None:
                                                         *getattr(ctx, "export_jobs", {}).values(),
                                                         *getattr(ctx, "restore_jobs", {}).values()) if isinstance(j, LoggedJob)}
         clocks.update({j.id: j for j in cad_jobs.values() if hasattr(j, "_phases")})
-        estimates: dict[tuple[str, str], Any] = {}
         for x in out:
             src = clocks.get(x["id"])
             if src is None:
                 continue
             view = src.phases_view() if isinstance(src, LoggedJob) else src._phases.view()
-            bucket = getattr(src, "_bucket", "")
             if x["status"] in {"running", "queued", "pending", "stop_requested", "stop_failed"}:
                 x.update(view)
-                if (x["kind"], bucket) not in estimates:
-                    estimates[(x["kind"], bucket)] = ctx.job_log.estimate(x["kind"], bucket)
-                x["estimate"] = estimates[(x["kind"], bucket)]
+                # the estimate given when the job started (D12): the same one the chat card shows, scored later
+                x["estimate"] = src.get("estimate") if isinstance(src, LoggedJob) else src.__dict__.get("estimate")
             else:
                 x["phases"] = view["phases"]
         # jobs of earlier runs from the job log: interrupted by a restart (with Retry), or finished before it
@@ -614,6 +614,16 @@ def register(app, ctx) -> None:
         recovery = {"interrupted": len(rec.get("interrupted") or []), "left_running": rec.get("left_running") or [],
                     "worker_processes": rec.get("worker_processes") or [], "foreign": rec.get("foreign") or {}}
         return {"jobs": out, "running": running, "gpu": gpu, "recovery": recovery}
+
+    @app.get("/api/jobs/estimates")
+    def job_estimates(limit: int = 10, kind: Optional[str] = None) -> dict:
+        """The newest finished media jobs that were shown an estimate (D12): the interval shown, what each really
+        took in its terms, and whether that fell inside. What scripts/measure_gpu_queue.py scores."""
+        if kind is not None and kind not in ("image", "video", "music", "part"):
+            raise HTTPException(status_code=400, detail="kind must be image, video, music or part.")
+        jobs = ctx.job_log.scored(max(1, min(int(limit), 200)), kind)
+        counted = [j for j in jobs if j["inside"] is not None]
+        return {"jobs": jobs, "counted": len(counted), "inside": sum(1 for j in counted if j["inside"])}
 
     retry_lock = threading.Lock()
 
@@ -757,12 +767,15 @@ def register(app, ctx) -> None:
         if fj is not None:
             return {"id": fj.id, "kind": kind, "state": fj.public_status(), "forwarded": fj.view(),
                     "library_ids": fj.library_ids, "files": [], "error": fj.error or None, "stop": fj.stop,
+                    "estimate": fj.estimate,
                     **{k: v for k, v in fj.phases.view().items() if k in ("phase", "phase_detail")}}
         state, view, progress, stop, error, ids, extra = "", {}, None, None, "", [], {}
+        estimate: Optional[dict] = None
         mem = {"image": ctx.image_jobs, "video": ctx.video_jobs, "music": ctx.music_jobs}.get(kind, {}).get(job_id)
         part = cad_jobs.get(job_id) if kind == "part" else None
         if mem is not None:
             state = job_state(kind, mem.get("status"))
+            estimate = mem.get("estimate")
             view = mem.phases_view() if isinstance(mem, LoggedJob) else {}
             stop = mem.get("stop")
             err = mem.get("error")
@@ -781,6 +794,7 @@ def register(app, ctx) -> None:
                 state = "running"  # its files are being stored: not over until they can be fetched
             view = part._phases.view() if hasattr(part, "_phases") else {}
             stop, error = part.__dict__.get("stop"), part.error or ""
+            estimate = part.__dict__.get("estimate")
             lib = getattr(part, "library_id", None)
             ids = [lib] if lib else []
         else:
@@ -788,6 +802,7 @@ def register(app, ctx) -> None:
             if row is None or row["kind"] != kind:
                 raise HTTPException(status_code=404, detail=f"No such {kind} job.")
             state, error = row["state"], row.get("error") or ""
+            estimate = row.get("estimate")
             ids = list((row.get("result") or {}).get("library_ids") or [])
             if row.get("stop_state"):
                 stop = {"state": row["stop_state"], "reason": row.get("stop_reason") or None}
@@ -811,7 +826,8 @@ def register(app, ctx) -> None:
                     files.append({"library_id": lib, "name": name, "bytes": size})
         return {"id": job_id, "kind": kind, "state": state, "phase": view.get("phase"),
                 "phase_detail": view.get("phase_detail"), "phases": view.get("phases") or [], "progress": progress,
-                "stop": stop, "error": error or None, "library_ids": ids, "files": files, "extra": extra}
+                "stop": stop, "error": error or None, "library_ids": ids, "files": files, "extra": extra,
+                "estimate": estimate}
 
     @app.post("/api/jobs/{kind}/{job_id}/copy")
     def job_retry_copy(kind: str, job_id: str) -> dict:

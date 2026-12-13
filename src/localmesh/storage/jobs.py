@@ -35,10 +35,12 @@ import weakref
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from localmesh.storage import estimates as _est
+
 _log = logging.getLogger("localmesh.jobs")
 
 #: PRAGMA user_version of jobs.db; each version only adds tables or columns
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 #: states that need a live worker; the others are over
 ACTIVE_STATES = frozenset({"queued", "running"})
@@ -58,13 +60,12 @@ STOP_ERROR_FIRST = "The job ended with an error before it could stop."
 
 #: the timed phases of a job (#147), in their usual order
 PHASES = ("forward", "prompt", "queue", "gpu_switch", "load", "generate", "transfer", "save")
-#: an estimate needs at least this many measured runs of the same kind and parameters bucket
-ESTIMATE_MIN_RUNS = 3
-#: the newest runs an estimate is drawn from
-ESTIMATE_WINDOW = 20
-#: phases an estimate leaves out: the queue depends on the other jobs, the GPU switch and the model load on what
-#: ran before (a warm run has neither)
-ESTIMATE_LEFT_OUT = ("queue", "gpu_switch", "load")
+#: estimates (D12): at least MIN_SAMPLES comparable finished jobs, the newest WINDOW of them, the phases they cover
+ESTIMATE_MIN_RUNS = _est.MIN_SAMPLES
+ESTIMATE_WINDOW = _est.WINDOW
+ESTIMATE_LEFT_OUT = _est.NOT_COVERED
+#: a job that waited for a GPU lent to another program is not a sample (D12)
+LENT_DETAIL = "GPU lent to"
 
 #: a copy from another node that an earlier run of LocalMesh did not finish (#151): Retry copy starts it again
 STALE_COPY = "LocalMesh stopped while copying the result."
@@ -393,6 +394,11 @@ class JobLog:
                 # who asked for it when it was not the owner: "peer:<device id>" for a node forwarding it here
                 if "origin" not in cols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
+            if version < 5:
+                # the estimate shown when the job started (D12), kept so it can be scored against the real time
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+                if "estimate" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN estimate TEXT NOT NULL DEFAULT ''")
             if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -434,14 +440,14 @@ class JobLog:
         if self.closed or not fields:
             return
         cols = {"state", "phase", "title", "error", "result", "worker_pid", "worker_started", "retried_by",
-                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket", "forward"}
+                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket", "forward", "estimate"}
         sets, args = [], []
         for k, v in fields.items():
             if k not in cols:
                 continue
             if k == "result":
                 v = json.dumps(v or {}, ensure_ascii=False, default=str)
-            elif k == "forward":
+            elif k in ("forward", "estimate"):
                 v = json.dumps(v, ensure_ascii=False, default=str) if v else ""
             elif k == "title":
                 v = (v or "")[:200]
@@ -516,29 +522,56 @@ class JobLog:
         return [dict(r) for r in self._exec("SELECT phase, detail, started_at, ended_at, duration_s FROM job_phases "
                                             "WHERE job_id = ? ORDER BY seq", (job_id,))]
 
-    def estimate(self, kind: str, bucket: str) -> Optional[dict[str, Any]]:
-        """How long a job of this kind and parameters bucket usually takes once its model is on the GPU, from the
-        newest completed runs whose phases were all measured (no phase missing, none left open). The queue depends
-        on the others and the GPU switch and model load on what ran before (a warm run has neither), so all three
-        are left out. None with fewer than ESTIMATE_MIN_RUNS such runs: no number is ever made up."""
+    def samples(self, kind: str, bucket: str) -> list[float]:
+        """Seconds each of the newest comparable jobs took (same kind and settings bucket), newest first: completed,
+        never stopped, every phase measured (none missing, none left open), none that waited for a GPU lent to
+        another program; only the phases an estimate covers (D12)."""
         if not bucket:
-            return None
+            return []
+        left_out = ",".join("?" * len(ESTIMATE_LEFT_OUT))
         rows = self._exec(
-            f"""SELECT j.id, SUM(CASE WHEN p.phase NOT IN ({",".join("?" * len(ESTIMATE_LEFT_OUT))})
-                                     THEN p.duration_s ELSE 0 END) AS active_s,
-                      SUM(CASE WHEN p.ended_at IS NULL THEN 1 ELSE 0 END) AS open_phases, COUNT(p.seq) AS n
+            f"""SELECT j.id, SUM(CASE WHEN p.phase NOT IN ({left_out}) THEN p.duration_s ELSE 0 END) AS active_s,
+                      SUM(CASE WHEN p.ended_at IS NULL OR p.duration_s IS NULL THEN 1 ELSE 0 END) AS open_phases,
+                      SUM(CASE WHEN p.detail LIKE ? THEN 1 ELSE 0 END) AS lent, COUNT(p.seq) AS n
                FROM jobs j JOIN job_phases p ON p.job_id = j.id
                WHERE j.kind = ? AND j.bucket = ? AND j.state = 'completed' AND j.stop_state = ''
                GROUP BY j.id HAVING COUNT(p.seq) = MAX(p.seq) + 1
-               ORDER BY j.created_at DESC LIMIT ?""", (*ESTIMATE_LEFT_OUT, kind, bucket, ESTIMATE_WINDOW))
-        runs = sorted(float(r["active_s"]) for r in rows if r["n"] and not r["open_phases"] and (r["active_s"] or 0) > 0)
-        if len(runs) < ESTIMATE_MIN_RUNS:
-            return None
-        if len(runs) >= 10:  # enough runs: the middle 80 %, so one odd run does not widen the interval
-            lo, hi = runs[int(len(runs) * 0.1)], runs[min(len(runs) - 1, int(round(len(runs) * 0.9)) - 1)]
-        else:
-            lo, hi = runs[0], runs[-1]
-        return {"low_s": round(lo), "high_s": round(hi), "runs": len(runs), "without": list(ESTIMATE_LEFT_OUT)}
+               ORDER BY COALESCE(j.finished_at, j.created_at) DESC LIMIT ?""",
+            (*ESTIMATE_LEFT_OUT, LENT_DETAIL + "%", kind, bucket, ESTIMATE_WINDOW * 2))
+        runs = [float(r["active_s"]) for r in rows
+                if r["n"] and not r["open_phases"] and not r["lent"] and (r["active_s"] or 0) > 0]
+        return runs[:ESTIMATE_WINDOW]
+
+    def estimate(self, kind: str, bucket: str) -> Optional[dict[str, Any]]:
+        """How long a job of this kind and settings bucket usually takes once it has the GPU (D12): the 10th to the
+        90th percentile of the newest comparable jobs, rounded to friendly values. The wait for the GPU and the
+        prompt writing are left out (they depend on other jobs and on the chat model). None with fewer than
+        ESTIMATE_MIN_RUNS comparable jobs: no number is ever made up."""
+        est = _est.interval(self.samples(kind, bucket))
+        return {**est, "covers": "render"} if est else None
+
+    def scored(self, limit: int = 10, kind: Optional[str] = None) -> list[dict[str, Any]]:
+        """The newest finished jobs that were shown an estimate, with what they really took in its terms and whether
+        that fell inside (for scripts/measure_gpu_queue.py). A job that failed, was stopped or was interrupted is
+        listed with `took_s` None: there is no real time to score."""
+        args: list[Any] = [*sorted(FINISHED_STATES)]
+        where = f"estimate != '' AND state IN ({','.join('?' * len(FINISHED_STATES))})"
+        if kind:
+            where += " AND kind = ?"
+            args.append(kind)
+        rows = self._exec(f"SELECT * FROM jobs WHERE {where} ORDER BY COALESCE(finished_at, created_at) DESC LIMIT ?",
+                          (*args, max(1, min(int(limit), 500))))
+        out = []
+        for r in rows:
+            row = self._row(r)
+            est = row.get("estimate") or None
+            took = None
+            if row["state"] == "completed" and not row.get("stop_state"):
+                took = _est.took(self.phases(row["id"]), (est or {}).get("covers") or "render")
+            out.append({"id": row["id"], "kind": row["kind"], "bucket": row.get("bucket") or "", "state": row["state"],
+                        "created_at": row.get("created_at"), "finished_at": row.get("finished_at"), "estimate": est,
+                        "took_s": took, "inside": _est.inside(est, took)})
+        return out
 
     # -- resubmit keys --------------------------------------------------------------------------
     def key_job(self, kind: str, key: str) -> Optional[tuple[str, str]]:
@@ -593,6 +626,10 @@ class JobLog:
                 d[k] = json.loads(d.get(k) or "{}")
             except ValueError:
                 d[k] = {}
+        try:
+            d["estimate"] = json.loads(d["estimate"]) if d.get("estimate") else None
+        except ValueError:
+            d["estimate"] = None
         d["retryable"] = bool(d.get("retryable"))
         return d
 
@@ -934,6 +971,12 @@ class LoggedJob(StopMixin, dict):
         self._bucket = bucket
         if self._log is not None:
             self._log.update(str(self["id"]), bucket=bucket)
+
+    def set_estimate(self, est: Optional[dict[str, Any]]) -> None:
+        """The estimate shown for this job (D12), kept in the job log so it can be scored once the job is over."""
+        dict.__setitem__(self, "estimate", est)
+        if self._log is not None and est is not None:
+            self._log.update(str(self["id"]), estimate=est)
 
     def phase(self, name: str, detail: str = "") -> None:
         """The job enters a timed phase (prompt, queue, gpu_switch, load, generate, transfer, save)."""
