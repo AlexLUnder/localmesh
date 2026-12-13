@@ -82,7 +82,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         <span class="hub-job-ico">${icon(KIND_ICON[j.kind] || "zap", 18)}</span>
         <div class="hub-job-main">
           <div class="hub-job-title"></div>
-          <div class="hub-job-meta">${escapeHtml(t(KIND_LABEL[j.kind] || j.kind))} · ${escapeHtml(t(STATUS_LABEL[j.status] || j.status))} · ${escapeHtml(ago(j.created_at))}</div>
+          <div class="hub-job-meta">${escapeHtml(t(KIND_LABEL[j.kind] || j.kind))} · ${escapeHtml(t(STATUS_LABEL[j.status] || j.status))} · ${escapeHtml(ago(j.created_at))}${j.session_exists === false ? ` · ${escapeHtml(t("Chat deleted"))}` : ""}</div>
           ${pct !== null ? `<div class="hub-bar"><div style="width:${Math.max(3, pct)}%"></div></div>` : ""}
           ${j.error ? `<div class="hub-job-err"></div>` : ""}
         </div>
@@ -109,7 +109,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         });
         actions.appendChild(stopBtn);
       }
-      if (j.session_id) actions.appendChild(button(t("Open chat"), "chat", () => { close(); openChat(j.session_id); }));
+      if (j.session_id) actions.appendChild(chatButton(j));
       if (j.library_id) actions.appendChild(button(t("Library"), "grid", () => show("library")));
       ul.appendChild(li);
     }
@@ -135,7 +135,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     for (const item of items) {
       const card = document.createElement("figure");
       card.className = `hub-card kind-${item.kind}`;
-      card.innerHTML = `<div class="hub-thumb">${icon(KIND_ICON[item.kind] || "file", 28)}</div><figcaption><span class="hub-card-title"></span><span class="hub-card-meta">${escapeHtml(ago(item.created))}</span></figcaption><div class="hub-card-actions"></div>`;
+      card.innerHTML = `<div class="hub-thumb">${icon(KIND_ICON[item.kind] || "file", 28)}</div><figcaption><span class="hub-card-title"></span><span class="hub-card-meta">${escapeHtml(ago(item.created))}${item.session_exists === false ? ` · ${escapeHtml(t("Chat deleted"))}` : ""}</span></figcaption><div class="hub-card-actions"></div>`;
       card.querySelector(".hub-card-title").textContent = item.prompt || item.id;
       const thumb = card.querySelector(".hub-thumb");
       if (item.kind === "image" && item.files.includes("image.png")) {
@@ -151,7 +151,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         a.download = main;
         a.click();
       }));
-      if (item.session_id) actions.appendChild(button(t("Open chat"), "chat", () => { close(); openChat(item.session_id); }));
+      if (item.session_id) actions.appendChild(chatButton(item));
       actions.appendChild(button(t("Delete"), "trash", async () => {
         if (!window.confirm(t("Delete this item from the library?"))) return;
         const res = await apiFetch(`/api/library/${encodeURIComponent(item.id)}`, { method: "DELETE" });
@@ -194,6 +194,15 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       box.appendChild(p);
     }
     document.body.appendChild(box);
+  }
+
+  // "Open chat" on something whose chat was deleted says so instead of opening nothing
+  function chatButton(entry) {
+    return button(t("Open chat"), "chat", () => {
+      if (entry.session_exists === false) { showToast(t("The chat of this item no longer exists")); return; }
+      close();
+      openChat(entry.session_id);
+    });
   }
 
   function button(label, ico, onClick) {

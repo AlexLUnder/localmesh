@@ -113,6 +113,8 @@ const IT = {
   "Cancelled": "Fermato",
   "Applied": "Applicato",
   "Open chat": "Apri la chat",
+  "The chat of this item no longer exists": "La chat di questo elemento non esiste più",
+  "Chat deleted": "Chat eliminata",
   "All": "Tutto",
   "Images": "Immagini",
   "Videos": "Video",

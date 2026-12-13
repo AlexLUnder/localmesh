@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from localmesh import media_chat
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.media import evict_finished
 
@@ -192,6 +193,16 @@ def register(app, ctx) -> None:
             job.update(status="failed", error={"message": str(exc)[:500]})
             ctx._record_media(getattr(mt, "model", "music"), "music", t0, error=str(exc)[:200])
 
+    def _run_in_chat(job: dict, req: MusicRequest) -> None:
+        """The song, then its result (or why there is none) in the chat it was asked from."""
+        _run(job, req)
+        if job["status"] == "completed":
+            media_chat.done(ctx.store, job.get("session_id"), "music", job.get("title") or job["prompt"],
+                            [job.get("library_id")], notice=job.get("notice"))
+        else:
+            media_chat.failed(ctx.store, job.get("session_id"), "music", (job.get("error") or {}).get("message"),
+                              cancelled=job["status"] == "cancelled")
+
     def _from_library(music_id: str) -> Optional[dict]:
         try:
             meta = ctx.library.get(music_id)
@@ -219,10 +230,12 @@ def register(app, ctx) -> None:
                "created_at": int(time.time()), "prompt": req.prompt.strip(), "error": None,
                "session_id": req.session_id or (req.model_extra or {}).get("session_id"),
                "_cancel": threading.Event()}
+        # the chat exists before the job: a first request in a new chat creates it (with the request in it)
+        media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "")
         with jobs_lock:
             jobs[job["id"]] = job
             evict_finished(jobs, 100)
-        threading.Thread(target=_run, args=(job, req), daemon=True, name="music-job").start()
+        threading.Thread(target=_run_in_chat, args=(job, req), daemon=True, name="music-job").start()
         return _snapshot(job)
 
     @app.get("/api/music")

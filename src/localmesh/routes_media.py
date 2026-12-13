@@ -11,9 +11,10 @@ import time
 import uuid
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
+from localmesh import media_chat
 from localmesh.compat import openai_error
 from localmesh.runtime.media import MediaError, evict_finished, fit_size, parse_multipart
-from typing import Any
+from typing import Any, Optional
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 
 
@@ -137,6 +138,15 @@ def register(app, ctx) -> None:
         headers = {k: v for k, v in r.headers.items() if k.lower() in {"retry-after", "x-turn-wait"}}
         return Response(content=r.content, status_code=r.status_code, media_type="application/json", headers=headers)
 
+    def _run_video_in_chat(job: dict, body: dict) -> None:
+        """The clip, then its result (or why there is none) in the chat it was asked from."""
+        ctx._run_video(job, body)
+        if job["status"] == "completed":
+            media_chat.done(ctx.store, job.get("session_id"), "video", job["prompt"], [job.get("library_id")])
+        else:
+            media_chat.failed(ctx.store, job.get("session_id"), "video", (job.get("error") or {}).get("message"),
+                              cancelled=job["status"] == "cancelled")
+
     @app.post("/v1/videos")
     def create_video(req: VideoRequest) -> Any:
         """A clip from a prompt (and optionally a first image), rendered when LocalMesh gives video the GPU.
@@ -174,10 +184,11 @@ def register(app, ctx) -> None:
         job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
                "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
                "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}
+        media_chat.start(ctx.store, job["session_id"], "video", req.prompt)  # a new chat is created here
         with ctx._video_lock:
             ctx.video_jobs[job["id"]] = job
             evict_finished(ctx.video_jobs, 100)
-        threading.Thread(target=ctx._run_video, args=(job, body), daemon=True).start()
+        threading.Thread(target=_run_video_in_chat, args=(job, body), daemon=True).start()
         return ctx._video_snapshot(job)
 
     @app.get("/v1/videos")
@@ -227,6 +238,13 @@ def register(app, ctx) -> None:
         out["voice"] = voice_status(ctx)  # the voice mode: transcription + a voice (Piper or the speech server)
         return out
 
+    def _image_result(job: dict, lib_ids: list, error: Optional[str]) -> None:
+        """The images made (the ones made before a failure or a Stop count), or why there are none, in the chat."""
+        if lib_ids or job["status"] == "completed":
+            media_chat.done(ctx.store, job.get("session_id"), "image", job["prompt"], lib_ids)
+        else:
+            media_chat.failed(ctx.store, job.get("session_id"), "image", error, cancelled=job["status"] == "cancelled")
+
     @app.post("/v1/images/generations")
     def images_generations(req: ImagesRequest) -> Any:
         """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min)."""
@@ -244,6 +262,8 @@ def register(app, ctx) -> None:
                "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id,
                "_cancel": threading.Event()}
         ctx.image_jobs[job["id"]] = job
+        media_chat.start(ctx.store, session_id, "image", req.prompt)  # a first request in a new chat creates it
+        lib_ids: list[str] = []
         evict_finished(ctx.image_jobs, 50)
         for i in range(req.n):
             t0 = time.perf_counter()
@@ -261,11 +281,18 @@ def register(app, ctx) -> None:
                     job["status"] = "cancelled"
                     break
                 job.update(status="failed", error=str(exc))
+                _image_result(job, lib_ids, str(exc))
                 return ctx._media_error(MediaError(503, str(exc), retry_after_s=60))
             except MediaError as exc:
                 job.update(status="failed", error=exc.message)
                 ctx._record_media("flux", "image", t0, error=exc.message)
+                _image_result(job, lib_ids, exc.message)
                 return ctx._media_error(exc)
+            except Exception as exc:  # anything else: the job must not stay "running" nor the chat unanswered
+                reason = f"{type(exc).__name__}: {exc}"[:300]
+                job.update(status="failed", error=reason)
+                _image_result(job, lib_ids, reason)
+                raise
             ctx._record_media("flux", "image", t0, wait_ms=max(0.0, out["waited_s"]) * 1000)
             b64 = base64.b64encode(out["png"]).decode("ascii")
             item: dict[str, Any] = {"revised_prompt": None}
@@ -273,6 +300,7 @@ def register(app, ctx) -> None:
                                   extra={"width": width, "height": height, "steps": steps})
             if stored is not None:
                 item["localmesh_library_id"] = stored["id"]  # kept: the client can show it again after a reload
+                lib_ids.append(stored["id"])
             job["done"] = i + 1
             if (req.response_format or "b64_json") == "url":
                 item["url"] = f"data:image/png;base64,{b64}"  # no file hosting here: a data URL
@@ -281,7 +309,8 @@ def register(app, ctx) -> None:
             data.append(item)
         if job["status"] != "cancelled":
             job["status"] = "completed"
-        elif not data:
+        _image_result(job, lib_ids, None)
+        if job["status"] == "cancelled" and not data:
             return JSONResponse(status_code=499, content=openai_error("The image was cancelled.", status=499))
         return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
 
