@@ -1015,6 +1015,14 @@ with sync_playwright() as p:
             check(False, f"Restore again: the second check ({exc})")
         page.keyboard.press("Escape")
         page.wait_for_timeout(200)
+        # leave the node as it was (the token run shares this data folder): the restored project goes again
+        restored = [p.get("project_id") for p in page.evaluate(api_json, "/api/projects").get("projects", [])
+                    if p.get("name") == "Smoke project"]
+        for rpid in restored:
+            page.evaluate("""async (url) => { await fetch(url, {method: 'DELETE', headers: {Authorization: 'Bearer '
+                + (localStorage.getItem('localmesh_token') || '')}}); }""", f"/api/projects/{rpid}?chats=keep")
+        names = [p.get("name") for p in page.evaluate(api_json, "/api/projects").get("projects", [])]
+        check("Smoke project" not in names, "Restore: the smoke leaves no restored project behind")
 
     # Items (#152, step 4): the project home's Media tab, "Add to project" in the Library viewer, unfiling, and a
     # chat's "Make a variant". The library item is seeded on disk (LOCALMESH_SMOKE_LIBRARY: the server's library
