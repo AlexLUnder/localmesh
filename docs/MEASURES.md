@@ -36,7 +36,9 @@ python scripts/measure_recovery.py          # --cycles 20 --port 18220
   A second client follows the run (`/api/run/status`) to the end. The first client then reloads the chat.
 - **Restart during an answer.** The server is stopped (SIGKILL or SIGTERM, in turn) while an answer is
   streaming. After the restart Activity shows the run as interrupted (not retryable: answers are sent again
-  from their chat), and no half answer is saved. The client then sends the question again, once.
+  from their chat). The chat holds the question and its answer marked as interrupted: empty after SIGKILL,
+  with the words written so far after SIGTERM. The client then sends the question again, once: it replaces that
+  exchange, leaving one question and one complete answer.
 - **Restart during a song.** The server is stopped while a song is being composed. After the restart the client
   resubmits with the same Idempotency-Key, which must not start a second job. The job must be interrupted and
   retryable, and the chat must say so. Retry is pressed from two clients, and the song must be composed once.

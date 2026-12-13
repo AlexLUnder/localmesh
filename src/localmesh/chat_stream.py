@@ -28,7 +28,7 @@ from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.profiles import get_work_profile
 from localmesh.orchestrator.web_search import web_search_context
 from localmesh.registry.catalog import SpecialistRole
-from localmesh.storage.db import SessionStore
+from localmesh.storage.db import UNSET, SessionStore
 from localmesh.storage.knowledge import KnowledgeBase
 from localmesh.storage.memory import MemoryStore, extract_proposal, memory_context
 
@@ -72,6 +72,8 @@ def iter_pipeline_sse(
     kb_unreadable: Sequence[tuple[str, str]] = (),
     personal_memory: Optional[MemoryStore] = None,
     memory_proposals: bool = True,
+    provisional: bool = False,
+    model_pref: Any = UNSET,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
 
@@ -151,12 +153,16 @@ def iter_pipeline_sse(
     # Integrity (zero lost turns): the question is kept from the start, with an interrupted mark the run's end
     # replaces (the answer, or why it did not complete). Regenerate keeps its old exchange until the new answer is
     # saved, so it writes nothing here. A store that fails here does not stop the turn: it is saved at its end.
+    # A provisional run (the voice mode's early answer at a pause, dropped when the person goes on talking) writes
+    # nothing either: it is saved only once it completes, as every turn was before. `model_pref` (UNSET: none to
+    # store) is the chat's model choice, kept with a chat begin_turn creates even if this first run never completes.
     pending: Optional[dict[str, Any]] = None
-    if store is not None and req.session_id and not req.regenerate:
+    if store is not None and req.session_id and not req.regenerate and not provisional:
         run_id = str((run_state or {}).get("request_id") or uuid.uuid4().hex[:16])
         try:
             pending = store.begin_turn(req.session_id, req.prompt, run_id=run_id, title=req.prompt,
-                                       profile=work_profile.id, project_id=(project or {}).get("project_id"))
+                                       profile=work_profile.id, project_id=(project or {}).get("project_id"),
+                                       model_pref=model_pref)
         except Exception:
             _log.warning("could not keep the question of chat %s before its answer", req.session_id, exc_info=True)
     began = pending  # the answer is written into this mark even if a stop marked it meanwhile (same run id)

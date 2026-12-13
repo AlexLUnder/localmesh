@@ -18,6 +18,7 @@ from localmesh.api_models import RoutePreviewRequest, SessionResetRequest, Strea
 from localmesh.chat_stream import _format_sse, iter_pipeline_sse, resolve_explicit_roles
 from localmesh.mesh.coordinator import MeshPeer
 from localmesh.registry.catalog import SpecialistRole
+from localmesh.storage.db import UNSET
 from localmesh.storage.jobs import LoggedJob
 
 
@@ -176,12 +177,15 @@ def register(app: Any, ctx: Any) -> None:
 
     def _run_stream(req: StreamRunRequest, *, guidance: Optional[str] = None,
                     answer_filter: Optional[Callable[[str], str]] = None,
-                    exclusive: bool = False) -> tuple[Iterator[str], threading.Event]:
+                    exclusive: bool = False, provisional: bool = False) -> tuple[Iterator[str], threading.Event]:
         """Start a chat run: its SSE events and the event that cancels it (used by the chat and the voice mode).
 
         `exclusive` (the chat): one generating turn per chat. A second send while one runs (another device or
         tab) gets 409 instead of overwriting the first turn's state and cancel; the other device can follow the
-        running answer with /api/run/status."""
+        running answer with /api/run/status.
+
+        `provisional` (the voice mode's early answer at a pause): the question is not kept when the run starts, only
+        with its answer once complete; a run dropped because the person went on talking leaves nothing in the chat."""
         refusal = _forced_refusal(req)
         if refusal:
             # the route preview said so with the same words: nothing is run elsewhere without saying so (D4)
@@ -309,6 +313,8 @@ def register(app: Any, ctx: Any) -> None:
                                    if project is not None and ctx.project_sources is not None else ()),
                     personal_memory=ctx.personal_memory,
                     memory_proposals=guidance is None,  # not in voice mode: the line would be spoken
+                    provisional=provisional,
+                    model_pref=(pref or None) if persist else UNSET,
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"

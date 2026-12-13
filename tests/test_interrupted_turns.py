@@ -269,3 +269,142 @@ def test_an_answer_completing_as_localmesh_stops_lands_in_its_mark(tmp_path) -> 
     msgs = store.get_session("s")["messages"]
     assert [(m["role"], m["content"]) for m in msgs] == [("user", "q"), ("assistant", "the whole answer")]
     assert not is_interrupted(msgs[1]["telemetry"])
+
+
+def _drain(events) -> dict[str, dict]:
+    return _events("".join(events))
+
+
+def test_a_voice_early_answer_dropped_mid_sentence_leaves_nothing_in_the_chat(tmp_path) -> None:
+    """The voice mode starts an answer at a pause (provisional) and drops it when the person goes on talking: the
+    half sentence must not stay in the chat as a question with a stopped answer before the real turn."""
+    from localmesh.api_models import StreamRunRequest
+
+    client, ctx = _app(tmp_path)
+    started, release, real_run = _hold_run(ctx)
+    req = StreamRunRequest(prompt="what is the", session_id="v1", roles=["writer"])
+    events, cancel = ctx._run_stream(req, provisional=True)
+    out: dict = {}
+    th = threading.Thread(target=lambda: out.update(_drain(events)), daemon=True)
+    th.start()
+    assert started.wait(10)
+    s = ctx.store.get_session("v1")
+    assert not (s and s["messages"])  # nothing is written while the early answer runs
+    cancel.set()  # the person went on talking: drop_answer -> abort -> cancel
+    th.join(10)
+    assert "cancelled" in out
+    s = ctx.store.get_session("v1")
+    assert not (s and s["messages"])
+    ctx.state["pipeline"].run = real_run
+    # the real turn, on the whole sentence: the chat holds exactly that exchange
+    done = _drain(ctx._run_stream(StreamRunRequest(prompt="what is the capital of Italy", session_id="v1",
+                                                   roles=["writer"]))[0])["done"]
+    msgs = _messages(client, "v1")
+    assert [(m["role"], m["content"]) for m in msgs] == [("user", "what is the capital of Italy"),
+                                                         ("assistant", done["final_answer"])]
+
+
+def test_a_voice_early_answer_adopted_as_the_answer_is_saved_once(tmp_path) -> None:
+    from localmesh.api_models import StreamRunRequest
+
+    client, ctx = _app(tmp_path)
+    req = StreamRunRequest(prompt="ciao come stai", session_id="v2", roles=["writer"])
+    done = _drain(ctx._run_stream(req, provisional=True)[0])["done"]
+    assert done["saved"] is True
+    msgs = _messages(client, "v2")
+    assert [(m["role"], m["content"]) for m in msgs] == [("user", "ciao come stai"), ("assistant", done["final_answer"])]
+    assert not is_interrupted(msgs[1]["telemetry"])
+
+
+def test_begin_turn_keeps_the_model_choice_of_the_chat_it_creates(tmp_path) -> None:
+    store = SessionStore(tmp_path / "db.sqlite")
+    pending = store.begin_turn("s", "q", run_id="r1", title="q", model_pref="some-model")
+    store.mark_interrupted(pending, "error", error="boom")
+    assert store.get_model_pref("s") == "some-model"  # the first run never completed: the choice stays
+    store.begin_turn("s", "q", run_id="r2", title="q", model_pref="other")  # an existing chat: PATCH changes it
+    assert store.get_model_pref("s") == "some-model"
+    pending = store.begin_turn("t", "q", run_id="r3", title="q")  # not given: Auto, and save_turn may still set it
+    store.save_turn("t", "q", "a", title="q", pending=pending, model_pref="m")
+    assert store.get_model_pref("t") == "m"
+
+
+def test_a_variant_made_while_an_answer_is_written_leaves_its_mark_out(tmp_path) -> None:
+    store = SessionStore(tmp_path / "db.sqlite")
+    store.save_turn("s", "first", "answer", title="first")
+    pending = store.begin_turn("s", "second", run_id="live", title="second")
+    out = store.create_variant("s")
+    msgs = store.get_session(out["session_id"])["messages"]
+    assert [(m["role"], m["content"]) for m in msgs] == [("user", "first"), ("assistant", "answer"),
+                                                         ("user", "second")]
+    # once the run is over (here: stopped), a mark is an interrupted answer, and a variant copies it as such
+    store.mark_interrupted(pending, "cancelled", partial="mez")
+    msgs = store.get_session(store.create_variant("s")["session_id"])["messages"]
+    assert msgs[-1]["content"] == "mez" and msgs[-1]["telemetry"]["interrupted"]["reason"] == "cancelled"
+
+
+def test_an_export_made_while_an_answer_is_written_leaves_its_mark_out(tmp_path) -> None:
+    from localmesh.storage.export import Exporter, ExportOptions, Scope
+
+    store = SessionStore(tmp_path / "db.sqlite")
+    store.save_turn("s", "first", "answer", title="first")
+    pending = store.begin_turn("s", "second", run_id="live", title="second")
+    exporter = Exporter(store, projects_root=tmp_path / "projects", out_dir=tmp_path / "exports")
+    rows = exporter._collect(Scope("all"), ExportOptions())["messages"]
+    assert [(m["role"], m["content"]) for m in rows] == [("user", "first"), ("assistant", "answer"), ("user", "second")]
+    store.save_turn("s", "second", "done", title="second", pending=pending)
+    rows = exporter._collect(Scope("all"), ExportOptions())["messages"]
+    assert [m["content"] for m in rows] == ["first", "answer", "second", "done"]
+
+
+def test_a_retry_keeps_the_text_the_interrupted_answer_had_written(tmp_path) -> None:
+    store = SessionStore(tmp_path / "db.sqlite")
+    first = store.begin_turn("s", "q", run_id="r1", title="q")
+    store.mark_interrupted(first, "cancelled", partial="Fin qui")
+    second = store.begin_turn("s", "q", run_id="r2", title="q")  # Retry
+    store.mark_interrupted(second, "error", partial="", error="x")  # interrupted again: the kept text stays
+    third = store.begin_turn("s", "q", run_id="r3", title="q")
+    store.save_turn("s", "q", "intera", title="q", pending=third)
+    msgs = store.get_session("s")["messages"]
+    assert [(m["role"], m["content"]) for m in msgs] == [("user", "q"), ("assistant", "intera")]
+    assert msgs[1]["telemetry"]["previous_answers"] == ["Fin qui"]  # an empty attempt adds nothing
+    # through the route: a stopped answer's words, then Retry
+    client, ctx = _app(tmp_path / "app")
+    pipeline = ctx.state["pipeline"]
+    real_run = pipeline.run
+
+    def stopped(*a, on_token=None, cancel_event=None, **k):
+        from localmesh.registry.catalog import SpecialistRole
+
+        on_token(0, 1, SpecialistRole.WRITER, "Parziale")
+        cancel_event.set()
+        return real_run(*a, on_token=lambda *x: None, cancel_event=cancel_event, **k)
+
+    pipeline.run = stopped
+    _turn(client, "Domanda")
+    pipeline.run = real_run
+    done = _turn(client, "Domanda")["done"]
+    msgs = _messages(client)
+    assert [m["role"] for m in msgs] == ["user", "assistant"] and msgs[1]["content"] == done["final_answer"]
+    assert msgs[1]["telemetry"]["previous_answers"] == ["Parziale"]
+
+
+def test_rewinding_an_interrupted_exchange_keeps_the_previous_turn_as_context(tmp_path) -> None:
+    client, ctx = _app(tmp_path)
+    _turn(client, "Prima domanda")
+    assert len(ctx.memory._sessions["s1"].turns) == 1
+
+    def broken(*a, **k):
+        raise RuntimeError("boom")
+
+    real_run, ctx.state["pipeline"].run = ctx.state["pipeline"].run, broken
+    _turn(client, "Seconda domanda")
+    ctx.state["pipeline"].run = real_run
+    assert len(ctx.memory._sessions["s1"].turns) == 1  # the failed answer was never context
+    r = client.post("/api/session/rewind", json={"session_id": "s1"})
+    assert r.status_code == 200 and r.json()["removed_messages"] == 2
+    # read before any GET of the chat (which refills an empty context from the store)
+    assert len(ctx.memory._sessions["s1"].turns) == 1  # the complete turn before it is still context
+    assert [m["role"] for m in _messages(client)] == ["user", "assistant"]
+    # a complete last exchange is rewound as before: from the chat and from the context
+    client.post("/api/session/rewind", json={"session_id": "s1"})
+    assert _messages(client) == [] and not ctx.memory.has_history("s1")

@@ -154,6 +154,20 @@ function dropInterruptedExchange(text) {
   return true;
 }
 
+/** The transcript as model context: an answer that did not complete (and its question) is left out, as the server
+ * leaves it out of the chat's memory: the model never answered that question. */
+export function contextTurns(transcript) {
+  const out = [];
+  for (const m of transcript) {
+    if (m.interrupted) {
+      if (out.length && out[out.length - 1].role === "user") out.pop();
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
 export function createBotMessageCard(promptText) {
   const botEl = document.createElement("div");
   botEl.className = "msg";
@@ -502,7 +516,7 @@ export async function sendChatPrompt(text, regenerate, previous) {
 
       const historyMsgs = [
         { role: "system", content: "You are LocalMesh running 100% on-device via WebGPU. Be concise, accurate, and reply in the user's language." },
-        ...state.chatTranscript.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+        ...contextTurns(state.chatTranscript).slice(-8).map((m) => ({ role: m.role, content: m.content })),
       ];
       let localText = "";
       const res = await onDevice.generateStream(historyMsgs, {
@@ -802,7 +816,10 @@ export async function sendChatPrompt(text, regenerate, previous) {
           shimmerBar.style.display = "none";
           ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
           settlePrevious(false);
-          if (!regenerate) markInterrupted(botEls, { prompt: text, userEl, reason: "cancelled" }); // kept as it is on the server
+          if (!regenerate) { // kept as it is on the server
+            markInterrupted(botEls, { prompt: text, userEl, reason: "cancelled" });
+            state.chatTranscript.push({ role: "assistant", content: streamedText || "", interrupted: true });
+          }
         } else if (eventType === "error") {
           streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
@@ -823,7 +840,10 @@ export async function sendChatPrompt(text, regenerate, previous) {
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
       settlePrevious(false);
-      if (!regenerate) markInterrupted(botEls, { prompt: text, userEl, reason: "cancelled" });
+      if (!regenerate) {
+        markInterrupted(botEls, { prompt: text, userEl, reason: "cancelled" });
+        state.chatTranscript.push({ role: "assistant", content: streamedText || "", interrupted: true });
+      }
     } else {
       // Mobile sleep / network switch / app-switch drops SSE stream while server finishes & saves
       state.currentRunAbort = null;

@@ -317,7 +317,16 @@ def register(app: Any, ctx: Any) -> None:
             running = ctx.active_runs.get(req.session_id, {}).get("status") == "running"
         if running:
             raise HTTPException(status_code=409, detail="A response is still being generated for this chat.")
-        ctx.memory.drop_last_turn(req.session_id)
+        # an interrupted last exchange was never model context (restoreSession, chat_stream): removing it from the
+        # chat must not drop the complete turn before it from the model's memory
+        interrupted = False
+        if ctx.store is not None:
+            try:
+                interrupted = ctx.store.last_answer_interrupted(req.session_id)
+            except Exception:
+                interrupted = False
+        if not interrupted:
+            ctx.memory.drop_last_turn(req.session_id)
         removed = 0
         if ctx.store is not None:
             try:

@@ -8,13 +8,14 @@ Runs `--cycles` cycles against a real LocalMesh server process in mock mode, wit
 * disconnect: a chat answer is streamed, the client drops the connection after the first words, then "reloads":
   a second client follows the run with /api/run/status and reads the chat once it is over;
 * chat restart: the server is stopped while an answer is streaming; after the restart the run is listed as
-  interrupted, the chat holds no half answer, and the client sends the question again once;
+  interrupted, the chat holds the question and its answer marked as interrupted (empty after SIGKILL, the words
+  written so far after SIGTERM), and the client sends the question again once: it replaces that exchange;
 * song restart: a long song is being composed when the server is stopped (SIGKILL or SIGTERM in turn); after the
   restart the client resubmits with its Idempotency-Key (no second job), the job is "interrupted" and retryable,
   Retry is pressed from two clients and the song is composed exactly once.
 
 After every cycle, from a second client and from the files on disk: no duplicate jobs (one row per id, one retry
-per interrupted job, no second job for a resubmitted key), no duplicate or half assistant turns, no orphan
+per interrupted job, no second job for a resubmitted key), no duplicate or empty turns, no orphan
 results (every library item complete, owned by a completed job, no leftover .tmp folders; every completed song
 in the library), and the final state readable from a second client. Prints N/20 and exits 1 below 20/20.
 
@@ -316,16 +317,28 @@ def cycle_chat_restart(c: Cycle, srv: Server, client2: httpx.Client) -> None:
             f"the cut answer in Activity: {entry and (entry['status'], entry['retryable'])}")
     r = client2.get(f"/api/sessions/{sid}")
     before = r.json()["messages"] if r.status_code == 200 else []
-    c.check(not [m for m in before if m["role"] == "assistant"], "a half answer was saved")
-    if not before:
-        c.notes.append("the question was not kept in the chat (turns are saved whole at the end): sent again")
-    # the person sends it again from the chat, once
+    # the question is kept from the start of its run, with its answer marked as interrupted: empty after SIGKILL
+    # (nothing more is written), the words written so far after SIGTERM (LocalMesh marks it as it stops)
+    c.check([(m["role"], m["content"] if m["role"] == "user" else None) for m in before]
+            == [("user", prompt), ("assistant", None)],
+            f"the chat after the restart: {[(m['role'], m['content'][:30]) for m in before]}")
+    mark = before[-1] if before else {}
+    cut = (mark.get("telemetry") or {}).get("interrupted") or {}
+    c.check(cut.get("reason") == "restart", f"the answer is not marked as interrupted by the restart: {cut}")
+    c.check(not mark.get("in_progress"), "the interrupted answer is shown as still being written")
+    if hard:
+        c.check(not (mark.get("content") or "").strip(), f"SIGKILL left text in the mark: {mark.get('content')!r}")
+    else:
+        c.check(bool((mark.get("content") or "").strip()), "SIGTERM did not keep the words written so far")
+    c.notes.append(f"kept: the question and an interrupted mark ({len(mark.get('content') or '')} chars written)")
+    # the person sends it again from the chat (Retry), once: it takes the interrupted exchange's place
     with httpx.Client(base_url=srv.base, timeout=30) as client1:
         chat_once(client1, sid, prompt)
     msgs = client2.get(f"/api/sessions/{sid}").json()["messages"]
-    c.check([m["role"] for m in msgs] == [*(m["role"] for m in before), "user", "assistant"]
-            and len([m for m in msgs if m["role"] == "user" and m["content"] == prompt]) == 1,
-            f"roles after sending again: {[m['role'] for m in msgs]}")
+    c.check([m["role"] for m in msgs] == ["user", "assistant"]
+            and msgs[0]["content"] == prompt and bool((msgs[1]["content"] or "").strip())
+            and not (msgs[1].get("telemetry") or {}).get("interrupted"),
+            f"after sending again (one question, one complete answer): {[m['role'] for m in msgs]}")
     chats = [r for r in settled_rows(srv.home) if r["kind"] == "chat" and r["session_id"] == sid]
     c.check(sorted(r["state"] for r in chats) == ["completed", "interrupted"], f"chat jobs: {[r['state'] for r in chats]}")
 

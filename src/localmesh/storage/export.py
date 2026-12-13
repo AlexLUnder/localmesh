@@ -320,6 +320,11 @@ class Exporter:
                 memory = _rows(conn, "memory_items", order="created_at, memory_id") if opts.memory else []
             sids = [s["session_id"] for s in sessions]
             messages = _in_rows(conn, "messages", "session_id", sids, "id")
+            # the mark of an answer still being written is left out: in the archive it would read as stopped forever
+            live = self.store.live_run_ids()
+            if live:
+                messages = [m for m in messages if not (m.get("role") == "assistant"
+                                                        and self.store.is_live_mark(m.get("telemetry_json"), live))]
             mids = [m["id"] for m in messages]
             context = _in_rows(conn, "message_context", "message_id", mids, "message_id, ord")
             conn.execute("COMMIT")

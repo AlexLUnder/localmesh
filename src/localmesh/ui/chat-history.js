@@ -78,7 +78,12 @@ export async function restoreSession(sid, { keepTyped = false } = {}) {
   releaseChatMedia();
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   // the answer being written now is not part of the chat yet: the live run's card takes its place (attachToLiveRun)
-  state.chatTranscript = (data.messages || []).filter((m) => !m.in_progress).map((m) => ({ role: m.role, content: m.content }));
+  // an answer that did not complete stays in the transcript (export) flagged as such: it is never model context
+  state.chatTranscript = (data.messages || []).filter((m) => !m.in_progress).map((m) => {
+    const turn = { role: m.role, content: m.content };
+    if (m.role === "assistant" && m.telemetry && m.telemetry.interrupted) turn.interrupted = true;
+    return turn;
+  });
   setEmptyState(data.messages.length ? "none" : "block");
 
   // restored turns get the same message cards (and actions) as live ones

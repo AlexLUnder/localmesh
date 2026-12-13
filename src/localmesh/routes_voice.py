@@ -438,8 +438,11 @@ def register(app, ctx) -> None:
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
               face: bool = False, abort: Optional[threading.Event] = None, character: Optional[str] = None,
-              project_id: Optional[str] = None, marks: Optional[dict[str, float]] = None) -> Iterator[str]:
-        """`marks`: filled with time.perf_counter() of the first token, for the turn's measurements (#157)."""
+              project_id: Optional[str] = None, marks: Optional[dict[str, float]] = None,
+              provisional: bool = False) -> Iterator[str]:
+        """`marks`: filled with time.perf_counter() of the first token, for the turn's measurements (#157).
+        `provisional`: the early answer started at a pause, which the person may talk over: nothing of it is kept in
+        the chat unless it completes (it is not kept with an interrupted mark when it is dropped)."""
         def line(**event: Any) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -468,7 +471,7 @@ def register(app, ctx) -> None:
         char_voice = char.voice(lang) if char else None
         def start(extra: str = "") -> tuple[threading.Event, "queue.Queue[Optional[str]]"]:
             events, cancel = ctx._run_stream(req, guidance=guidance + extra,
-                                             answer_filter=strip_emotions if face else None)
+                                             answer_filter=strip_emotions if face else None, provisional=provisional)
             pumped: queue.Queue[Optional[str]] = queue.Queue()
 
             def pump() -> None:  # the run goes on to its end (and cleans up) even if the listener leaves
@@ -713,7 +716,7 @@ def register(app, ctx) -> None:
             def answer() -> None:
                 try:
                     for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort, character=utt.character,
-                                     project_id=utt.project_id, marks=utt.marks):
+                                     project_id=utt.project_id, marks=utt.marks, provisional=True):
                         if '"type": "done"' in row[:30]:
                             finished.set()  # the turn is saved from here on
                         held.put(row)
