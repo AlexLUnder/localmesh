@@ -42,6 +42,7 @@ import sqlite3
 import threading
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Optional
@@ -470,13 +471,17 @@ class Restorer:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 h = hashlib.sha256()
                 written = 0
-                with zf.open(info) as fh, target.open("xb") as dst:
-                    for block in iter(lambda: fh.read(1024 * 1024), b""):
-                        written += len(block)
-                        if written > info.file_size:
-                            raise RestoreError(413, "An entry is larger than the archive says.", "too_large")
-                        h.update(block)
-                        dst.write(block)
+                try:
+                    with zf.open(info) as fh, target.open("xb") as dst:
+                        for block in iter(lambda: fh.read(1024 * 1024), b""):
+                            written += len(block)
+                            if written > info.file_size:
+                                raise RestoreError(413, "An entry is larger than the archive says.", "too_large")
+                            h.update(block)
+                            dst.write(block)
+                except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError):
+                    raise RestoreError(422, f"The file {info.filename[:120]} cannot be unpacked: the archive is "
+                                            "damaged.", "hash_mismatch") from None
                 if h.hexdigest() != listed[info.filename]:
                     raise RestoreError(422, f"The file {info.filename[:120]} does not match its SHA-256: the archive was "
                                             "changed or damaged, and it is refused.", "hash_mismatch")
@@ -734,7 +739,9 @@ class Restorer:
             st = sess_state[sid]
             if pid is not None:
                 pa = paction[pid]
-                if pa in ("add", "copy"):
+                if pa == "add":  # a new project: an identical chat is already here, a different one is copied
+                    act = {"new": "add", "identical": "same"}.get(st, "renew")
+                elif pa == "copy":  # keep both: the copy gets every chat, with new ids where they are taken
                     act = "add" if st == "new" else "renew"
                 elif pa == "same":
                     act = "same"
@@ -939,6 +946,8 @@ class Restorer:
                 other = self._plan(ar, {c["id"]: ch}, DEFAULT_SUFFIX, db=db, lib_fp=lib_fp)
                 deltas[ch] = other.total - plan.total
             c["delta"] = deltas
+        # what is added whatever the choices (the "To add" card): every conflict skipped
+        base = self._plan(ar, {c["id"]: "skip" for c in plan.conflicts}, DEFAULT_SUFFIX, db=db, lib_fp=lib_fp)
         m = ar.manifest
         folder_files = sum(len(r.get("files") or []) for r in self._raw_sources(ar) if r.get("kind") == "folder")
         notes = []
@@ -956,7 +965,8 @@ class Restorer:
             "checks": [{"id": "format", "ok": True, "format_version": m.get("format_version")},
                        {"id": "hashes", "ok": True, "files": len(ar.hashes)},
                        {"id": "credentials", "ok": True}],
-            "adds": plan.adds, "same": plan.same, "skipped": plan.skipped,
+            "adds": plan.adds, "base": {"adds": base.adds, "total": base.total}, "same": plan.same,
+            "skipped": plan.skipped,
             "conflicts": plan.conflicts, "total": plan.total, "notes": notes,
             "choices": list(CHOICES),
         }

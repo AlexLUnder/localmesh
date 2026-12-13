@@ -253,6 +253,8 @@ def test_the_default_never_replaces(two) -> None:
     report, job = _restore(cb, two["blob"])
     kinds = sorted((c["kind"], c["id"]) for c in report["conflicts"])
     assert kinds == [("project", f"project:{a}"), ("session", "session:chat_free")]
+    # "to add" leaves the conflicts out: the copy of the project and of the chat depend on the choices
+    assert not report["base"]["adds"].get("projects") and report["base"]["total"] < report["total"]
     assert all(c["default"] == "copy" and "replace" not in c["choices"] for c in report["conflicts"])
     assert job["status"] == "completed"
     after = _rows(xb.store.db_path)
@@ -508,3 +510,33 @@ def test_unsafe_name_rules() -> None:
     assert all(restore_mod.unsafe_name(n) is None for n in ok)
     for bad in ["", "/x", "\\x", "a/../b", "..", "C:x", "a//b", "a/./b", "a\x00b", "c:\\x"]:
         assert restore_mod.unsafe_name(bad), bad
+
+
+def test_a_deleted_project_comes_back_without_copying_its_kept_chats(two) -> None:
+    """The project was deleted on B and its chats kept: restoring brings the project back, and the chats that are
+    already here, identical, are skipped (their ids exist with the same content), not copied."""
+    cb, xb, a = two["cb"], two["xb"], two["ids"]["a"]
+    _restore(cb, two["blob"])
+    assert cb.delete(f"/api/projects/{a}").status_code == 200
+    report, job = _restore(cb, two["blob"])
+    assert report["conflicts"] == [] and report["adds"]["projects"] == 1 and not report["adds"].get("sessions")
+    assert report["same"]["sessions"] == 4 and job["status"] == "completed"
+    with sqlite3.connect(xb.store.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 4
+        assert conn.execute("SELECT COUNT(*) FROM projects WHERE project_id = ?", (a,)).fetchone()[0] == 1
+        # the Canvas item filed in the project points at the message already here
+        ref = conn.execute("SELECT ref FROM project_items WHERE project_id = ? AND kind = 'canvas'", (a,)).fetchone()[0]
+        sid = conn.execute("SELECT session_id FROM messages WHERE id = ?", (int(ref.split(":")[0]),)).fetchone()[0]
+        assert sid == "chat_a1"
+
+
+def test_a_damaged_entry_is_refused_not_a_server_error(two) -> None:
+    blob = bytearray(two["blob"])
+    with zipfile.ZipFile(io.BytesIO(bytes(blob))) as zf:
+        info = zf.getinfo("data/messages.jsonl")
+    start = info.header_offset + 30 + len(info.filename.encode()) + len(info.extra)
+    for i in range(start, start + min(info.compress_size, 16)):
+        blob[i] ^= 0xFF  # the compressed bytes are garbage now (inflate or CRC fails)
+    r = _inspect(two["cb"], bytes(blob))
+    assert r.status_code in (400, 422) and r.json()["code"] in ("hash_mismatch", "not_zip"), r.text
+    assert not any((two["db"] / "restore").iterdir())
