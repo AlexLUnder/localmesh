@@ -1007,6 +1007,76 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
 
+    # Settings → Memory (#152, step 8): off by default, a role="switch", 44 px Edit/Delete, no overflow at 411,
+    # 750-884 and 1440, and the delete-all dialog gives the focus back (to its button on Esc, to Add once deleted)
+    mem_api = """async ([method, url, body]) => { const { apiFetch } = await import('/assets/api.js');
+        const r = await apiFetch(url, { method, headers: { 'Content-Type': 'application/json' },
+                                        body: body ? JSON.stringify(body) : undefined });
+        return [r.status, await r.json().catch(() => null)]; }"""
+
+    def open_memory_settings():
+        page.wait_for_timeout(500)  # the layout settles after a resize (the drawer and the bars move)
+        opener = page.locator("#statusPillBtn")
+        if not opener.is_visible():
+            opener = page.locator("#mNavSystem")  # phones: the bottom bar's System
+        opener.click()
+        page.wait_for_timeout(300)
+        page.locator('.modal-tab-btn[data-tab="memory"]').click()
+        page.wait_for_timeout(700)
+    mem_before = page.evaluate(mem_api, ["GET", "/api/memory", None])[1] or {}
+    for text in ("Sono vegetariano.", "Preferisco risposte brevi, in italiano, anche quando la domanda e' lunga e "
+                 "piena di dettagli tecnici che non servono."):
+        page.evaluate(mem_api, ["POST", "/api/memory", {"text": text}])
+    for width, height in ((411, 880), (820, 900), (1440, 900)):
+        page.set_viewport_size({"width": width, "height": height})
+        open_memory_settings()
+        toggle = page.locator("#memoryToggle")
+        check(toggle.get_attribute("role") == "switch", f"{width}px: the memory switch has role=switch")
+        rows = page.locator("#memoryPanel .mem-item")
+        check(rows.count() >= 2, f"{width}px: the memory items are listed ({rows.count()})")
+        sizes = page.eval_on_selector_all("#memoryPanel .mem-icon-btn, #memoryAddBtn, #memoryDeleteAllBtn",
+                                          "els => els.map(e => Math.round(e.getBoundingClientRect().height))")
+        check(sizes and min(sizes) >= 44, f"{width}px: memory buttons are 44 px tall ({sizes[:4]})")
+        over = page.evaluate("""() => { const p = document.getElementById('memoryPanel');
+            const m = document.querySelector('#systemModal .modal-body');
+            return [document.documentElement.scrollWidth - window.innerWidth, p.scrollWidth - p.clientWidth,
+                    m.scrollWidth - m.clientWidth]; }""")
+        check(max(over) <= 1, f"{width}px: Settings → Memory has no horizontal overflow ({over})")
+        page.screenshot(path=f"{SHOTS}/memory-{width}.png")
+        if width == 411:
+            if mem_before.get("enabled") is False:
+                check(toggle.get_attribute("aria-checked") == "false", "memory is off by default")
+            page.locator("#memoryPanel .mem-switch").click()
+            page.wait_for_timeout(500)
+            flipped = page.locator("#memoryToggle").get_attribute("aria-checked")
+            check(flipped == ("false" if mem_before.get("enabled") else "true"), "the memory switch toggles")
+            page.locator("#memoryPanel .mem-switch").click()
+            page.wait_for_timeout(500)
+            page.locator("#memoryDeleteAllBtn").click()
+            page.wait_for_timeout(300)
+            dlg = page.locator(".pdlg.mem-dialog")
+            check(dlg.count() == 1, "Delete all memory asks for a confirmation")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+            check(page.evaluate("document.activeElement.id") == "memoryDeleteAllBtn",
+                  "Esc on the delete-all dialog gives the focus back to its button")
+            check(page.locator("#memoryPanel .mem-item").count() >= 2, "cancelling deletes nothing")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+    page.set_viewport_size({"width": 411, "height": 880})
+    open_memory_settings()
+    page.locator("#memoryDeleteAllBtn").click()
+    page.wait_for_timeout(300)
+    page.locator('.pdlg.mem-dialog [data-action="confirm"]').click()
+    page.wait_for_timeout(700)
+    check(page.locator("#memoryPanel .mem-item").count() == 0 and page.locator("#memoryPanel .mem-empty").count() == 1,
+          "Delete all empties the memory and shows the empty state")
+    check(page.evaluate("document.activeElement.id") == "memoryAddBtn",
+          "after Delete all the focus lands on Add an item")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    page.set_viewport_size({"width": 1280, "height": 860})
+
     # Mobile layout
     mobile = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
     mobile.on("pageerror", lambda e: errors.append(f"mobile pageerror: {e}"))
