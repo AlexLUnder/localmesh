@@ -49,6 +49,22 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
   let searchSeq = 0;
   let renaming = null; // session_id being renamed
   let menu = null; // { el, btn, s }
+  // the list is reloaded after every turn (loadSessions): while a rename or the ⋯ menu is open the rebuild waits
+  // until it closes, so the text being typed, the half-done rename and the focus are not lost
+  let pendingRender = false;
+
+  function renderWhenIdle() {
+    if (renaming || menu) {
+      pendingRender = true;
+      return;
+    }
+    pendingRender = false;
+    render();
+  }
+
+  function focusMore(sid) {
+    listEl.querySelector(`.session-item[data-sid="${CSS.escape(sid)}"] .session-more`)?.focus();
+  }
 
   const observer = "IntersectionObserver" in window
     ? new IntersectionObserver((entries) => {
@@ -77,7 +93,8 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
         lists.archived.cursor = arch.next_cursor || null;
       }
       state.allSessions = lists.main.items;
-      render();
+      if (query) runSearch(query); // open search results follow too (a chat deleted, renamed, a new turn)
+      else renderWhenIdle();
     } catch (_) {}
   }
 
@@ -91,7 +108,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       l.items = l.items.concat((data.sessions || []).filter((s) => !seen.has(s.session_id)));
       l.cursor = data.next_cursor || null;
       if (which === "main") state.allSessions = l.items;
-      render();
+      renderWhenIdle();
     } catch (_) {
       // the button stays: the next scroll or click tries again
     } finally {
@@ -111,10 +128,11 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     } catch (exc) {
       if (seq !== searchSeq) return;
       results = [];
+      if (renaming || menu) return;
       listEl.innerHTML = `<div class="session-note">${escapeHtml(t("Search failed:"))} ${escapeHtml(exc.message || "")}</div>`;
       return;
     }
-    render();
+    renderWhenIdle();
   }
 
   searchEl.addEventListener("input", () => {
@@ -162,7 +180,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
         const title = input.value.trim();
         if (save && title && title !== s.title) await patch(s, { title }, t("Chat renamed"));
         else render();
-        listEl.querySelector(`.session-item[data-sid="${CSS.escape(s.session_id)}"] .session-more`)?.focus();
+        focusMore(s.session_id);
       };
       input.addEventListener("keydown", (e) => {
         if (e.key === "Enter") { e.preventDefault(); finish(true); }
@@ -225,6 +243,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
   }
 
   function render() {
+    pendingRender = false;
     closeMenu(false);
     observer?.disconnect();
     const keepScroll = listEl.scrollTop;
@@ -283,6 +302,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       announce(`${t("Could not update the chat:")} ${exc.message || ""}`);
     }
     await load();
+    if (!document.activeElement || document.activeElement === document.body) focusMore(s.session_id);
   }
 
   function announce(text) {
@@ -299,7 +319,12 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     document.removeEventListener("pointerdown", onOutside, true);
     window.removeEventListener("resize", onResize);
     listEl.removeEventListener("scroll", onResize);
-    if (returnFocus && btn.isConnected) btn.focus();
+    const sid = btn.closest(".session-item")?.dataset.sid || "";
+    if (pendingRender && !renaming) renderWhenIdle(); // a reload came while the menu was open
+    if (returnFocus) {
+      if (btn.isConnected) btn.focus();
+      else if (sid) focusMore(sid);
+    }
   }
   const onOutside = (e) => { if (menu && !menu.el.contains(e.target) && e.target.closest(".session-more") !== menu.btn) closeMenu(false); };
   const onResize = () => closeMenu(false);
@@ -357,6 +382,9 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
     listEl.addEventListener("scroll", onResize);
     el.querySelector(".session-menu-item").focus();
   }
+
+  // other parts of the page (and tests) can ask for a reload without holding this module
+  window.addEventListener("lm:sessions-changed", () => load());
 
   return { load, render, closeMenu };
 }

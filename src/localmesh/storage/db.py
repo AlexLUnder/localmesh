@@ -21,6 +21,42 @@ _SEARCH_TERM_RE = re.compile(r"\w+", re.UNICODE)
 MARK_OPEN = "\ue000"
 MARK_CLOSE = "\ue001"
 
+_FTS_SCHEMA = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2')""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+        INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+    END""",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+        session_id UNINDEXED, title, tokenize='unicode61 remove_diacritics 2')""",
+    """CREATE TRIGGER IF NOT EXISTS sessions_fts_ai AFTER INSERT ON sessions BEGIN
+        INSERT INTO sessions_fts(session_id, title) VALUES (new.session_id, new.title);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS sessions_fts_ad AFTER DELETE ON sessions BEGIN
+        DELETE FROM sessions_fts WHERE session_id = old.session_id;
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS sessions_fts_au AFTER UPDATE OF title ON sessions BEGIN
+        DELETE FROM sessions_fts WHERE session_id = old.session_id;
+        INSERT INTO sessions_fts(session_id, title) VALUES (new.session_id, new.title);
+    END""",
+)
+_FTS_TRIGGERS = ("messages_fts_ai", "messages_fts_ad", "messages_fts_au", "sessions_fts_ai", "sessions_fts_ad",
+                 "sessions_fts_au")
+#: zero-width characters (space, non-joiner, joiner, BOM): a title made only of them is empty
+_ZERO_WIDTH_RE = re.compile("[\u200b-\u200d\ufeff]")
+
+
+def clean_title(title: str) -> str:
+    """A chat title as stored: no zero-width characters, whitespace collapsed, at most 64 characters."""
+    return " ".join(_ZERO_WIDTH_RE.sub("", title).split())[:64]
+
 
 def default_db_path() -> Path:
     base = default_localmesh_dir()
@@ -67,61 +103,70 @@ class SessionStore:
                 );
                 """
             )
-            self._migrate(conn)
+        self._migrate()
 
-    def _migrate(self, conn: sqlite3.Connection) -> None:
-        """Additive migrations, recorded in PRAGMA user_version so each runs once on an old database."""
-        columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
-        for name in ("pinned", "archived"):
-            if name not in columns:
-                conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions (archived, pinned, updated_at, session_id)"
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id)")
-        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    def _migrate(self) -> None:
+        """Additive migrations, recorded in PRAGMA user_version so each runs once on an old database.
+
+        Runs in one BEGIN IMMEDIATE transaction (the write lock is taken first and the schema read inside it): two
+        processes opening an old database at once do not both add the same column, the second waits and finds
+        the work done."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
         try:
-            self._ensure_fts(conn, backfill=version < _SCHEMA_VERSION)
-            self.fts_enabled = True
-        except sqlite3.OperationalError:  # a SQLite built without FTS5: search falls back to LIKE
-            self.fts_enabled = False
-            return
-        if version < _SCHEMA_VERSION:
-            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                for name in ("pinned", "archived"):
+                    if name not in columns:
+                        try:
+                            conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+                        except sqlite3.OperationalError as exc:  # added meanwhile by an older, unlocked opener
+                            if "duplicate column" not in str(exc).lower():
+                                raise
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions (archived, pinned, updated_at, session_id)"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id)")
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if self._fts5_available(conn):
+                    self._ensure_fts(conn, backfill=version < _SCHEMA_VERSION)
+                    self.fts_enabled = True
+                    if version < _SCHEMA_VERSION:
+                        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                else:
+                    # a SQLite without FTS5 (search falls back to LIKE): the triggers a newer SQLite left behind
+                    # would make every save fail, and the index they kept will be stale: drop them and mark the
+                    # database for a rebuild the next time it is opened with FTS5
+                    self.fts_enabled = False
+                    for trig in _FTS_TRIGGERS:
+                        conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                    conn.execute("PRAGMA user_version = 0")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _fts5_available(conn: sqlite3.Connection) -> bool:
+        """Whether this SQLite has FTS5. Only "no such module" means no: a locked or full database is an error."""
+        try:
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.lm_fts5_probe USING fts5(x)")
+            conn.execute("DROP TABLE IF EXISTS temp.lm_fts5_probe")
+        except sqlite3.OperationalError as exc:
+            if "no such module" in str(exc).lower():
+                return False
+            raise
+        return True
 
     @staticmethod
     def _ensure_fts(conn: sqlite3.Connection, *, backfill: bool) -> None:
-        """Full-text indexes over message text and chat titles (messages: external content, the text lives once), kept in sync by triggers so every write path (save_turn, Regenerate, delete, rename) follows."""
-        conn.executescript(
-            """
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                content, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
-            );
-            CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
-                INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
-            END;
-            CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
-                session_id UNINDEXED, title, tokenize='unicode61 remove_diacritics 2'
-            );
-            CREATE TRIGGER IF NOT EXISTS sessions_fts_ai AFTER INSERT ON sessions BEGIN
-                INSERT INTO sessions_fts(session_id, title) VALUES (new.session_id, new.title);
-            END;
-            CREATE TRIGGER IF NOT EXISTS sessions_fts_ad AFTER DELETE ON sessions BEGIN
-                DELETE FROM sessions_fts WHERE session_id = old.session_id;
-            END;
-            CREATE TRIGGER IF NOT EXISTS sessions_fts_au AFTER UPDATE OF title ON sessions BEGIN
-                DELETE FROM sessions_fts WHERE session_id = old.session_id;
-                INSERT INTO sessions_fts(session_id, title) VALUES (new.session_id, new.title);
-            END;
-            """
-        )
+        """Full-text indexes over message text and chat titles (messages: external content, the text lives once),
+        kept in sync by triggers so every write path (save_turn, Regenerate, delete, rename) follows. Statement by
+        statement (executescript would commit the caller's transaction)."""
+        for stmt in _FTS_SCHEMA:
+            conn.execute(stmt)
         if backfill:  # once, for the rows written before the index existed
             conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
             conn.execute("DELETE FROM sessions_fts")
@@ -365,7 +410,7 @@ class SessionStore:
         sets: list[str] = []
         params: list = []
         if title is not None:
-            clean = " ".join(title.split())[:64]
+            clean = clean_title(title)
             if clean:
                 sets.append("title = ?")
                 params.append(clean)
@@ -408,19 +453,39 @@ class SessionStore:
             return []
         results: dict[str, dict] = {}
         with self._connect() as conn:
-            msg_rows = conn.execute(
-                f"""
-                SELECT m.id, m.session_id, s.title, s.updated_at, s.pinned, s.archived,
-                       snippet(messages_fts, 0, '{MARK_OPEN}', '{MARK_CLOSE}', '…', 16) AS snippet
-                FROM messages_fts
-                JOIN messages m ON m.id = messages_fts.rowid
-                JOIN sessions s ON s.session_id = m.session_id
-                WHERE messages_fts MATCH ?
-                ORDER BY rank
+            # the best-ranked message of each chat, chosen in SQL: a chat with hundreds of matches takes one
+            # place, not all of them
+            best = conn.execute(
+                """
+                WITH hits AS (
+                    SELECT m.id, m.session_id, bm25(messages_fts) AS score
+                    FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+                    WHERE messages_fts MATCH ?
+                ), ranked AS (
+                    SELECT id, session_id, score,
+                           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY score, id) AS rn
+                    FROM hits
+                )
+                SELECT r.id, r.session_id, s.title, s.updated_at, s.pinned, s.archived
+                FROM ranked r JOIN sessions s ON s.session_id = r.session_id
+                WHERE r.rn = 1
+                ORDER BY r.score, r.id
                 LIMIT ?
                 """,
-                (match, limit * 10),
+                (match, limit),
             ).fetchall()
+            snippets: dict[int, str] = {}
+            if best:
+                ids = [int(r["id"]) for r in best]
+                for row in conn.execute(
+                    f"""
+                    SELECT rowid, snippet(messages_fts, 0, '{MARK_OPEN}', '{MARK_CLOSE}', '…', 16)
+                    FROM messages_fts WHERE messages_fts MATCH ? AND rowid IN ({','.join('?' * len(ids))})
+                    """,
+                    (match, *ids),
+                ).fetchall():
+                    snippets[int(row[0])] = row[1]
+            msg_rows = [{**dict(r), "snippet": snippets.get(int(r["id"]), "")} for r in best]
             title_rows = conn.execute(
                 f"""
                 SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived,
@@ -500,12 +565,16 @@ class SessionStore:
                         " FROM messages WHERE id = ?",
                         (r["session_id"], r["message_id"], r["message_id"]),
                     ).fetchone()
-                    pos = max(0, content.lower().find(needle.lower()))
-                    start = max(0, pos - 60)
-                    hit["snippet"] = (
-                        ("…" if start else "") + content[start:pos] + MARK_OPEN + content[pos:pos + len(needle)]
-                        + MARK_CLOSE + content[pos + len(needle):pos + len(needle) + 60]
-                    )
+                    found = re.search(re.escape(needle), content, re.IGNORECASE)
+                    if found:  # positions in the original text: lower() can change the length (İ -> i̇)
+                        pos, end = found.span()
+                        start = max(0, pos - 60)
+                        hit["snippet"] = (
+                            ("…" if start else "") + content[start:pos] + MARK_OPEN + content[pos:end]
+                            + MARK_CLOSE + content[end:end + 60]
+                        )
+                    else:  # matched by SQLite's LIKE but not here: the opening text, no highlight
+                        hit["snippet"] = content[:120]
                     hit["message_index"] = index
                 out.append(hit)
         return out

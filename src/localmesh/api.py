@@ -52,7 +52,7 @@ from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, def
 from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
-from localmesh.storage.db import SessionStore
+from localmesh.storage.db import SessionStore, clean_title
 from localmesh.storage.knowledge import KnowledgeBase
 
 
@@ -2066,7 +2066,7 @@ def create_app(
     def update_session(session_id: str, req: SessionUpdateRequest) -> dict:
         if store is None:
             raise HTTPException(status_code=404, detail="Session storage unavailable.")
-        if req.title is not None and not req.title.strip():
+        if req.title is not None and not clean_title(req.title):  # blank or only zero-width characters
             raise HTTPException(status_code=422, detail="The title cannot be empty.")
         row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived)
         if row is None:

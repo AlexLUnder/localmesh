@@ -195,3 +195,160 @@ def test_an_old_schema_database_opens_and_is_backfilled(tmp_path) -> None:
     # the API serves it
     client = TestClient(create_app(mock=True, db_path=db, models_dir=tmp_path, bin_dir=tmp_path))
     assert {s["session_id"] for s in client.get("/api/sessions").json()["sessions"]} == {"old", "new"}
+
+
+# ---- review fixes (PR #169) ----
+
+_OLD_SCHEMA = """
+CREATE TABLE sessions (
+    session_id TEXT PRIMARY KEY, title TEXT NOT NULL, profile TEXT NOT NULL DEFAULT 'general',
+    compacted_turns INTEGER NOT NULL DEFAULT 0, compacted_summary TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+    content TEXT NOT NULL, telemetry_json TEXT NOT NULL DEFAULT '{}',
+    artifacts_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL
+);
+INSERT INTO sessions VALUES ('old', 'Old chat', 'general', 0, '', '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z');
+INSERT INTO messages (session_id, role, content, created_at) VALUES ('old', 'user', 'kiwi fruit', '2025-01-01T00:00:00Z');
+"""
+
+
+def test_one_chat_with_many_matches_does_not_hide_the_others(tmp_path) -> None:
+    store = _store(tmp_path)
+    for i in range(60):  # 120 matching messages in one chat, each matching better than the others' single one
+        store.save_turn("big", f"pelican pelican pelican {i}", f"pelican pelican pelican answer {i}", title="Birds")
+    for i in range(10):
+        store.save_turn(f"small-{i}", f"a long question that mentions a pelican once, number {i}", "ok", title=f"Other {i}")
+    res = store.search_sessions("pelican", limit=20)
+    ids = [r["session_id"] for r in res]
+    assert len(ids) == len(set(ids)) == 11
+    assert ids[0] == "big" and all(r["snippet"] for r in res)
+    # the old way (top limit*10 messages, then one per chat) saw only the big chat with limit=10
+    assert len({r["session_id"] for r in store.search_sessions("pelican", limit=10)}) == 10
+
+
+def test_two_processes_opening_an_old_database_at_once_do_not_crash(tmp_path) -> None:
+    import threading
+
+    for round_ in range(5):
+        db = tmp_path / f"race-{round_}.sqlite"
+        with sqlite3.connect(db) as conn:
+            conn.executescript(_OLD_SCHEMA)
+        barrier = threading.Barrier(6)
+        errors: list[BaseException] = []
+
+        def open_it(db: Path = db, barrier: threading.Barrier = barrier, errors: list = errors) -> None:
+            barrier.wait()
+            try:
+                SessionStore(db)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=open_it) for _ in range(6)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        assert not errors, errors
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM sessions_fts").fetchone()[0] == 1  # backfilled once
+
+
+def test_a_concurrent_duplicate_column_is_tolerated(tmp_path) -> None:
+    """An older opener (no lock) added the column between our read and our ALTER."""
+    db = tmp_path / "db.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.executescript(_OLD_SCHEMA)
+    real_connect = sqlite3.connect
+
+    class Racing:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            if sql.startswith("ALTER TABLE sessions ADD COLUMN pinned"):
+                self._conn.execute(sql, *args)  # someone else got there first
+            return self._conn.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    import localmesh.storage.db as dbmod
+
+    calls = {"n": 0}
+
+    def fake_connect(*a, **kw):
+        conn = real_connect(*a, **kw)
+        if kw.get("isolation_level", "x") is None:
+            calls["n"] += 1
+            return Racing(conn)
+        return conn
+
+    dbmod.sqlite3.connect = fake_connect  # type: ignore[assignment]
+    try:
+        store = SessionStore(db)
+    finally:
+        dbmod.sqlite3.connect = real_connect  # type: ignore[assignment]
+    assert calls["n"] == 1
+    assert store.list_sessions(5)[0]["pinned"] == 0
+
+
+def test_only_a_missing_fts5_module_means_no_fts5() -> None:
+    class Conn:
+        def __init__(self, message):
+            self.message = message
+
+        def execute(self, *_a):
+            raise sqlite3.OperationalError(self.message)
+
+    assert SessionStore._fts5_available(Conn("no such module: fts5")) is False
+    for message in ("database is locked", "database or disk is full"):
+        try:
+            SessionStore._fts5_available(Conn(message))
+        except sqlite3.OperationalError as exc:
+            assert message in str(exc)
+        else:
+            raise AssertionError(f"{message!r} was taken for a missing FTS5")
+
+
+def test_a_migrated_database_opened_without_fts5_can_still_save(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path)
+    store.save_turn("s1", "hello", "first answer", title="First")
+    monkeypatch.setattr(SessionStore, "_fts5_available", staticmethod(lambda conn: False))
+    plain = _store(tmp_path)
+    assert plain.fts_enabled is False
+    with sqlite3.connect(plain.db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'").fetchone()[0] == 0
+    # writes no longer go through FTS triggers (they would fail without the module)
+    plain.save_turn("s2", "goodbye", "second answer about llamas", title="Second")
+    plain.update_session("s2", title="Renamed")
+    plain.delete_session("s1")
+    assert [r["session_id"] for r in plain.search_sessions("llamas")] == ["s2"]
+    # back on a SQLite with FTS5: the index is rebuilt (it missed the writes above)
+    monkeypatch.undo()
+    again = _store(tmp_path)
+    assert again.fts_enabled
+    assert [r["session_id"] for r in again.search_sessions("llamas")] == ["s2"]
+    assert again.search_sessions("first") == [] and [r["session_id"] for r in again.search_sessions("renamed")] == ["s2"]
+
+
+def test_fallback_snippet_does_not_drift_when_lowercase_changes_length(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(SessionStore, "_fts5_available", staticmethod(lambda conn: False))
+    store = _store(tmp_path)
+    store.save_turn("s1", "q", "İİİİİİİİ İstanbul and the zebra", title="Trip")
+    hit = store.search_sessions("zebra")[0]
+    assert f"{MARK_OPEN}zebra{MARK_CLOSE}" in hit["snippet"]
+    hit = store.search_sessions("ZEBRA")[0]
+    assert f"{MARK_OPEN}zebra{MARK_CLOSE}" in hit["snippet"]
+
+
+def test_patch_title_of_only_zero_width_characters_is_empty(tmp_path) -> None:
+    store = _store(tmp_path)
+    store.save_turn("s1", "q", "a", title="Start")
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", models_dir=tmp_path, bin_dir=tmp_path))
+    assert client.patch("/api/sessions/s1", json={"title": "​‌‍﻿ "}).status_code == 422
+    r = client.patch("/api/sessions/s1", json={"title": "Wo​rk﻿ plan"})
+    assert r.status_code == 200 and r.json()["session"]["title"] == "Work plan"
