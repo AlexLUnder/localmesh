@@ -133,6 +133,8 @@ class MockBackend(InferenceBackend):
             raise RuntimeError(f"Model '{model.id}' is not loaded.")
 
         content = self._synthesize_response(model.role, user_prompt, has_images=bool(images))
+        if model.role != SpecialistRole.ROUTER and "KNOWLEDGE BASE EXCERPTS" in user_prompt:
+            content += self._cite_excerpts(user_prompt)
         if on_token is not None:
             words = content.split(" ")
             for i, w in enumerate(words):
@@ -157,6 +159,16 @@ class MockBackend(InferenceBackend):
 
     def close(self) -> None:
         self._loaded.clear()
+
+    @staticmethod
+    def _cite_excerpts(prompt: str) -> str:
+        """Demo mode (#153): an answer that cites the numbered excerpts it was given, as a real model is asked to,
+        plus a number that was never given ([7]: at most 4 excerpts are), which the web app must leave as text."""
+        given = sorted({int(n) for n in re.findall(r"(?m)^\[(\d+)\] ", prompt)})
+        if not given:
+            return ""
+        cited = " ".join(f"[{n}]" for n in given[:2])
+        return f"\n\nAccording to your sources {cited}, this is covered; a stray marker [7] is not a source."
 
     @staticmethod
     def _synthesize_response(role: SpecialistRole, prompt: str, *, has_images: bool = False) -> str:

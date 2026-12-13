@@ -67,7 +67,7 @@ from localmesh.storage.db import (
     clean_project_name,
     clean_title,
 )
-from localmesh.storage.knowledge import KnowledgeBase, KnowledgeContext
+from localmesh.storage.knowledge import PROJECT_SOURCE_PREFIX, KnowledgeBase, KnowledgeContext
 from localmesh.storage.memory import (
     MEMORY_TEXT_MAX,
     MemoryFull,
@@ -917,6 +917,8 @@ def iter_pipeline_sse(
                 "memory_budget_gb": res.pool_stats.memory_budget_gb,
                 "swap_count": res.pool_stats.swap_count,
                 "notices": [s.notice for s in res.steps if s.notice],
+                # Context used (#153): whether this answer sent the question to the web search (an external service)
+                "web_search": bool(req.web_search),
             }
             # the chat's own model: which one answered, and a fallback to Auto said in the answer (never silent)
             save_pref: dict[str, Any] = {}
@@ -992,6 +994,7 @@ def iter_pipeline_sse(
                     "context": kb_event,
                     "message_id": saved_ids.get("answer_id"),
                     "memory_proposal": memory_proposal,
+                    "has_context": bool(context_rows) and bool(saved_ids.get("answer_id")),
                 }
             )
             event_queue.put(
@@ -1015,6 +1018,8 @@ def iter_pipeline_sse(
                         "context": kb_event,
                         # a proposal to remember (#152): null unless memory is on and the model made a new one
                         "memory_proposal": memory_proposal,
+                        # whether Context used has saved rows for this answer (instructions, sources)
+                        "has_context": bool(context_rows) and bool(saved_ids.get("answer_id")),
                         "model": telemetry_payload.get("model"),
                         # the chat's model as this run read it (the web app's chip follows another device's change)
                         "model_pref": scope.pref if scope is not None else None,
@@ -2799,11 +2804,39 @@ def create_app(
                     row["detail"] = json.loads(raw)
                 except ValueError:
                     pass
+            if row["kind"] == "kb" and row.get("cite_n") is not None:
+                row["current"] = _excerpt_current(row)
             out.append(row)
         kb_row = next((r for r in out if r["kind"] == "kb" and r.get("cite_n") is None), None)
+        telemetry = store.message_telemetry(message_id) or {}
+        web = telemetry.get("web_search")
         return {"session_id": session_id, "message_id": message_id, "rows": out,
                 "kb_status": kb_row["status"] if kb_row else None,
-                "excerpts": sum(1 for r in out if r["kind"] == "kb" and r.get("cite_n") is not None)}
+                "excerpts": sum(1 for r in out if r["kind"] == "kb" and r.get("cite_n") is not None),
+                # None: not recorded (an answer saved before the web search was noted with it)
+                "web_search": web if isinstance(web, bool) else None}
+
+    def _excerpt_current(row: dict) -> str:
+        """Whether a saved excerpt still matches its source (#153): unchanged | changed | removed | unknown. An upload
+        whose bytes are gone from the index but whose name the project still holds was replaced: `changed`."""
+        if kb is None:
+            return "unknown"
+        ref = str(row.get("ref") or "")
+        try:
+            current = kb.excerpt_state(ref, row.get("chunk_index"), row.get("content_hash"))
+        except Exception:
+            _log.warning("could not compare a saved excerpt with its source", exc_info=True)
+            return "unknown"
+        if current == "removed" and project_sources is not None and ref.startswith(PROJECT_SOURCE_PREFIX):
+            pid = ref[len(PROJECT_SOURCE_PREFIX):].split(":", 1)[0]
+            detail = row.get("detail") if isinstance(row.get("detail"), dict) else {}
+            name = str((detail or {}).get("name") or "")
+            try:
+                if name and project_sources.has_upload_named(pid, name):
+                    current = "changed"
+            except Exception:
+                _log.warning("could not read the project's sources", exc_info=True)
+        return current
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict:
@@ -3006,6 +3039,7 @@ def create_app(
                 # a client back after a reload reads the saved answer's id and its sources as the done event gave them
                 "message_id": entry.get("message_id"),
                 "context": entry.get("context"),
+                "has_context": bool(entry.get("has_context")),
             }
 
     def _node_name() -> str:

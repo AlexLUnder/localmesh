@@ -194,6 +194,14 @@ class ProjectSources:
                 out.append((str(r["display_name"]), UNREADABLE_REASONS.get(reason, "it could not be read")))
         return out
 
+    def has_upload_named(self, project_id: str, name: str) -> bool:
+        """Whether the project still holds an uploaded file with this name (not missing): an excerpt of an upload
+        that is gone from the index was then replaced by a newer version, not removed (#153)."""
+        with self.store._connect() as conn:
+            return conn.execute(
+                "SELECT 1 FROM project_sources WHERE project_id = ? AND kind = 'file' AND display_name = ?"
+                " AND state != 'missing' LIMIT 1", (project_id, name)).fetchone() is not None
+
     def linked_roots(self, project_id: str) -> set[str]:
         """The identities of the KB folders linked to the project."""
         with self.store._connect() as conn:
