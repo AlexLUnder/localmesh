@@ -1,6 +1,8 @@
 """The paginated Library (#140): thumbnails made once, usage against the limits, protect-from-rotation."""
 
 import io
+import threading
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -106,10 +108,11 @@ def test_all_protected_over_limit_deletes_nothing(tmp_path):
     assert lib.prune() == 0
     u = lib.usage()
     assert u["over_limit"] is True and u["items"] == 3 and u["protected"] == 3
-    # unprotecting one lets rotation bring the library back within the limits
+    # unprotecting one never deletes it on the spot; the next result added brings rotation back
     lib.set_protected(a["id"], False)
-    assert {m["id"] for m in lib.list()} == {b["id"], c["id"]}
-    assert lib.usage()["over_limit"] is False
+    assert {m["id"] for m in lib.list()} == {a["id"], b["id"], c["id"]}
+    d = lib.add("image", "d", {"image.png": b"4"})
+    assert {m["id"] for m in lib.list()} == {b["id"], c["id"], d["id"]}
 
 
 def test_size_limit_skips_protected(tmp_path):
@@ -135,3 +138,187 @@ def test_patch_validation(client):
         assert c.patch(url, json=bad).status_code == 422, bad
     assert c.patch("/api/library/image_nosuchitem", json={"protected": True}).status_code == 404
     assert c.patch("/api/library/bad%20id", json={"protected": True}).status_code == 404
+
+
+# -- review findings on #170 -------------------------------------------------------------------------------
+
+
+def test_unprotect_never_deletes_immediately(tmp_path):
+    lib = MediaLibrary(tmp_path / "lib", max_items=1)
+    a = lib.add("image", "a", {"image.png": b"1"})
+    lib.set_protected(a["id"], True)
+    b = lib.add("image", "b", {"image.png": b"2"})  # over the limit: b is kept as the new result
+    lib.set_protected(b["id"], True)
+    meta = lib.set_protected(a["id"], False)
+    assert meta["protected"] is False
+    assert lib.get(a["id"]) is not None  # still there after the click
+    assert lib.usage()["over_limit"] is True
+
+
+def test_unprotect_route_keeps_the_item(client):
+    c, lib = client
+    lib.max_items = 1
+    a = lib.add("image", "a", {"image.png": b"1"})
+    c.patch(f"/api/library/{a['id']}", json={"protected": True})
+    lib.add("image", "b", {"image.png": b"2"})
+    assert c.patch(f"/api/library/{a['id']}", json={"protected": False}).status_code == 200
+    assert c.get(f"/api/library/{a['id']}").status_code == 200
+
+
+def test_prune_rechecks_protection_under_the_lock(tmp_path, monkeypatch):
+    """An item protected after prune took its snapshot is not deleted."""
+    lib = MediaLibrary(tmp_path / "lib", max_items=10)
+    old = lib.add("image", "old", {"image.png": b"1"})
+    new = lib.add("image", "new", {"image.png": b"2"})
+    lib.max_items = 1  # two items over the limit; `old` is protected between the snapshot and the deletion
+    real_all = lib._all
+
+    def snapshot_then_protect():
+        items = real_all()
+        lib.set_protected(old["id"], True)
+        return items
+
+    monkeypatch.setattr(lib, "_all", snapshot_then_protect)
+    assert lib.prune() == 1
+    assert lib.get(old["id"]) is not None and lib.get(old["id"])["protected"] is True
+    assert lib.get(new["id"]) is None
+
+
+def test_two_concurrent_adds_keep_each_other(tmp_path, monkeypatch):
+    lib = MediaLibrary(tmp_path / "lib", max_items=2)
+    kept = [lib.add("image", f"p{i}", {"image.png": b"x"}) for i in range(2)]
+    for m in kept:
+        lib.set_protected(m["id"], True)
+    # both adds are written before either prunes (results finishing at the same moment)
+    barrier = threading.Barrier(2, timeout=10)
+    real_prune = lib.prune
+
+    def prune_after_both(**kw):
+        barrier.wait()
+        return real_prune(**kw)
+
+    monkeypatch.setattr(lib, "prune", prune_after_both)
+    out: list[dict] = []
+    threads = [threading.Thread(target=lambda i=i: out.append(lib.add("image", f"new{i}", {"image.png": b"y"})))
+               for i in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    ids = {m["id"] for m in lib.list()}
+    assert {m["id"] for m in out} <= ids, "a new result was deleted by the other one's rotation"
+    assert len(ids) == 4 and lib.usage()["over_limit"] is True
+
+
+def test_items_created_after_keep_from_are_not_pruned(tmp_path):
+    lib = MediaLibrary(tmp_path / "lib", max_items=1)
+    a = lib.add("image", "a", {"image.png": b"1"})
+    lib.max_items = 10
+    b = lib.add("image", "b", {"image.png": b"2"})
+    lib.max_items = 1
+    assert lib.prune(keep_from=a["created"]) == 0  # both created at/after keep_from
+    assert lib.prune(keep_from=b["created"]) == 1 and lib.get(a["id"]) is None
+
+
+def test_readding_an_item_keeps_protection(tmp_path):
+    lib = MediaLibrary(tmp_path / "lib")
+    a = lib.add("video", "clip", {"video.mp4": b"1"}, item_id="video_job12345")
+    lib.set_protected(a["id"], True)
+    again = lib.add("video", "clip", {"video.mp4": b"22"}, item_id="video_job12345")
+    assert again["protected"] is True and lib.get("video_job12345")["protected"] is True
+    assert "protected" not in lib.add("video", "other", {"video.mp4": b"3"})
+
+
+def _image_bytes(mode: str, size=(800, 600), fmt="PNG", **save) -> bytes:
+    Image = pytest.importorskip("PIL.Image")
+    im = Image.new(mode, size)
+    buf = io.BytesIO()
+    im.save(buf, fmt, **save)
+    return buf.getvalue()
+
+
+def test_thumb_failure_is_cached(tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    lib = MediaLibrary(tmp_path / "lib")
+    item = lib.add("image", "broken", {"image.png": b"\x89PNG\r\n\x1a\n not an image"})
+    assert lib.thumb_path(item["id"]) is None
+    assert (lib.root / item["id"] / ".thumb.none").exists()
+    calls = []
+    monkeypatch.setattr(Image, "open", lambda *a, **k: calls.append(1) or (_ for _ in ()).throw(OSError("x")))
+    assert lib.thumb_path(item["id"]) is None
+    assert calls == []  # not decoded again
+
+
+def test_thumb_decompression_bomb_and_huge_sources(tmp_path, monkeypatch):
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    lib = MediaLibrary(tmp_path / "lib")
+    item = lib.add("image", "bomb", {"image.png": _image_bytes("RGB", (400, 300))})
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 1000)  # 120000 px > 2x the limit: DecompressionBombError
+    assert lib.thumb_path(item["id"]) is None
+    monkeypatch.undo()
+    import localmesh.storage.library as libmod
+
+    monkeypatch.setattr(libmod, "THUMB_MAX_PIXELS", 100_000)
+    big = lib.add("image", "big", {"image.png": _image_bytes("RGB", (400, 300))})
+    assert lib.thumb_path(big["id"]) is None  # 120000 px: skipped from the header size
+
+
+def test_thumb_keeps_transparency_and_exif_orientation(tmp_path):
+    pytest.importorskip("PIL")
+    from PIL import Image
+
+    lib = MediaLibrary(tmp_path / "lib")
+    # palette PNG with a transparent colour
+    pal = Image.new("P", (400, 400), 0)
+    pal.putpalette([0, 0, 0, 255, 0, 0] + [0] * 762)
+    buf = io.BytesIO()
+    pal.save(buf, "PNG", transparency=0)
+    item = lib.add("image", "transparent", {"image.png": buf.getvalue()})
+    with Image.open(lib.thumb_path(item["id"])) as im:
+        assert im.mode == "RGBA" and im.getpixel((5, 5))[3] == 0
+    # a JPEG 600x300 rotated by EXIF (orientation 6): the thumbnail is upright, 160x320
+    src = Image.new("RGB", (600, 300), (200, 30, 30))
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    buf = io.BytesIO()
+    src.save(buf, "JPEG", exif=exif)
+    jpg = lib.add("image", "rotated", {"image.jpg": buf.getvalue()})
+    with Image.open(lib.thumb_path(jpg["id"])) as im:
+        assert im.size == (160, 320)
+
+
+def test_prune_sweeps_thumbnail_leftovers(tmp_path):
+    import os
+    import time as _time
+
+    lib = MediaLibrary(tmp_path / "lib")
+    item = lib.add("image", "x", {"image.png": b"1"})
+    d = lib.root / item["id"]
+    stale = d / ".thumb-deadbeef.webp"
+    stale.write_bytes(b"x")
+    old = _time.time() - 7200
+    os.utime(stale, (old, old))
+    fresh = d / ".thumb-cafebabe.webp"
+    fresh.write_bytes(b"x")  # maybe being written right now: left alone
+    orphan = lib.root / "image_orphan1234"
+    orphan.mkdir()
+    (orphan / ".thumb.webp").write_bytes(b"x")
+    lib.prune()
+    assert not stale.exists() and fresh.exists() and not orphan.exists()
+    assert lib.get(item["id"]) is not None
+
+
+def test_hub_cleanup_on_activity_and_warning_text():
+    """show("activity") drops the Library's loads and object URLs like close(); the warning does not claim
+    that only protected items are left."""
+    src = (Path(__file__).resolve().parents[1] / "src" / "localmesh" / "ui" / "hub.js").read_text(encoding="utf-8")
+    show = src[src.index("function show(which)"):src.index("function close()")]
+    activity = show[show.index('if (which === "activity")'):show.index("} else {")]
+    for call in ("libGen += 1", "freeBlobs()", "resetLazy(body)"):
+        assert call in activity, call
+    assert "only protected items are left" not in src
+    assert "removed when the next new result is saved" in src

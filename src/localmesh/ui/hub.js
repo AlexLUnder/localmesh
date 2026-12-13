@@ -184,10 +184,10 @@ export function initHub({ openChat, showToast, onOpenChange }) {
 
   async function renderUsage() {
     const box = body.querySelector(".hub-usage");
-    if (!box) return;
+    if (!box) return null;
     try {
       const res = await apiFetch("/api/library/usage");
-      if (!res.ok) return;
+      if (!res.ok) return null;
       const u = await res.json();
       box.hidden = false;
       box.classList.toggle("over", Boolean(u.over_limit));
@@ -204,10 +204,11 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         const w = document.createElement("div");
         w.className = "hub-usage-warn";
         w.setAttribute("role", "alert");
-        w.textContent = t("The library is over its limit and only protected items are left, so nothing more is removed. Unprotect or delete items to free space.");
+        w.textContent = t("The library is over its limit. Protected items are never removed; the oldest unprotected items are removed when the next new result is saved. Delete or unprotect items to free space.");
         box.appendChild(w);
       }
-    } catch (_) {}
+      return u;
+    } catch (_) { return null; }
   }
 
   const mainFile = (item) => (item.kind === "image" ? "image.png" : item.kind === "video" ? "video.mp4"
@@ -319,8 +320,11 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         item.protected = Boolean((await res.json()).protected);
         paintProt();
         syncProtected(body.querySelector(`.hub-card[data-id="${CSS.escape(item.id)}"]`), item);
-        showToast(item.protected ? t("Protected: it will not be removed to make room") : t("No longer protected"));
-        renderUsage();
+        const u = await renderUsage();
+        // unprotecting never deletes now; over the limit the item goes when the next result is saved
+        showToast(item.protected ? t("Protected: it will not be removed to make room")
+          : u && u.over_limit ? t("No longer protected. The library is over its limit: this item may be removed when the next new result is saved.")
+            : t("No longer protected"));
       } catch (err) {
         showToast(t("Could not change the protection:") + " " + (err.message || err));
       }
@@ -384,6 +388,9 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     document.querySelectorAll("[data-hub]").forEach((b) => b.classList.toggle("active", b.dataset.hub === which));
     clearInterval(timer);
     if (which === "activity") {
+      libGen += 1; // the Library's pending page loads, thumbnails and object URLs go with it
+      freeBlobs();
+      resetLazy(body);
       renderActivity();
       timer = setInterval(() => { if (document.visibilityState === "visible") renderActivity(); }, 3000);
     } else {

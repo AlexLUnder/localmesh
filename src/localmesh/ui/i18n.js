@@ -19,8 +19,10 @@ const IT = {
   "Filter by kind": "Filtra per tipo",
   "Load more": "Carica altri",
   "Could not load the library.": "Impossibile caricare la libreria.",
-  "The library is over its limit and only protected items are left, so nothing more is removed. Unprotect or delete items to free space.":
-    "La libreria ha superato il limite e restano solo elementi protetti, quindi non viene rimosso altro. Togli la protezione o elimina qualche elemento per liberare spazio.",
+  "The library is over its limit. Protected items are never removed; the oldest unprotected items are removed when the next new result is saved. Delete or unprotect items to free space.":
+    "La libreria ha superato il limite. Gli elementi protetti non vengono mai rimossi; quelli non protetti più vecchi vengono rimossi al salvataggio del prossimo nuovo risultato. Elimina o togli la protezione a qualche elemento per liberare spazio.",
+  "No longer protected. The library is over its limit: this item may be removed when the next new result is saved.":
+    "Non più protetto. La libreria ha superato il limite: questo elemento potrebbe essere rimosso al salvataggio del prossimo nuovo risultato.",
   "Open": "Apri",
   "Could not delete the item:": "Impossibile eliminare l'elemento:",
   "Protected from rotation": "Protetto dalla rotazione",
