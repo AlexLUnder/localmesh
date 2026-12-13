@@ -227,18 +227,60 @@ First release of the [1.0 plan](docs/PLAN_1.0.md): protect the user's work.
 
 ### One-Command Install (No Manual Clone Needed)
 
-**Linux / macOS / WSL:**
+You need **Python 3.11+** and **git**. Nothing else is downloaded until you ask for models.
+
+| OS | Get the prerequisites | Install |
+| :--- | :--- | :--- |
+| **Windows 10/11** | `winget install Python.Python.3.12 Git.Git` (or python.org + git-scm.com) | `irm https://alexlunder.github.io/localmesh/install.ps1 \| iex` in PowerShell |
+| **macOS** (Apple Silicon or Intel) | `xcode-select --install` (git) and `brew install python@3.12` | `curl -fsSL https://alexlunder.github.io/localmesh/install.sh \| bash` |
+| **Linux / WSL** | `sudo apt install -y git python3 python3-venv` (Debian/Ubuntu) | `curl -fsSL https://alexlunder.github.io/localmesh/install.sh \| bash` |
+
+The installer puts the newest [GitHub release](https://github.com/AlexLUnder/localmesh/releases/latest) in
+`~/.localmesh/app` (`%USERPROFILE%\.localmesh\app` on Windows) as a git checkout with its own `.venv`, links any
+Ollama / LM Studio models you already have, and on Linux/macOS adds `~/.local/bin/localmesh`. Then:
+
 ```bash
-curl -fsSL https://alexlunder.github.io/localmesh/install.sh | bash
+~/.localmesh/app/.venv/bin/localmesh app --real          # Linux / macOS
+%USERPROFILE%\.localmesh\app\.venv\Scripts\localmesh.exe app --real   # Windows
 ```
 
-**Windows (PowerShell):**
-```powershell
-irm https://alexlunder.github.io/localmesh/install.ps1 | iex
+Every pull request runs these installers on fresh Windows, Linux and macOS machines (the
+[Clean install](.github/workflows/clean-install.yml) workflow): install, start, check the version and the web UI,
+uninstall.
+
+**Other ways to install.** The desktop bundles (`LocalMesh-windows-x64.zip`, `LocalMesh-macos-arm64.tar.gz`) on each
+[release](https://github.com/AlexLUnder/localmesh/releases/latest) need no Python: unzip and run `LocalMesh`. macOS
+marks downloaded apps as quarantined: run `xattr -dr com.apple.quarantine LocalMesh` in the unpacked folder the
+first time. With pip: `pip install "localmesh[data] @ git+https://github.com/AlexLUnder/localmesh.git@vX.Y.Z"`
+(the newest tag). Docker: see [Docker](#docker).
+
+### Updating: one channel, GitHub releases
+
+LocalMesh updates to the newest GitHub release, whichever way you ask: **System → Diagnostics → Check Updates**,
+`localmesh update`, or running the install one-liner again. It knows how it was installed and updates the right way:
+
+| Installed with | What an update does |
+| :--- | :--- |
+| the one-liner, or a `git clone` | fast-forwards the checkout to the release tag and refreshes dependencies if they changed; restart LocalMesh |
+| a desktop bundle | tells you which file to download from the release; quit, replace the folder, start again |
+| pip | prints the exact `pip install --upgrade ...@vX.Y.Z` command |
+| Docker | prints `git checkout vX.Y.Z && docker compose up -d --build` |
+
+An update is refused while a job (an answer, an image, a video, a song, a download, an export) is still running;
+wait for it or stop it in Activity. The updater only moves the code: chats, library, models, tokens and settings in
+`~/.localmesh` are never touched. `localmesh update --check` only looks. Developers working on a checkout can follow
+every commit on `main` instead with `LOCALMESH_UPDATE_CHANNEL=main` (or `localmesh update --channel main`); it is
+not meant for everyday use. The decision is [D10](docs/DECISIONS.md).
+
+### Uninstalling
+
+```bash
+curl -fsSL https://alexlunder.github.io/localmesh/uninstall.sh | bash      # Linux / macOS
+irm https://alexlunder.github.io/localmesh/uninstall.ps1 | iex             # Windows PowerShell
 ```
 
-The installers set up the newest release, like the in-app updater. To follow the development line instead, set
-`LOCALMESH_UPDATE_CHANNEL=main` first (`$env:LOCALMESH_UPDATE_CHANNEL="main"` in PowerShell).
+This removes the app folder and the `localmesh` link, and keeps your data in `~/.localmesh`; delete that folder
+yourself to remove chats, library and models too. A desktop bundle is removed by deleting its folder.
 
 Chat, vision, the agent, the knowledge base, the APIs and the mesh work right after install. Some features need a
 separate worker or a large download: images need a FLUX worker ([Images and voice](#images-and-voice)), video and
@@ -273,6 +315,7 @@ music need their own Python environments ([Video](#video), [Music](#music)), loc
 | `localmesh status` | Show local status of `llama-server` and downloaded GGUF files |
 | `localmesh mesh-status [--peer URL \| --config mesh.yaml]` | Probe online status, latency, and backend of Tailscale/LAN peers |
 | `localmesh mcp [--real] [--peer URL]` | Run LocalMesh as a stdio MCP Server for Claude Desktop, Cursor, or VS Code |
+| `localmesh update [--check]` | Update to the newest GitHub release the right way for this install (refused while a job runs) |
 | `localmesh kb-add <folder>` / `localmesh kb-search "<query>"` | Index local folders into SQLite FTS5 Knowledge Base and search via BM25 |
 | `localmesh bench [--real]` / `localmesh compare a.json b.json` | Run reproducible benchmarks and compare models/tiers |
 
@@ -618,8 +661,12 @@ LOCALMESH_PEER="http://<GPU_NODE_TAILSCALE_IP>:8000" bash scripts/install_system
 
 ### Docker
 ```bash
+git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh
+git checkout "$(git describe --tags --abbrev=0)"   # the newest release tag
 docker compose up -d --build
 ```
+Data lives in the `localmesh_data` volume. To update: `git fetch --tags`, check out the new tag, and run
+`docker compose up -d --build` again.
 
 ---
 

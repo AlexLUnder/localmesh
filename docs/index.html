@@ -454,7 +454,7 @@
           <code id="installCode">irm https://alexlunder.github.io/localmesh/install.ps1 | iex</code>
           <button id="copyInstallBtn" class="copy-btn" type="button">Copy</button>
         </div>
-        <p class="note">Then <code>localmesh app --real</code>: a guided setup downloads the engine and the models for your tier. To follow the development line instead of releases, set <code>LOCALMESH_UPDATE_CHANNEL=main</code> before running the installer.</p>
+        <p class="note">Then <code>localmesh app --real</code>: a guided setup downloads the engine and the models for your tier. Needs Python 3.11+ and git. Updates come from GitHub releases only: <em>Check Updates</em> in the app, <code>localmesh update</code>, or the same one-liner again (never while a job is running; your data in <code>~/.localmesh</code> is not touched). Uninstall with <code>uninstall.sh</code> / <code>uninstall.ps1</code> from this site.</p>
       </div>
       <div class="split">
         <div class="card">
