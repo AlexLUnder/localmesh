@@ -103,7 +103,7 @@
       <div id="feed" class="feed">
         <div id="feedInner" class="feed-inner" role="log" aria-live="polite" aria-relevant="additions">
           <div id="emptyState" class="empty">
-            <div class="hero-badge">● 100% Local · Total Privacy · Smart Hot-Swap</div>
+            <div class="hero-badge">● Runs on your devices · nothing leaves them unless you choose an external service</div>
             <h1>Your local AI, simple and practical</h1>
             <p>
               <span>Ask anything or drop a CSV, Excel, PDF or code file.</span>
@@ -140,8 +140,8 @@
               <span class="tool-row-left"><span data-ico="paperclip" data-ico-size="15"></span> Attach file or image</span>
               <span class="tool-row-hint">CSV, PDF, Image</span>
             </button>
-            <label class="tool-row" title="Opt-in live web search (off by default for 100% offline privacy)">
-              <span class="tool-row-left"><span data-ico="globe" data-ico-size="15"></span> Web Search</span>
+            <label class="tool-row" title="Sends your question to DuckDuckGo, an external service, to search the web. Off by default: nothing leaves your devices unless you turn it on.">
+              <span class="tool-row-left"><span data-ico="globe" data-ico-size="15"></span><span class="tool-row-stack">Web Search<span class="tool-row-hint">external service: DuckDuckGo</span></span></span>
               <span class="switch-pill"><input type="checkbox" id="webSearchToggle" /><span class="switch-track"></span></span>
             </label>
             <label id="onDeviceLabel" class="tool-row" title="Run a compact AI model directly on this device via WebGPU (offline)">
@@ -519,7 +519,7 @@
 
         <div class="modal-tab-panel" data-panel="connect" style="display:none;">
           <div class="hint-md" style="margin-bottom:10px;">
-            Use this LocalMesh node from <strong>Claude Code</strong>, <strong>Cline / Continue / Cursor</strong>, <strong>MCP</strong>, or your phone — 100% private.
+            Use this LocalMesh node from <strong>Claude Code</strong>, <strong>Cline / Continue / Cursor</strong>, <strong>MCP</strong>, or your phone: the answers are computed on your own devices.
           </div>
           <div id="connectCards" style="display:flex;flex-direction:column;gap:10px;"></div>
         </div>

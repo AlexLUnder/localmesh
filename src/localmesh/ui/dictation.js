@@ -59,6 +59,22 @@ async function toggleServerDictation() {
   recorder.start();
 }
 
+// The browser's own recognition is used only when the person chose it, knowing it may send the audio to an
+// external service (Chrome sends it to Google). Default: off. The choice is kept on this device.
+const BROWSER_DICTATION_KEY = "lm_browser_dictation";
+function browserDictationAllowed() {
+  try {
+    return localStorage.getItem(BROWSER_DICTATION_KEY) === "1";
+  } catch (_) {
+    return false;
+  }
+}
+function allowBrowserDictation() {
+  try {
+    localStorage.setItem(BROWSER_DICTATION_KEY, "1");
+  } catch (_) {}
+}
+
 if (micBtn) {
   let recognition = null;
   let listening = false;
@@ -67,15 +83,24 @@ if (micBtn) {
       toggleServerDictation();
       return;
     }
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) {
-      app.showToast("Voice dictation is not supported in this browser");
-      return;
-    }
     if (listening && recognition) {
       recognition.stop();
       return;
     }
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) {
+      app.showToast(t("Local dictation is not available on this node (no speech server)."));
+      return;
+    }
+    if (!browserDictationAllowed()) {
+      const ok = window.confirm(t("Local dictation is not available on this node (no speech server). Use this browser's speech recognition instead? It may send your voice to an external service (for example Google)."));
+      if (!ok) {
+        app.showToast(t("Dictation off: nothing was recorded."));
+        return;
+      }
+      allowBrowserDictation();
+    }
+    app.showToast(t("Browser dictation: your voice may go to an external service."));
     recognition = new SR();
     recognition.interimResults = false;
     recognition.continuous = false;
@@ -92,7 +117,7 @@ if (micBtn) {
         promptInput.focus();
       }
     };
-    recognition.onerror = () => app.showToast("Voice dictation interrupted");
+    recognition.onerror = () => app.showToast(t("Voice dictation interrupted"));
     recognition.onend = () => {
       listening = false;
       micBtn.classList.remove("mic-active");

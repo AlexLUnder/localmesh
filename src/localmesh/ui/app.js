@@ -205,7 +205,7 @@ if (toolsMenuBtn && toolsPopover) {
 function renderActiveModeChips() {
   if (!activeModeChips) return;
   const defs = [
-    { el: webSearchToggle, label: "Web" },
+    { el: webSearchToggle, label: "Web · DuckDuckGo" },
     { el: onDeviceToggle, label: "On-Device" },
     { el: deepThinkToggle, label: "Deep" },
     { el: useKbToggle, label: "KB" },

@@ -829,6 +829,8 @@ details.think-block summary {
   color: var(--muted);
   font-weight: 600;
 }
+/* a label with a second line under it (e.g. where the web search sends the question) */
+.tool-row-stack { display: flex; flex-direction: column; gap: 1px; line-height: 1.25; }
 /* Modern Toggle Switch inside Popover */
 .switch-pill {
   position: relative;
