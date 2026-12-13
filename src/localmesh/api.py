@@ -55,7 +55,16 @@ from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, def
 from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
-from localmesh.storage.db import SessionStore, clean_title
+from localmesh.storage.db import (
+    PROJECT_COLORS,
+    PROJECT_INSTRUCTIONS_MAX,
+    PROJECT_NAME_MAX,
+    UNSET,
+    ProjectNotFound,
+    SessionStore,
+    clean_project_name,
+    clean_title,
+)
 from localmesh.storage.knowledge import KnowledgeBase
 
 
@@ -273,6 +282,26 @@ class SessionUpdateRequest(BaseModel):
     archived: Optional[bool] = None
     #: the chat's own model: an id from /api/system "chat_models", or null for Auto
     model_pref: Optional[str] = Field(default=None, max_length=200)
+    #: move the chat into a project (its id), or out of any project (null)
+    project_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class ProjectCreateRequest(BaseModel):
+    """POST /api/projects (#152)."""
+
+    name: str = Field(max_length=1000)  # cleaned, then held to PROJECT_NAME_MAX (422 past it)
+    color: Optional[str] = Field(default=None, max_length=16)
+    instructions: Optional[str] = Field(default=None, max_length=PROJECT_INSTRUCTIONS_MAX)
+
+
+class ProjectUpdateRequest(BaseModel):
+    """PATCH /api/projects/{id}: only the fields given change."""
+
+    name: Optional[str] = Field(default=None, max_length=1000)
+    color: Optional[str] = Field(default=None, max_length=16)
+    instructions: Optional[str] = Field(default=None, max_length=PROJECT_INSTRUCTIONS_MAX)
+    pinned: Optional[bool] = None
+    archived: Optional[bool] = None
 
 
 class RemoveUploadRequest(BaseModel):
@@ -2230,12 +2259,24 @@ def create_app(
         return {"profiles": [p.model_dump() for p in WORK_PROFILES.values()]}
 
     @app.get("/api/sessions")
-    def list_sessions(limit: int = 50, before: Optional[str] = None, archived: int = 0) -> dict:
-        """One page of chats, pinned first; `next_cursor` (None on the last page) is the `before` of the next."""
+    def list_sessions(
+        limit: int = 50, before: Optional[str] = None, archived: int = 0, project: Optional[str] = None
+    ) -> dict:
+        """One page of chats, pinned first; `next_cursor` (None on the last page) is the `before` of the next.
+        `project`: a project's id for its chats only, "none" for the chats with no project (#152)."""
         if store is None:
             return {"sessions": [], "next_cursor": None}
+        scope: Any = UNSET
+        if project is not None and project.strip():
+            wanted = project.strip()
+            if wanted.lower() == "none":
+                scope = None
+            else:
+                if store.get_project(wanted) is None:
+                    raise HTTPException(status_code=404, detail="Project not found.")
+                scope = wanted
         rows, cursor = store.list_sessions_page(
-            max(1, min(int(limit), 200)), before=before or None, archived=bool(archived)
+            max(1, min(int(limit), 200)), before=before or None, archived=bool(archived), project=scope
         )
         return {"sessions": rows, "next_cursor": cursor}
 
@@ -2263,10 +2304,85 @@ def create_app(
                 raise HTTPException(status_code=422, detail=f"Unknown chat model {pref!r}: choose one of "
                                     f"{sorted(_chat_model_ids())} or null (Auto).")
             extra["model_pref"] = pref or None
-        row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived, **extra)
+        if "project_id" in req.model_fields_set:
+            extra["project_id"] = (req.project_id or "").strip() or None  # null or "": out of any project
+        try:
+            row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived, **extra)
+        except ProjectNotFound:
+            raise HTTPException(status_code=404, detail="Project not found.") from None
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
+
+    # ---- projects (#152): a named container of chats in sessions.db. Same access as the chats: the main token
+    # or a full-scope device token (the scope middleware keeps peer and api tokens out of /api/projects).
+
+    def _project_name(raw: str) -> str:
+        name = clean_project_name(raw)
+        if not name:
+            raise HTTPException(status_code=422, detail="The project name cannot be empty.")
+        if len(name) > PROJECT_NAME_MAX:
+            raise HTTPException(status_code=422, detail=f"The project name is longer than {PROJECT_NAME_MAX} characters.")
+        return name
+
+    def _project_color(raw: str) -> str:
+        color = raw.strip().lower()
+        if color not in PROJECT_COLORS:
+            raise HTTPException(status_code=422, detail=f"Unknown colour {raw!r}: choose one of {list(PROJECT_COLORS)}.")
+        return color
+
+    def _project_store() -> SessionStore:
+        if store is None:
+            raise HTTPException(status_code=404, detail="Session storage unavailable.")
+        return store
+
+    @app.get("/api/projects")
+    def list_projects(archived: int = 0, q: str = "") -> dict:
+        if store is None:
+            return {"projects": []}
+        return {"projects": store.list_projects(archived=bool(archived), q=q[:200])}
+
+    @app.post("/api/projects")
+    def create_project(req: ProjectCreateRequest) -> dict:
+        st = _project_store()
+        name = _project_name(req.name)
+        color = _project_color(req.color) if req.color is not None else "em"
+        return {"status": "ok", "project": st.create_project(name, color=color, instructions=req.instructions or "")}
+
+    @app.get("/api/projects/{project_id}")
+    def get_project(project_id: str) -> dict:
+        row = _project_store().get_project(project_id)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return {"project": row}
+
+    @app.patch("/api/projects/{project_id}")
+    def update_project(project_id: str, req: ProjectUpdateRequest) -> dict:
+        st = _project_store()
+        row = st.update_project(
+            project_id,
+            name=_project_name(req.name) if req.name is not None else None,
+            color=_project_color(req.color) if req.color is not None else None,
+            instructions=req.instructions,
+            pinned=req.pinned,
+            archived=req.archived,
+        )
+        if row is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return {"status": "ok", "project": row}
+
+    @app.delete("/api/projects/{project_id}")
+    def delete_project(project_id: str, chats: str = "keep") -> dict:
+        """Delete a project. `chats=keep` (the default): its chats go back to no project; `chats=delete`: they
+        are deleted with it."""
+        if chats not in {"keep", "delete"}:
+            raise HTTPException(status_code=422, detail="chats must be 'keep' or 'delete'.")
+        deleted = _project_store().delete_project(project_id, delete_chats=chats == "delete")
+        if deleted is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        for sid in deleted:
+            memory.clear(sid)
+        return {"status": "ok", "project_id": project_id, "deleted_sessions": deleted}
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict:
