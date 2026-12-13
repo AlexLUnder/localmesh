@@ -127,6 +127,10 @@ Things only the owner can do; work does not wait for them.
 |---|---|
 | 1.0.0 | #158-#160 (#158 one update channel and clean-install CI: in review); Documents measure: eval set and runner ([MEASURES_DOCUMENTS.md](MEASURES_DOCUMENTS.md)), real run on the GPU node pending |
 
+1.0 measures: [MEASURES.md](MEASURES.md). The Search and Recovery thresholds now have scripts
+(`scripts/measure_search.py`, `scripts/measure_recovery.py`) and numbers from the reference node. First use and
+Voice are for the owner; Documents and GPU queue need the GPU node.
+
 ## Log
 
 - 2026-12-13: plan approved; plan, decisions and this file added; labels, 7 milestones and 34 issues created.
