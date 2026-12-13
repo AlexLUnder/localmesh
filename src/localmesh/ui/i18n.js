@@ -15,6 +15,17 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-13: visible destinations (#134): nothing leaves the user's devices without saying so
+  "Local dictation is not available on this node (no speech server).":
+    "La dettatura locale non è disponibile su questo nodo (nessun server vocale).",
+  "Local dictation is not available on this node (no speech server). Use this browser's speech recognition instead? It may send your voice to an external service (for example Google).":
+    "La dettatura locale non è disponibile su questo nodo (nessun server vocale). Usare invece il riconoscimento vocale del browser? Potrebbe inviare la tua voce a un servizio esterno (per esempio Google).",
+  "Dictation off: nothing was recorded.": "Dettatura non attiva: non è stato registrato nulla.",
+  "Browser dictation: your voice may go to an external service.": "Dettatura del browser: la tua voce potrebbe andare a un servizio esterno.",
+  // ---- 2026-12-13: no silent failures (#135)
+  "Stopping…": "Arresto in corso…",
+  "Could not stop the job:": "Impossibile fermare il lavoro:",
+  "The lyrics could not be written: composed as an instrumental": "Non è stato possibile scrivere il testo: composto come brano strumentale",
   // ---- 2026-12-07: chat model variant (Models tab)
   "Chat model:": "Modello di chat:",
   "Chat model": "Modello di chat",
@@ -185,7 +196,8 @@ const IT = {
   "Welcome to LocalMesh!": "Benvenuto in LocalMesh!",
   "1-Click Setup": "Configura in 1 clic",
   "Dismiss": "Chiudi",
-  "● 100% Local · Total Privacy · Smart Hot-Swap": "● 100% locale · Privacy totale · Cambio modello intelligente",
+  "● Runs on your devices · nothing leaves them unless you choose an external service":
+    "● Funziona sui tuoi dispositivi · nulla esce, salvo un servizio esterno scelto da te",
   "Your local AI, simple and practical": "La tua AI locale, semplice e pratica",
   "Ask anything or drop a": "Chiedi qualsiasi cosa o trascina un file",
   "CSV, Excel, PDF, or code": "CSV, Excel, PDF o di codice",
@@ -275,7 +287,9 @@ const IT = {
   "Tools and modes": "Strumenti e modalità",
   "Tools, files & modes": "Strumenti, file e modalità",
   "Web Search": "Ricerca web",
-  "Opt-in live web search (off by default for 100% offline privacy)": "Ricerca web su richiesta (disattivata di default per restare 100% offline)",
+  "Sends your question to DuckDuckGo, an external service, to search the web. Off by default: nothing leaves your devices unless you turn it on.":
+    "Invia la tua domanda a DuckDuckGo, un servizio esterno, per cercare sul web. Disattivata di default: nulla esce dai tuoi dispositivi finché non la attivi.",
+  "external service: DuckDuckGo": "servizio esterno: DuckDuckGo",
   "Deep Think": "Ragionamento profondo",
   "Deep Think allows longer reasoning chains (off = Fast mode)": "Permette ragionamenti più lunghi (spento = modalità veloce)",
   "Knowledge Base": "Knowledge Base",
@@ -589,7 +603,7 @@ const IT = {
 
   // ---- Connect apps
   "Use this LocalMesh node from": "Usa questo nodo LocalMesh da",
-  ", or your phone — 100% private.": "o dal telefono: 100% privato.",
+  ", or your phone: the answers are computed on your own devices.": "o dal telefono: le risposte vengono calcolate sui tuoi dispositivi.",
   "Claude Code (Anthropic Messages API)": "Claude Code (API Anthropic Messages)",
   "Cline / Continue / Cursor (OpenAI API)": "Cline / Continue / Cursor (API OpenAI)",
   "MCP Server (Claude Desktop / Agent Tools)": "Server MCP (Claude Desktop / strumenti per agenti)",

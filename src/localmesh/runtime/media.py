@@ -28,6 +28,24 @@ FLUX_MAX_SIDE = 1280
 FLUX_MIN_SIDE = 256
 FLUX_MAX_PIXELS = 1280 * 768
 FLUX_SIDE_MULTIPLE = 16
+
+
+#: the states of a job that is over; anything else (queued, writing, running, in_progress) is still being worked on
+FINISHED_STATES = frozenset({"completed", "failed", "cancelled"})
+
+
+def evict_finished(jobs: dict, limit: int) -> None:
+    """Drop the oldest finished jobs until at most `limit` are kept (dicts keep insertion order). A job still queued
+    or running is never dropped, even past the limit: its poller would see a 404 for work that is going on."""
+    over = len(jobs) - limit
+    if over <= 0:
+        return
+    for key in [k for k, j in jobs.items() if _job_status(j) in FINISHED_STATES][:over]:
+        jobs.pop(key, None)
+
+
+def _job_status(job: Any) -> Any:
+    return job.get("status") if isinstance(job, dict) else getattr(job, "status", None)
 FLUX_MAX_STEPS = 32
 
 

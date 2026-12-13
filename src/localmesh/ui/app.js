@@ -205,7 +205,7 @@ if (toolsMenuBtn && toolsPopover) {
 function renderActiveModeChips() {
   if (!activeModeChips) return;
   const defs = [
-    { el: webSearchToggle, label: "Web" },
+    { el: webSearchToggle, label: "Web · DuckDuckGo" },
     { el: onDeviceToggle, label: "On-Device" },
     { el: deepThinkToggle, label: "Deep" },
     { el: useKbToggle, label: "KB" },
@@ -1860,6 +1860,12 @@ function renderLibraryItem(item) {
     a.className = "gen-audio";
     load(name).then((u) => (a.src = u)).catch(() => {});
     box.appendChild(a);
+    if (item.extra && item.extra.notice) {
+      const note = document.createElement("div");
+      note.className = "step-notice";
+      note.textContent = t(item.extra.notice);
+      box.prepend(note);
+    }
     const lyrics = (item.extra && item.extra.lyrics) || "";
     if (lyrics && lyrics !== "[Instrumental]") {
       const d = document.createElement("details");

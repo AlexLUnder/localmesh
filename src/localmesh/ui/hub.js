@@ -4,7 +4,7 @@
 // and keeps a badge with the number of running jobs. Library is a gallery of /api/library: images, videos and
 // parts kept on disk, filterable, with "open the chat" and delete.
 
-import { apiFetch } from "/assets/api.js";
+import { apiFetch, errorMessage } from "/assets/api.js";
 import { icon } from "/assets/icons.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
@@ -93,10 +93,22 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       const running = j.status === "running" || j.status === "queued";
       // one Stop for every kind (images, videos, parts, agent runs, answers being written)
       const cancelUrl = running ? `/api/jobs/${encodeURIComponent(j.kind)}/${encodeURIComponent(j.id)}/cancel` : null;
-      if (cancelUrl) actions.appendChild(button(t("Stop"), "stop", async () => {
-        await apiFetch(cancelUrl, { method: "POST" }).catch(() => {});
-        renderActivity();
-      }));
+      if (cancelUrl) {
+        const stopBtn = button(t("Stop"), "stop", async () => {
+          // the job is said to be stopping only when the server took the request; a refusal is shown, not hidden
+          stopBtn.disabled = true;
+          try {
+            const res = await apiFetch(cancelUrl, { method: "POST" });
+            if (!res.ok) throw new Error(await errorMessage(res));
+            showToast(t("Stopping…"));
+          } catch (err) {
+            stopBtn.disabled = false;
+            showToast(t("Could not stop the job:") + " " + (err.message || err));
+          }
+          renderActivity();
+        });
+        actions.appendChild(stopBtn);
+      }
       if (j.session_id) actions.appendChild(button(t("Open chat"), "chat", () => { close(); openChat(j.session_id); }));
       if (j.library_id) actions.appendChild(button(t("Library"), "grid", () => show("library")));
       ul.appendChild(li);
@@ -171,7 +183,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       a.src = await blobUrl(item, item.files.find((f) => f.startsWith("song.")));
       const ex = item.extra || {};
       const text = document.createElement("pre");
-      text.textContent = `${ex.title || item.prompt || ""}\n\n${ex.lyrics && ex.lyrics !== "[Instrumental]" ? ex.lyrics : t("Instrumental")}`;
+      text.textContent = `${ex.title || item.prompt || ""}\n\n${ex.notice ? `${t(ex.notice)}\n\n` : ""}${ex.lyrics && ex.lyrics !== "[Instrumental]" ? ex.lyrics : t("Instrumental")}`;
       wrap.append(a, text);
       box.appendChild(wrap);
     } else {
