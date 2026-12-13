@@ -26,6 +26,7 @@ tested with fakes and the real services live in their own classes below.
 from __future__ import annotations
 
 import logging
+import os
 import secrets
 import shlex
 import subprocess
@@ -40,6 +41,10 @@ import httpx
 from localmesh.runtime.probe import probe_timeout
 
 _log = logging.getLogger("localmesh.gpu")
+
+#: owner name of the shared GPU lock file while a program outside LocalMesh holds a lease (#197): the node's own
+#: guards (e.g. a chat model turn guard) see the card is taken and leave the chat model alone
+LEASE_LOCK_PREFIX = "localmesh-lease-"
 
 
 class Tenant(Protocol):
@@ -79,6 +84,7 @@ class GpuGovernor:
         janitor: Optional["OllamaJanitor"] = None,
         lock_path: Optional[str] = None,
         own_lock_prefixes: tuple[str, ...] = ("living-table-", "localmesh-"),
+        default_idle_release_s: Optional[float] = None,
         clock: Callable[[], float] = time.monotonic,
         log: Callable[[str], None] = lambda m: print(f"[LocalMesh GPU] {m}", file=sys.stderr),
         background: bool = True,
@@ -96,6 +102,10 @@ class GpuGovernor:
         self.janitor = janitor
         self.lock_path = lock_path
         self.own_lock_prefixes = own_lock_prefixes
+        #: release the card when the default tenant (the chat model) has been idle this long; None: never
+        #: (the setting "release the card after N minutes of chat inactivity", off by default)
+        self.default_idle_release_s = default_idle_release_s
+        self.parked = False  # the default tenant was released for inactivity: nobody holds the card on purpose
         self.clock = clock
         self.log = log
         self._cv = threading.Condition()
@@ -124,7 +134,7 @@ class GpuGovernor:
                 owner = fh.read().strip()
         except OSError:
             return None
-        if owner.startswith(self.own_lock_prefixes):
+        if owner.startswith(LEASE_LOCK_PREFIX) or owner.startswith(self.own_lock_prefixes):
             return None  # the image worker's per-render lock or LocalMesh's video worker: governed tenants
         return owner or "another program"
 
@@ -152,6 +162,8 @@ class GpuGovernor:
                 "idle_release_s": (round(self.idle_release_for(self.holder))
                                    if self.holder and self.holder != self.default else None),
                 "history": self.history[-10:],
+                "default_idle_release_s": self.default_idle_release_s,
+                "parked": self.parked,
                 # programs outside LocalMesh holding a lease (ExternalProgramTenant), shown instead of "external"
                 "external_programs": [p for t in self.tenants.values() for p in dict(getattr(t, "holders", {}) or {}).values()],
             }
@@ -245,7 +257,8 @@ class GpuGovernor:
                                 break
                         if notify is not None and not told:
                             told = True
-                            notify(f"waiting for the GPU ({self.holder or 'nobody'} has it)")
+                            note = self._lend_note()
+                            notify(f"waiting for the GPU ({note or (self.holder or 'nobody') + ' has it'})")
                         if on_phase is not None:
                             reason = self._wait_reason(name, holder_busy)
                             if reason != said:
@@ -271,7 +284,10 @@ class GpuGovernor:
         if foreign:
             return f"another program holds the GPU lock ({foreign})"
         if self.switching is not None:
-            return f"the GPU is switching from {self.switching[0] or 'nobody'} to {self.switching[1]}"
+            return f"the GPU is switching from {self.switching[0] or 'nobody'} to {self.switching[1] or 'nobody'}"
+        note = self._lend_note()
+        if note:
+            return note
         holder = self.holder
         if holder == name:
             return f"{name} lets the others take a turn first"
@@ -280,6 +296,17 @@ class GpuGovernor:
         if holder is not None:
             return f"{holder} has the GPU for its minimum turn"
         return "waiting for the GPU"
+
+    def _lend_note(self) -> Optional[str]:
+        """"GPU lent to Blender, back at 14:30" while a program outside LocalMesh holds the card (no lock taken)."""
+        holder = self.holder
+        if holder is None or holder not in self.tenants:
+            return None
+        note = getattr(self.tenants[holder], "wait_note", None)
+        try:
+            return note() if callable(note) else None
+        except Exception:
+            return None
 
     def _holder_busy_unlocked(self) -> bool:
         holder = self.holder
@@ -328,6 +355,7 @@ class GpuGovernor:
                         back_soon = now - self.turn_ended.get(to, float("-inf")) < self.burst_window_s
                         self.streak[to] = self.streak[to] + 1 if back_soon else 0
                     self.holder = to
+                    self.parked = False
                     self.turn_started = now
                     self.last_used[to] = self.turn_started
                 else:
@@ -344,6 +372,7 @@ class GpuGovernor:
         if self.foreign_lock():
             return  # another program owns the card (and its own lock): leave everything as it is
         go = None
+        park = False
         with self._cv:
             h = self.holder
             if (self.switching is None and h is not None and h != self.default and not self.active[h]
@@ -351,10 +380,18 @@ class GpuGovernor:
                     and not self._holder_busy_unlocked()):
                 go = h
                 self.switching = (h, self.default)
-            elif self.switching is None and h is None and not any(self.waiting.values()):
+            elif self.switching is None and h is None and not self.parked and not any(self.waiting.values()):
                 go = ""  # nobody holds it (e.g. a failed switch): bring the default back
                 self.switching = ("", self.default)
-        if go is not None:
+            elif (self.default_idle_release_s and self.switching is None and h == self.default and not self.active[h]
+                    and not any(self.waiting.values())
+                    and self.clock() - self.last_used[h] >= self.default_idle_release_s
+                    and not self._holder_busy_unlocked()):
+                self.switching = (h, "")
+                park = True
+        if park:
+            self._park()
+        elif go is not None:
             try:
                 self._switch(go or None, self.default)
             except Exception as exc:
@@ -364,6 +401,31 @@ class GpuGovernor:
                 self.janitor.free(everything=False)
             except Exception as exc:
                 self.log(f"Ollama check failed: {exc}")
+
+    def _park(self) -> None:
+        """The chat model was idle for `default_idle_release_s`: free the card for other apps. The next chat
+        brings it back (a switch from nobody); until then the card stays free (`parked`)."""
+        ok = False
+        t0 = self.clock()
+        try:
+            self.log(f"{self.default} idle for {self.default_idle_release_s:.0f} s: releasing the GPU")
+            self.tenants[self.default].release()
+            if self.janitor is not None:
+                self.janitor.free(everything=True)
+            ok = True
+        except Exception as exc:
+            self.log(f"could not release {self.default} after inactivity: {exc}")
+        finally:
+            with self._cv:
+                if ok:
+                    self.turn_ended[self.default] = self.clock()
+                    self.holder = None
+                    self.parked = True
+                self.history.append({"from": self.default, "to": None, "ok": ok, "seconds": round(self.clock() - t0, 1),
+                                     "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "why": "idle"})
+                del self.history[:-50]
+                self.switching = None
+                self._cv.notify_all()
 
     def _loop(self) -> None:
         while not self._stop.wait(5.0):
@@ -391,6 +453,7 @@ class ExternalProgramTenant:
     def __init__(self, name: str = "external") -> None:
         self.name = name
         self.holders: dict[str, str] = {}  # lease id -> program name
+        self.ends_at: dict[str, float] = {}  # lease id -> when it gives the card back (wall clock), if it is known
 
     def is_loaded(self) -> bool:
         return bool(self.holders)
@@ -404,20 +467,37 @@ class ExternalProgramTenant:
     def prepare(self) -> None:
         pass
 
+    def wait_note(self) -> Optional[str]:
+        """What a LocalMesh job that waits for the card is told: "GPU lent to Blender, back at 14:30"."""
+        for lease_id, program in list(self.holders.items()):
+            ends = self.ends_at.get(lease_id)
+            if ends:
+                return f"GPU lent to {program}, back at {time.strftime('%H:%M', time.localtime(ends))}"
+            return f"GPU lent to {program}"
+        return None
+
 
 class ExternalLeases:
     """Leases on the card for programs outside LocalMesh, one program at a time, each with an expiry.
 
     `acquire` blocks until the governor hands the card over (or `wait_s` passes). A lease lasts `ttl_s` and is
     extended with `renew`; one that is neither renewed nor released expires and the card goes back to the
-    chat model, so a program that crashed cannot keep the GPU.
+    chat model, so a program that crashed cannot keep the GPU. A lease taken with `hold_s` (the owner lending
+    the card from the web app) renews itself here, server side, until `hold_s` has passed (at most `MAX_HOLD_S`):
+    closing the browser does not drop it.
+
+    While a lease holds the card, the shared GPU lock file (`gov.lock_path`) names it (`localmesh-lease-<id>`), so
+    the node's own guards see the card is taken. The file is written only when nobody holds it, and removed
+    only while it still names that lease: another program's lock is never touched.
     """
 
     MAX_TTL_S = 3600.0
     MAX_WAIT_S = 1800.0
+    MAX_HOLD_S = 8 * 3600.0  # "until I take it back" stops here, so a forgotten lend cannot keep the card for days
+    SELF_RENEW_S = 600.0  # a self-renewing lease is extended by this much on every check
 
     def __init__(self, gov: GpuGovernor, tenant: str = "external", *, clock: Callable[[], float] = time.monotonic,
-                 background: bool = True) -> None:
+                 wall: Callable[[], float] = time.time, background: bool = True) -> None:
         program_tenant = gov.tenants.get(tenant)
         if not isinstance(program_tenant, ExternalProgramTenant):
             raise ValueError(f"tenant '{tenant}' is not an ExternalProgramTenant")
@@ -425,13 +505,67 @@ class ExternalLeases:
         self.gov = gov
         self.tenant = tenant
         self.clock = clock
+        self.wall = wall
         self._one = threading.Lock()  # one program on the card at a time; released by whoever ends the lease
         self._mu = threading.Lock()
         self.leases: dict[str, dict] = {}
         self._stop = threading.Event()
+        self._clear_stale_lock()
         if background:
             threading.Thread(target=self._loop, name="gpu-leases", daemon=True).start()
 
+    # -- the shared GPU lock file --------------------------------------------------------------
+    def _lock_owner(self) -> Optional[str]:
+        """Who the lock file names now ("" when it is empty), None when there is none (or no lock is configured)."""
+        if not self.gov.lock_path:
+            return None
+        try:
+            with open(self.gov.lock_path, encoding="utf-8", errors="replace") as fh:
+                return fh.read().strip()
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return ""  # there, but unreadable: somebody's, never ours to touch
+
+    def _clear_stale_lock(self) -> None:
+        """At start no lease exists: a lock naming one was left by a LocalMesh that crashed or was killed."""
+        owner = self._lock_owner()
+        if owner and owner.startswith(LEASE_LOCK_PREFIX):
+            try:
+                os.remove(str(self.gov.lock_path))
+                self.gov.log(f"removed a stale GPU lock of a previous run ({owner})")
+            except OSError as exc:
+                self.gov.log(f"could not remove the stale GPU lock {owner}: {exc}")
+
+    def _hold_lock(self, lease_id: str) -> bool:
+        """Make the lock file name this lease; never overwrite anybody else's. True when it names the lease."""
+        if not self.gov.lock_path:
+            return False
+        me = LEASE_LOCK_PREFIX + lease_id
+        owner = self._lock_owner()
+        if owner == me:
+            return True
+        if owner is not None:
+            return False  # another program's lock (or a governed worker's): the card is theirs too, keep out
+        try:
+            fd = os.open(str(self.gov.lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            return False  # somebody took it a moment ago
+        except OSError as exc:
+            self.gov.log(f"could not write the GPU lock for lease {lease_id}: {exc}")
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(me)
+        return True
+
+    def _drop_lock(self, lease_id: str) -> None:
+        if self._lock_owner() == LEASE_LOCK_PREFIX + lease_id:
+            try:
+                os.remove(str(self.gov.lock_path))
+            except OSError as exc:
+                self.gov.log(f"could not remove the GPU lock of lease {lease_id}: {exc}")
+
+    # -- leases --------------------------------------------------------------------------------
     def _clamp(self, value: Optional[float], default: float, top: float) -> float:
         try:
             v = float(value) if value is not None else default
@@ -441,16 +575,28 @@ class ExternalLeases:
 
     def _view(self, lease_id: str, lease: dict) -> dict:
         now = self.clock()
-        return {"lease_id": lease_id, "program": lease["program"], "held_s": round(now - lease["started"]),
-                "expires_in_s": max(0, round(lease["expires"] - now))}
+        out = {"lease_id": lease_id, "program": lease["program"], "held_s": round(now - lease["started"]),
+               "expires_in_s": max(0, round(lease["expires"] - now)), "lock": bool(lease.get("lock"))}
+        if lease.get("until") is not None:
+            ends_in = max(0.0, lease["until"] - now)
+            out.update(ends_in_s=round(ends_in), ends_at=round(self.wall() + ends_in),
+                       until_back=bool(lease.get("until_back")), self_renewing=True)
+        return out
+
+    def _set_end(self, lease_id: str, lease: dict) -> None:
+        if lease.get("until") is not None:
+            self.program_tenant.ends_at[lease_id] = self.wall() + max(0.0, lease["until"] - self.clock())
 
     def acquire(self, program: str, *, ttl_s: Optional[float] = None, wait_s: Optional[float] = None,
-                cancel: Optional[threading.Event] = None) -> dict:
+                cancel: Optional[threading.Event] = None, hold_s: Optional[float] = None,
+                until_back: bool = False) -> dict:
         program = (str(program or "").strip() or "external program")[:80]
         ttl = self._clamp(ttl_s, 600.0, self.MAX_TTL_S)
         wait = self._clamp(wait_s, 600.0, self.MAX_WAIT_S)
         deadline = self.clock() + wait
-        if not self._one.acquire(timeout=wait):
+        if not self._acquire_one(wait, cancel):
+            if cancel is not None and cancel.is_set():
+                raise GpuBusy("cancelled")
             with self._mu:
                 who = ", ".join(lease["program"] for lease in self.leases.values()) or "another program"
             raise GpuBusy(f"the GPU stayed with {who} for {wait:.0f} s")
@@ -461,12 +607,32 @@ class ExternalLeases:
             raise
         lease_id = secrets.token_hex(8)
         now = self.clock()
-        lease = {"program": program, "started": now, "expires": now + ttl}
+        lease: dict[str, Any] = {"program": program, "started": now, "expires": now + ttl}
+        if hold_s is not None:
+            hold = self._clamp(hold_s, self.MAX_HOLD_S, self.MAX_HOLD_S)
+            lease.update(until=now + hold, until_back=bool(until_back),
+                         expires=now + min(self.SELF_RENEW_S, hold))
         with self._mu:
             self.leases[lease_id] = lease
             self.program_tenant.holders[lease_id] = program
-        self.gov.log(f"lease {lease_id} to {program} for {ttl:.0f} s")
+            self._set_end(lease_id, lease)
+        lease["lock"] = self._hold_lock(lease_id)
+        if self.gov.lock_path and not lease["lock"]:
+            self.gov.log(f"lease {lease_id}: the GPU lock is held by {self._lock_owner() or 'another program'}, "
+                         "left as it is")
+        self.gov.log(f"lease {lease_id} to {program} for "
+                     f"{(lease['until'] - now) if 'until' in lease else ttl:.0f} s")
         return self._view(lease_id, lease)
+
+    def _acquire_one(self, wait: float, cancel: Optional[threading.Event]) -> bool:
+        """Wait for the program before (if any), a second at a time so Take it back ends the wait (real time:
+        a thread lock waits in seconds whatever `clock` says)."""
+        end = time.monotonic() + wait
+        while True:
+            if self._one.acquire(timeout=min(1.0, max(0.0, end - time.monotonic()))):
+                return True
+            if (cancel is not None and cancel.is_set()) or time.monotonic() >= end:
+                return False
 
     def renew(self, lease_id: str, ttl_s: Optional[float] = None) -> dict:
         ttl = self._clamp(ttl_s, 600.0, self.MAX_TTL_S)
@@ -475,6 +641,23 @@ class ExternalLeases:
             if lease is None:
                 raise KeyError(lease_id)
             lease["expires"] = self.clock() + ttl
+            if lease.get("until") is not None:
+                lease["until"] = max(lease["until"], lease["expires"])
+                self._set_end(lease_id, lease)
+            return self._view(lease_id, lease)
+
+    def extend(self, lease_id: str, add_s: float) -> dict:
+        """Lend the card for `add_s` more (a self-renewing lease), never past `MAX_HOLD_S` from now."""
+        add = self._clamp(add_s, 1800.0, self.MAX_HOLD_S)
+        with self._mu:
+            lease = self.leases.get(lease_id)
+            if lease is None:
+                raise KeyError(lease_id)
+            now = self.clock()
+            base = lease["until"] if lease.get("until") is not None else lease["expires"]
+            lease["until"] = min(max(base, now) + add, now + self.MAX_HOLD_S)
+            lease["expires"] = min(max(lease["expires"], now + min(self.SELF_RENEW_S, add)), lease["until"])
+            self._set_end(lease_id, lease)
             return self._view(lease_id, lease)
 
     def release(self, lease_id: str, *, why: str = "released") -> bool:
@@ -483,6 +666,8 @@ class ExternalLeases:
             if lease is None:
                 return False
             self.program_tenant.holders.pop(lease_id, None)
+            self.program_tenant.ends_at.pop(lease_id, None)
+        self._drop_lock(lease_id)  # before the chat model is brought back: the card is free from now
         self.gov.release(self.tenant)
         self._one.release()
         self.gov.log(f"lease {lease_id} of {lease['program']} {why} after {self.clock() - lease['started']:.0f} s")
@@ -491,9 +676,23 @@ class ExternalLeases:
     def reap(self) -> None:
         now = self.clock()
         with self._mu:
+            for lease in self.leases.values():
+                until = lease.get("until")
+                if until is not None and lease["expires"] < until:
+                    # self-renewing: the server keeps it alive (no client needed) up to its end
+                    lease["expires"] = min(max(lease["expires"], now + self.SELF_RENEW_S), until)
             expired = [lid for lid, lease in self.leases.items() if lease["expires"] <= now]
+            alive = [lid for lid in self.leases if lid not in expired]
         for lid in expired:
             self.release(lid, why="expired")
+        for lid in alive:
+            # the lock was taken by somebody when the lease started, or removed meanwhile: take it once it is free
+            held = self._hold_lock(lid)
+            with self._mu:
+                if lid in self.leases:
+                    self.leases[lid]["lock"] = held
+                elif held:
+                    self._drop_lock(lid)  # released while we wrote it
 
     def status(self) -> list[dict]:
         with self._mu:
@@ -508,6 +707,108 @@ class ExternalLeases:
 
     def close(self) -> None:
         self._stop.set()
+
+
+class GpuLend:
+    """The owner lends the card to another app from the web app (#197): one lend at a time.
+
+    Starting returns at once: the lease is taken in the background, after any LocalMesh job that is running
+    (never cut), and the web app shows what it waits for. The lease renews itself on the server until the chosen
+    time is over, or for "until I take it back" up to `ExternalLeases.MAX_HOLD_S`.
+    """
+
+    DURATIONS: dict[str, Optional[float]] = {"30m": 1800.0, "1h": 3600.0, "2h": 7200.0, "until": None}
+    PROGRAM_MAX = 80
+
+    def __init__(self, leases: ExternalLeases, *, background: bool = True) -> None:
+        self.leases = leases
+        self.background = background
+        self._mu = threading.Lock()
+        self.pending: Optional[dict] = None  # a lend waiting for the card: program, duration, cancel event
+        self.lease_id: Optional[str] = None
+        self.last_error: Optional[str] = None
+
+    def _current(self) -> Optional[dict]:
+        if self.lease_id is None:
+            return None
+        for view in self.leases.status():
+            if view["lease_id"] == self.lease_id:
+                return view
+        self.lease_id = None  # expired or taken back elsewhere
+        return None
+
+    def start(self, program: str, duration: str) -> dict:
+        if duration not in self.DURATIONS:
+            raise ValueError(f"duration must be one of {', '.join(self.DURATIONS)}")
+        program = " ".join(str(program or "").split())[: self.PROGRAM_MAX] or "other app"
+        with self._mu:
+            if self.pending is not None or self._current() is not None:
+                raise GpuBusy("the GPU is already lent")
+            cancel = threading.Event()
+            self.pending = {"program": program, "duration": duration, "cancel": cancel}
+            self.last_error = None
+        hold = self.DURATIONS[duration] or ExternalLeases.MAX_HOLD_S
+        args = (program, hold, duration == "until", cancel)
+        if self.background:
+            threading.Thread(target=self._run, args=args, name="gpu-lend", daemon=True).start()
+        else:
+            self._run(*args)
+        return self.status()
+
+    def _run(self, program: str, hold: float, until_back: bool, cancel: threading.Event) -> None:
+        try:
+            lease = self.leases.acquire(program, hold_s=hold, until_back=until_back,
+                                        wait_s=ExternalLeases.MAX_WAIT_S, cancel=cancel)
+        except Exception as exc:
+            with self._mu:
+                self.pending = None
+                self.last_error = None if cancel.is_set() else (str(exc) or type(exc).__name__)
+            return
+        with self._mu:
+            self.pending = None
+            if not cancel.is_set():
+                self.lease_id = lease["lease_id"]
+                return
+        self.leases.release(lease["lease_id"], why="taken back")  # Take it back came while it was starting
+
+    def extend(self, add_s: float) -> dict:
+        with self._mu:
+            if self._current() is None:
+                raise KeyError("not lent")
+            assert self.lease_id is not None
+            self.leases.extend(self.lease_id, add_s)
+        return self.status()
+
+    def stop(self) -> dict:
+        with self._mu:
+            lease_id, self.lease_id = self.lease_id, None
+            if self.pending is not None:
+                self.pending["cancel"].set()
+        if lease_id is not None:
+            self.leases.release(lease_id, why="taken back")
+        return self.status()
+
+    def status(self) -> dict:
+        gov = self.leases.gov
+        busy = gov.holder_busy() if self.pending is not None else None  # probed without the governor's lock
+        with gov._cv:
+            waiting = sorted(n for n, c in gov.waiting.items() if c and n != self.leases.tenant)
+            reason = gov._wait_reason(self.leases.tenant, busy)
+        with self._mu:
+            out: dict[str, Any] = {"state": "idle", "waiting_jobs": waiting, "error": self.last_error,
+                                   "durations": list(self.DURATIONS), "max_hold_s": ExternalLeases.MAX_HOLD_S}
+            if self.pending is not None:
+                others = [v["program"] for v in self.leases.status()]
+                out.update(state="waiting", program=self.pending["program"], duration=self.pending["duration"],
+                           waiting_for=(f"GPU lent to {others[0]}" if others else reason))
+                return out
+            cur = self._current()
+        if cur is not None:
+            out.update(state="lent", program=cur["program"], lease_id=cur["lease_id"], ends_at=cur.get("ends_at"),
+                       ends_in_s=cur.get("ends_in_s"), until_back=cur.get("until_back", False), held_s=cur["held_s"],
+                       lock=cur["lock"])
+        return out
+
 
 
 # --------------------------------------------------------------------------------------------
