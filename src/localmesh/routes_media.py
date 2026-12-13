@@ -326,13 +326,14 @@ def register(app, ctx) -> None:
             phase = job.phase if isinstance(job, LoggedJob) else None
             try:
                 with ctx._flux_lease(job["_cancel"], phase):
-                    if phase is not None:
+                    timed = ctx._with_phases(ctx.images.generate, phase)
+                    if phase is not None and not timed:  # a worker that does not time itself: generate starts now
                         phase("generate", "")
                     out = ctx.images.generate(req.prompt, width=width, height=height, steps=steps,
                                           guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
                                           seed=None if req.seed is None else req.seed + i,
                                           references_b64=req.reference_images_base64,
-                                          **ctx._with_phases(ctx.images.generate, phase))
+                                          **timed)
             except ctx._gg.GpuBusy as exc:
                 if job["_cancel"].is_set():
                     job["status"] = "cancelled"

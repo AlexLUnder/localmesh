@@ -125,18 +125,27 @@ class ImageWorker:
         }
         if seed is not None:
             body["seed"] = int(seed)
+        def say(phase: str, detail: str = "") -> None:  # timing never fails the render
+            if on_phase is not None:
+                try:
+                    on_phase(phase, detail)
+                except Exception:  # pragma: no cover - a hook that broke
+                    pass
+
         t0 = time.monotonic()
-        with self._lock:
+        if not self._lock.acquire(blocking=False):  # another picture of this LocalMesh is on the worker
+            say("queue", "another picture is rendering on the worker")
+            self._lock.acquire()
+        try:
             while True:
                 if cancel is not None and cancel.is_set():
                     raise MediaError(499, "Cancelled.")
-                if on_phase is not None:
-                    on_phase("generate", "")
+                say("generate")
                 try:
                     with httpx.stream("POST", f"{self.url}/generate", json=body, headers=self._headers(),
                                       timeout=httpx.Timeout(self.render_timeout_s, connect=5.0)) as r:
-                        if on_phase is not None and r.status_code == 200:
-                            on_phase("transfer", "")
+                        if r.status_code == 200:
+                            say("transfer")
                         r.read()
                 except httpx.HTTPError as exc:
                     self.last_error = f"image worker unreachable: {exc}"
@@ -154,12 +163,13 @@ class ImageWorker:
                         raise MediaError(503, f"The GPU stayed busy for {int(waited)} s ({detail}).", retry_after_s=retry)
                     if on_wait is not None:
                         on_wait(detail, retry)
-                    if on_phase is not None:
-                        on_phase("queue", f"the image worker says the GPU is busy ({detail})")
+                    say("queue", f"the image worker says the GPU is busy ({detail})")
                     self._sleep(max(2, min(retry, 20)))
                     continue
                 self.last_error = f"HTTP {r.status_code}: {detail}"
                 raise MediaError(400 if r.status_code in (400, 422) else 502, f"Image worker: {detail}")
+        finally:
+            self._lock.release()
 
 
 class SpeechService:

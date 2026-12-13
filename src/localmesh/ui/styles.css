@@ -2286,8 +2286,8 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .hub-job-main { flex: 1; min-width: 0; }
 .hub-job-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hub-job-meta { color: var(--muted); font-size: var(--fs-md); margin-top: 2px; }
-.hub-job-phase { color: var(--text); font-size: var(--fs-md); margin-top: 4px; }
-.hub-job-estimate, .hub-job-took { font-size: var(--fs-sm); }
+.hub-job-phase { color: var(--text); font-size: var(--fs-md); margin-top: 4px; overflow-wrap: anywhere; }
+.hub-job-estimate, .hub-job-took { font-size: var(--fs-sm); overflow-wrap: anywhere; }
 .hub-job-err { color: var(--err); font-size: var(--fs-md); margin-top: 4px; }
 .hub-job-actions { display: flex; flex-direction: column; gap: 4px; align-items: flex-end; }
 .hub-bar { height: 5px; border-radius: 3px; background: var(--surface-2); margin-top: 8px; overflow: hidden; }

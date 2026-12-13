@@ -151,7 +151,11 @@ def register(app, ctx) -> None:
         return {}, False
 
     def _snapshot(job: dict) -> dict:
-        return {k: v for k, v in job.items() if not k.startswith("_")}
+        out = {k: v for k, v in job.items() if not k.startswith("_")}
+        if isinstance(job, LoggedJob):  # the chat card says what the queue waits for
+            view = job.phases_view()
+            out["phase"], out["phase_detail"] = view["phase"], view["phase_detail"]
+        return out
 
     def _run(job: dict, req: MusicRequest) -> None:
         from localmesh.runtime import gpu_governor as _gg
@@ -181,9 +185,10 @@ def register(app, ctx) -> None:
                 job["status"] = "in_progress"
                 job["_t_render"] = time.perf_counter()
                 ctx.job_log.set_worker(job["id"], getattr(getattr(mt, "proc", None), "pid", None))  # LocalMesh started it
-                if phase is not None:
+                timed = ctx._with_phases(mt.generate_song, phase)
+                if phase is not None and not timed:  # a worker that does not time itself: generate starts now
                     phase("generate", "")
-                data, media_type = mt.generate_song(body, **ctx._with_phases(mt.generate_song, phase))
+                data, media_type = mt.generate_song(body, **timed)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
             if phase is not None:

@@ -3288,6 +3288,9 @@ def create_app(
 
     def _video_snapshot(job: dict) -> dict:
         out = {k: v for k, v in job.items() if not k.startswith("_")}
+        if isinstance(job, LoggedJob):  # the chat card says what the queue waits for
+            view = job.phases_view()
+            out["phase"], out["phase_detail"] = view["phase"], view["phase_detail"]
         if job["status"] == "in_progress" and job.get("_rendering"):
             vt = _video_tenant()
             try:
@@ -3308,9 +3311,10 @@ def create_app(
                     raise _gg.GpuBusy("cancelled")
                 job["_rendering"] = True
                 job_log.set_worker(job["id"], getattr(getattr(vt, "proc", None), "pid", None))  # LocalMesh started it
-                if phase is not None:
+                timed = _with_phases(vt.generate, phase)
+                if phase is not None and not timed:  # a worker that does not time itself: generate starts now
                     phase("generate", "")
-                data = vt.generate(body, **_with_phases(vt.generate, phase))
+                data = vt.generate(body, **timed)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")  # stopped while rendering: the partial clip is dropped
             if phase is not None:

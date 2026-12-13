@@ -37,11 +37,12 @@ function phaseLine(j) {
   return line;
 }
 
-/** An estimate only from at least 3 measured runs (the server sends none otherwise): never a made-up number. */
+/** An estimate only from at least 3 measured runs (the server sends none otherwise): never a made-up number. The
+ * queue, the GPU switch and the model load are left out: they depend on the other jobs and on what ran before. */
 function estimateLine(e) {
   if (!e) return "";
   const range = e.low_s === e.high_s ? secs(e.low_s) : `${secs(e.low_s)} – ${secs(e.high_s)}`;
-  return `${t("Usually")} ${range} ${t("without the queue")} (${e.runs} ${t("measured runs")})`;
+  return `${t("Usually")} ${range} ${t("without the queue, the GPU switch and the model load")} (${e.runs} ${t("measured runs")})`;
 }
 
 function ago(ts) {
