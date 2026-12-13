@@ -16,11 +16,10 @@ import threading
 import time
 from urllib.parse import urlparse
 
-import httpx
-from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
+from typing import Any, AsyncIterator, Callable, Literal, Optional, Union
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from localmesh import __version__
 from localmesh.api_models import (  # noqa: F401  (re-exported: routes and tests import them from here)
@@ -55,7 +54,7 @@ from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.registry.catalog import ModelRegistry
 from localmesh.runtime.media import ImageWorker, MediaError, SpeechService
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
-from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_localmesh_dir, default_models_dir, download_model, find_llama_server
+from localmesh.runtime.downloader import default_bin_dir, default_localmesh_dir, default_models_dir, find_llama_server
 from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx_available
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
@@ -1076,7 +1075,7 @@ def create_app(
     def bench_run(req: BenchRunRequest, request: Request = None) -> dict:
         """Measure the usable text models (or the ones named) in the background, queued with normal requests."""
         _require_admin(request)
-        _ensure_external_reservation()
+        app.state.ctx._ensure_external_reservation()
         models = bench_candidates(registry, _bench_available, model_ids=req.model_ids, fits=_bench_fits)
         if not models:
             raise HTTPException(
@@ -1100,7 +1099,7 @@ def create_app(
         return _bench_payload()
 
     def _build_system_payload() -> dict:
-        _ensure_external_reservation()
+        app.state.ctx._ensure_external_reservation()
         cur_profile = state["profile"]
         lineup = registry.recommend_for_profile(cur_profile)
         try:
@@ -1323,359 +1322,6 @@ def create_app(
         return {**_build_system_payload(), "build": build_info(), "variant": app.state.ctx._variant_payload(),
                 "chat_models": [{k: v for k, v in m.items() if k != "filename"} for m in app.state.ctx._chat_models()],
                 "node_name": (platform.node() or "").split(".")[0][:40]}
-
-    @app.post("/api/models/import-local")
-    def import_local_models() -> dict:
-        from localmesh.runtime.local_import import discover_and_link_local_models
-
-        report = discover_and_link_local_models(registry, models_dir=resolved_models_dir)
-        return {
-            "report": report,
-            "system": _build_system_payload(),
-        }
-
-    # ---- Custom models: any public GGUF from Hugging Face, added next to the bundled catalog ----
-    from localmesh.registry import custom as custom_mod
-
-    def _custom_payload() -> dict:
-        from localmesh.runtime.local_import import model_files_present
-
-        results = bench_store.all()
-        cur = state["profile"]
-        items = []
-        for m in registry.models:
-            if m.family != custom_mod.CUSTOM_FAMILY:
-                continue
-            items.append(
-                {
-                    "model_id": m.id, "name": m.name, "role": m.role.value, "hf_repo": m.hf_repo, "filename": m.filename,
-                    "parts": len(m.part_filenames()), "quantization": m.quantization, "params_b": m.params_b,
-                    "est_memory_gb": m.estimated_memory_gb(cur.use_gpu),
-                    "fits": m.estimated_memory_gb(cur.use_gpu) <= cur.safe_memory_budget_gb,
-                    "downloaded": (not mock) and model_files_present(resolved_models_dir, m),
-                    "bench": _bench_summary(results.get(m.filename)),
-                }
-            )
-        return {"models": items, "roles": list(custom_mod.CUSTOM_ROLES)}
-
-    def _hf_files(source: str) -> tuple[str, Optional[str], list[dict]]:
-        try:
-            repo, path = custom_mod.parse_hf_source(source)
-            return repo, path, custom_mod.list_repo_ggufs(repo)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except httpx.HTTPError as exc:
-            raise HTTPException(status_code=502, detail=f"Could not reach Hugging Face: {exc}") from exc
-
-    @app.get("/api/models/custom")
-    def custom_models_list() -> dict:
-        return _custom_payload()
-
-    @app.post("/api/models/custom/inspect")
-    def custom_models_inspect(req: CustomModelInspectRequest, request: Request = None) -> dict:
-        """List the GGUF files of a Hugging Face repository with size and whether each fits this machine."""
-        _require_admin(request)
-        repo, path, files = _hf_files(req.source)
-        cur = state["profile"]
-        out = []
-        for f in files:
-            size_gb = f["size_bytes"] / (1024**3)
-            est = round(size_gb * 1.05 + 1.5, 1)
-            out.append({"path": f["path"], "size_gb": round(size_gb, 2), "parts": f["parts"], "est_memory_gb": est,
-                        "fits": est <= cur.safe_memory_budget_gb, "selected": path is not None and f["path"] == path})
-        fitting = [f for f in out if f["fits"]]
-        if fitting and not any(f["selected"] for f in out):
-            # suggest the usual balance: Q4_K_M when it fits, else the largest file that fits. When nothing fits
-            # nothing is suggested: the smallest file of a repository is often a helper, not a model.
-            pick = next((f for f in fitting if "q4_k_m" in f["path"].lower()), None) or fitting[-1]
-            pick["selected"] = True
-        return {"repo": repo, "files": out, "budget_gb": cur.safe_memory_budget_gb}
-
-    @app.post("/api/models/custom")
-    def custom_models_add(req: CustomModelAddRequest, request: Request = None) -> dict:
-        """Add a GGUF from Hugging Face as an opt-in model for the given roles (download it afterwards as usual)."""
-        _require_admin(request)
-        repo, link_path, files = _hf_files(req.source)
-        path = (req.path or link_path or "").strip()
-        match = next((f for f in files if f["path"] == path), None)
-        if match is None:
-            raise HTTPException(status_code=400, detail="That file is not a GGUF model of the repository.")
-        try:
-            specs = custom_mod.build_custom_specs(repo, match["path"], match["size_bytes"], req.roles, registry)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        added = [s for s in specs if registry.add_model(s)]
-        if added and not mock:
-            custom_mod.save_custom_specs([m for m in registry.models if m.family == custom_mod.CUSTOM_FAMILY])
-        return {**_custom_payload(), "added": [s.id for s in added]}
-
-    @app.delete("/api/models/custom/{model_id}")
-    def custom_models_remove(model_id: str, request: Request = None) -> dict:
-        """Remove a custom model from the catalog (its file stays on disk until deleted from the disk list)."""
-        _require_admin(request)
-        try:
-            spec = registry.get(model_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=f"Unknown model: {model_id}") from exc
-        if spec.family != custom_mod.CUSTOM_FAMILY:
-            raise HTTPException(status_code=400, detail="Only custom models can be removed.")
-        if model_id in state["pool"].stats().loaded_model_ids:
-            state["pool"]._evict_stale(model_id)
-        registry.remove_model(model_id)
-        if not mock:
-            custom_mod.save_custom_specs([m for m in registry.models if m.family == custom_mod.CUSTOM_FAMILY])
-        return _custom_payload()
-
-    @app.get("/api/models/disk")
-    def list_disk_models() -> dict:
-        catalog_files: dict[str, list[str]] = {}
-        for m in registry.models:
-            for part in m.part_filenames():  # every part of a split GGUF belongs to the model, not just the first
-                catalog_files.setdefault(part, []).append(m.id)
-            local_mm = m.local_mmproj_filename()
-            if local_mm:
-                catalog_files.setdefault(local_mm, []).append(m.id)
-
-        items: list[dict[str, Any]] = []
-        total_bytes = 0
-        if resolved_models_dir.exists():
-            for p in sorted(resolved_models_dir.iterdir(), key=lambda x: x.name.lower()):
-                if not p.is_file():
-                    continue
-                if not (p.name.endswith(".gguf") or p.name.endswith(".part")):
-                    continue
-                sz = p.stat().st_size
-                total_bytes += sz
-                linked_ids = catalog_files.get(p.name, [])
-                items.append(
-                    {
-                        "filename": p.name,
-                        "size_gb": round(sz / (1024**3), 2),
-                        "size_mb": round(sz / (1024**2), 1),
-                        "in_catalog": bool(linked_ids),
-                        "model_ids": linked_ids,
-                    }
-                )
-        items.sort(key=lambda x: (x["in_catalog"], -x["size_mb"]))
-        return {
-            "models_dir": str(resolved_models_dir),
-            "total_gb": round(total_bytes / (1024**3), 2),
-            "files": items,
-        }
-
-    @app.delete("/api/models/disk/{filename}")
-    def delete_disk_model(filename: str, request: Request = None) -> dict:
-        _require_admin(request)
-        if not filename or Path(filename).name != filename or ".." in filename or "/" in filename or "\\" in filename:
-            raise HTTPException(status_code=400, detail="Invalid filename.")
-        if not (filename.endswith(".gguf") or filename.endswith(".part")):
-            raise HTTPException(status_code=400, detail="Only .gguf and .part model files can be deleted.")
-        target = resolved_models_dir / filename
-        if not target.exists() or not target.is_file():
-            raise HTTPException(status_code=404, detail=f"Model file '{filename}' not found.")
-
-        # Unload any active model in VRAM before deleting to avoid file locks on Windows
-        state["pool"].unload_all()
-        from localmesh.runtime.gguf_meta import sha256_sidecar, split_part_names
-
-        # a split GGUF is one model: deleting any part removes all of them
-        names = split_part_names(filename) if filename.endswith(".gguf") else [filename]
-        size_bytes = 0
-        for name in names:
-            part = resolved_models_dir / name
-            if part.is_file():
-                size_bytes += part.stat().st_size
-                part.unlink()
-            sha256_sidecar(part).unlink(missing_ok=True)
-        return {
-            "status": "deleted",
-            "filename": filename,
-            "freed_gb": round(size_bytes / (1024**3), 2),
-        }
-
-    @app.post("/api/tier")
-    def switch_tier(req: TierSwitchRequest) -> dict:
-        new_tier = HardwareTier(req.tier) if req.tier is not None else None
-        # Unload our own models first: the budget follows the VRAM that is free once they are gone.
-        state["pool"].unload_all()
-        if not mock:
-            time.sleep(1.0)
-        _install_profile(_reserve_for_external(HardwareProfiler.detect(override_tier=new_tier)))
-        return _build_system_payload()
-
-    def _install_profile(new_profile) -> None:
-        state["profile"] = new_profile
-        state["pool"] = _new_pool(new_profile)
-        state["pipeline"] = CollaborationPipeline(
-            registry,
-            new_profile,
-            state["pool"],
-            mesh=state["mesh"],
-            mcp_client=mcp_mgr,
-            allow_code_exec=allow_code_exec,
-            external_waiter=_wait_for_external,
-            html_smoke_test=_html_smoke,
-            metrics_hook=_record_metric,
-        )
-        new_budget = _context_budget_for(new_profile, state["context_preset"])
-        state["context_budget"] = new_budget
-        memory.apply_budget(
-            max_turns=new_budget.max_turns,
-            max_history_chars=new_budget.max_history_chars,
-            max_doc_chars=new_budget.max_doc_chars,
-        )
-
-    def _ensure_external_reservation() -> None:
-        """The external server came (back) up after the budget was measured: shrink the budget and unload our
-        own models, which would otherwise share its VRAM. Skipped while a request is running."""
-        cur = state["profile"]
-        fixed = _reserve_for_external(cur)
-        if fixed is cur:
-            return
-        with active_jobs_lock:
-            if state["active_jobs"] > 0:
-                return
-        state["pool"].unload_all()
-        _install_profile(fixed)
-
-    @app.post("/api/context")
-    def switch_context_preset(req: ContextConfigRequest) -> dict:
-        state["context_preset"] = req.preset
-        if hasattr(backend, "context_preset"):
-            backend.context_preset = req.preset
-        state["pool"].unload_all()
-        new_budget = _context_budget_for(state["profile"], req.preset)
-        state["context_budget"] = new_budget
-        memory.apply_budget(
-            max_turns=new_budget.max_turns,
-            max_history_chars=new_budget.max_history_chars,
-            max_doc_chars=new_budget.max_doc_chars,
-        )
-        return _build_system_payload()
-
-    # ---- Download manager: one job per GGUF file, survives page reloads, resumable, cancellable ----
-    download_jobs: dict[str, dict[str, Any]] = {}
-    download_jobs_lock = threading.Lock()
-
-    def _job_view(job: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in job.items() if k not in {"cancel", "thread", "_samples"}}
-
-    def _start_download_job(model) -> dict[str, Any]:
-        key = model.filename  # roles sharing a GGUF share the job (and the .part file)
-        with download_jobs_lock:
-            job = download_jobs.get(key)
-            if job is not None and job["status"] == "running":
-                job["model_ids"] = sorted(set(job["model_ids"]) | {model.id})
-                return job
-            job = {
-                "key": key,
-                "model_id": model.id,
-                "model_ids": [model.id],
-                "status": "running",
-                "bytes_done": 0,
-                "bytes_total": 0,
-                "speed_bps": 0.0,
-                "eta_s": None,
-                "error": None,
-                "started_at": time.time(),
-                "updated_at": time.time(),
-                "cancel": threading.Event(),
-                "_samples": [],
-            }
-            download_jobs[key] = job
-
-        def _progress(done: int, total: int) -> None:
-            now = time.time()
-            samples = job["_samples"]
-            samples.append((now, done))
-            while samples and now - samples[0][0] > 5.0:  # 5 s sliding window for a stable speed
-                samples.pop(0)
-            if len(samples) >= 2 and samples[-1][0] > samples[0][0]:
-                job["speed_bps"] = round((samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0]), 1)
-            job["bytes_done"], job["bytes_total"], job["updated_at"] = done, total, now
-            if job["speed_bps"] > 0 and total > done:
-                job["eta_s"] = round((total - done) / job["speed_bps"])
-
-        def _run() -> None:
-            try:
-                dl = download_model(model, models_dir=resolved_models_dir, progress_callback=_progress, cancel_event=job["cancel"])
-                job["status"] = "done"
-                job["already_downloaded"] = dl.already_downloaded
-                job["size_mb"] = round(dl.size_bytes / (1024**2), 1)
-            except DownloadCancelled:
-                job["status"] = "cancelled"
-            except Exception as exc:
-                job["status"] = "error"
-                job["error"] = str(exc)
-            finally:
-                job["updated_at"] = time.time()
-                job["eta_s"] = None
-
-        job["thread"] = threading.Thread(target=_run, daemon=True)
-        job["thread"].start()
-        return job
-
-    @app.get("/api/models/downloads")
-    def list_downloads() -> dict:
-        """Running and recent downloads (the UI re-attaches to these after a reload)."""
-        with download_jobs_lock:
-            return {"downloads": [_job_view(j) for j in download_jobs.values()]}
-
-    @app.post("/api/models/downloads/{model_id}/cancel")
-    def cancel_download(model_id: str, request: Request = None) -> dict:
-        _require_admin(request)
-        with download_jobs_lock:
-            jobs = [j for j in download_jobs.values() if model_id in j["model_ids"] and j["status"] == "running"]
-        for j in jobs:
-            j["cancel"].set()
-        return {"status": "ok", "cancelled": len(jobs)}
-
-    @app.post("/api/models/pull")
-    def pull_model_stream(req: PullModelRequest, request: Request = None) -> StreamingResponse:
-        """Start (or attach to) the download of a model and stream its progress as SSE."""
-        _require_admin(request)
-        try:
-            model = registry.get(req.model_id)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=f"Unknown model: {req.model_id}") from exc
-        job = _start_download_job(model)
-
-        def _gen() -> Iterator[str]:
-            last = None
-            while True:
-                status = job["status"]
-                done, total = job["bytes_done"], job["bytes_total"]
-                pct = int(done * 100 / total) if total else 0
-                snapshot = (status, pct, int(done / (1024**2)))
-                if status == "running" and snapshot != last:
-                    last = snapshot
-                    yield _format_sse(
-                        "progress",
-                        {
-                            "model_id": model.id,
-                            "percent": pct,
-                            "mb_done": round(done / (1024**2), 1),
-                            "mb_total": round(total / (1024**2), 1),
-                            "speed_mbps": round(job["speed_bps"] / (1024**2), 2),
-                            "eta_s": job["eta_s"],
-                        },
-                    )
-                if status == "done":
-                    yield _format_sse(
-                        "done",
-                        {"model_id": model.id, "already_downloaded": job.get("already_downloaded", False), "size_mb": job.get("size_mb", 0)},
-                    )
-                    return
-                if status in {"error", "cancelled"}:
-                    msg = job["error"] or "Download cancelled (it will resume where it stopped)."
-                    yield _format_sse("error", {"model_id": model.id, "message": msg, "cancelled": status == "cancelled"})
-                    return
-                if status == "running" and snapshot == last:
-                    yield ": keepalive\n\n" if int(time.time()) % 5 == 0 else ""
-                time.sleep(0.5)
-
-        return StreamingResponse((c for c in _gen() if c), media_type="text/event-stream")
-
 
 
     # -- images and speech (brokered services, see runtime/media.py) ----------------------------
@@ -2070,6 +1716,7 @@ def create_app(
     from localmesh import routes_sessions
     from localmesh import routes_chat
     from localmesh import generation
+    from localmesh import routes_models
     from localmesh import (routes_export, routes_media, routes_mesh, routes_ollama, routes_openai, routes_music,
                            routes_restore, routes_sources, routes_tools, routes_voice)
 
@@ -2080,6 +1727,7 @@ def create_app(
     routes_sessions.register(app, _ctx)
     routes_chat.register(app, _ctx)
     generation.register(app, _ctx)
+    routes_models.register(app, _ctx)
     routes_ollama.register(app, _ctx)
     routes_tools.register(app, _ctx)
     routes_mesh.register(app, _ctx)
