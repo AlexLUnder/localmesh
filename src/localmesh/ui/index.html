@@ -34,16 +34,29 @@
 
     <!-- Zen Left Sidebar -->
     <aside class="sidebar" aria-label="Conversations">
+      <!-- desktop with the Canvas open: the sidebar shrinks to this 56 px rail -->
+      <nav class="sidebar-rail" aria-label="Main">
+        <span class="rail-logo brand-icon" aria-hidden="true"><span data-ico="logo" data-ico-size="16"></span></span>
+        <button id="railNewChatBtn" class="rail-btn rail-primary" type="button" title="New chat" aria-label="New chat"><span data-ico="plus" data-ico-size="18"></span></button>
+        <button id="railSearchBtn" class="rail-btn" type="button" title="Search and go (Ctrl+K)" aria-label="Search and go"><span data-ico="search" data-ico-size="18"></span></button>
+        <button id="railChatsBtn" class="rail-btn" type="button" title="Chats" aria-label="Chats"><span data-ico="chat" data-ico-size="18"></span></button>
+        <button class="rail-btn" type="button" data-hub="library" title="Library" aria-label="Library"><span data-ico="grid" data-ico-size="18"></span></button>
+        <button class="rail-btn" type="button" data-hub="activity" title="Activity" aria-label="Activity"><span data-ico="activity" data-ico-size="18"></span><span class="hub-badge" data-activity-badge hidden></span></button>
+        <span class="rail-spacer"></span>
+        <button id="railThemeBtn" class="rail-btn" type="button" title="Toggle Light/Dark theme" aria-label="Toggle Light/Dark theme"><span data-ico="sun" data-ico-size="18"></span></button>
+        <button id="railSettingsBtn" class="rail-btn rail-settings" type="button" title="Open System, Models, Diagnostics &amp; Mesh" aria-label="Settings"><span data-ico="settings" data-ico-size="18"></span><span class="node-dot" data-node-dot aria-hidden="true"></span></button>
+      </nav>
       <div class="sidebar-top">
         <div class="brand-row">
           <div class="brand">
             <div class="brand-icon"><span data-ico="logo" data-ico-size="18"></span></div>
             <span>LocalMesh</span>
           </div>
-          <button id="themeToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle Light/Dark theme"><span data-ico="sun" data-ico-size="16"></span></button>
+          <button id="themeToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle Light/Dark theme" aria-label="Toggle Light/Dark theme"><span data-ico="sun" data-ico-size="16"></span></button>
+          <button id="drawerCloseBtn" class="btn-ghost btn-icon drawer-close" type="button" title="Close" aria-label="Close the chat list"><span data-ico="x" data-ico-size="18"></span></button>
         </div>
         <button id="newChatBtn" class="btn-new-chat" type="button"><span data-ico="plus" data-ico-size="15"></span> New chat</button>
-        <input id="sessionSearch" class="search-input" type="search" placeholder="Search conversations..." />
+        <input id="sessionSearch" class="search-input" type="search" placeholder="Search conversations..." aria-label="Search conversations" />
         <nav class="hub-nav" aria-label="Activity and Library">
           <button class="hub-nav-btn" type="button" data-hub="activity"><span data-ico="activity" data-ico-size="15"></span><span>Activity</span><span class="hub-badge" data-activity-badge hidden></span></button>
           <button class="hub-nav-btn" type="button" data-hub="library"><span data-ico="grid" data-ico-size="15"></span><span>Library</span></button>
@@ -56,7 +69,7 @@
       <div class="sidebar-footer">
         <button id="statusPillBtn" class="status-pill-btn" type="button" title="Open System, Models, Diagnostics & Mesh">
           <div class="status-pill-left">
-            <span class="live-dot"></span>
+            <span class="live-dot" data-node-dot></span>
             <div style="min-width:0;">
               <div id="statusPillTitle" class="status-pill-title">Detecting...</div>
               <div id="statusPillSub" class="status-pill-sub">System &amp; Models</div>
@@ -71,58 +84,38 @@
     <div class="center-stage">
       <header class="topbar">
         <div class="topbar-left">
-          <button id="sidebarToggleBtn" class="btn-ghost btn-icon" type="button" title="Toggle sidebar"><span data-ico="menu" data-ico-size="16"></span></button>
-          <select id="profileSelect" title="Work mode">
-            <option value="general">Auto</option>
-            <option value="analyst">Data Analyst (Charts)</option>
-            <option value="developer">Developer</option>
-            <option value="writer">Writer</option>
-          </select>
-          <button id="activeTargetPill" class="btn-ghost target-pill" type="button" title="Active execution device &amp; model — click to switch node">● Detecting...</button>
+          <button id="sidebarToggleBtn" class="btn-ghost btn-icon topbar-btn" type="button" title="Chats and menu" aria-label="Chats and menu" aria-expanded="false"><span data-ico="menu" data-ico-size="18"></span></button>
+          <button id="activeTargetPill" class="topbar-title" type="button" aria-haspopup="dialog" title="Node and model details">
+            <span class="node-dot" data-node-dot aria-hidden="true"></span>
+            <span id="topbarTitle" class="topbar-title-text" data-no-i18n>LocalMesh</span>
+            <span id="topbarSub" class="topbar-title-sub"></span>
+            <span class="topbar-title-chev" data-ico="chevronDown" data-ico-size="14"></span>
+          </button>
         </div>
         <div class="topbar-right">
-          <div class="ux-switch" role="group" aria-label="Experience Mode">
-            <button id="uxCasualBtn" class="ux-pill active" type="button" title="Clean everyday experience">Casual</button>
-            <button id="uxProBtn" class="ux-pill" type="button" title="Power-user telemetry, Mesh topology, Deep Think, KB &amp; overrides">Pro</button>
-          </div>
-          <button id="exportChatBtn" class="btn-ghost pro-only" type="button" title="Export conversation as Markdown"><span data-ico="download" data-ico-size="14"></span> Export</button>
-          <button id="paletteBtn" class="btn-ghost btn-icon" type="button" title="Search and go (Ctrl+K)" aria-label="Search and go"><span data-ico="search" data-ico-size="15"></span></button>
-          <button id="toggleCanvasBtn" class="btn-ghost" type="button"><span data-ico="panel" data-ico-size="14"></span> Canvas (0)</button>
+          <button id="paletteBtn" class="btn-ghost btn-icon topbar-btn" type="button" title="Search" aria-label="Search"><span data-ico="search" data-ico-size="18"></span></button>
+          <button id="toggleCanvasBtn" class="btn-ghost topbar-canvas" type="button" aria-expanded="false" aria-controls="canvasPane" hidden><span data-ico="panel" data-ico-size="16"></span><span class="topbar-canvas-label">Canvas</span><span id="canvasCount" class="topbar-canvas-count">0</span></button>
         </div>
       </header>
 
-      <div id="onboardingBanner" class="onboarding-banner">
-        <div>
-          <strong>Welcome to LocalMesh!</strong>
-          <div id="onboardingText" style="font-size:var(--fs-md);color:var(--muted);margin-top:2px;"></div>
-        </div>
-        <button id="onboardingBtn" class="btn-pull" type="button">1-Click Setup</button>
-        <button id="onboardingDismissBtn" class="onboarding-dismiss" type="button" aria-label="Dismiss" title="Dismiss">×</button>
-      </div>
-
       <div id="feed" class="feed">
-        <div id="feedInner" class="feed-inner" role="log" aria-live="polite" aria-relevant="additions">
-          <div id="emptyState" class="empty">
-            <div class="hero-badge">● Runs on your devices · nothing leaves them unless you choose an external service</div>
-            <h1>Your local AI, simple and practical</h1>
-            <p>
-              <span>Ask anything or drop a CSV, Excel, PDF or code file.</span>
-              <span>LocalMesh routes to the right specialist for your hardware, runs calculations and charts locally, and opens results in the Canvas on the right.</span>
-            </p>
-            <div class="examples">
-              <button class="example-btn" data-prompt="Create an interactive Pomodoro timer with a sleek dark UI in a single compact HTML/CSS/JS file (under 180 lines)">
-                <div class="example-title"><span data-ico="layout" data-ico-size="15"></span> HTML Mini-App</div>
-                <div class="example-sub">Live interactive preview in the right Canvas</div>
-              </button>
-              <button class="example-btn" data-prompt="Write a Python function that reads a CSV file and computes per-column averages, then explain it clearly">
-                <div class="example-title"><span data-ico="code" data-ico-size="15"></span> Code + Explanation</div>
-                <div class="example-sub">Clean, verified Python script</div>
-              </button>
-              <button class="example-btn" data-prompt="Explain clearly how LLM quantization works and why it lets open-weight models run on consumer PCs">
-                <div class="example-title"><span data-ico="brain" data-ico-size="15"></span> AI Concepts</div>
-                <div class="example-sub">Accessible, well-structured overview</div>
-              </button>
+        <div id="feedInner" class="feed-inner">
+          <div id="emptyState" class="home">
+            <div id="onboardingBanner" class="onboarding-banner" data-state="">
+              <span class="node-dot" aria-hidden="true"></span>
+              <span class="onboarding-line"><strong id="onboardingTitle"></strong><span id="onboardingText"></span></span>
+              <button id="onboardingBtn" class="onboarding-link" type="button" aria-expanded="false"></button>
+              <button id="onboardingDismissBtn" class="onboarding-dismiss" type="button" aria-label="Dismiss" title="Dismiss"><span data-ico="x" data-ico-size="16"></span></button>
+              <p id="onboardingHelp" class="onboarding-help" hidden></p>
             </div>
+            <h1 id="homeGreeting" class="home-greeting">Hello</h1>
+            <p class="home-sub">What shall we do today?</p>
+            <div id="homeActions" class="home-actions"></div>
+            <div id="homeCreate" class="home-create" role="group" aria-label="Create" hidden></div>
+            <section id="homeRecent" class="home-recent" aria-labelledby="homeRecentTitle" hidden>
+              <h2 id="homeRecentTitle" class="home-recent-title">Recent</h2>
+              <div id="homeRecentList" class="home-recent-list"></div>
+            </section>
           </div>
         </div>
       </div>
@@ -217,7 +210,7 @@
           <div id="workModeMenu" class="tools-popover work-mode-menu" role="menu" aria-label="Mode and model"></div>
 
           <!-- above the input, so that hiding it never moves the send button under a second click -->
-          <div id="composerResend" class="composer-resend" role="status" hidden>
+          <div id="composerResend" class="composer-resend" hidden>
             <span id="composerResendText">Not sent.</span>
             <button id="resendBtn" class="btn-pull" type="button">Resend</button>
           </div>
@@ -254,8 +247,13 @@
       </div>
     </div>
 
+    <!-- desktop: drag or arrow keys resize chat and Canvas -->
+    <div id="splitHandle" class="split-handle" role="separator" aria-orientation="vertical" aria-controls="canvasPane" tabindex="0"
+      aria-label="Resize chat and Canvas" title="Drag or use the arrow keys · double click to reset" aria-valuemin="20" aria-valuemax="80" aria-valuenow="45"></div>
+
     <!-- Right-Side Artifacts & Live Canvas -->
     <section id="canvasPane" class="canvas-pane" aria-label="Artifacts Canvas">
+      <div class="canvas-grab" aria-hidden="true"></div>
       <div class="canvas-header">
         <div class="canvas-title-wrap">
           <span id="canvasIcon" data-ico="file" data-ico-size="15"></span>
@@ -263,10 +261,10 @@
           <span id="canvasFile" class="canvas-file"></span>
         </div>
         <div class="canvas-actions">
-          <button id="canvasCopyBtn" class="btn-ghost btn-icon" type="button" title="Copy"><span data-ico="copy" data-ico-size="14"></span></button>
-          <button id="canvasDownloadBtn" class="btn-ghost btn-icon" type="button" title="Download"><span data-ico="download" data-ico-size="14"></span></button>
-          <button id="canvasPopoutBtn" class="btn-ghost btn-icon" type="button" title="Open in new tab" style="display:none;"><span data-ico="external" data-ico-size="14"></span></button>
-          <button id="canvasCloseBtn" class="btn-ghost btn-icon" type="button" title="Close"><span data-ico="x" data-ico-size="15"></span></button>
+          <button id="canvasCopyBtn" class="btn-ghost btn-icon" type="button" title="Copy" aria-label="Copy"><span data-ico="copy" data-ico-size="14"></span></button>
+          <button id="canvasDownloadBtn" class="btn-ghost btn-icon" type="button" title="Download" aria-label="Download"><span data-ico="download" data-ico-size="14"></span></button>
+          <button id="canvasPopoutBtn" class="btn-ghost btn-icon" type="button" title="Open in new tab" aria-label="Open in new tab" style="display:none;"><span data-ico="external" data-ico-size="14"></span></button>
+          <button id="canvasCloseBtn" class="btn-ghost btn-icon canvas-close" type="button" title="Close the Canvas" aria-label="Close the Canvas"><span data-ico="x" data-ico-size="15"></span></button>
         </div>
       </div>
       <div id="canvasTabs" class="canvas-tabs"></div>
@@ -278,6 +276,8 @@
         <span class="hint" id="canvasMeta"></span>
       </div>
       <div id="canvasBody" class="canvas-body"></div>
+      <!-- Tab leaves a mini-app's iframe for the page here; as a sheet this sends it back to the first control -->
+      <span id="canvasSentinel" class="sr-only" tabindex="-1" data-trap-sentinel></span>
     </section>
   </div>
 
@@ -335,8 +335,8 @@
             </div>
             <div class="variant-hint">For the chat and for apps and agents. Requests with images stay on the main model. The switch takes the GPU for about a minute.</div>
           </div>
-          <div id="gpuStatusNote" class="gpu-status-note" role="status" hidden></div>
-          <div id="gpuBusyNote" class="gpu-busy-note" role="status" hidden></div>
+          <div id="gpuStatusNote" class="gpu-status-note" data-announce hidden></div>
+          <div id="gpuBusyNote" class="gpu-busy-note" data-announce hidden></div>
           <div id="specialistList" class="spec-grid"></div>
           <details id="customModelCard" class="custom-card">
             <summary>Add a model from Hugging Face</summary>
@@ -379,7 +379,7 @@
           <div class="bench-row">
             <button id="benchRunBtn" class="btn-ghost" type="button" title="Run code tasks and speed tests on the models this device uses">Measure models</button>
             <button id="benchStopBtn" class="btn-ghost" type="button" hidden>Stop</button>
-            <span id="benchStatus" class="bench-status" role="status"></span>
+            <span id="benchStatus" class="bench-status" data-announce></span>
           </div>
           <div id="onDeviceCard" style="margin-top:16px;padding:12px 14px;border-radius:var(--r-lg);background:var(--surface-2);border:1px solid var(--border);">
             <div class="row-between" style="margin-bottom:6px;">
@@ -492,6 +492,7 @@
                   <option value="pro">Pro (advanced)</option>
                 </select>
               </label>
+              <div class="settings-help">Casual shows the essentials; Pro adds telemetry, the mesh and advanced tools. The time, node and model of each answer stay under it in both.</div>
               <label class="settings-row"><span>Telemetry details (tok/s, swap, VRAM, hand-off)</span>
                 <span class="switch-pill"><input type="checkbox" id="nerdToggle" /><span class="switch-track"></span></span>
               </label>
@@ -552,7 +553,7 @@
             <div class="agent-actions">
               <button id="agentStartBtn" class="btn-pull" type="submit">Start</button>
               <button id="agentCancelBtn" class="btn-ghost" type="button" hidden>Stop</button>
-              <span id="agentStatus" class="bench-status" role="status"></span>
+              <span id="agentStatus" class="bench-status" data-announce></span>
             </div>
           </form>
           <div id="agentSteps" class="agent-steps"></div>
@@ -586,14 +587,16 @@
   </section>
 
   <!-- Mobile Bottom Navigation Bar (PWA) -->
-  <nav class="mobile-nav" aria-label="Mobile Navigation">
+  <nav class="mobile-nav" aria-label="Main navigation">
     <button id="mNavChat" class="mobile-nav-btn active" type="button"><span class="ico" data-ico="chat" data-ico-size="18"></span><span>Chat</span></button>
-    <button class="mobile-nav-btn" type="button" data-hub="activity"><span class="ico" data-ico="activity" data-ico-size="18"></span><span>Activity</span><span class="hub-badge" data-activity-badge hidden></span></button>
     <button class="mobile-nav-btn" type="button" data-hub="library"><span class="ico" data-ico="grid" data-ico-size="18"></span><span>Library</span></button>
+    <button class="mobile-nav-btn" type="button" data-hub="activity"><span class="ico" data-ico="activity" data-ico-size="18"></span><span>Activity</span><span class="hub-badge" data-activity-badge hidden></span></button>
     <button id="mNavSystem" class="mobile-nav-btn" type="button"><span class="ico" data-ico="cpu" data-ico-size="18"></span><span>System</span></button>
   </nav>
 
-  <div id="toastWrap" class="toast-wrap" role="status" aria-live="polite"></div>
+  <div id="toastWrap" class="toast-wrap" aria-hidden="true"></div>
+  <!-- the one polite live region: toasts, node status and finished answers are announced here -->
+  <div id="liveRegion" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <!-- vendored, pinned (MIT / Apache-2.0+MPL-2.0 / BSD-3): marked 12.0.2, DOMPurify 3.1.6, highlight.js 11.9.0 -->
   <script defer src="/assets/purify.min.js"></script>

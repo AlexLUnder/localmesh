@@ -414,7 +414,8 @@ export function initHub({ openChat, showToast, onOpenChange }) {
 
   document.querySelectorAll("[data-hub]").forEach((b) => b.addEventListener("click", () => (view === b.dataset.hub ? close() : show(b.dataset.hub))));
   document.getElementById("hubCloseBtn").addEventListener("click", close);
-  panel.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  // handled here: the page-level Esc (drawer, Canvas sheet) must not close a second layer with the same key
+  panel.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); close(); } });
   refreshBadge();
   setInterval(() => { if (document.visibilityState === "visible" && !timer) refreshBadge(); }, 15000);
   return { show, close, isOpen: () => panel.classList.contains("open"), refreshBadge };

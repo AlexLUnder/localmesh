@@ -4,6 +4,7 @@
 import { apiFetch } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
+import { trapFocus } from "/assets/layout.js";
 
 const HOLD_MS = 350; // a press shorter than this is a tap: recording stays on until the next tap
 const MIN_AUDIO_MS = 350;
@@ -19,7 +20,7 @@ export function initVoice(helpers) {
   panel.innerHTML = `
     <header class="voice-head">
       <h2 class="voice-title">${icon("mic", 17)} <span id="voiceTitle"></span></h2>
-      <button id="voiceCloseBtn" class="btn-ghost btn-icon" type="button">${icon("x", 16)}</button>
+      <button id="voiceCloseBtn" class="btn-ghost btn-icon" type="button" aria-label="Close" title="Close">${icon("x", 16)}</button>
     </header>
     <div id="voiceCharacters" class="voice-characters" role="radiogroup" hidden></div>
     <div id="voiceFace" class="voice-face" hidden><canvas id="voiceFaceCanvas"></canvas><div id="voiceCredits" class="voice-credits"></div></div>
@@ -535,6 +536,7 @@ export function initVoice(helpers) {
   });
 
   // -- open / close ---------------------------------------------------------------------------------
+  let releaseFocus = null;
   function open() {
     if (panel.classList.contains("open")) return;
     if (!navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
@@ -556,7 +558,8 @@ export function initVoice(helpers) {
     setState("idle");
     panel.classList.add("open");
     navigator.wakeLock?.request("screen").then((l) => { wakeLock = l; }).catch(() => {});
-    setTimeout(() => talkBtn.focus(), 0);
+    // a dialog: Tab stays inside, and the focus goes back to what opened it
+    releaseFocus = trapFocus(panel, { initial: talkBtn });
     if ($("voiceHandsFree").checked) hfStart();
     loadCharacters();
   }
@@ -571,6 +574,7 @@ export function initVoice(helpers) {
     wakeLock?.release?.().catch(() => {});
     wakeLock = null;
     panel.classList.remove("open");
+    if (releaseFocus) { releaseFocus(); releaseFocus = null; }
   }
   $("voiceCloseBtn").addEventListener("click", close);
   panel.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); } });
