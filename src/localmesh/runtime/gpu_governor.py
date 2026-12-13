@@ -537,8 +537,9 @@ class ExternalLeases:
             except OSError as exc:
                 self.gov.log(f"could not remove the stale GPU lock {owner}: {exc}")
 
-    def _hold_lock(self, lease_id: str) -> bool:
-        """Make the lock file name this lease; never overwrite anybody else's. True when it names the lease."""
+    def _hold_lock(self, lease_id: str, *, quiet: bool = False) -> bool:
+        """Make the lock file name this lease; never overwrite anybody else's. True when it names the lease.
+        `quiet`: the reaper's retry every few seconds, which does not log the same failure again."""
         if not self.gov.lock_path:
             return False
         me = LEASE_LOCK_PREFIX + lease_id
@@ -552,7 +553,8 @@ class ExternalLeases:
         except FileExistsError:
             return False  # somebody took it a moment ago
         except OSError as exc:
-            self.gov.log(f"could not write the GPU lock for lease {lease_id}: {exc}")
+            if not quiet:
+                self.gov.log(f"could not write the GPU lock for lease {lease_id}: {exc}")
             return False
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(me)
@@ -687,7 +689,7 @@ class ExternalLeases:
             self.release(lid, why="expired")
         for lid in alive:
             # the lock was taken by somebody when the lease started, or removed meanwhile: take it once it is free
-            held = self._hold_lock(lid)
+            held = self._hold_lock(lid, quiet=True)
             with self._mu:
                 if lid in self.leases:
                     self.leases[lid]["lock"] = held
