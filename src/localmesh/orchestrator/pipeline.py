@@ -510,6 +510,10 @@ class CollaborationPipeline:
                     if cancel_event is not None and cancel_event.is_set():
                         break
                 model = self.local_model_for(role)
+                # name the model that really answers (the chat's own model, the node's alternate), not the one asked
+                effective = getattr(self.pool, "effective_model", None)
+                if effective is not None:
+                    model = effective(model, bool(attached_images) and role == SpecialistRole.VISION)
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
 
@@ -539,7 +543,7 @@ class CollaborationPipeline:
 
                 step_result = StepResult(
                     role=role,
-                    model_id=model.id,
+                    model_id=gen.model_id or model.id,  # a fallback at load time (Auto) answered: say which
                     output=partial + gen.content,
                     compressed_summary=HandoffPacket.compress_text(partial + gen.content),
                     ttft_ms=gen.ttft_ms,

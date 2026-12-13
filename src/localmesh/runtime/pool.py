@@ -360,6 +360,10 @@ class ModelPoolManager:
             _, load_ms = self._acquire_locked(model)
             return load_ms
 
+    def effective_model(self, model: ModelSpec, has_images: bool = False) -> ModelSpec:
+        """The model that will really answer for `model` (the substitute's choice), to name it before the run."""
+        return self.substitute(model, has_images) if self.substitute is not None else model
+
     def generate(
         self,
         model: ModelSpec,

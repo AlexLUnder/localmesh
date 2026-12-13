@@ -387,6 +387,25 @@ with sync_playwright() as p:
         page.locator("#workModeBtn").click()
         page.locator('#workModeMenu [data-model-pref=""]').click()
         page.wait_for_function("document.getElementById('workModeLabel').textContent.trim() === 'Auto'", timeout=3000)
+        # a chat with no message yet: the choice waits beside its draft and is saved with the first turn
+        page.locator("#newChatBtn").click()
+        page.wait_for_timeout(300)
+        new_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+        page.locator("#workModeBtn").click()
+        page.locator(f'#workModeMenu [data-model-pref="{model_id}"]').click()
+        pending = page.evaluate(f"localStorage.getItem('lm_model_pref:{new_sid}')")
+        check(pending is not None and model_id in pending, "a new chat's model waits beside its draft (no request yet)")
+        page.fill("#promptInput", "first message with a chosen model")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+        page.wait_for_timeout(500)
+        saved_new = page.evaluate("""async (sid) => { const { apiFetch } = await import('/assets/api.js');
+            return (await (await apiFetch('/api/sessions/' + encodeURIComponent(sid))).json()).model_pref; }""", new_sid)
+        check(saved_new == model_id and page.evaluate(f"localStorage.getItem('lm_model_pref:{new_sid}')") is None,
+              f"the first turn saves the new chat's model ({saved_new!r})")
+        page.evaluate("document.getElementById('appShell').classList.remove('canvas-open')")  # the sidebar back
+        page.locator(f'#sessionList .session-item[data-sid="{draft_sid}"] .session-open, #sessionList [data-sid="{draft_sid}"]').first.click()
+        page.wait_for_function("document.getElementById('workModeLabel').textContent.trim() === 'Auto'", timeout=5000)
     except Exception as exc:  # noqa: BLE001
         check(False, f"the chat's own model ({exc})")
 

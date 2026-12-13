@@ -37,13 +37,21 @@ def _events(text: str) -> dict[str, dict]:
     return out
 
 
-def _gov_app(tmp_path: Path, *, broken_alt: bool = False):
-    """A node with a main chat model and two alternates sharing the GPU slot (llm, llm-alt, llm-alt-2)."""
+def _gov_app(tmp_path: Path, *, broken_alt: bool = False, realistic: bool = False):
+    """A node with a main chat model and two alternates sharing the GPU slot (llm, llm-alt, llm-alt-2).
+
+    `realistic`: the governor's real turn rules (the main model keeps the card 120 s after a switch back while chats
+    keep coming, 45 s of quiet), on a node idle for a while: a needless switch back to the main model would show up
+    in the log and as a wait of tens of seconds."""
     log: list[str] = []
     alt_cls = BrokenTenant if broken_alt else FakeTenant
     tenants = {"llm": FakeTenant("llm", log, loaded=True), "llm-alt": alt_cls("llm-alt", log),
                "llm-alt-2": FakeTenant("llm-alt-2", log)}
-    gov = GpuGovernor(tenants, "llm", min_default_s=0, quiet_s=0, log=lambda m: None, background=False)
+    timing = {"min_default_s": 120.0, "quiet_s": 45.0} if realistic else {"min_default_s": 0, "quiet_s": 0}
+    gov = GpuGovernor(tenants, "llm", log=lambda m: None, background=False, **timing)
+    if realistic:
+        gov.turn_started -= 1000  # the node has been idle: the first switch may happen at once
+        gov.last_used = {n: t - 1000 for n, t in gov.last_used.items()}
     app = create_app(mock=True, db_path=tmp_path / "db.sqlite", models_dir=tmp_path, bin_dir=tmp_path, governor=gov)
     client, ctx = TestClient(app), app.state.ctx
     ctx.external_map.update(parse_external_specs(
@@ -62,7 +70,12 @@ def _gov_app(tmp_path: Path, *, broken_alt: bool = False):
         return real_generate(model, *a, **k)
 
     pool.backend.generate = recording_generate
+    ctx.test_gov = gov
     return client, ctx, log, used
+
+
+def _switches(log: list[str]) -> list[str]:
+    return [e for e in log if e.startswith("prepare ")]
 
 
 def _turn(client, sid: str, prompt: str = "ciao, come stai?", **extra) -> dict[str, dict]:
@@ -204,3 +217,102 @@ def test_a_node_without_alternates_offers_its_one_model(tmp_path) -> None:
     ev = _turn(client, "a", model_pref=models[0]["id"])
     assert ev["done"]["model"]["fallback"] is False
     assert client.get("/api/sessions/a").json()["model_pref"] == models[0]["id"]
+
+
+def test_one_gpu_switch_per_message_with_real_turn_rules(tmp_path) -> None:
+    """The chosen model's tenant is taken once and kept for the whole run: no llm-alt -> llm -> llm-alt between
+    steps or messages (each would restart a server on a real GPU)."""
+    import time
+
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    for i in range(3):
+        t0 = time.time()
+        _turn(client, "a", prompt=f"domanda {i}", model_pref="qwen4-abliterated")
+        assert time.time() - t0 < 10, "a message waited for the main model's turn"
+        assert set(used) == {"qwen4-abliterated"}
+        assert _switches(log) == (["prepare llm-alt"] if i == 0 else []), log
+        log.clear()
+        used.clear()
+    # several steps and the router model in one message: still one switch at most, the router never swapped
+    client.patch("/api/sessions/a", json={"model_pref": "qwen4-cyber"})
+    ev = _turn(client, "a", prompt="scrivi una funzione python e poi spiegala", use_router_model=True)
+    assert _switches(log) == ["prepare llm-alt-2"], log
+    assert any("router" in m for m in used) and {m for m in used if "router" not in m} == {"qwen4-cyber"}
+    assert len(ev["done"]["plan_steps"]) >= 1
+    gov = ctx.test_gov
+    assert all(v == 0 for v in gov.active.values())  # the run's lease is given back
+
+
+def test_the_node_default_alternate_switches_once_per_message(tmp_path) -> None:
+    """With the alternate model as the node default, steps on the main chat model go to it without bringing the
+    main model back before each step."""
+    import time
+
+    from localmesh.registry.catalog import SpecialistRole
+
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    main = ctx.registry.get("qwen4-35b-a3b-writer")
+    pick = ctx.registry.select_best_model
+    ctx.registry.select_best_model = lambda role, *a, **k: main if role != SpecialistRole.ROUTER else pick(role, *a, **k)
+    ctx.alt_default["on"] = True
+    for i in range(3):
+        t0 = time.time()
+        _turn(client, "a", prompt=f"scrivi una funzione python e poi spiegala {i}", use_router_model=True)
+        assert time.time() - t0 < 10
+        assert {m for m in used if "router" not in m} == {"qwen4-abliterated"}
+        assert _switches(log) == (["prepare llm-alt"] if i == 0 else []), log
+        log.clear()
+        used.clear()
+
+
+def test_steps_name_the_model_that_really_answered(tmp_path) -> None:
+    client, _ctx, _log, used = _gov_app(tmp_path)
+    r = client.post("/api/run/stream", json={"prompt": "ciao, come stai?", "session_id": "a",
+                                              "model_pref": "qwen4-abliterated"})
+    starts = [json.loads(b.split("data: ", 1)[1]) for b in r.text.split("\n\n") if "event: step_start" in b]
+    assert starts and starts[-1]["model_id"] == "qwen4-abliterated"
+    ev = _events(r.text)
+    assert ev["step_done"]["model_id"] == "qwen4-abliterated"
+    assert ev["done"]["model"]["used"] == ["qwen4-abliterated"] == list(dict.fromkeys(used))
+
+
+def test_a_failed_load_cools_down_instead_of_retrying_every_message(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path, broken_alt=True)
+    ev = _turn(client, "a", model_pref="qwen4-abliterated")
+    assert log.count("prepare llm-alt") == 1 and ev["done"]["model"]["fallback"] is True
+    log.clear()
+    for i in range(2):
+        ev = _turn(client, "a", prompt=f"ancora {i}", model_pref="qwen4-abliterated")
+        assert log == [], "the main model was stopped again for a model that just failed"
+        assert ev["done"]["model"]["fallback"] is True and "could not be loaded" in ev["done"]["model"]["notice"]
+        assert "qwen4-abliterated" not in used
+    assert client.get("/api/sessions/a").json()["model_pref"] == "qwen4-abliterated"  # kept for when it works
+
+
+def test_the_fallback_notice_reaches_a_failed_answer(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path, broken_alt=True)
+
+    def failing(model, *a, **k):
+        raise RuntimeError("the model server crashed")
+
+    ctx.state["pool"].backend.generate = failing
+    ev = _turn(client, "a", model_pref="qwen4-abliterated")
+    assert "error" in ev and "could not be loaded" in ev["error"]["model"]["notice"]
+
+
+def test_the_stream_never_overwrites_an_existing_chats_model(tmp_path) -> None:
+    client, _ctx, _log, used = _gov_app(tmp_path)
+    _turn(client, "a")
+    client.patch("/api/sessions/a", json={"model_pref": "qwen4-cyber"})
+    used.clear()
+    _turn(client, "a", prompt="da un dispositivo rimasto indietro", model_pref=None)  # a stale device on Auto
+    assert client.get("/api/sessions/a").json()["model_pref"] == "qwen4-cyber"
+    assert "qwen4-cyber" not in used  # that request itself ran as its device asked
+
+
+def test_patch_ids_are_trimmed_and_case_insensitive(tmp_path) -> None:
+    client, _ctx, _log, _used = _gov_app(tmp_path)
+    _turn(client, "a")
+    r = client.patch("/api/sessions/a", json={"model_pref": " Qwen4-Cyber "})
+    assert r.status_code == 200 and r.json()["session"]["model_pref"] == "qwen4-cyber"
+    assert client.patch("/api/sessions/a", json={"model_pref": " AUTO "}).json()["session"]["model_pref"] is None

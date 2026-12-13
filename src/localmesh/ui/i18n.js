@@ -217,21 +217,15 @@ const IT = {
   // ---- 2026-12-13: the chat's own model (#149); the node default stays in Settings
   "Default for this node:": "Predefinito di questo nodo:",
   "Default chat model for this node": "Modello di chat predefinito di questo nodo",
-  "Also used by IDEs and the API, and by chats on Auto. Each chat can choose its own model in the composer. Requests with images stay on the main model. The switch takes the GPU for about a minute.":
-    "Usato anche da IDE e API e dalle chat su Auto. Ogni chat può scegliere il proprio modello nel compositore. Le richieste con immagini restano sul modello principale. Il cambio occupa la GPU per circa un minuto.",
+  "Also used by IDEs and the API, and by chats on Auto. Each chat can choose its own model in the composer: while a chat answers on an alternate model, IDE and API requests wait for it or get a 503 (GPU busy). Requests with images stay on the main model. The switch takes the GPU for about a minute.":
+    "Usato anche da IDE e API e dalle chat su Auto. Ogni chat può scegliere il proprio modello nel compositore: mentre una chat risponde con un modello alternativo, le richieste di IDE e API aspettano o ricevono un 503 (GPU occupata). Le richieste con immagini restano sul modello principale. Il cambio occupa la GPU per circa un minuto.",
   "This node now defaults to the alternate model": "Ora questo nodo usa come predefinito il modello alternativo",
   "This node now defaults to the main model": "Ora questo nodo usa come predefinito il modello principale",
   "Node default": "Predefinito del nodo",
   "Not available: answers use Auto": "Non disponibile: le risposte usano Auto",
   // ---- 2026-12-07: chat model variant (Models tab)
-  "Chat model:": "Modello di chat:",
-  "Chat model": "Modello di chat",
   "Main model": "Modello principale",
   "Alternate model": "Modello alternativo",
-  "For the chat and for apps and agents. Requests with images stay on the main model. The switch takes the GPU for about a minute.":
-    "Vale per la chat e per app e agenti. Le richieste con immagini restano sul modello principale. Il cambio occupa la GPU per circa un minuto.",
-  "The chat now uses the alternate model": "La chat ora usa il modello alternativo",
-  "The chat now uses the main model": "La chat ora usa il modello principale",
   "Could not change the chat model:": "Impossibile cambiare il modello di chat:",
   // ---- 2026-12-06: leftovers found by scripts/i18n_check.mjs (run in CI)
   "7 days": "7 giorni",
@@ -862,6 +856,7 @@ const IT_PATTERNS = [
   [/^The model chosen for this chat \((.+)\) is not configured on this node's GPU: answered with Auto\.$/s, "Il modello scelto per questa chat ($1) non è configurato sulla GPU di questo nodo: ha risposto Auto."],
   [/^The model chosen for this chat \((.+?)\) could not be loaded \((.*)\): answered with Auto\.$/s, "Non è stato possibile caricare il modello scelto per questa chat ($1) ($2): ha risposto Auto."],
   [/^The model chosen for this chat \((.+?)\) did not answer this request: it was answered by (.+) \(Auto\)\.$/s, "Il modello scelto per questa chat ($1) non ha risposto a questa richiesta: ha risposto $2 (Auto)."],
+  [/^The model chosen for this chat \((.+?)\) did not answer this request: it ran on a mesh peer \((.+)\)\.$/s, "Il modello scelto per questa chat ($1) non ha risposto a questa richiesta: è stata eseguita su un nodo della mesh ($2)."],
   [/^(.+) cannot read images: this step used the node's default model\.$/s, "$1 non legge le immagini: questo passaggio ha usato il modello predefinito del nodo."],
   // what a job waits for in the GPU queue (#147)
   [/^another program holds the GPU lock \((.+)\)$/s, "un altro programma tiene il blocco della GPU ($1)"],

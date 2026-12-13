@@ -322,8 +322,8 @@ class SessionStore:
         telemetry (`previous_answers`) so it can be brought back. Only a plain exchange with the same question is
         replaced; if the chat changed meanwhile the turn is appended and nothing is deleted.
 
-        `model_pref` (given): the chat's model preference is stored with the turn (a brand-new chat whose model was
-        chosen before its first message exists only from here).
+        `model_pref` (given): stored when this turn creates the chat (a brand-new chat whose model was chosen before
+        its first message exists only from here); an existing chat's choice is left alone.
 
         Returns whether an exchange was replaced."""
         now = self._now()
@@ -355,7 +355,9 @@ class SessionStore:
                         (session_id, title.strip()[:64] or "New chat", profile, compacted_turns,
                          compacted_summary, now, now),
                     )
-                if not isinstance(model_pref, _Unset):
+                if not existing and not isinstance(model_pref, _Unset):
+                    # only for the chat this turn creates: later changes go through update_session (PATCH), so a
+                    # stale device or a turn still running cannot overwrite a newer choice
                     conn.execute("UPDATE sessions SET model_pref = ? WHERE session_id = ?", (model_pref, session_id))
                 conn.executemany(
                     "INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
