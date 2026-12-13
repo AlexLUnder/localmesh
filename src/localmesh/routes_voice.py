@@ -145,11 +145,18 @@ def pcm_to_wav(pcm: bytes, rate: int = LIVE_RATE) -> bytes:
     return buf.getvalue()
 
 
+def _project_field(value: Any) -> Optional[str]:
+    """The `project_id` of a voice request (#152): the project a new chat is born in, or None."""
+    return (value.strip()[:64] or None) if isinstance(value, str) else None
+
+
 class _Utterance:
     """Audio of one hands-free utterance as it arrives, with a transcription started at the first pause."""
 
-    def __init__(self, lang: str, session_id: Optional[str], face: bool, character: Optional[str] = None) -> None:
+    def __init__(self, lang: str, session_id: Optional[str], face: bool, character: Optional[str] = None,
+                 project_id: Optional[str] = None) -> None:
         self.lang, self.session_id, self.face, self.character = lang, session_id, face, character
+        self.project_id = project_id  # the project a chat this utterance creates is born in (#152)
         self.pcm = bytearray()
         self.touched = time.monotonic()
         self.lock = threading.Lock()
@@ -262,7 +269,8 @@ def register(app, ctx) -> None:
         return "" if is_whisper_phantom(text) else text
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
-              face: bool = False, abort: Optional[threading.Event] = None, character: Optional[str] = None) -> Iterator[str]:
+              face: bool = False, abort: Optional[threading.Event] = None, character: Optional[str] = None,
+              project_id: Optional[str] = None) -> Iterator[str]:
         def line(**event: Any) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -282,8 +290,10 @@ def register(app, ctx) -> None:
             return
         yield line(type="transcript", text=text, ms=timing.get("transcription_ms", 0))
 
+        # project_id (#152): a voice turn started from a project home creates its chat in the project (same rule as a
+        # typed turn: only for a new chat, only a live project), with the project's instructions
         req = StreamRunRequest(prompt=text, session_id=session_id, roles=["writer"], think_mode="fast",
-                               max_tokens=VOICE_MAX_TOKENS)
+                               max_tokens=VOICE_MAX_TOKENS, project_id=project_id)
         char = ctx.characters.get(character) if character else None
         guidance = _guidance(lang, face, char.persona(lang) if char else "")
         char_voice = char.voice(lang) if char else None
@@ -411,7 +421,7 @@ def register(app, ctx) -> None:
                     timing["total_ms"] = ms()
                     finished = True
                     yield line(type="done", reply=final, compaction=data.get("compaction"), timing=timing,
-                               voice_failed=tts_failed)
+                               voice_failed=tts_failed, saved=data.get("saved"), project_id=data.get("project_id"))
                 elif event in {"error", "cancelled"}:
                     finished = True
                     yield line(type=event, detail=data.get("message") or "")
@@ -466,7 +476,8 @@ def register(app, ctx) -> None:
 
             def answer() -> None:
                 try:
-                    for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort, character=utt.character):
+                    for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort, character=utt.character,
+                                     project_id=utt.project_id):
                         if '"type": "done"' in row[:30]:
                             finished.set()  # the turn is saved from here on
                         held.put(row)
@@ -483,7 +494,7 @@ def register(app, ctx) -> None:
         uid = uuid.uuid4().hex[:16]
         utt = _Utterance((str(body.get("lang") or "en")).lower()[:2], (str(body.get("session_id") or "").strip() or None),
                          str(body.get("face") or "").lower() in {"1", "true", "yes"},
-                         (str(body.get("character") or "").strip() or None))
+                         (str(body.get("character") or "").strip() or None), _project_field(body.get("project_id")))
         if utt.session_id:
             sid = utt.session_id
 
@@ -557,7 +568,8 @@ def register(app, ctx) -> None:
                     yield json.dumps({"type": "error", "detail": f"Transcription failed: {exc}"}) + "\n"
                     return
             waited = round((time.perf_counter() - t0) * 1000)
-            for row in _turn(text, None, utt.lang, utt.session_id, utt.face, character=utt.character):
+            for row in _turn(text, None, utt.lang, utt.session_id, utt.face, character=utt.character,
+                             project_id=utt.project_id):
                 if '"type": "transcript"' in row[:40]:
                     event = json.loads(row)
                     event["ms"] = waited
@@ -616,7 +628,8 @@ def register(app, ctx) -> None:
         face = (fields.get("face") or "").lower() in {"1", "true", "yes"}  # a client with a face: expressions + mouth
         character = (fields.get("character") or "").strip() or None
         return StreamingResponse(
-            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face, character=character),
+            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face, character=character,
+                  project_id=_project_field(fields.get("project_id"))),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )

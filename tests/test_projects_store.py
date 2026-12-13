@@ -412,3 +412,29 @@ def test_a_move_racing_a_project_delete_never_links_a_dead_project(tmp_path) -> 
     conn.commit()
     conn.close()
     assert [s["session_id"] for s in store.list_sessions(project=None)] == ["c1"]
+
+
+def test_a_new_chat_is_born_in_the_project_of_its_first_turn(tmp_path) -> None:
+    """The composer's project chip (#152, step 2): the first turn creates the chat inside the project; a chat that
+    exists keeps its project, and an unknown or deleted project gives a chat with no project (no dead link)."""
+    db = tmp_path / "db.sqlite"
+    store = SessionStore(db)
+    pid = store.create_project("Cucina")["project_id"]
+    other = store.create_project("Altro")["project_id"]
+
+    store.save_turn("s1", "q", "a", title="One", project_id=pid)
+    assert store.get_session("s1")["project_id"] == pid
+    store.save_turn("s1", "q2", "a2", title="One", project_id=other)  # an existing chat is not moved by a turn
+    assert store.get_session("s1")["project_id"] == pid
+    store.save_turn("s2", "q", "a", title="Two")
+    assert store.get_session("s2")["project_id"] is None
+    store.save_turn("s3", "q", "a", title="Three", project_id="p_ffffffffffffffff")
+    assert store.get_session("s3")["project_id"] is None
+
+    c = _client(tmp_path, db)
+    r = c.post("/api/run/stream", json={"prompt": "ciao", "session_id": "s4", "project_id": pid})
+    assert r.status_code == 200
+    assert c.get("/api/sessions/s4").json()["project_id"] == pid
+    assert "s4" in [s["session_id"] for s in c.get("/api/sessions", params={"project": pid}).json()["sessions"]]
+    r = c.post("/api/run/stream", json={"prompt": "ciao", "session_id": "s5"})
+    assert r.status_code == 200 and c.get("/api/sessions/s5").json()["project_id"] is None

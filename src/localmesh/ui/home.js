@@ -144,7 +144,10 @@ export function initHome({ media, openSession, startVoice, focusPrompt, chatRead
       const row = document.createElement("button");
       row.type = "button";
       row.className = "home-recent-row";
-      row.innerHTML = `${icon("chat", 16)}<span class="home-recent-name" data-no-i18n>${escapeHtml(s.title)}</span><span class="home-recent-when">${escapeHtml(when(s.updated_at))}</span>`;
+      // a chat in a project carries its project as a tag (#152): moving a chat never hides it from Recent
+      const proj = s.project_id ? (state.projects || []).find((p) => p.project_id === s.project_id) : null;
+      const tag = proj ? `<span class="home-recent-proj" data-no-i18n>${icon("folder", 12)}${escapeHtml(proj.name)}</span>` : "";
+      row.innerHTML = `${icon("chat", 16)}<span class="home-recent-name" data-no-i18n>${escapeHtml(s.title)}</span>${tag}<span class="home-recent-when">${escapeHtml(when(s.updated_at))}</span>`;
       row.addEventListener("click", () => openSession(s.session_id));
       recentList.appendChild(row);
     });

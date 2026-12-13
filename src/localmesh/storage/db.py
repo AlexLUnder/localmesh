@@ -92,6 +92,12 @@ def default_db_path() -> Path:
     return base / "sessions.db"
 
 
+#: put a chat being created into a project (#152), only if the project is live: one that was deleted or archived
+#: meanwhile gives a chat with no project (never a dead link, never a chat hidden in an archived project)
+_SET_LIVE_PROJECT = ("UPDATE sessions SET project_id = ? WHERE session_id = ?"
+                     " AND EXISTS (SELECT 1 FROM projects WHERE project_id = ? AND archived = 0)")
+
+
 class SessionStore:
     """Lightweight stdlib SQLite store so chats and artifacts survive page reloads and restarts."""
 
@@ -262,7 +268,10 @@ class SessionStore:
         profile: str = "general",
         compacted_turns: int = 0,
         compacted_summary: str = "",
+        project_id: Optional[str] = None,
     ) -> None:
+        """Create or touch a chat. `project_id` (#152): the project a chat this call creates is born in, with the
+        rule of save_turn (only for a new chat, only a live project: not deleted, not archived)."""
         now = self._now()
         short_title = title.strip()[:64] or "New chat"
         with self._connect() as conn:
@@ -286,6 +295,8 @@ class SessionStore:
                     """,
                     (session_id, short_title, profile, compacted_turns, compacted_summary, now, now),
                 )
+                if project_id:
+                    conn.execute(_SET_LIVE_PROJECT, (project_id, session_id, project_id))
 
     def append_message(
         self,
@@ -396,7 +407,7 @@ class SessionStore:
         its first message exists only from here); an existing chat's choice is left alone.
 
         `project_id`: the project a chat this turn creates is born in (ignored for an existing chat, and for a
-        project that no longer exists). `context`: the `message_context` rows of the answer (what the model was
+        project that no longer exists or is archived). `context`: the `message_context` rows of the answer (what the model was
         given), written in the same transaction; `message_id` and `ord` are filled in here.
 
         Returns whether an exchange was replaced."""
@@ -434,11 +445,7 @@ class SessionStore:
                     # stale device or a turn still running cannot overwrite a newer choice
                     conn.execute("UPDATE sessions SET model_pref = ? WHERE session_id = ?", (model_pref, session_id))
                 if not existing and project_id:
-                    conn.execute(
-                        "UPDATE sessions SET project_id = ? WHERE session_id = ?"
-                        " AND EXISTS (SELECT 1 FROM projects WHERE project_id = ?)",
-                        (project_id, session_id, project_id),
-                    )
+                    conn.execute(_SET_LIVE_PROJECT, (project_id, session_id, project_id))
                 insert = ("INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
                           " VALUES (?, ?, ?, ?, ?, ?)")
                 conn.execute(insert, (session_id, "user", user, "{}", "[]", now))
@@ -887,20 +894,32 @@ class SessionStore:
             row = conn.execute("SELECT model_pref FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         return row[0] if row and row[0] else None
 
+    def session_project(self, session_id: str) -> Optional[str]:
+        """The project chat `session_id` is in (a live link only: a dead one counts as no project), or None."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT s.project_id FROM sessions s JOIN projects p ON p.project_id = s.project_id"
+                " WHERE s.session_id = ?", (session_id,)
+            ).fetchone()
+        return row[0] if row else None
+
     def project_for_turn(self, session_id: Optional[str], project_id: Optional[str] = None) -> Optional[dict]:
         """The project whose instructions a turn of this chat gets, read now (a Regenerate sees the current
         ones): the chat's own project, or for a chat that does not exist yet the one it is being created in
-        (`project_id`). None for a chat with no project, or a project that no longer exists."""
+        (`project_id`, only when that project is live). None for a chat with no project, or a project that no longer
+        exists."""
         with self._connect() as conn:
             pid: Optional[str] = project_id
+            requested = True  # the chat does not exist yet: it is born in `project_id` only if that one is live
             if session_id:
                 row = conn.execute("SELECT project_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 if row is not None:
-                    pid = row[0]
+                    pid, requested = row[0], False
             if not pid:
                 return None
             proj = conn.execute(
-                "SELECT project_id, name, instructions FROM projects WHERE project_id = ?", (pid,)
+                "SELECT project_id, name, instructions FROM projects WHERE project_id = ?"
+                + (" AND archived = 0" if requested else ""), (pid,)
             ).fetchone()
         return dict(proj) if proj else None
 

@@ -155,7 +155,7 @@ with sync_playwright() as p:
             path = f"{OUT}/{name}--{state}.png"
             page.screenshot(path=path)
             shots[state] = page.evaluate(AUDIT_JS)
-            if state in {"1-empty", "2-answer"}:
+            if state in {"1-empty", "2-answer", "7-projects", "8-project"}:
                 shots[state]["obscured"] = page.evaluate(OBSCURED_JS)
 
         snap("1-empty")
@@ -181,6 +181,36 @@ with sync_playwright() as p:
         page.wait_for_timeout(500)
         snap("5-control-center")
         page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        # Projects (#152): the Projects page, a project's home (one chat in it) and the New project dialog
+        # (on desktop the "4-drawer" step collapsed the sidebar: it comes back for these)
+        page.evaluate("document.getElementById('appShell').classList.remove('sidebar-collapsed', 'mobile-drawer-open')")
+        page.evaluate("""async () => {
+            const { apiFetch } = await import('/assets/api.js');
+            const json = (r) => r.json();
+            let p = ((await apiFetch('/api/projects').then(json)).projects || []).find((x) => x.name === 'Viewport project');
+            if (!p) p = (await apiFetch('/api/projects', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name: 'Viewport project', color: 'vi' }) }).then(json)).project;
+            const { state } = await import('/assets/state.js');
+            await apiFetch('/api/sessions/' + encodeURIComponent(state.sessionId), { method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ project_id: p.project_id }) });
+            window.dispatchEvent(new Event('lm:sessions-changed'));
+        }""")
+        page.wait_for_timeout(600)
+        page.evaluate("document.querySelector('#sessionList .proj-all').click()")
+        page.wait_for_selector(".app-shell.view-projects .pcard", timeout=8000)
+        page.wait_for_timeout(300)
+        snap("7-projects")
+        page.evaluate("[...document.querySelectorAll('.pcard')].find((c) => c.textContent.includes('Viewport project')).querySelector('.pcard-open').click()")
+        page.wait_for_selector(".app-shell.view-project .ph-list .session-item", timeout=8000)
+        page.wait_for_timeout(300)
+        snap("8-project")
+        page.evaluate("document.querySelector('#sessionList .side-section-add').click()")
+        page.wait_for_selector(".pdlg", timeout=5000)
+        page.wait_for_timeout(300)
+        snap("9-new-project")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
         page.set_viewport_size({"width": w, "height": int(h * 0.55)})  # on-screen keyboard open
         page.wait_for_timeout(300)
         page.locator("#promptInput").focus()
@@ -207,9 +237,9 @@ for vp, data in report.items():
             problems.append(f"{vp}/{state}: off-screen {a['offscreen'][:3]}")
         if a.get("squashed"):
             problems.append(f"{vp}/{state}: squashed {a['squashed'][:3]}")
-        if state in {"1-empty", "2-answer", "3-canvas"} and a["smallTargets"]:
+        if state in {"1-empty", "2-answer", "3-canvas", "7-projects", "8-project", "9-new-project"} and a["smallTargets"]:
             problems.append(f"{vp}/{state}: small targets {a['smallTargets'][:3]}")
-        if state in {"1-empty", "2-answer"} and a.get("touch"):
+        if state in {"1-empty", "2-answer", "7-projects", "8-project"} and a.get("touch"):
             problems.append(f"{vp}/{state}: touch targets {a['touch'][:3]}")
         if a.get("obscured"):
             problems.append(f"{vp}/{state}: focus obscured {a['obscured'][:3]}")

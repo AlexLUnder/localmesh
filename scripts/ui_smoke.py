@@ -220,7 +220,7 @@ with sync_playwright() as p:
     more.focus()
     page.keyboard.press("Enter")
     page.wait_for_timeout(200)
-    check(page.locator(".session-menu[role=menu] [role=menuitem]").count() == 4, "chat ⋯ menu opens with 4 actions")
+    check(page.locator(".session-menu[role=menu] [role=menuitem]").count() == 5, "chat ⋯ menu opens with 5 actions (with Move to project…)")
     page.keyboard.press("ArrowDown")
     focused = page.evaluate("document.activeElement.textContent.trim()")
     check(focused in ("Pin", "Unpin"), f"arrow keys move through the menu ({focused!r})")
@@ -533,6 +533,148 @@ with sync_playwright() as p:
         check(False, f"a draft in a brand-new chat survives a reload ({exc})")
     page.fill("#promptInput", "")
     page.wait_for_timeout(600)
+
+    # Projects (#152, step 2): create one, move a chat in (both lists follow), the composer chip (on and removed),
+    # delete the project (its chats are kept). Fetches carry the token: CI also runs this with one.
+    api_json = """async (url) => {
+        const r = await fetch(url, {headers: {Authorization: 'Bearer ' + (localStorage.getItem('localmesh_token') || '')}});
+        return r.ok ? r.json() : {status: r.status};
+    }"""
+    state_sid = "(async () => (await import('/assets/state.js')).state.sessionId)()"
+    page.evaluate("document.getElementById('appShell').classList.remove('sidebar-collapsed')")
+    move_sid = new_chat_with_turn("smoke chat to move")
+    add_btn = page.locator("#sessionList .side-section-add")
+    add_btn.click()
+    page.wait_for_selector(".pdlg", timeout=3000)
+    page.wait_for_timeout(100)
+    check(page.evaluate("document.activeElement.id") == "projNameInput", "New project dialog: the focus goes to the name")
+    for _ in range(12):
+        page.keyboard.press("Tab")
+    check(page.evaluate("!!document.activeElement.closest('.pdlg')"), "New project dialog: Tab stays inside")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg").count() == 0
+          and page.evaluate("document.activeElement.classList.contains('side-section-add')"),
+          "New project dialog: Esc closes it and the focus goes back to +")
+    add_btn.click()
+    page.fill("#projNameInput", "Smoke project")
+    pressed = page.eval_on_selector_all(".proj-swatch", "els => els.map((e) => e.getAttribute('aria-pressed'))")
+    page.locator('.proj-swatch[data-color="am"]').click()
+    pressed_after = page.get_attribute('.proj-swatch[data-color="am"]', "aria-pressed")
+    check(pressed.count("true") == 1 and pressed_after == "true", "colour swatches report aria-pressed")
+    sw_h = page.eval_on_selector(".proj-swatch", "el => el.getBoundingClientRect().height")
+    check(sw_h >= 44, f"colour swatches are 44 px ({sw_h})")
+    page.locator('.pdlg [data-action="save"]').click()
+    try:
+        page.wait_for_selector(".app-shell.view-project .project-home h1", timeout=8000)
+        check(page.locator(".project-home h1").inner_text().strip() == "Smoke project", "creating a project opens its home")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"creating a project opens its home ({exc})")
+    projs = page.evaluate(api_json, "/api/projects").get("projects", [])
+    proj = next((x for x in projs if x["name"] == "Smoke project"), None)
+    check(proj is not None and proj["color"] == "am", "the project is stored with its colour")
+    pid = proj["project_id"] if proj else ""
+    check(page.locator(f'#sessionList .proj-row[data-pid="{pid}"]').count() == 1, "the project is listed in the sidebar")
+    check(page.locator("#projectChip .proj-chip").count() == 1, "the project home's composer carries the project chip")
+
+    # move a chat in from its ⋯ menu: it leaves "Chats without a project" and is listed in the project
+    page.locator(f'#sessionList .session-item[data-sid="{move_sid}"] .session-more').click()
+    page.locator('.session-menu-item[data-action="folder"]').click()
+    page.wait_for_selector(".pdlg-move", timeout=3000)
+    page.locator(".pdlg-move .pdlg-choice", has_text="Smoke project").click()
+    page.locator('.pdlg-move [data-action="move"]').click()
+    try:
+        page.wait_for_selector(f'#sessionList .session-item[data-sid="{move_sid}"]', state="detached", timeout=8000)
+        page.wait_for_selector(f'.ph-list .session-item[data-sid="{move_sid}"]', timeout=8000)
+        check(True, "moving a chat updates both lists (sidebar and project home)")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"moving a chat updates both lists ({exc})")
+    in_proj = [x["session_id"] for x in page.evaluate(api_json, f"/api/sessions?project={pid}").get("sessions", [])]
+    no_proj = [x["session_id"] for x in page.evaluate(api_json, "/api/sessions?project=none&limit=200").get("sessions", [])]
+    check(move_sid in in_proj and move_sid not in no_proj, "the server lists the moved chat in the project only")
+
+    # a message from the project home starts a chat inside the project, with the breadcrumb
+    page.fill("#promptInput", "smoke chat born in the project")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+    born_sid = page.evaluate(state_sid)
+    page.wait_for_timeout(800)
+    born = page.evaluate(api_json, f"/api/sessions/{born_sid}")
+    check(born.get("project_id") == pid, "a chat started with the project chip is created in the project")
+    check(page.locator("#topbarCrumb").is_visible() and "Smoke project" in page.locator("#topbarCrumb").inner_text(),
+          "the top bar shows the project breadcrumb")
+
+    # removing the chip starts a chat with no project
+    page.locator(f'#sessionList .proj-row[data-pid="{pid}"] .proj-open').click()
+    page.wait_for_selector("#projectChip .proj-chip", timeout=5000)
+    page.locator("#projectChip .chip-x").click()
+    check(page.locator("#projectChip .proj-chip").count() == 0 and page.evaluate("document.activeElement.id") == "promptInput",
+          "the project chip's × removes it (focus back in the message box)")
+    page.fill("#promptInput", "smoke chat with the chip removed")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+    free_sid = page.evaluate(state_sid)
+    page.wait_for_timeout(800)
+    check(page.evaluate(api_json, f"/api/sessions/{free_sid}").get("project_id") is None,
+          "removing the chip starts a chat with no project")
+    try:
+        page.wait_for_selector(f'#sessionList .session-item[data-sid="{free_sid}"]', timeout=8000)
+        check(True, "the chat with no project is in Chats without a project")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"the chat with no project is in Chats without a project ({exc})")
+
+    # delete the project from its home's ⋯ menu: "keep the chats" is the default and they come back
+    page.locator(f'#sessionList .proj-row[data-pid="{pid}"] .proj-open').click()
+    page.wait_for_selector(".project-home .ph-more", timeout=5000)
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="delete"]').click()
+    page.wait_for_selector(".pdlg-delete", timeout=3000)
+    check(page.evaluate("document.querySelector('.pdlg-delete input[value=keep]').checked"), "deleting a project keeps its chats by default")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg").count() == 0 and page.evaluate("document.activeElement.classList.contains('ph-more')"),
+          "Esc closes the delete dialog and the focus goes back to ⋯")
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="delete"]').click()
+    page.locator('.pdlg-delete [data-action="delete"]').click()
+    try:
+        page.wait_for_selector(f'#sessionList .proj-row[data-pid="{pid}"]', state="detached", timeout=8000)
+        page.wait_for_selector(f'#sessionList .session-item[data-sid="{move_sid}"]', timeout=8000)
+        check(True, "after the delete the project's chats are back in Chats without a project")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"after the delete the project's chats are back ({exc})")
+    for sid_kept in (move_sid, born_sid):
+        kept = page.evaluate(api_json, f"/api/sessions/{sid_kept}")
+        check(kept.get("session_id") == sid_kept and kept.get("project_id") is None, f"chat {sid_kept} kept, with no project")
+    page.screenshot(path=f"{SHOTS}/projects.png")
+
+    # a project with no chats: its delete dialog hides the choice, so the focus goes to a visible control; archiving
+    # it from its home takes the composer chip off it (a next chat is never created in an archived project)
+    add_btn.click()
+    page.fill("#projNameInput", "Smoke empty")
+    page.locator('.pdlg [data-action="save"]').click()
+    page.wait_for_selector(".app-shell.view-project .project-home h1", timeout=8000)
+    page.wait_for_selector("#projectChip .proj-chip", timeout=5000)
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="delete"]').click()
+    page.wait_for_selector(".pdlg-delete", timeout=3000)
+    page.wait_for_timeout(100)
+    check(page.evaluate("(() => { const a = document.activeElement; return !!a && !!a.closest('.pdlg')"
+                        " && a.getClientRects().length > 0 && a.name !== 'projDelChats'; })()"),
+          "delete dialog of a project with no chats: the focus is on a visible control")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="archive"]').click()
+    try:
+        page.wait_for_selector(".app-shell.view-projects", timeout=8000)
+        check(True, "archiving a project from its home goes to the Projects page")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"archiving a project from its home goes to the Projects page ({exc})")
+    check(page.locator("#projectChip .proj-chip").count() == 0
+          and page.evaluate("(async () => { const m = await import('/assets/state.js');"
+                            " return m.state.newChatProject === null; })()"),
+          "archiving a project takes the composer chip off it")
 
     # Pro: "Compact context" in the + menu's Tools, reachable by keyboard; no Node.js: the 3D tile stays, disabled
     pro_ctx = browser.new_context(viewport={"width": 1280, "height": 860})

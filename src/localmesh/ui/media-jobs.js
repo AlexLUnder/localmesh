@@ -6,7 +6,7 @@ import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
 
 let app = {};
-/** { media, showToast, sessionId(), scrollFeedToBottom, setEmptyState } from app.js. */
+/** { media, showToast, sessionId(), chatJobBody(fields), scrollFeedToBottom, setEmptyState } from app.js. */
 export function bindMediaJobs(helpers) {
   app = helpers;
 }
@@ -177,14 +177,15 @@ export async function sendCadPrompt(text) {
   const answer = botEl.querySelector(".answer");
   try {
     const key = newIdempotencyKey(); // one key for this request: a resend (or a reconnect) never makes a second part
-    let res = await submitJob("/api/cad/jobs", { prompt: text, session_id: app.sessionId() }, key);
+    const body = app.chatJobBody({ prompt: text }); // the same body for a resend after the install
+    let res = await submitJob("/api/cad/jobs", body, key);
     if (res.status === 400) {
       const detail = (await res.json()).detail || "";
       if (/not installed/i.test(detail)) {
         ribbonText.textContent = t("Installing OpenSCAD on the server (15 MB, once)…");
         const inst = await apiFetch("/api/cad/install", { method: "POST" });
         if (!inst.ok) throw new Error(await errorMessage(inst));
-        res = await submitJob("/api/cad/jobs", { prompt: text, session_id: app.sessionId() }, key);
+        res = await submitJob("/api/cad/jobs", body, key);
       } else {
         throw new Error(detail);
       }
@@ -261,7 +262,7 @@ export async function sendVideoPrompt(text) {
   const stopBtn = stopButton("video", () => job?.id, () => { ribbonText.textContent += ` · ${t("Stop requested…")}`; });
   botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
-    const res = await submitJob("/v1/videos", { prompt: text, seconds: "5", session_id: app.sessionId() });
+    const res = await submitJob("/v1/videos", app.chatJobBody({ prompt: text, seconds: "5" }));
     if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error?.message || m; } catch (_) {} throw new Error(m); }
     job = await res.json();
     const videoNotice = job.localmesh_route_notice;
@@ -316,7 +317,7 @@ export async function sendMusicPrompt(text) {
   const stopBtn = stopButton("music", () => job?.id);
   botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
-    const res = await submitJob("/api/music", { prompt: text, session_id: app.sessionId() });
+    const res = await submitJob("/api/music", app.chatJobBody({ prompt: text }));
     if (!res.ok) throw new Error(await errorMessage(res));
     job = await res.json();
     const musicNotice = job.localmesh_route_notice;

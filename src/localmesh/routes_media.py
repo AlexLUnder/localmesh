@@ -199,7 +199,7 @@ def register(app, ctx) -> None:
             ctx.forwarder, "video", hop=hop, fields={**req.model_dump(), "negative_prompt": stored.get("negative_prompt")},
             session_id=session_id, prompt=req.prompt, stored=stored, retryable=not req.input_reference_base64,
             not_retryable_reason="The first image is not kept: start it again from the chat."
-            if req.input_reference_base64 else "", in_retry=ctx._in_retry())
+            if req.input_reference_base64 else "", in_retry=ctx._in_retry(), project_id=media_chat.project_of(req))
         if refused is not None:
             return refused
         if fj is not None:
@@ -253,7 +253,8 @@ def register(app, ctx) -> None:
                              not_retryable_reason="The first image is not kept: start it again from the chat."
                              if req.input_reference_base64 else "")
         if not ctx._in_retry():  # a retry: the request is already in its chat
-            media_chat.start(ctx.store, job["session_id"], "video", req.prompt)  # a new chat is created here
+            # a new chat is created here, in the project it was asked from (#152)
+            media_chat.start(ctx.store, job["session_id"], "video", req.prompt, media_chat.project_of(req))
         with ctx._video_lock:
             ctx.video_jobs[job["id"]] = job
             evict_finished(ctx.video_jobs, 100)
@@ -363,7 +364,8 @@ def register(app, ctx) -> None:
                              if req.reference_images_base64 else "")
         ctx.image_jobs[job["id"]] = job
         if not ctx._in_retry():  # a retry: the request is already in its chat
-            media_chat.start(ctx.store, session_id, "image", req.prompt)  # a first request in a new chat creates it
+            # a first request in a new chat creates it, in the project it was asked from (#152)
+            media_chat.start(ctx.store, session_id, "image", req.prompt, media_chat.project_of(req))
         evict_finished(ctx.image_jobs, 50)
         return job, width, height, steps
 
@@ -510,7 +512,8 @@ def register(app, ctx) -> None:
                     "image", d, req.model_dump(), session_id=session_id, prompt=req.prompt, stored=stored,
                     retryable=not req.reference_images_base64,
                     not_retryable_reason="The reference images are not kept: start it again from the chat."
-                    if req.reference_images_base64 else "", in_retry=ctx._in_retry())
+                    if req.reference_images_base64 else "", in_retry=ctx._in_retry(),
+                    project_id=media_chat.project_of(req))
                 if isinstance(resp, fwd_mod.Decision):
                     return None, resp.notice
                 if resp is not None:
