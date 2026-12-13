@@ -98,7 +98,14 @@ export function initAgentPanel() {
     if (!agentRunId || !confirm(t("Copy the changed files into your folder?"))) return;
     const res = await post(`/api/agent/runs/${agentRunId}/apply`);
     const data = await res.json();
-    if (!res.ok) return showToast(data.detail || `HTTP ${res.status}`);
+    if (res.status === 409 && data.detail && Array.isArray(data.detail.conflicts)) {
+      // the user edited some of these files after the agent's copy: nothing was written, say which ones
+      const msg = t("Not applied: these files changed in your folder after the agent started:") + " " + data.detail.conflicts.join(", ");
+      await pollAgentRun(); // refresh the diff, which now marks those files
+      document.getElementById("agentSummary").textContent = msg;
+      return showToast(msg);
+    }
+    if (!res.ok) return showToast(typeof data.detail === "string" ? data.detail : `HTTP ${res.status}`);
     renderAgentRun(data);
     showToast("Changes applied");
   });

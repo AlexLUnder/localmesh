@@ -27,7 +27,7 @@ def register(app, ctx) -> None:
     # Agent loop (Phase 4): a model with native tool calls works on a sandboxed copy of a project
     # ------------------------------------------------------------------------------------------
     from localmesh.agent.runner import AgentRun
-    from localmesh.agent.workspace import Workspace, WorkspaceError
+    from localmesh.agent.workspace import ApplyConflict, Workspace, WorkspaceError
 
     agent_runs: dict[str, AgentRun] = {}
     agent_lock = threading.Lock()
@@ -351,7 +351,13 @@ def register(app, ctx) -> None:
         run = _agent_get(run_id)
         if run.status not in {"done", "failed", "cancelled"}:
             raise HTTPException(status_code=409, detail=f"The run is {run.status}: apply it once it has stopped.")
-        applied = run.workspace.apply()
+        try:
+            applied = run.workspace.apply()
+        except ApplyConflict as exc:
+            # structured so the UI can list the files; nothing was written, the run stays reviewable
+            raise HTTPException(status_code=409, detail={"message": str(exc), "conflicts": exc.paths}) from exc
+        except (WorkspaceError, OSError) as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
         run.status = "applied"
         run.workspace.discard()
         return {**run.snapshot(), "applied": applied}
