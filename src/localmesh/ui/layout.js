@@ -199,3 +199,43 @@ export function initSplit({ shell, handle, prefGet, prefSet }) {
   apply(false);
   return { apply, value: () => pct };
 }
+
+// ---- on-screen keyboard ------------------------------------------------------------------------------
+/**
+ * Marks <html class="kb-open"> while a text field has the focus and the visible height shrank by more than a
+ * fifth from the tallest seen at this width (the viewport meta resizes the layout with the keyboard: Android
+ * Chrome / Samsung Internet). The CSS then gives the bottom navigation's height back to the conversation and the
+ * composer, which a fixed height breakpoint alone misses on tall phones (the Fold cover with the keyboard open is
+ * still ~550 px tall). A split-screen window shorter than the screen can count as "keyboard open" while typing:
+ * the navigation is then hidden only until the field loses the focus.
+ */
+export function watchKeyboard() {
+  if (!window.matchMedia("(hover: none), (pointer: coarse)").matches) return;
+  const tallest = new Map(); // width -> tallest visible height seen
+  const typing = () => {
+    const el = document.activeElement;
+    if (!el) return false;
+    if (el.tagName === "TEXTAREA" || el.isContentEditable) return true;
+    return el.tagName === "INPUT" && !/^(checkbox|radio|button|submit|range|color|file|image|reset)$/i.test(el.type);
+  };
+  const update = () => {
+    const w = window.innerWidth;
+    const h = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+    // a page first opened with the keyboard already up has no taller height to compare with: the screen is the
+    // fallback (the browser's bars take ~15% of it)
+    const screenH = window.screen && Math.abs(window.screen.width - w) < 2 ? window.screen.height * 0.85 : 0;
+    const top = Math.max(tallest.get(w) || 0, h, screenH);
+    tallest.set(w, top);
+    document.documentElement.classList.toggle("kb-open", typing() && h < top * 0.8);
+  };
+  window.visualViewport?.addEventListener("resize", update);
+  window.addEventListener("resize", update);
+  // only a text field taking the focus updates at once: leaving one (a tap on a button) closes the keyboard, and
+  // the resize that follows updates the class. Updating on that focus change would bring the navigation back and
+  // move the composer under the finger between the tap's touchstart and its click.
+  document.addEventListener("focusin", () => { if (typing()) update(); });
+  // ...but a keyboard can also close without a resize (a pop-up or split window shorter than the screen): a late
+  // check after the focus leaves, once the tap's click has landed, brings the navigation back
+  document.addEventListener("focusout", () => setTimeout(update, 400));
+  update();
+}
