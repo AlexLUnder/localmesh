@@ -302,7 +302,11 @@ def register(app, ctx) -> None:
             threading.Thread(target=pump, name="voice-turn", daemon=True).start()
             return cancel, pumped
 
-        cancel, pumped = start()
+        try:
+            cancel, pumped = start()
+        except HTTPException as exc:  # e.g. pinned to a mesh node that cannot be used: said, not a silent end
+            yield line(type="error", detail=str(exc.detail))
+            return
         retried = False
         sentences = SentenceStream()
         index = 0
@@ -381,7 +385,11 @@ def register(app, ctx) -> None:
                             return
                         retried = True
                         timing["reasoning_retry"] = True
-                        cancel, pumped = start(_NO_REASONING.get(lang, _NO_REASONING["en"]))
+                        try:
+                            cancel, pumped = start(_NO_REASONING.get(lang, _NO_REASONING["en"]))
+                        except HTTPException as exc:
+                            yield line(type="error", detail=str(exc.detail))
+                            return
                         sentences, got_tokens = SentenceStream(), False
                         continue
                     for piece, raw in zip(pieces, sentences.raw):

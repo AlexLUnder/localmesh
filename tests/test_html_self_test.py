@@ -199,7 +199,7 @@ def test_syntax_error_names_the_html_line_and_shows_the_code() -> None:
 
 def _peer_pipeline(monkeypatch, peer_outputs):
     """The coder step runs on a mesh peer (this node has no coder weights: local generation raises)."""
-    from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer
+    from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerDecision
     from localmesh.orchestrator.handoff import StepResult
 
     class _NoWeights(_Coder):
@@ -210,7 +210,8 @@ def _peer_pipeline(monkeypatch, peer_outputs):
                                      ram_total_gb=32.0, ram_available_gb=24.0)
     peer = MeshPeer(name="alexlunder", url="http://100.96.72.125:8000", engine="localmesh", tier=2)
     mesh = MeshCoordinator(peers=[peer])
-    monkeypatch.setattr(mesh, "select_remote_peer", lambda role, tier, **k: peer if role == SpecialistRole.CODER else None)
+    monkeypatch.setattr(mesh, "decide_peer",
+                        lambda role, tier, **k: PeerDecision(peer if role == SpecialistRole.CODER else None, "test"))
     prompts: list[str] = []
 
     def invoke(p, role, prompt, **k):

@@ -75,8 +75,40 @@ def is_self_url(url: str, local_port: int, *, addresses: Optional[set[str]] = No
     return port == local_port or (parsed.scheme == "https" and port == 443)
 
 
+def is_same_machine(url: str, *, addresses: Optional[set[str]] = None) -> bool:
+    """True if `url` points at this machine (any port): a worker next to this node, not another computer."""
+    import socket
+    from urllib.parse import urlparse
+
+    host = (urlparse(url if "://" in url else f"http://{url}").hostname or "").lower()
+    if not host:
+        return False
+    mine = addresses if addresses is not None else local_addresses()
+    if host in mine:
+        return True
+    try:
+        return bool({str(info[4][0]).lower() for info in socket.getaddrinfo(host, None)} & mine)
+    except OSError:
+        return False
+
+
 class ForcedPeerUnavailable(RuntimeError):
     """The user pinned execution to a specific peer, but it is missing or offline."""
+
+
+class PeerDecision:
+    """Where one step runs: `peer` (None = this node), a short `reason` code and, for a forced peer that cannot be
+    used, the `refusal` shown to the user (the send is refused with the same text)."""
+
+    __slots__ = ("peer", "reason", "refusal")
+
+    def __init__(self, peer: Optional["MeshPeer"], reason: str, refusal: Optional[str] = None) -> None:
+        self.peer = peer
+        self.reason = reason
+        self.refusal = refusal
+
+    def __repr__(self) -> str:
+        return f"PeerDecision({self.peer.name if self.peer else None!r}, {self.reason!r}, refusal={self.refusal!r})"
 
 
 class PeerStreamBroken(RuntimeError):
@@ -419,38 +451,55 @@ class MeshCoordinator:
         latency_penalty = min(20.0, health.latency_ms / 50.0)
         return warm_bonus + tier_bonus - queue_penalty - util_penalty - latency_penalty
 
-    def select_remote_peer(
+    #: a forced peer last seen offline is probed again before a refusal when that reading is older than this
+    #: (a peer that just came back is used; a refusal in a burst of previews/sends does not cost a probe each)
+    forced_recheck_after_s: float = 5.0
+
+    #: optional `name -> catalogue state` (mesh.catalogue.PeerCatalogue.state_of): a peer that refuses this node's
+    #: token or speaks another protocol version is never picked, and a forced one is refused with the reason
+    peer_states: Optional[Callable[[str], Optional[str]]] = None
+
+    def _catalogue_state(self, name: str) -> Optional[str]:
+        hook = self.peer_states
+        if hook is None:
+            return None
+        try:
+            return hook(name)
+        except Exception:
+            return None
+
+    def decide_peer(
         self,
         role: SpecialistRole,
         local_tier: int,
         *,
         client: Optional[httpx.Client] = None,
         exclude: Optional[set[str]] = None,
-    ) -> Optional[MeshPeer]:
-        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking.
+        preferred: Optional[str] = None,
+    ) -> PeerDecision:
+        """Where a step for `role` runs: the one decision behind both the scheduler (`select_remote_peer`, used by
+        the pipeline) and the route preview, so the two cannot disagree.
 
-        Raises ForcedPeerUnavailable when execution is pinned to a peer that is missing or offline,
-        instead of silently running locally.
-        """
+        `preferred` overrides the saved execution target ("auto", "local" or a peer name) for this decision only.
+        A forced peer that is missing, offline, refuses the token or speaks another protocol gives a refusal: the
+        step is never run somewhere else without saying so (D4)."""
         if role == SpecialistRole.VISION:
             # Images are not forwarded to peers yet: never answer a vision step blind on a remote node.
-            return None
+            return PeerDecision(None, "vision_local")
         with self._lock:
-            pref = self.preferred_node
+            pref = (preferred or self.preferred_node or "auto").strip() or "auto"
             if pref.lower() == "local":
-                return None
+                return PeerDecision(None, "local_only")
+            target_peer: Optional[MeshPeer] = None
             if pref.lower() != "auto":
                 if exclude and pref.lower() in {e.lower() for e in exclude}:
-                    return None  # the pinned peer already failed this step
+                    return PeerDecision(None, "forced_failed")  # the pinned peer already failed this step
                 forced = [p for p in self.peers if p.name.lower() == pref.lower() and p.enabled]
                 if not forced:
-                    raise ForcedPeerUnavailable(
+                    return PeerDecision(None, "forced_missing", refusal=(
                         f"Execution is pinned to mesh peer '{pref}', but it is no longer configured. "
-                        "Pick another target (or Auto/Local) in the Execution Target selector."
-                    )
+                        "Nothing was sent: pick another target (or Auto/Local) in the Execution Target selector."))
                 target_peer = forced[0]
-            else:
-                target_peer = None
             eligible = [
                 p
                 for p in self.peers
@@ -461,17 +510,31 @@ class MeshCoordinator:
 
         if target_peer is not None:
             health = self.cached_health(target_peer, client=client)
-            if not health.online:
-                # The user explicitly chose this peer: re-check now rather than trusting a cached "offline".
+            if not health.online and time.time() - health.checked_at >= self.forced_recheck_after_s:
+                # The user explicitly chose this peer: re-check now rather than trusting an older "offline".
                 self.invalidate_health(target_peer.name)
                 health = self.cached_health(target_peer, client=client)
             if not health.online:
-                raise ForcedPeerUnavailable(
+                return PeerDecision(None, "forced_offline", refusal=(
                     f"Execution is pinned to mesh peer '{target_peer.name}', which is offline "
-                    f"(no response from {target_peer.base_url}). Switch the Execution Target to Auto or Local to run here."
-                )
-            return target_peer
+                    f"(no response from {target_peer.base_url}). Nothing was sent: switch the Execution Target "
+                    "to Auto or Local to run here."))
+            cat_state = self._catalogue_state(target_peer.name)
+            if cat_state == "unauthorized":
+                return PeerDecision(None, "forced_unauthorized", refusal=(
+                    f"Execution is pinned to mesh peer '{target_peer.name}', which refuses this node's access token. "
+                    "Nothing was sent: pair the two nodes again (Pair PIN), or switch the Execution Target to Auto "
+                    "or Local."))
+            if cat_state == "incompatible":
+                return PeerDecision(None, "forced_incompatible", refusal=(
+                    f"Execution is pinned to mesh peer '{target_peer.name}', which runs an incompatible LocalMesh "
+                    "version. Nothing was sent: update both nodes, or switch the Execution Target to Auto or Local."))
+            return PeerDecision(target_peer, "forced_peer")
 
+        # a peer that refuses our token or speaks another protocol would only fail the step: not a candidate
+        eligible = [p for p in eligible if self._catalogue_state(p.name) not in ("unauthorized", "incompatible")]
+        if not eligible:
+            return PeerDecision(None, "no_peer" if not self.peers else "no_better_peer")
         scored: list[tuple[float, MeshPeer]] = []
         # Probe the (uncached) eligible peers concurrently, so N offline peers cost one timeout, not N.
         if len(eligible) > 1:
@@ -495,9 +558,26 @@ class MeshCoordinator:
             scored.append((score, peer))
 
         if not scored:
-            return None
+            return PeerDecision(None, "no_better_peer")
         scored.sort(key=lambda item: item[0], reverse=True)
-        return scored[0][1]
+        return PeerDecision(scored[0][1], "auto_peer")
+
+    def select_remote_peer(
+        self,
+        role: SpecialistRole,
+        local_tier: int,
+        *,
+        client: Optional[httpx.Client] = None,
+        exclude: Optional[set[str]] = None,
+    ) -> Optional[MeshPeer]:
+        """Select the best online peer for `role` using warm-model affinity and workload-aware ranking.
+
+        Raises ForcedPeerUnavailable when execution is pinned to a peer that is missing, offline or refusing,
+        instead of silently running locally. Same decision as the route preview (`decide_peer`)."""
+        decision = self.decide_peer(role, local_tier, client=client, exclude=exclude)
+        if decision.refusal:
+            raise ForcedPeerUnavailable(decision.refusal)
+        return decision.peer
 
     def invoke_remote(
         self,

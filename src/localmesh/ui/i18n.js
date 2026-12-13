@@ -15,6 +15,37 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // route line and capability catalogue (#148, #150)
+  "not sent": "non inviato",
+  "Your device": "Il tuo dispositivo",
+  "Runs in this browser: nothing leaves your device.": "Gira in questo browser: nulla esce dal tuo dispositivo.",
+  "Not sent: the chosen node cannot be used": "Non inviato: il nodo scelto non è utilizzabile",
+  "On": "Su",
+  "busy, it will wait": "occupato, attenderà",
+  "not available": "non disponibile",
+  "Not reached yet": "Non ancora contattato",
+  "Reachable, nothing ready": "Raggiungibile, niente di pronto",
+  "Busy": "Occupato",
+  "Access refused": "Accesso rifiutato",
+  "Offline": "Non in linea",
+  "Incompatible version": "Versione incompatibile",
+  "Older version, limited info": "Versione precedente, informazioni limitate",
+  "Saved, not contacted yet: the first check runs in the background.":
+    "Salvato, non ancora contattato: il primo controllo avviene in background.",
+  "It refuses this node's token: pair the two nodes again with a PIN.":
+    "Rifiuta il token di questo nodo: abbina di nuovo i due nodi con un PIN.",
+  "It speaks another LocalMesh protocol: update both nodes.":
+    "Usa un altro protocollo LocalMesh: aggiorna entrambi i nodi.",
+  "An older LocalMesh: it works, but tells less about what it can do.":
+    "Un LocalMesh precedente: funziona, ma dice meno su cosa sa fare.",
+  "No answer: it may be off, asleep or on another network.":
+    "Nessuna risposta: potrebbe essere spento, in sospensione o su un'altra rete.",
+  "Voice": "Voce",
+  "Search by meaning": "Ricerca per significato",
+  "not ready": "non pronto",
+  "busy": "occupato",
+  "missing": "mancante",
+  "estimate": "stima",
   // ---- 2026-12-13: timed job phases and measured estimates (#147)
   "Writing the prompt": "Scrittura del prompt",
   "Waiting for the GPU": "In attesa della GPU",
@@ -832,7 +863,10 @@ const IT_PATTERNS = [
   [/^Canvas, (\d+) results$/, "Tela, $1 risultati"],
   [/^(\d+) files$/, "$1 file"],
   [/^(\d+) models ready$/, "$1 modelli pronti"],
-  [/^(.+) offline: running on this computer$/s, "$1 non in linea: in esecuzione su questo computer"],
+  [/^(.+) is offline: nothing will be sent$/s, "$1 non è in linea: non verrà inviato nulla"],
+  [/^(.+) refuses this node's access: nothing will be sent$/s, "$1 rifiuta l'accesso di questo nodo: non verrà inviato nulla"],
+  [/^(.+) is no longer configured: nothing will be sent$/s, "$1 non è più configurato: non verrà inviato nulla"],
+  [/^(.+) runs an incompatible version: nothing will be sent$/s, "$1 ha una versione incompatibile: non verrà inviato nulla"],
   [/^(\S+ [KMGT]?B) of (\S+ [KMGT]?B) · (\d+) items?$/, (m, a, b, n) => `${a.replace(".", ",")} di ${b.replace(".", ",")} · ${n} ${n === "1" ? "elemento" : "elementi"}`],
   [/^(\d+) protected$/, (m, n) => `${n} ${n === "1" ? "protetto" : "protetti"}`],
   [/^Canvas \((\d+)\)$/, "Tela ($1)"],

@@ -9,8 +9,9 @@ import { initHub } from "/assets/hub.js";
 import { createUrlPool, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 import {
   bindSettingsPanels, initAgentPanel, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
-  initPrivacySettings, loadKnowledgeBase,
+  initPrivacySettings, loadKnowledgeBase, peerCatalogueHtml, renderSelfCaps,
 } from "/assets/settings-panels.js";
+import { createRouteLine } from "/assets/route-line.js";
 import { bindMediaJobs, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
 import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
@@ -20,6 +21,9 @@ import { state } from "/assets/state.js";
 import { bindMenu, createDrafts } from "/assets/composer.js";
 import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce } from "/assets/layout.js";
 import { createModes, initHome } from "/assets/home.js";
+
+// the composer's route line (#150), created once the composer's controls exist (end of this module)
+let routeLineApi = null;
 
 // object URLs of the restored chat's media: revoked when another chat opens (releaseChatMedia)
 const chatMediaPool = createUrlPool();
@@ -1451,7 +1455,7 @@ function setChatTitle(title) {
   renderTopbar();
 }
 
-function updateActiveTargetPill(meshData = null) {
+function updateActiveTargetPill(meshData = null, catalogue = null) {
   if (!activeTargetPill) return;
   state.targetNote = "";
   const hw = state.lastSystemData?.hardware;
@@ -1463,13 +1467,19 @@ function updateActiveTargetPill(meshData = null) {
 
   if (pref !== "auto" && pref !== "local") {
     const forced = onlinePeers.find((p) => p.name.toLowerCase() === pref.toLowerCase());
-    if (forced) {
+    const catState = (catalogue?.peers || []).find((p) => p.name.toLowerCase() === pref.toLowerCase())?.state;
+    if (forced && catState !== "unauthorized" && catState !== "incompatible") {
       state.targetDetail = `Mesh → ${forced.name} (${forced.tier_label || "Remote"})`;
       renderTopbar();
       return;
     }
-    state.targetNote = t(`${pref} offline: running on this computer`);
-    state.targetDetail = `${pref} offline → Local (${localGpu})`;
+    // the backend refuses to send (it never runs a pinned request here instead): say exactly that
+    state.targetNote = catState === "unauthorized"
+      ? t(`${pref} refuses this node's access: nothing will be sent`)
+      : catState === "incompatible"
+        ? t(`${pref} runs an incompatible version: nothing will be sent`)
+        : t(`${pref} is offline: nothing will be sent`);
+    state.targetDetail = `${pref} → ${t("not sent")}`;
     renderTopbar();
     return;
   }
@@ -1492,13 +1502,24 @@ function updateActiveTargetPill(meshData = null) {
   renderTopbar();
 }
 
+let meshRecheck = 0;
 async function loadMeshInfo() {
   const box = document.getElementById("meshList");
   const topoEl = document.getElementById("meshTopology");
   try {
-    const res = await apiFetch("/api/mesh");
+    const [res, catRes] = await Promise.all([apiFetch("/api/mesh"), apiFetch("/api/mesh/catalogue").catch(() => null)]);
     const data = await res.json();
-    updateActiveTargetPill(data);
+    // the capability catalogue: from the node's cache, so it never waits for a peer (null on older nodes)
+    const catalogue = catRes && catRes.ok ? await catRes.json().catch(() => null) : null;
+    const catOf = (name) => (catalogue?.peers || []).find((p) => p.name === name) || null;
+    updateActiveTargetPill(data, catalogue);
+    renderSelfCaps(document.getElementById("selfCaps"), catalogue?.self || null);
+    routeLineApi?.refreshNow();
+    // peers not fetched yet ("configured"): look again once the background fetch has had time to finish
+    if ((catalogue?.peers || []).some((p) => p.state === "configured") && meshRecheck < 3) {
+      meshRecheck += 1;
+      setTimeout(loadMeshInfo, 3000);
+    } else if (!(catalogue?.peers || []).some((p) => p.state === "configured")) meshRecheck = 0;
     if (topoEl) {
       const hw = state.lastSystemData?.hardware;
       const localLabel = hw?.gpus?.length
@@ -1579,10 +1600,11 @@ async function loadMeshInfo() {
         const warm = p.loaded_roles && p.loaded_roles.length ? ` · warm: ${escapeHtml(p.loaded_roles.join(", "))}` : "";
         const jobs = p.online ? ` · jobs: ${num(p.active_jobs, "0")}` : "";
         return `
-      <div class="mesh-row">
-        <div>
+      <div class="mesh-row device-row">
+        <div class="device-main">
           <strong>${escapeHtml(p.name)}</strong> <span style="font-size:var(--fs-2xs);color:var(--accent);">[${escapeHtml(p.engine || "localmesh")}]</span>
           <div class="hint">${escapeHtml(p.url)}${warm}${jobs}</div>
+          ${peerCatalogueHtml(catOf(p.name))}
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
@@ -3726,3 +3748,37 @@ loadDiagnostics();
 setInterval(() => {
   if (document.visibilityState === "visible") loadDiagnostics();
 }, 10000);
+
+// ---- Route line (#150): where the next message runs, from the scheduler's own decision ----
+{
+  const el = document.getElementById("routeLine");
+  if (el) {
+    const isImage = (f) => /\.(png|jpe?g|webp|gif)$/i.test(f.name || "");
+    const routeInputs = () => {
+      const mode = onDeviceToggle?.checked ? "on_device"
+        : imageModeToggle?.checked ? "image"
+          : videoModeToggle?.checked ? "video"
+            : musicModeToggle?.checked ? "music"
+              : cadModeToggle?.checked ? "part" : "chat";
+      const preset = presetSelect ? presetSelect.value : "auto";
+      const files = state.attachedFiles || [];
+      return {
+        mode,
+        profile: profileSelect.value,
+        roles: preset === "auto" ? null : preset.split(","),
+        use_router_model: Boolean(useRouterModel && useRouterModel.checked),
+        prompt: promptInput.value.slice(0, 20000), // the server's limit for a preview
+        session_id: state.sessionId || null,
+        attachments: files.some(isImage) ? "images" : files.length ? "files" : "none",
+      };
+    };
+    routeLineApi = createRouteLine(el, routeInputs);
+    TOOL_TOGGLES.forEach((tg) => tg.addEventListener("change", () => routeLineApi.schedule()));
+    [profileSelect, presetSelect, useRouterModel].filter(Boolean)
+      .forEach((c) => c.addEventListener("change", () => routeLineApi.schedule()));
+    promptInput.addEventListener("input", () => routeLineApi.schedule({ typing: true, delay: 700 }));
+    // attachments added or removed, or another chat opened (its attachments are re-rendered)
+    if (attachmentsEl) new MutationObserver(() => routeLineApi.schedule()).observe(attachmentsEl, { childList: true });
+    routeLineApi.schedule({ delay: 400 });
+  }
+}
