@@ -34,14 +34,14 @@ owner goes under "For the owner" below, and work moves to the next issue.
 
 | Issue | Change | Status |
 |---|---|---|
-| #137 | Mockups and decision (D7, [design/0.7.0.md](design/0.7.0.md)) | PR open |
-| #138 | Full-text search over all chats, paginated list | PR open |
-| #139 | Rename, pin, archive | PR open |
-| #140 | Library: pagination, thumbnails, media on demand, protect, space used | PR open |
-| #141 | Composer: grouped + menu, removable chips, per-chat drafts, resend | next |
-| #142 | Adaptive home, top bar, first run | next |
-| #143 | Fold opened and desktop-with-Canvas layouts, accessibility pass | next |
-| #144 | Site and installer refresh; Settings switch to revoke browser dictation | PR open |
+| #137 | Mockups and decision (D7, [design/0.7.0.md](design/0.7.0.md)) | done (PR #168) |
+| #138 | Full-text search over all chats, paginated list | done (PR #169) |
+| #139 | Rename, pin, archive | done (PR #169) |
+| #140 | Library: pagination, thumbnails, media on demand, protect, space used | done (PR #170) |
+| #141 | Composer: grouped + menu, removable chips, per-chat drafts, resend | done (PR #172) |
+| #142 | Adaptive home, top bar, first run | done (PR #173) |
+| #143 | Fold opened and desktop-with-Canvas layouts, accessibility pass | done (PR #173) |
+| #144 | Site and installer refresh; Settings switch to revoke browser dictation | done (PR #171) |
 
 ## For the owner
 
@@ -69,3 +69,7 @@ Things only the owner can do; work does not wait for them.
   Regenerate could delete a media result arriving after the last answer; fixed before merge (Regenerate only
   replaces the plain exchange it was pressed on, 409 otherwise). Verified backups of both nodes' databases
   (`~/.localmesh/backups/pre-0.6.2-*`, integrity and row counts checked, restored on the new code).
+- 2026-12-13: 0.7.0 interface landed (#168-#173). Independent reviews of the chat search, library, composer and
+  shell PRs found no blockers; their findings (search dominated by one chat, migration race, unprotect deleting at
+  once, rotation races, drafts of deleted chats, double Resend, focus/Esc traps) were fixed before merge. Verified
+  backups before the sessions.db migration (`~/.localmesh/backups/pre-0.7.0a-*`).
