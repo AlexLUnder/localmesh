@@ -515,6 +515,7 @@ _ALLOWED_UI_ASSETS = {
     "icons.js": "application/javascript; charset=utf-8",
     "ondevice.js": "application/javascript; charset=utf-8",
     "hub.js": "application/javascript; charset=utf-8",
+    "gpu-lend.js": "application/javascript; charset=utf-8",
     "settings-panels.js": "application/javascript; charset=utf-8",
     "media-jobs.js": "application/javascript; charset=utf-8",
     "dictation.js": "application/javascript; charset=utf-8",
@@ -1490,6 +1491,36 @@ def create_app(
     _governor_gate = _GovernorGate() if gov is not None else None
     gpu_leases = (_gg.ExternalLeases(gov) if gov is not None
                   and isinstance(gov.tenants.get("external"), _gg.ExternalProgramTenant) else None)
+    #: the owner lends the card to another app from the web app (#197)
+    gpu_lend = _gg.GpuLend(gpu_leases) if gpu_leases is not None else None
+    #: GPU settings the owner changes in the web app, kept next to the database (like the mesh state)
+    gpu_settings_path = (db_path.parent / "gpu_settings.json") if db_path is not None else None
+
+    def _load_gpu_settings() -> dict:
+        if gpu_settings_path is None:
+            return {}
+        try:
+            data = json.loads(gpu_settings_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_gpu_settings(data: dict) -> None:
+        if gpu_settings_path is None:
+            return
+        gpu_settings_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = gpu_settings_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(gpu_settings_path)
+
+    def _apply_gpu_settings(data: dict) -> None:
+        """Release the card after N minutes without chats (off: None)."""
+        if gov is None:
+            return
+        mins = data.get("idle_release_min")
+        gov.default_idle_release_s = float(mins) * 60 if isinstance(mins, (int, float)) and mins > 0 else None
+
+    _apply_gpu_settings(_load_gpu_settings())
 
     #: longest wait for the GPU inside a chat run (a lease, a switch): then a clear error instead of a frozen chat
     _chat_gpu_wait = {"s": float(os.environ.get("LOCALMESH_CHAT_GPU_WAIT_S", "900"))}
@@ -1795,6 +1826,10 @@ def create_app(
             state["pool"].close()
             forwarder.close()
             job_log.close()  # this instance's jobs count as gone for the next start
+            if gpu_leases is not None:
+                gpu_leases.close()  # their locks go: a stopped LocalMesh never keeps the GPU lock file
+            if gov is not None:
+                gov.close()  # and its park lock
 
     app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
     active_cancels: dict[str, threading.Event] = {}

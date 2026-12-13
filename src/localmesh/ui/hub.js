@@ -9,6 +9,7 @@ import { apiFetch, errorMessage } from "/assets/api.js";
 import { icon } from "/assets/icons.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
+import { createGpuLend } from "/assets/gpu-lend.js";
 import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat", export: "download", restore: "upload" };
@@ -31,8 +32,10 @@ function secs(n) {
 /** "Waiting for the GPU: llm is working on the GPU · 12 s · 1 min 4 s in all" for a running job. */
 function phaseLine(j) {
   if (!j.phase) return "";
-  let line = t(PHASE_LABEL[j.phase] || j.phase);
-  if (j.phase_detail && j.phase !== "load") line += `: ${t(j.phase_detail)}`;
+  // the GPU is lent to another app (#197): "GPU lent to Blender, back at 14:30" says it all
+  const lent = j.phase === "queue" && String(j.phase_detail || "").startsWith("GPU lent to");
+  let line = lent ? t(j.phase_detail) : t(PHASE_LABEL[j.phase] || j.phase);
+  if (j.phase_detail && j.phase !== "load" && !lent) line += `: ${t(j.phase_detail)}`;
   if (j.phase === "load" && j.phase_detail) line += ` (${j.phase_detail})`;
   line += ` · ${secs(j.phase_elapsed_s)}`;
   if (j.elapsed_s != null && j.elapsed_s > (j.phase_elapsed_s || 0)) line += ` · ${secs(j.elapsed_s)} ${t("in all")}`;
@@ -57,8 +60,12 @@ function ago(ts) {
   return fmt.format(-Math.round(s / 86400), "day");
 }
 
-export function initHub({ openChat, showToast, onOpenChange }) {
+export function initHub({ openChat, showToast, onOpenChange, openDialog }) {
   const panel = document.getElementById("hubPanel");
+  // lend the GPU to another app (#197): above the list, outside what the 3 s refresh rewrites (focus stays)
+  const lendSlot = document.getElementById("hubLend");
+  const lend = openDialog ? createGpuLend({ openDialog, toast: showToast, onChange: () => renderActivity() }) : null;
+  if (lend && lendSlot) lendSlot.append(lend.button, lend.box);
   const titleEl = document.getElementById("hubTitle");
   const body = document.getElementById("hubBody");
   const badges = document.querySelectorAll("[data-activity-badge]");
@@ -554,7 +561,9 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     titleEl.querySelector("span").textContent = which === "activity" ? t("Activity") : t("Library");
     document.querySelectorAll("[data-hub]").forEach((b) => b.classList.toggle("active", b.dataset.hub === which));
     clearInterval(timer);
+    if (lendSlot) lendSlot.hidden = which !== "activity" || !lend;
     if (which === "activity") {
+      lend?.refresh();
       libGen += 1; // the Library's pending page loads, thumbnails and object URLs go with it
       freeBlobs();
       resetLazy(body);

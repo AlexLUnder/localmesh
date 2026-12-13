@@ -156,6 +156,9 @@ function routeNotice(answer, job) {
 
 /** What a job waits for in the GPU queue, from the server's timed phases (#147). */
 function queueNote(job, mins) {
+  if (String(job.phase_detail || "").startsWith("GPU lent to")) {
+    return t(job.phase_detail) + (mins != null ? ` · ${mins} min` : ""); // lent to another app (#197)
+  }
   return `${t("Waiting for the GPU")}${job.phase_detail ? ": " + t(job.phase_detail) : ""}` + (mins != null ? ` · ${mins} min` : "");
 }
 

@@ -3576,3 +3576,38 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
   /* Fold opened: the sheet stays a reading column */
   .cite-pane { left: 50%; right: auto; width: min(640px, 100%); transform: translateX(-50%); animation: none; }
 }
+
+/* Lend the GPU to another app (#197): Settings › Diagnostics and Activity. 44 px targets everywhere. */
+.gl-btn, .gl-act { min-height: 44px; padding: 0 14px; display: inline-flex; align-items: center; gap: 6px; }
+.gl-act.primary { border-color: var(--accent); color: var(--accent); }
+.gl-box { display: flex; flex-direction: column; gap: 8px; }
+.gl-btn[hidden], .gl-box[hidden], .gl-state[hidden], .gl-idle[hidden], .gl-err[hidden], .gl-warn[hidden],
+.gl-restart[hidden] { display: none; }
+/* after `.modal .btn-ghost` (36 px): the lend controls keep the 44 px touch target in Settings too */
+.modal .gl-btn, .modal .gl-act, .modal .gl-idle-select { min-height: 44px; }
+#gpuLendDiag .gl-box.gl-has-state { margin-bottom: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
+.gl-state { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.gl-box[data-state="lent"] .gl-state { border-left: 3px solid var(--warn); padding-left: 10px; }
+.gl-box[data-state="waiting"] .gl-state { border-left: 3px solid var(--accent-2); padding-left: 10px; }
+.gl-line { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--fs-lg); min-width: 0; overflow-wrap: anywhere; }
+.gl-ico { display: inline-flex; color: var(--warn); flex-shrink: 0; }
+.gl-count { margin: 0; font-size: var(--fs-lg); color: var(--text); font-variant-numeric: tabular-nums; }
+.gl-count:empty, .gl-note:empty { display: none; }
+.gl-note { margin: 0; font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+.gl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.gl-err { margin: 0; font-size: var(--fs-sm); color: var(--err); overflow-wrap: anywhere; }
+.gl-warn { margin: 0; font-size: var(--fs-sm); color: var(--text); line-height: 1.45; overflow-wrap: anywhere;
+  padding-left: 8px; border-left: 3px solid var(--warn); }
+.gl-restart { margin: 0; font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+.gl-idle { display: flex; flex-direction: column; gap: 4px; }
+.gl-idle-label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-md); }
+.gl-idle-select { min-height: 44px; max-width: 100%; }
+.gl-idle-hint { margin: 0; font-size: var(--fs-xs); color: var(--muted); line-height: 1.45; }
+.hub-lend { display: flex; flex-direction: column; gap: 8px; padding: 12px 18px; border-bottom: 1px solid var(--border); }
+.hub-lend[hidden], .hub-lend:not(:has(> :not([hidden]))) { display: none; }
+.hub-lend .gl-btn { align-self: flex-start; }
+.pdlg-gpulend .gl-stops { color: var(--text); }
+@media (max-width: 599px) {
+  .gl-actions .gl-act { flex: 1 1 auto; justify-content: center; }
+  .hub-lend .gl-btn { align-self: stretch; justify-content: center; }
+}
