@@ -114,8 +114,8 @@ Long jobs you can trust ([1.0 plan](docs/PLAN_1.0.md), milestone 3).
 - **Stop tells the truth.** Stop is *requested* until the worker confirms it; then *stopped*, or *stop failed*
   with the reason (worker refused, unreachable, no confirmation, finished anyway).
 - **Where the time goes.** Each job records its phases: writing the prompt, queue (and what it waits for), GPU
-  switch, model load, generation, transfer, save. An estimate appears only after three measured runs of the
-  same kind and size, and says what it leaves out.
+  switch, model load, generation, transfer, save. An estimate ("Usually 2–3 min") appears only after five
+  finished jobs of the same kind and settings on that node, and says what it leaves out.
 
 ## Highlights (v0.7.0)
 

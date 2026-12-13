@@ -182,3 +182,19 @@ Results written before keys existed are "unknown version": readable, never delet
 Selection never hashes a file: it reads the digest cache (path + size + mtime), and a benchmark run fills it.
 A model served only by an external server has no local file to hash: its file name stands in, and the server's
 address and build are part of the engine. Rules out reusing a measurement after an engine update or a new upload.
+
+## D12 · 2026-12-13 · A job's time estimate is learned from this node's own comparable jobs
+
+A media job (image, video, music, printable part) is shown "Usually 2–3 min" only when this node has finished at
+least 5 comparable jobs: same kind and settings bucket (video: size, seconds and steps, i.e. draft or final; music:
+length rounded to 30 s and sung or instrumental; image: size, steps and count; part: rounds and prompt or code).
+The interval is the 10th to the 90th percentile of the newest 30 of them, rounded outwards (5 s steps under 90 s,
+whole minutes above). A sample is a completed job, never stopped, with every phase measured and no wait for a GPU
+lent to another program. It covers the job's own work once it has the GPU, GPU switch and model load included
+(the person waits for them); writing the prompt or the lyrics and the wait in the queue are left out. When every
+job ahead in the GPU queue has an estimate (and no chat answer, part or lent GPU is in the way), what is left of
+them is added and the estimate says so (`covers: "queue"`). The estimate is computed once, when the job starts (a
+song: once its length is known), sent with the job (`estimate: {low_s, high_s, samples, covers}` or null) and kept
+in the job log, so `scripts/measure_gpu_queue.py` can score it against the real time (target 8 of 10 inside).
+Replaces the #147 rule (3 runs, switch and load left out, recomputed on every poll). Rules out a number made up
+from another node, from a model card or from fewer than 5 jobs.

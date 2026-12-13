@@ -129,7 +129,8 @@ Things only the owner can do; work does not wait for them.
 
 1.0 measures: [MEASURES.md](MEASURES.md). The Search and Recovery thresholds now have scripts
 (`scripts/measure_search.py`, `scripts/measure_recovery.py`) and numbers from the reference node. First use and
-Voice are for the owner; Documents and GPU queue need the GPU node.
+Voice are for the owner; Documents needs the GPU node. GPU queue: estimates learned per node (D12) and
+`scripts/measure_gpu_queue.py`; the real run on the GPU node is pending.
 
 ## Log
 

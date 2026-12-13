@@ -1,8 +1,9 @@
 # Measures toward 1.0
 
-How two of the 1.0 thresholds in [PLAN_1.0.md](PLAN_1.0.md) ("How we measure") are measured, and what we got.
-Both scripts make a temporary LocalMesh home under `~/.cache/lm-measure`, start their own server on a loopback
-port in 18200-18299, and delete everything at the end (`--keep` keeps the home). They never touch `~/.localmesh`.
+How three of the 1.0 thresholds in [PLAN_1.0.md](PLAN_1.0.md) ("How we measure") are measured, and what we got.
+The Search and Recovery scripts make a temporary LocalMesh home under `~/.cache/lm-measure`, start their own
+server on a loopback port in 18200-18299, and delete everything at the end (`--keep` keeps the home). They never
+touch `~/.localmesh`.
 
 ## Search: 95% of searches under 300 ms, 10,000 synthetic chats
 
@@ -68,6 +69,29 @@ interrupted, and the person sends the question again.
 Not covered here: a phone going to sleep mid-answer (needs a real device), and real GPU engines (the GPU node
 checks in [PROGRESS.md](PROGRESS.md) "For the owner").
 
+## GPU queue: 8 of 10 real times inside the interval shown
+
+```
+python scripts/measure_gpu_queue.py --base http://gpu-node:8000 --token-file ~/lm-token --run music --count 10
+python scripts/measure_gpu_queue.py --base http://gpu-node:8000 --token-file ~/lm-token --run video --count 10
+python scripts/measure_gpu_queue.py --base http://gpu-node:8000 --token-file ~/lm-token --last 10   # score only
+python scripts/measure_gpu_queue.py --mock --run music --count 10 --port 18240                     # plumbing only
+```
+
+A media job gets an interval ("Usually 2–3 min") only after the node finished 5 comparable jobs (decision D12 in
+[DECISIONS.md](DECISIONS.md)); the interval shown is kept with the job. The script reads the node's
+`GET /api/jobs/estimates` (the newest finished jobs that were shown an interval, with what each really took in the
+interval's own terms) and counts how many real times fell inside, bounds included. With `--run`, it first submits
+`--count` short real jobs one at a time (music: a 30 s instrumental, no lyrics to write; video: a 1 s draft clip),
+waits for each, deletes every library item it made (also after an error or Ctrl-C, stopping a running job first),
+and scores those jobs. On a node that never made that kind of job, the first 5 get no interval and are listed as
+not scored: run it again, or with a higher `--count`. The token is read from `--token-file` (or `LOCALMESH_TOKEN`)
+and never printed; `--json FILE` also writes the scored jobs. Exit code 0 when the target is met, 1 otherwise, 2 on
+a setup error. `--mock` starts its own server on a port in 18200-18299 with stand-in engines (about a second per
+job) and a temporary home under `~/.cache/lm-eta`, deleted afterwards: it checks the plumbing, not a real GPU.
+
+**Result on the GPU node:** to be added by the maintainer (music and video, 10 jobs each).
+
 ## Thresholds not measured by these scripts
 
 | Measure | Who / where |
@@ -75,5 +99,4 @@ checks in [PROGRESS.md](PROGRESS.md) "For the owner").
 | First use (4 of 5 people under 3 minutes) | owner only: observed sessions with people new to the app |
 | Voice (latency to the first useful sentence) | owner only: 30 Italian sentences on the Fold ([VOICE_TEST.md](VOICE_TEST.md)) |
 | Documents (27/30 with a verifiable excerpt, 10 unanswerable) | needs the GPU node and its real model |
-| GPU queue (8 of 10 times inside the interval shown) | needs the GPU node and real renders |
 | Integrity | already automated: the regression tests in `pytest -q`, on every change |
