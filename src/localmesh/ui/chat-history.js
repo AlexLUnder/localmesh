@@ -9,11 +9,11 @@ import { announce } from "/assets/layout.js";
 import { lazyImage, libFileUrl, needsAuth, onDemandMedia } from "/assets/library-media.js";
 import { decorateSong } from "/assets/music-studio.js";
 import { state } from "/assets/state.js";
+import { renderAttachments } from "/assets/attachments.js";
 import {
   appShell, canvas, chatMediaPool, citations, drafts, feedInner, guardRunActive, hideResend, home_,
-  pendingModelPrefs, profileSelect, projects, promptInput, releaseChatMedia, renderAttachments,
-  scrollFeedToBottom, sessionList, setEmptyState, setOpenChatModel, settlePendingModel, showToast,
-  updateContextMeter,
+  pendingModelPrefs, profileSelect, projects, promptInput, releaseChatMedia, scrollFeedToBottom, sessionList,
+  setEmptyState, setOpenChatModel, settlePendingModel, showToast, updateContextMeter,
 } from "/assets/app.js";
 
 function renderSessions() {
