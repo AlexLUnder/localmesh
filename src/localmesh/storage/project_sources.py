@@ -13,6 +13,7 @@ reconciles it), and every project that links it sees it as missing."""
 
 from __future__ import annotations
 
+import builtins
 import hashlib
 import json
 import os
@@ -35,6 +36,15 @@ if TYPE_CHECKING:
 STATES = ("ready", "partial", "unreadable", "pending", "missing")
 #: the states whose text a project chat searches
 SEARCHABLE = ("ready", "partial")
+#: why a source is unreadable, as the model is told it (#153)
+UNREADABLE_REASONS = {
+    "scanned_pdf": "a scanned PDF with no text",
+    "encrypted": "an encrypted file",
+    "empty": "the file has no text",
+    "too_large": "the file is too large",
+    "unsupported": "a file type that is not read",
+    "parse_error": "the file could not be parsed",
+}
 #: one uploaded file at most (the request is refused above it, before anything is written)
 MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 #: sources one project may hold
@@ -169,6 +179,20 @@ class ProjectSources:
             return {str(r["kb_key"]) for r in conn.execute(
                 f"SELECT kb_key FROM project_sources WHERE project_id = ? AND state IN ({marks})",
                 (project_id, *SEARCHABLE))}
+
+    def unreadable(self, project_id: str) -> "builtins.list[tuple[str, str]]":
+        """The project's sources that could not be read, as (name, reason) for the model and Context used (#153)."""
+        out: builtins.list[tuple[str, str]] = []
+        with self.store._connect() as conn:
+            for r in conn.execute("SELECT display_name, state_detail FROM project_sources WHERE project_id = ? AND"
+                                  " state = 'unreadable' ORDER BY added_at, source_ref", (project_id,)):
+                try:
+                    detail = json.loads(r["state_detail"] or "{}")
+                except ValueError:
+                    detail = {}
+                reason = str(detail.get("reason") or "") if isinstance(detail, dict) else ""
+                out.append((str(r["display_name"]), UNREADABLE_REASONS.get(reason, "it could not be read")))
+        return out
 
     def linked_roots(self, project_id: str) -> set[str]:
         """The identities of the KB folders linked to the project."""

@@ -9,12 +9,13 @@ in the same database; the scan is brute force, fine for the few thousand chunks 
 from __future__ import annotations
 
 import array
+from dataclasses import dataclass, field
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 from pydantic import BaseModel
 
@@ -697,16 +698,178 @@ class KnowledgeBase:
                                (root_id,)).fetchone()
         return Path(str(row["root_path"])) if row else None
 
-    def format_context(self, query: str, *, top_k: int = 4, max_chars: int = 2400, scope: Scope = None) -> str:
-        hits = self.search(query, top_k=top_k, scope=scope)
-        if not hits:
-            return ""
-        parts = ["KNOWLEDGE BASE EXCERPTS (from indexed local folders):"]
-        used = len(parts[0])
+    def format_context(self, query: str, *, top_k: int = 4, max_chars: int = 2400, scope: Scope = None,
+                       unreadable: Sequence[tuple[str, str]] = (), searched: Optional[int] = None) -> "KnowledgeContext":
+        """What the model is told about the knowledge base for `query` (#153): numbered excerpts it may cite as [n],
+        and which retrieval outcome applies, so "nothing found" and "could not search" never look the same.
+
+        `unreadable` (a project chat): (name, reason) of the sources that could not be read; they are named to the
+        model, and the outcome is `unreadable` even when the other sources gave excerpts. `searched`: how many
+        sources the search covered, said in the "no results" text. A locked or failing index, or a search that
+        raises KnowledgeUnreachable (the node holding the sources does not answer), gives `unreachable` and no
+        excerpt: the model is told to say so and not to answer as if it had read the files."""
+        project = scope is not None
+        try:
+            hits = self.search(query, top_k=top_k, scope=scope)
+        except KnowledgeUnreachable as exc:
+            return KnowledgeContext.unreachable_ctx(exc.reason, exc.where, unreadable, project=project)
+        except sqlite3.Error as exc:
+            text = str(exc).lower()
+            reason = "index_locked" if ("locked" in text or "busy" in text) else "index_error"
+            return KnowledgeContext.unreachable_ctx(reason, "", unreadable, project=project)
+        excerpts: list[ContextExcerpt] = []
+        used = 0
         for h in hits:
-            block = f"[{h.source} #{h.chunk_index}]\n{h.content}"
-            if used + len(block) > max_chars:
+            name, place = shown_source_name(h.source), _locate(h.content)
+            block_len = len(h.content) + len(name) + 24
+            if excerpts and used + block_len > max_chars:
                 break
-            parts.append(block)
-            used += len(block) + 2
-        return "\n\n".join(parts) if len(parts) > 1 else ""
+            excerpts.append(ContextExcerpt(
+                n=len(excerpts) + 1, ref=public_source_ref(h.source_id or h.source), name=name,
+                page=place.get("page"), sheet=place.get("sheet"), chunk_index=h.chunk_index, text=h.content,
+                content_hash=hashlib.sha256(h.content.encode("utf-8")).hexdigest(),
+                file_sha256=_upload_sha(h.source_id)))
+            used += block_len
+        if unreadable:
+            status = "unreadable"  # said even when the other sources gave excerpts (they are still cited)
+        elif excerpts:
+            status = "ok"
+        else:
+            status = "no_results"
+        return KnowledgeContext(status=status, excerpts=excerpts, unreadable=list(unreadable), searched=searched,
+                                project=project)
+
+
+#: the retrieval outcomes (docs/design/0.10.0.md, "The three retrieval outcomes in an answer") and `ok`
+CONTEXT_STATUSES = ("ok", "no_results", "unreachable", "unreadable")
+
+_PAGE_RE = re.compile(r"--- Page (\d+) ---")
+_SHEET_RE = re.compile(r"--- Sheet: (.{1,120}?) ---")
+_UPLOAD_KEY_RE = re.compile(r"^proj:p_[0-9a-f]{16}:([0-9a-f]{64})$")
+_ABS_PATH_RE = re.compile(r"^(/|\\\\|[A-Za-z]:[\\/])")
+
+
+class KnowledgeUnreachable(Exception):
+    """The sources could not be searched: the index is locked or failing, or the node holding them does not answer.
+
+    `reason`: index_locked | index_error | peer_offline | kb_unavailable. `where`: a node or folder name for the
+    message, never a path."""
+
+    def __init__(self, reason: str, where: str = "") -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.where = where
+
+
+def public_source_ref(source_id: str) -> str:
+    """A source id that may leave the server. A file indexed on its own is keyed by its absolute path: that key
+    becomes `file:<hash of the path>` (the same file always gives the same ref, and no path is sent)."""
+    if _ABS_PATH_RE.match(source_id or ""):
+        return "file:" + hashlib.sha256(source_id.encode("utf-8")).hexdigest()[:16]
+    return source_id
+
+
+def shown_source_name(name: str) -> str:
+    """A source's name as people see it: never an absolute path (a file indexed on its own shows its file name)."""
+    if _ABS_PATH_RE.match(name or ""):
+        return re.split(r"[\\/]", name)[-1] or "file"
+    return name
+
+
+def _locate(text: str) -> dict[str, Any]:
+    """The page (PDF) or sheet (workbook) a chunk shows, when its text carries the parser's marker."""
+    out: dict[str, Any] = {}
+    page = _PAGE_RE.search(text)
+    if page:
+        out["page"] = int(page.group(1))
+    sheet = _SHEET_RE.search(text)
+    if sheet:
+        out["sheet"] = sheet.group(1).strip()
+    return out
+
+
+def _upload_sha(source_id: str) -> Optional[str]:
+    """The sha256 of a project upload as it was read (its source id carries it); None for a folder's file."""
+    m = _UPLOAD_KEY_RE.match(source_id or "")
+    return m.group(1) if m else None
+
+
+@dataclass
+class ContextExcerpt:
+    """One passage given to the model, numbered as the model may cite it ([n])."""
+
+    n: int
+    ref: str  #: the source id (public_source_ref: never an absolute path)
+    name: str  #: what people see, e.g. "docs/preventivo.pdf"
+    chunk_index: int
+    text: str  #: the whole chunk the model saw
+    content_hash: str  #: sha256 of `text`
+    page: Optional[int] = None
+    sheet: Optional[str] = None
+    file_sha256: Optional[str] = None  #: an uploaded file's sha256 when it was read
+
+    @property
+    def label(self) -> str:
+        where = f" p. {self.page}" if self.page else (f" · {self.sheet}" if self.sheet else "")
+        return f"{self.name}{where}"
+
+
+_UNREACHABLE_WHY = {
+    "index_locked": "the index is locked by another operation",
+    "index_error": "the index could not be read",
+    "peer_offline": "the node that holds them does not answer",
+    "kb_unavailable": "the knowledge base is not available on this node",
+}
+
+
+@dataclass
+class KnowledgeContext:
+    """The knowledge-base part of a turn (#153): its outcome, the numbered excerpts, and the prompt text saying both."""
+
+    status: str  #: one of CONTEXT_STATUSES
+    excerpts: list[ContextExcerpt] = field(default_factory=list)
+    reason: str = ""  #: unreachable: index_locked | index_error | peer_offline | kb_unavailable
+    where: str = ""  #: unreachable: the node or folder name
+    unreadable: list[tuple[str, str]] = field(default_factory=list)  #: (name, reason)
+    searched: Optional[int] = None  #: sources the search covered, when known
+    project: bool = False  #: a project's sources (else the node's global knowledge base)
+
+    @classmethod
+    def unreachable_ctx(cls, reason: str, where: str = "", unreadable: Sequence[tuple[str, str]] = (), *,
+                        project: bool = True) -> "KnowledgeContext":
+        return cls(status="unreachable", reason=reason, where=where, unreadable=list(unreadable), project=project)
+
+    @property
+    def text(self) -> str:
+        """The block put in the prompt. Every outcome is said plainly (as the web search does since 0.6.2)."""
+        what = "the project's sources" if self.project else "the local knowledge base"
+        parts: list[str] = []
+        if self.status == "unreachable":
+            why = _UNREACHABLE_WHY.get(self.reason, "the search failed")
+            where = f" ({self.where})" if self.where else ""
+            parts.append(
+                f"KNOWLEDGE BASE UNREACHABLE: {what}{where} could not be searched: {why}. Tell the user at the start "
+                "of your answer that their sources could not be reached, so this answer is not based on their files. "
+                "Do not say or imply that you read them, and do not say the files have no information about this.")
+        elif self.excerpts:
+            lines = [f"KNOWLEDGE BASE EXCERPTS (from {what}). When a sentence uses one, cite it as [n] right after "
+                     "that sentence, using only the numbers below; never invent a number or a source."]
+            lines += [f"[{e.n}] {e.label}\n{e.text}" for e in self.excerpts]
+            parts.append("\n\n".join(lines))
+        else:
+            count = f" ({self.searched} sources)" if self.searched else ""
+            parts.append(
+                f"KNOWLEDGE BASE: the search of {what}{count} worked but found no passage about this question. Tell "
+                "the user briefly that their files do not cover it, and do not say or imply that you read anything "
+                "in them.")
+        if self.unreadable:
+            names = "; ".join(f"{n} ({r})" if r else n for n, r in self.unreadable[:10])
+            more = f" and {len(self.unreadable) - 10} more" if len(self.unreadable) > 10 else ""
+            parts.append(
+                f"UNREADABLE SOURCES: these project files could not be read, so nothing in them was searched: "
+                f"{names}{more}. Tell the user which file could not be read; do not answer as if you knew its content.")
+        return "\n\n".join(parts)
+
+    def citations(self) -> list[dict[str, Any]]:
+        """What the chat's `done` event says about each excerpt (the UI draws the source chips from it)."""
+        return [{"n": e.n, "ref": e.ref, "label": e.label, "chunk_index": e.chunk_index} for e in self.excerpts]
