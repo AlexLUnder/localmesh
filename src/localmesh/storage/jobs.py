@@ -600,6 +600,12 @@ class JobLog:
         rows = self._exec("SELECT * FROM jobs WHERE id = ?", (job_id,))
         return self._row(rows[0]) if rows else None
 
+    def active(self, kind: str) -> list[dict[str, Any]]:
+        """The jobs of a kind still queued or running (any instance, forwarded ones included)."""
+        marks = ",".join("?" * len(ACTIVE_STATES))
+        rows = self._exec(f"SELECT * FROM jobs WHERE kind = ? AND state IN ({marks})", (kind, *sorted(ACTIVE_STATES)))
+        return [self._row(r) for r in rows]
+
     def earlier(self, limit: int = 30) -> list[dict[str, Any]]:
         """Jobs of earlier runs (other instances) that are over, newest first: what Activity shows after a restart.
         Every interrupted job that can still be retried is in it (however old); finished answers are not (their

@@ -88,17 +88,37 @@ def test_lyrics_are_counted_against_the_workers_limits() -> None:
 
 
 @pytest.mark.parametrize("text, code", [
-    ("[Verse\nla la", "broken_tag"),
-    ("la la [Chorus]", None),  # words that end with a tag on the same line are sung as written
-    ("Chorus]\nla", "broken_tag"),
-    ("[]\nla", "empty_tag"),
     ("x" * (MAX_LYRICS_CHARS + 1), "too_long"),
+    ("la la [Chorus]", None),  # words that end with a tag on the same line are sung as written
+    ("[Verse 1 - Rap]\nyo", None),
 ])
-def test_broken_lyrics_are_errors(text, code) -> None:
+def test_only_unusable_lyrics_are_errors(text, code) -> None:
     rep = check_lyrics(text, 60)
     codes = [e["code"] for e in rep["errors"]]
     assert (code in codes) if code else codes == []
     assert rep["ok"] is (code is None)
+    assert [e["code"] for e in check_lyrics("  \n", 60, required=True)["errors"]] == ["empty"]
+    assert check_lyrics("", 60)["ok"]  # empty lyrics are an instrumental unless words are required
+
+
+@pytest.mark.parametrize("text, code", [
+    ("[Verse\nla la", "broken_tag"),
+    ("Chorus]\nla", "broken_tag"),
+    ("[Verse] parole sulla stessa riga", "broken_tag"),
+    ("[]\nla", "empty_tag"),
+])
+def test_odd_tags_are_warnings_not_errors(text, code) -> None:
+    rep = check_lyrics(text, 60)
+    assert rep["ok"] and rep["errors"] == [] and code in [w["code"] for w in rep["warnings"]]
+
+
+def test_free_form_and_unicode_tags_are_tags() -> None:
+    rep = check_lyrics("[Verse 1 - Rap]\nyo\n[Pré-refrain]\nla\n[Chorus x2]\nla\n[Ritornello]\nla\n[1]\nla", 60)
+    assert rep["ok"] and rep["sections"] == ["Verse", "Pré-refrain", "Chorus", "Ritornello", "1"]
+    msgs = " ".join(w["message"] for w in rep["warnings"])
+    assert "empty" not in msgs  # a tag with text in it is never called empty
+    assert "[Chorus x2]" not in msgs and "[Verse]" not in msgs  # known tags with a suffix are known
+    assert "[Pré-refrain]" in msgs and "[Ritornello]" in msgs
 
 
 def test_advice_is_a_warning_not_an_error() -> None:
@@ -114,12 +134,53 @@ def test_the_limits_endpoint_and_bad_lyrics_are_refused_before_anything_starts(t
     client, music = _app(tmp_path)
     lim = client.get("/api/music/limits").json()
     assert lim["max_lyrics_chars"] == MAX_LYRICS_CHARS and lim["max_seconds"] == 240 and "Chorus" in lim["section_tags"]
-    r = client.post("/api/music", json={"prompt": "x", "caption": "pop", "lyrics": "[Verse\nla"})
-    assert r.status_code == 400 and "Line 1" in r.json()["detail"]
     r = client.post("/api/music", json={"prompt": "x", "caption": "pop", "lyrics": "x" * (MAX_LYRICS_CHARS + 1)})
     assert r.status_code == 422
-    assert client.post("/api/music/variants", json={"prompt": "x", "caption": "pop", "lyrics": "[]\nla"}).status_code == 400
+    r = client.post("/api/music/variants", json={"prompt": "x", "caption": "pop", "lyrics": "", "instrumental": False})
+    assert r.status_code == 400 and "lyrics" in r.json()["detail"]
     assert music.bodies == []
+
+
+@pytest.mark.parametrize("lyrics", [
+    "[Verse\nla la",                       # a tag not closed
+    "[Verse] parole sulla stessa riga",    # a tag and words on one line
+    "[]\nla",                              # an empty tag
+    "[Verse 1 - Rap]\nyo",                 # a free-form suffix
+    "[Pré-refrain]\nla\n[Ritornello]\nla",  # Unicode and unknown tags
+    "solo parole, nessun tag",
+    "",                                    # an instrumental, as before
+])
+def test_api_music_accepts_every_lyrics_it_accepted_before(tmp_path, lyrics) -> None:
+    client, music = _app(tmp_path)
+    r = client.post("/api/music", json={"prompt": "x", "caption": "pop", "lyrics": lyrics, "duration": 30})
+    assert r.status_code == 200, r.text
+    assert _wait(client, r.json()["id"])["status"] == "completed"
+    src = r.json()["id"]
+    if lyrics.strip():  # and again / another style of it too
+        assert client.post(f"/api/music/{src}/again", json={}).status_code == 200
+        assert client.post(f"/api/music/{src}/restyle", json={"caption": "rock"}).status_code == 200
+
+
+@pytest.mark.parametrize("sent, stored", [(-1, None), (2**31, 0), (2**40 + 5, (2**40 + 5) % 2**31), (0, 0),
+                                          (123, 123)])
+def test_any_int_seed_is_accepted_and_the_effective_one_stored(tmp_path, sent, stored) -> None:
+    client, music = _app(tmp_path)
+    r = client.post("/api/music", json={"prompt": "x", "caption": "pop", "lyrics": LYRICS, "seed": sent})
+    assert r.status_code == 200, r.text
+    snap = _wait(client, r.json()["id"])
+    got = music.bodies[0]["seed"]
+    assert 0 <= got <= 2**31 - 1 and snap["seed"] == got
+    if stored is not None:
+        assert got == stored
+    assert client.get(f"/api/library/{snap['id']}").json()["extra"]["seed"] == got
+
+
+def test_group_id_is_validated(tmp_path) -> None:
+    client, music = _app(tmp_path)
+    r = client.post("/api/music", json={"prompt": "x", "caption": "pop", "group_id": "../etc", "variant": "A"})
+    assert r.status_code == 422
+    ok = client.post("/api/music", json={"prompt": "x", "caption": "pop", "group_id": "grp_0123456789abcdef"})
+    assert ok.status_code == 200
 
 
 def test_lyrics_are_written_without_composing(tmp_path) -> None:
@@ -279,6 +340,125 @@ def test_keep_deletes_only_the_other_take(tmp_path) -> None:
     assert ids == {a["id"], other["id"]}
     # keeping again deletes nothing more
     assert client.post(f"/api/music/{a['id']}/keep").json()["deleted"] == []
+
+
+# -- A/B is atomic from the caller's view (review of #203) ----------------------------------------------------
+
+def _refuse(peer="gpu", text="This song is set to be made on gpu, which is offline: not sent."):
+    from localmesh.mesh.forward import Decision
+
+    return Decision("refuse", "forward_offline", peer_name=peer, refusal=text)
+
+
+def _gate(music):
+    """Songs wait for the returned event: a take stays in progress while the test looks at it."""
+    import threading
+
+    gate = threading.Event()
+    real = music.generate_song
+
+    def slow(body):
+        gate.wait(10)
+        return real(body)
+    music.generate_song = slow
+    return gate
+
+
+def test_ab_refused_for_both_answers_the_refusal_and_starts_nothing(tmp_path, monkeypatch) -> None:
+    client, music = _app(tmp_path)
+    fw = client.app.state.ctx.forwarder
+    monkeypatch.setattr(fw, "decide", lambda kind, **k: _refuse())
+    r = client.post("/api/music/variants", json={"prompt": "x", "caption": "pop", "lyrics": LYRICS})
+    assert r.status_code == 503 and r.json()["detail"] == _refuse().refusal
+    assert r.json()["error"]["type"] == "forward_refused"
+    assert client.get("/api/music").json()["data"] == [] and music.bodies == []
+
+
+def _refuse_take_b(monkeypatch, state):
+    from localmesh.mesh import forward as fwd_mod
+
+    real = fwd_mod.route
+
+    def route(fw, kind, **kw):
+        if kw["fields"].get("variant") == "B" and state["refuse"]:
+            return None, fw.refusal_response(_refuse(text="gpu refused take B.")), None
+        return real(fw, kind, **kw)
+    monkeypatch.setattr(fwd_mod, "route", route)
+
+
+def test_take_b_refused_without_a_key_stops_take_a_and_never_answers_500(tmp_path, monkeypatch) -> None:
+    client, music = _app(tmp_path)
+    gate = _gate(music)
+    _refuse_take_b(monkeypatch, {"refuse": True})
+    r = client.post("/api/music/variants", json={"prompt": "x", "caption": "pop", "lyrics": LYRICS})
+    assert r.status_code == 503, r.text
+    body = r.json()
+    a_id = body["take_a"]["id"]
+    assert "gpu refused take B." in body["detail"] and a_id in body["detail"] and "stopped" in body["detail"]
+    gate.set()
+    assert _wait(client, a_id)["status"] == "cancelled"  # no half pair left running
+
+
+def test_take_b_refused_with_a_key_names_take_a_and_a_retry_completes_the_same_pair(tmp_path, monkeypatch) -> None:
+    calls: list[str] = []
+
+    def writer(prompt):  # different words every time: B must reuse A's, never get new ones
+        calls.append(prompt)
+        return {"title": "Estate", "caption": f"italian pop {len(calls)}", "language": "it", "duration": 40,
+                "lyrics": f"[Verse]\nparole numero {len(calls)}\n"}
+    client, music = _app(tmp_path, writer)
+    state = {"refuse": True}
+    _refuse_take_b(monkeypatch, state)
+    req = {"prompt": "una canzone sull'estate"}
+    r = client.post("/api/music/variants", json=req, headers={"Idempotency-Key": "ab-retry"})
+    assert r.status_code == 207, r.text
+    part = r.json()
+    a = part["data"][0]
+    assert part["partial"] is True and part["error"]["variant"] == "B" and a["id"] in part["detail"]
+    assert a["variant"] == "A" and a["group_id"] == part["group_id"]
+    assert _wait(client, a["id"])["status"] == "completed"  # take A was kept going
+    # the cause is gone: the same request again makes take B in the same pair, with the same words and style
+    state["refuse"] = False
+    r2 = client.post("/api/music/variants", json=req, headers={"Idempotency-Key": "ab-retry"})
+    assert r2.status_code == 200, r2.text
+    out = r2.json()
+    a2, b2 = out["data"]
+    assert a2["id"] == a["id"] and a2.get("idempotent_replay") is True
+    assert out["group_id"] == part["group_id"] == b2["group_id"]
+    b_done = _wait(client, b2["id"])
+    assert b_done["status"] == "completed" and b_done["variant"] == "B"
+    ba, bb = music.bodies
+    assert ba["lyrics"] == bb["lyrics"] == "[Verse]\nparole numero 1" and ba["caption"] == bb["caption"]
+    assert ba["seed"] != bb["seed"] and calls == ["una canzone sull'estate"]  # written once
+    lib = {i["id"]: i for i in client.get("/api/library?kind=music").json()["items"]}
+    assert lib[a["id"]]["extra"]["group_id"] == lib[b2["id"]]["extra"]["group_id"] == out["group_id"]
+
+
+def test_keep_waits_for_a_take_still_made_on_a_peer(tmp_path) -> None:
+    from localmesh.mesh.forward import ForwardedJob
+
+    client, _ = _app(tmp_path)
+    ctx = client.app.state.ctx
+    out = client.post("/api/music/variants", json={"prompt": "x", "caption": "pop", "lyrics": LYRICS}).json()
+    a, b = (_wait(client, s["id"]) for s in out["data"])
+    group = out["group_id"]
+    # a third take of the group still coming back from a peer (forwarded here, this run)
+    fj = ForwardedJob(ctx.forwarder, "music_fwd_test1", "music", "gpu", session_id=None, prompt="x",
+                      body={"group_id": group, "variant": "B"}, limited=False)
+    fj.extra["group_id"] = group
+    fj.status = "running"
+    ctx.forwarder.jobs[fj.id] = fj
+    r = client.post(f"/api/music/{a['id']}/keep")
+    assert r.status_code == 409 and r.json()["detail"] == "The other take is still being made."
+    fj.status, fj.copy = "completed", "copying"  # done there, the file is still being copied here
+    assert client.post(f"/api/music/{a['id']}/keep").status_code == 409
+    del ctx.forwarder.jobs[fj.id]
+    # only the job log knows it (a forwarded take of an earlier run, still running)
+    ctx.job_log.create("music_fwd_test2", "music", state="running", request={"group_id": group, "variant": "B"})
+    assert client.post(f"/api/music/{a['id']}/keep").status_code == 409
+    ctx.job_log.update("music_fwd_test2", state="completed")
+    r = client.post(f"/api/music/{a['id']}/keep")
+    assert r.status_code == 200 and r.json()["deleted"] == [b["id"]]
 
 
 # -- the web app -------------------------------------------------------------------------------------------------

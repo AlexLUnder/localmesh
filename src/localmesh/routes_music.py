@@ -14,6 +14,7 @@ Every song stores its effective parameters (lyrics, style, duration, seed, model
 
 # no `from __future__ import annotations`: FastAPI must resolve the route signatures at runtime
 
+import hashlib
 import json
 import logging
 import re
@@ -24,8 +25,8 @@ import uuid
 from typing import Any, Optional
 
 from fastapi import HTTPException, Request
-from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from localmesh import media_chat
 from localmesh.registry.catalog import SpecialistRole
@@ -66,14 +67,33 @@ EFFECTIVE_KEYS = ("title", "caption", "lyrics", "instrumental", "language", "dur
 VARIANT_KEYS = ("group_id", "variant")
 
 _TAG_RE = re.compile(r"^\[([^\[\]]*)\]$")
-_TAG_NAME_RE = re.compile(r"^([A-Za-z][A-Za-z -]*?)(?:\s*\d+)?(?:\s*:.*)?$")
-_GROUP_RE = re.compile(r"^grp_[0-9a-f]{8,32}$")
+#: a tag's name: its leading words in any script ("Pré-refrain", "Verse"), before a number, a colon, " - ", a bracket
+#: or any other free-form suffix ("[Verse 1 - Rap]", "[Chorus x2]", "[Bridge (soft)]")
+_TAG_NAME_RE = re.compile(r"^([^\W\d_]+(?:[ '’-][^\W\d_]+)*)(?!\w)")
+GROUP_PATTERN = r"^grp_[0-9a-f]{8,32}$"
+_GROUP_RE = re.compile(GROUP_PATTERN)
 
 
-def check_lyrics(lyrics: str, duration: Optional[float] = None) -> dict:
+def _known_tag(name: str) -> bool:
+    low = name.lower()
+    return any(low == t.lower() or low.startswith(t.lower() + " ") for t in SECTION_TAGS)
+
+
+def normalize_seed(seed: Optional[int]) -> Optional[int]:
+    """Any int seed callers sent before (#156 must not refuse one): a negative one means "pick one", a larger one
+    wraps into the worker's range. The stored seed is the one the worker really got."""
+    if seed is None or isinstance(seed, bool):
+        return None
+    seed = int(seed)
+    return None if seed < 0 else seed % (MAX_SEED + 1)
+
+
+def check_lyrics(lyrics: str, duration: Optional[float] = None, *, required: bool = False) -> dict:
     """What the editor shows under the lyrics: characters, sung lines and sections against the worker's limits.
-    `errors` are refused when composing (too long, a broken section tag); `warnings` are advice (more lines than fit
-    the duration, an unknown tag, no tags at all). The web app mirrors these rules while the person types."""
+    `errors` are refused when composing, and only for input the worker cannot use: more than MAX_LYRICS_CHARS, or
+    no lyrics at all when `required` (a song with words). Everything else is a `warning`: a tag that is not alone on
+    its line or not closed, an empty tag, an unknown tag, no tags, more lines than fit the duration. Lyrics like
+    these were always sung as written, so existing callers are never refused for them. The web app mirrors this."""
     text = lyrics or ""
     lines = [ln.strip() for ln in text.splitlines()]
     sections: list[str] = []
@@ -86,20 +106,24 @@ def check_lyrics(lyrics: str, duration: Optional[float] = None) -> dict:
             continue
         m = _TAG_RE.match(ln)
         if m:
-            name_m = _TAG_NAME_RE.match(m.group(1).strip())
-            if not name_m:
-                errors.append({"code": "empty_tag", "line": n, "message": f"Line {n}: the section tag is empty."})
+            inner = m.group(1).strip()
+            if not inner:
+                warnings.append({"code": "empty_tag", "line": n, "message": f"Line {n}: the section tag is empty."})
                 continue
-            name = name_m.group(1).strip()
+            name_m = _TAG_NAME_RE.match(inner)
+            name = name_m.group(1).strip() if name_m else inner
             sections.append(name)
-            if name.lower() not in {t.lower() for t in SECTION_TAGS} and name not in unknown:
+            if not _known_tag(name) and name not in unknown:
                 unknown.append(name)
         elif ln.startswith("[") or (ln.endswith("]") and "[" not in ln):
-            errors.append({"code": "broken_tag", "line": n,
-                           "message": f"Line {n}: a section tag must be alone on its line, like [Verse]."})
+            warnings.append({"code": "broken_tag", "line": n,
+                             "message": f"Line {n}: a section tag is best alone on its line, like [Verse]."})
+            sung += 1  # sung as written
         else:
             sung += 1
     chars = len(text)
+    if required and not text.strip():
+        errors.append({"code": "empty", "message": "Write the lyrics, or choose an instrumental."})
     if chars > MAX_LYRICS_CHARS:
         errors.append({"code": "too_long", "message": f"The lyrics are {chars} characters: the limit is "
                                                       f"{MAX_LYRICS_CHARS}."})
@@ -138,13 +162,33 @@ def new_seed() -> int:
     return secrets.randbelow(MAX_SEED) + 1
 
 
-def variant_seeds(seed: Optional[int] = None) -> tuple[int, int]:
-    """Two different seeds for an A/B pair; the first is `seed` when given."""
+def variant_seeds(seed: Optional[int] = None, key: Optional[str] = None) -> tuple[int, int]:
+    """Two different seeds for an A/B pair; the first is `seed` when given. With an Idempotency-Key they come from
+    the key, so a request sent again after a partial failure makes the take it lacks with the seed it would have had."""
+    if key:
+        a = seed if seed is not None else _keyed_int(key, "A") % MAX_SEED + 1
+        b = _keyed_int(key, "B") % MAX_SEED + 1
+        return a, (b if b != a else b % MAX_SEED + 1)
     a = seed if seed is not None else new_seed()
     b = new_seed()
     while b == a:
         b = new_seed()
     return a, b
+
+
+def _keyed_int(key: str, salt: str) -> int:
+    return int(hashlib.sha256(f"music-ab:{key}#{salt}".encode()).hexdigest(), 16)
+
+
+def pair_group(key: Optional[str] = None) -> str:
+    """The group id of an A/B pair: from the Idempotency-Key when there is one (the same pair when sent again)."""
+    if key:
+        return f"grp_{hashlib.sha256(f'music-ab:{key}'.encode()).hexdigest()[:16]}"
+    return f"grp_{uuid.uuid4().hex[:16]}"
+
+
+#: what the planner settles once for both takes of a pair
+PLANNED_KEYS = ("title", "caption", "lyrics", "instrumental", "language", "duration", "bpm")
 
 #: shown with the song when the person asked for words and the chat model could not write them
 NO_LYRICS_NOTICE = "The lyrics could not be written: composed as an instrumental"
@@ -176,15 +220,21 @@ class MusicRequest(BaseModel):
     language: Optional[str] = Field(default=None, max_length=8)
     duration: Optional[float] = None
     bpm: Optional[int] = None
-    seed: Optional[int] = Field(default=None, ge=0, le=MAX_SEED)
+    #: any int (as before #156): normalized to the worker's range, negative = LocalMesh picks one (see normalize_seed)
+    seed: Optional[int] = None
     #: diffusion steps; None: the worker's default (reported back and stored)
     steps: Optional[int] = Field(default=None, ge=1, le=200)
     #: the song's title when the person set it (the lyrics editor); else the chat model's or the prompt
     title: Optional[str] = Field(default=None, max_length=120)
     #: A/B: the pair a take belongs to and which one it is (set by /api/music/variants)
-    group_id: Optional[str] = Field(default=None, max_length=40)
+    group_id: Optional[str] = Field(default=None, max_length=40, pattern=GROUP_PATTERN)
     variant: Optional[str] = Field(default=None, pattern=r"^[AB]$")
     session_id: Optional[str] = None
+
+    @field_validator("seed")
+    @classmethod
+    def _seed_in_range(cls, v: Optional[int]) -> Optional[int]:
+        return normalize_seed(v)
 
 
 #: the request fields kept for Retry and passed on unchanged
@@ -268,16 +318,18 @@ def effective_params(song: dict, body: dict, info: dict, mt: Any) -> dict:
     return out
 
 
-def _refuse_bad_lyrics(req: "MusicRequest") -> None:
-    """Lyrics the person wrote or edited are checked before anything starts: a broken tag is refused with its line."""
+def _refuse_bad_lyrics(req: "MusicRequest", *, required: bool = False) -> None:
+    """Lyrics are checked before anything starts, and refused only when the worker cannot use them (see
+    check_lyrics): what /api/music, /again and /restyle accepted before #156 is still accepted. `required`: two
+    takes asked for with words (instrumental false) and no lyrics."""
     if req.lyrics is None or req.instrumental:
         return
-    report = check_lyrics(req.lyrics, req.duration)
+    report = check_lyrics(req.lyrics, req.duration, required=required and req.instrumental is False)
     if report["errors"]:
         raise HTTPException(status_code=400, detail=report["errors"][0]["message"])
 
 
-def register(app, ctx) -> None:
+def register(app: Any, ctx: Any) -> None:
     jobs: dict[str, dict] = ctx.music_jobs
     jobs_lock = threading.Lock()
 
@@ -432,7 +484,8 @@ def register(app, ctx) -> None:
         # an allowed GPU node composes it (#151): the request goes there, the song comes back here
         fj, refused, notice = fwd_mod.route(ctx.forwarder, "music", hop=hop, fields=req.model_dump(),
                                             session_id=session_id, prompt=req.prompt.strip() or req.caption or "",
-                                            stored=stored, in_retry=ctx._in_retry(),
+                                            # take B answers the same chat request as take A: recorded once
+                                            stored=stored, in_retry=ctx._in_retry() or req.variant == "B",
                                             project_id=media_chat.project_of(req))
         if refused is not None:
             return refused
@@ -500,14 +553,51 @@ def register(app, ctx) -> None:
         return {**song, "planned": planned, "check": check_lyrics(song["lyrics"], song["duration"]),
                 "limits": limits()}
 
-    def _variants(req: MusicRequest, request: Optional[Request], hop: bool = False) -> dict:
+    def _admission(hop: bool) -> Optional[Any]:
+        """Where a new take would be made, asked once for both takes of a pair before either is queued: the
+        forward rule's refusal (its own status and message), or 404 when this node would make it and cannot."""
+        d = ctx.forwarder.decide("music", hop=hop, fetch=True)
+        if d.action == "refuse":
+            return ctx.forwarder.refusal_response(d)
+        if d.action == "local" and ctx._music_tenant() is None:
+            raise HTTPException(status_code=404, detail="Music is not set up on this node (serve --gpu-governor with "
+                                "LOCALMESH_MUSIC_PYTHON and LOCALMESH_MUSIC_DIR).")
+        return None
+
+    def _planned_of(snap: dict) -> dict:
+        """The settled fields take A was made with (its stored request; else its snapshot), for take B."""
+        row = None
+        try:
+            row = ctx.job_log.get(str(snap["id"]))
+        except Exception:
+            row = None
+        src = (row or {}).get("request") or {}
+        if not src.get("lyrics") and not src.get("caption"):
+            src = snap
+        return {k: src[k] for k in PLANNED_KEYS if src.get(k) is not None}
+
+    def _variants(req: MusicRequest, request: Optional[Request], hop: bool = False) -> Any:
         """Two takes of the same lyrics and style with different seeds, sharing a group id. The lyrics are settled
-        first (written once by the chat model when the request has none), so A and B sing the same words."""
+        first (written once by the chat model when the request has none), so A and B sing the same words.
+
+        Atomic from the caller's view: where the takes go is checked for both before either is queued, so a refusal
+        answers with its own status and nothing runs. When take B still fails after A was queued: with an
+        Idempotency-Key, A keeps going and the answer (207) names it, and the same request sent again makes B in
+        the same group with A's lyrics and style (the group and seeds come from the key, the settled fields from
+        A's stored request); without a key, A is stopped and the answer says so. Never a 500."""
         if not req.prompt.strip() and not (req.caption or "").strip():
             raise HTTPException(status_code=400, detail="Describe the music you want.")
-        _refuse_bad_lyrics(req)
+        _refuse_bad_lyrics(req, required=True)
         if req.duration is not None and not MIN_SECONDS <= req.duration <= MAX_SECONDS:
             raise HTTPException(status_code=400, detail=f"duration must be {MIN_SECONDS} to {MAX_SECONDS} seconds.")
+        key = ctx._idem_key(request, req.model_extra)
+        key_a, key_b = (f"{key}#A", f"{key}#B") if key else (None, None)
+        if not (key_a and ctx.job_log.key_job("music", key_a)):  # a pair sent again may already have its take A
+            refused = _admission(hop)
+            if refused is not None:
+                return refused
+        group_id = pair_group(key)
+        seeds = variant_seeds(req.seed, key)
         settled: dict[str, Any] = {}
 
         def fields() -> dict:  # once, and only when a take is really made (not for a key sent again)
@@ -519,28 +609,59 @@ def register(app, ctx) -> None:
                         raise HTTPException(status_code=503, detail="The lyrics could not be written: open the lyrics "
                                                                     "editor and type them, then compose the two takes.")
                     song = _clean(plan, req)
-                    settled["fields"] = {k: song[k] for k in ("title", "caption", "lyrics", "instrumental", "language",
-                                                              "duration", "bpm")}
+                    settled["fields"] = {k: song[k] for k in PLANNED_KEYS}
             return settled["fields"]
 
-        group_id = f"grp_{uuid.uuid4().hex[:16]}"
-        seeds = variant_seeds(req.seed)
-        key = ctx._idem_key(request, req.model_extra)
-        out = []
-        for letter, seed in zip("AB", seeds):
-            def make(letter: str = letter, seed: int = seed) -> Any:
-                take = req.model_copy(update={**fields(), "seed": seed, "group_id": group_id, "variant": letter})
-                return _create_music(take, hop=hop)
-            # the key's body is the request as sent (the seeds and the written lyrics are new each time)
-            out.append(ctx._idempotent("music", f"{key}#{letter}" if key else None, _lookup, make,
-                                       ctx._body_hash(req.model_copy(update={"variant": letter}))))
-        for snap in out:  # an answer the job came back with (the same key sent again): its own pair
-            if isinstance(snap, dict) and snap.get("group_id"):
-                group_id = snap["group_id"]
-        return {"object": "music.variants", "group_id": group_id, "data": out}
+        def take(letter: str, seed: int, k: Optional[str]) -> Any:
+            def make() -> Any:
+                return _create_music(req.model_copy(update={**fields(), "seed": seed, "group_id": group_id,
+                                                            "variant": letter}), hop=hop)
+            # the key's body is the request as sent (the seeds and the written lyrics are settled from it)
+            return ctx._idempotent("music", k, _lookup, make, ctx._body_hash(req.model_copy(update={"variant": letter})))
+
+        a = take("A", seeds[0], key_a)
+        if not (isinstance(a, dict) and a.get("id")):
+            return a  # refused (its own status): nothing was queued
+        if a.get("idempotent_replay"):  # sent again: B sings what A sings, in A's group
+            settled["fields"] = _planned_of(a)
+            group_id = a.get("group_id") or group_id
+        try:
+            b = take("B", seeds[1], key_b)
+        except HTTPException as exc:
+            b = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        except Exception as exc:  # never a 500 with take A left running unnamed
+            _log.warning("music: take B of %s could not start: %s", group_id, exc)
+            b = JSONResponse(status_code=502, content={"detail": f"{type(exc).__name__}: {exc}"[:300]})
+        if isinstance(b, dict) and b.get("id"):
+            return {"object": "music.variants", "group_id": group_id, "data": [a, b]}
+        return _half_pair(a, b, key, group_id)
+
+    def _half_pair(a: dict, b: Any, key: Optional[str], group_id: str) -> JSONResponse:
+        """Take A was queued and take B was refused: never a 500, and A is never left running unnamed."""
+        status = int(getattr(b, "status_code", 502) or 502)
+        try:
+            refusal = json.loads(bytes(b.body or b"{}"))
+        except Exception:
+            refusal = {}
+        why = str(refusal.get("detail") or (refusal.get("error") or {}).get("message") or "Not started.")
+        error = {"variant": "B", "status": status, "message": why, "code": (refusal.get("error") or {}).get("code")}
+        if key:
+            return JSONResponse(status_code=207, content={
+                "object": "music.variants", "group_id": group_id, "partial": True, "data": [a], "error": error,
+                "detail": f"Take A ({a['id']}) is being made; take B was not started: {why} Send the same request "
+                          "again with the same Idempotency-Key to make take B with the same lyrics and style."})
+        try:
+            stop: Any = _stop(str(a["id"]))
+            what = f"Take A ({a['id']}) was stopped, so no half pair is left."
+        except HTTPException as exc:  # it finished already
+            stop = {"status": "finished", "detail": exc.detail}
+            what = f"Take A ({a['id']}) had already finished."
+        return JSONResponse(status_code=status if 400 <= status < 600 and status != 500 else 502, content={
+            "detail": f"Take B was not started: {why} {what}", "group_id": group_id, "error": error,
+            "take_a": {"id": a["id"], "stop": stop}, "localmesh_route": refusal.get("localmesh_route")})
 
     @app.post("/api/music/variants")
-    def create_variants(req: MusicRequest, request: Request) -> dict:
+    def create_variants(req: MusicRequest, request: Request) -> Any:
         """A/B: two songs from one request, same lyrics and style, different seeds."""
         ctx._drop_session(req, request)
         return _variants(req, request, hop=fwd_mod.is_hop(request))
@@ -595,6 +716,23 @@ def register(app, ctx) -> None:
                   "language": ex.get("language"), "duration": ex.get("duration"), "steps": ex.get("steps")}
         return _remake(meta, fields, body, request)
 
+    def _group_busy(group_id: str, music_id: str) -> bool:
+        """Another take of the group is still queued, being made or coming back from a peer: here, forwarded, or
+        in the job log (a forwarded take of an earlier run)."""
+        if any(j.get("group_id") == group_id and j["id"] != music_id
+               and j.get("status") in {"queued", "writing", "in_progress"} for j in list(jobs.values())):
+            return True
+        for fj in list(getattr(ctx.forwarder, "jobs", {}).values()):
+            if fj.kind == "music" and fj.id != music_id and (fj.extra.get("group_id") == group_id
+                                                              or fj.body.get("group_id") == group_id):
+                if fj.public_status() in {"queued", "running", "copying"}:
+                    return True
+        try:
+            rows = ctx.job_log.active("music")
+        except Exception:
+            rows = []
+        return any(r.get("id") != music_id and (r.get("request") or {}).get("group_id") == group_id for r in rows)
+
     @app.post("/api/music/{music_id}/keep")
     def music_keep(music_id: str, request: Request) -> dict:
         """A/B: keep this take and delete the other one of its pair (only that one; the web app confirms first).
@@ -604,10 +742,8 @@ def register(app, ctx) -> None:
         group_id = ex.get("group_id")
         if not isinstance(group_id, str) or not _GROUP_RE.match(group_id):
             raise HTTPException(status_code=409, detail="This song is not one of two takes.")
-        busy = [j for j in list(jobs.values()) if j.get("group_id") == group_id and j["id"] != music_id
-                and j.get("status") in {"queued", "writing", "in_progress"}]
-        if busy:
-            raise HTTPException(status_code=409, detail="The other take is still being composed.")
+        if _group_busy(group_id, music_id):
+            raise HTTPException(status_code=409, detail="The other take is still being made.")
         others = ctx.library.select(kind="music", match=lambda m: (m.get("extra") or {}).get("group_id") == group_id
                                     and m.get("id") != music_id and not ctx.origin_denied(m.get("origin")))
         deleted = []
@@ -659,6 +795,9 @@ def register(app, ctx) -> None:
     @app.post("/api/music/{music_id}/cancel")
     def cancel_music(music_id: str) -> dict:
         """Stop: answered with the stop state ("stop_requested", or "stop_failed" when the worker refused)."""
+        return _stop(music_id)
+
+    def _stop(music_id: str) -> dict:
         if ctx.forwarder.get(music_id, "music") is not None:
             from localmesh.storage.jobs import JobFinished
 

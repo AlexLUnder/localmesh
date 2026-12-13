@@ -35,10 +35,13 @@ async function musicLimits() {
 let uid = 0;
 const nextId = (p) => `${p}${++uid}`;
 
-/** The same rules as the server's check_lyrics(): errors are refused when composing, warnings are advice. */
-export function checkLyrics(text, duration, limits = FALLBACK_LIMITS) {
+/** The same rules as the server's check_lyrics(): errors (only what the worker cannot use: too long, or no lyrics
+ * when `required`) are refused when composing; everything else (odd or unknown tags, no tags, too many lines) is
+ * advice, because the model sings it as written. */
+export function checkLyrics(text, duration, limits = FALLBACK_LIMITS, required = false) {
   const lines = String(text || "").split(/\r?\n/).map((l) => l.trim());
-  const known = new Set(limits.section_tags.map((s) => s.toLowerCase()));
+  const knownTags = limits.section_tags.map((s) => s.toLowerCase());
+  const isKnown = (n) => { const low = n.toLowerCase(); return knownTags.some((k) => low === k || low.startsWith(`${k} `)); };
   const sections = [];
   const errors = [];
   const warnings = [];
@@ -48,17 +51,21 @@ export function checkLyrics(text, duration, limits = FALLBACK_LIMITS) {
     if (!ln) return;
     const m = ln.match(/^\[([^[\]]*)\]$/);
     if (m) {
-      const name = (m[1].trim().match(/^([A-Za-z][A-Za-z -]*?)(?:\s*\d+)?(?:\s*:.*)?$/) || [])[1];
-      if (!name) { errors.push(`${t("Line")} ${i + 1}: ${t("the section tag is empty.")}`); return; }
-      sections.push(name.trim());
-      if (!known.has(name.trim().toLowerCase()) && !unknown.includes(name.trim())) unknown.push(name.trim());
+      const inner = m[1].trim();
+      if (!inner) { warnings.push(`${t("Line")} ${i + 1}: ${t("the section tag is empty.")}`); return; }
+      // its leading words in any script ("Pré-refrain"), before a number, a colon, " - " or any other suffix
+      const name = ((inner.match(/^(\p{L}+(?:[ '’-]\p{L}+)*)(?![\p{L}\p{N}_])/u) || [])[1] || inner).trim();
+      sections.push(name);
+      if (!isKnown(name) && !unknown.includes(name)) unknown.push(name);
     } else if (ln.startsWith("[") || (ln.endsWith("]") && !ln.includes("["))) {
-      errors.push(`${t("Line")} ${i + 1}: ${t("a section tag must be alone on its line, like [Verse].")}`);
+      warnings.push(`${t("Line")} ${i + 1}: ${t("a section tag is best alone on its line, like [Verse].")}`);
+      sung += 1; // sung as written
     } else {
       sung += 1;
     }
   });
   const chars = String(text || "").length;
+  if (required && !String(text || "").trim()) errors.push(t("Write the lyrics, or choose Instrumental."));
   if (chars > limits.max_lyrics_chars) errors.push(`${t("Too long:")} ${chars} / ${limits.max_lyrics_chars}`);
   const d = Number(duration) || 0;
   const maxLines = d > 0 ? Math.floor(d / (limits.seconds_per_line || 4)) : 0;
@@ -353,7 +360,13 @@ export async function composeTakes(start) {
     const res = await start();
     if (!res.ok) throw new Error(await errorMessage(res));
     const out = await res.json();
-    status.textContent = t("Two takes of the same lyrics and style, with different seeds. Listen, then keep one.");
+    if (out.partial) {
+      // take A is being made, take B was refused (the server says why): never a silent half pair
+      status.className = "error-text";
+      status.textContent = `${t("Only take A is being made. Take B was not started:")} ${out.error?.message || ""}`;
+    } else {
+      status.textContent = t("Two takes of the same lyrics and style, with different seeds. Listen, then keep one.");
+    }
     answer.appendChild(takesGrid(out.data || []));
   } catch (err) {
     status.className = "error-text";
@@ -479,6 +492,12 @@ export function decorateSong(container, song, opts = {}) {
       keep.disabled = true;
       try {
         const res = await apiFetch(`/api/music/${encodeURIComponent(song.id)}/keep`, { method: "POST" });
+        if (res.status === 409) {
+          const why = await errorMessage(res);
+          keep.disabled = false;
+          app.showToast?.(/still being made/.test(why) ? t("The other take is still being made: keep one when both are ready.") : why);
+          return;
+        }
         if (!res.ok) throw new Error(await errorMessage(res));
         const out = await res.json();
         keep.replaceWith(el("span", "ms-kept", t("Kept")));

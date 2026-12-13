@@ -6,8 +6,9 @@ It starts its own LocalMesh (mock mode, loopback, no token) with a fake music wo
 the demo server has neither, and drives the web app in headless Chromium:
   - music mode shows the written lyrics in an editor before anything is composed: every field labelled, section
     tag buttons, a character and line counter with the worker's limits, 44 px targets, no horizontal scroll;
-  - a broken section tag is flagged on its line and Compose refuses it; with the on-screen keyboard open (a shorter
-    viewport) the lyrics, the counter and Compose stay in view;
+  - a broken section tag is a warning on its line (sung as written, never refused); Compose refuses only lyrics the
+    worker cannot use (none at all for a song with words); with the on-screen keyboard open (a shorter viewport) the
+    lyrics, the counter and Compose stay in view;
   - two takes (A/B): side by side when the screen is wide enough, stacked on the cover screen, each playable, with
     different seeds in Details; "Keep this take" asks first and deletes only the other take;
   - "Same lyrics, another style" from a take keeps the lyrics byte for byte;
@@ -162,14 +163,15 @@ def run(browser, base: str, music: FakeMusic, name: str, size: tuple[int, int], 
     check(page.evaluate(NO_HSCROLL), f"{tag} no horizontal scroll with the editor")
     page.screenshot(path=f"{OUT}/{name}-{lang}-editor.png")
 
-    # a broken tag is flagged and refused; the tag button inserts a clean one
+    # a broken tag is a warning, not an error (the model sings it as written); no lyrics at all are refused
     lyrics.fill(LYRICS + "\n[Bridge")
-    check(editor.locator(".ms-issues .ms-error").count() == 1 and lyrics.get_attribute("aria-invalid") == "true",
-          f"{tag} a broken section tag is flagged on its line")
+    check(editor.locator(".ms-issues .ms-warn").count() >= 1 and editor.locator(".ms-issues .ms-error").count() == 0
+          and lyrics.get_attribute("aria-invalid") == "false", f"{tag} a broken section tag is a warning on its line")
+    lyrics.fill("")
     editor.locator(".ms-actions .ms-btn.primary").click()
     page.wait_for_timeout(300)
     check(len(music.bodies) == jobs_before and editor.locator(".ms-actions .ms-btn").count() == 3,
-          f"{tag} Compose refuses lyrics with a broken tag")
+          f"{tag} Compose refuses a song with words and no lyrics")
     lyrics.fill(LYRICS + "\n")
     editor.locator(".ms-tag", has_text="[Bridge]").click()
     page.keyboard.type("Un ponte sul mare")
