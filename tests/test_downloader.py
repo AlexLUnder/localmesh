@@ -231,7 +231,7 @@ def test_api_download_jobs_dedupe_shared_gguf_and_cancel(tmp_path: Path, monkeyp
     import threading
     import time
 
-    import localmesh.api as api_mod
+    import localmesh.routes_models as routes_models
     from localmesh.api import PullModelRequest, create_app
     from localmesh.hardware.profiler import HardwareTier
     from localmesh.runtime.downloader import DownloadCancelled
@@ -250,7 +250,7 @@ def test_api_download_jobs_dedupe_shared_gguf_and_cancel(tmp_path: Path, monkeyp
                 break
         raise DownloadCancelled("x")
 
-    monkeypatch.setattr(api_mod, "download_model", fake_download)
+    monkeypatch.setattr(routes_models, "download_model", fake_download)
     app = create_app(mock=True, override_tier=HardwareTier.TIER_1_CONSUMER, models_dir=tmp_path, bin_dir=tmp_path, db_path=tmp_path / "s.db")
     routes = {(r.path, tuple(sorted(getattr(r, "methods", [])))): r.endpoint for r in app.routes if hasattr(r, "endpoint")}
     pull = routes[("/api/models/pull", ("POST",))]

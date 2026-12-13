@@ -134,9 +134,9 @@ def test_excerpt_state_of_a_file_indexed_on_its_own_never_needs_its_path(tmp_pat
 
 
 def test_the_web_search_is_recorded_with_the_answer(tmp_path, monkeypatch) -> None:
-    import localmesh.api as api
+    import localmesh.chat_stream as chat_stream
 
-    monkeypatch.setattr(api, "web_search_context", lambda *_a, **_k: "WEB SEARCH: no results.")
+    monkeypatch.setattr(chat_stream, "web_search_context", lambda *_a, **_k: "WEB SEARCH: no results.")
     client, _ctx = _client(tmp_path)
     done = _done(client, "meteo domani?", "w1", web_search=True)
     data = client.get(f"/api/sessions/w1/messages/{done['message_id']}/context").json()
