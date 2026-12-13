@@ -15,6 +15,10 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-13: no silent failures (#135)
+  "Stopping…": "Arresto in corso…",
+  "Could not stop the job:": "Impossibile fermare il lavoro:",
+  "The lyrics could not be written: composed as an instrumental": "Non è stato possibile scrivere il testo: composto come brano strumentale",
   // ---- 2026-12-07: chat model variant (Models tab)
   "Chat model:": "Modello di chat:",
   "Chat model": "Modello di chat",

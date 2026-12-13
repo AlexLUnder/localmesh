@@ -44,7 +44,7 @@ from localmesh.orchestrator.handoff import StepResult
 from localmesh.orchestrator.memory import ConversationMemory
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
-from localmesh.orchestrator.web_search import format_search_context, search_web_local
+from localmesh.orchestrator.web_search import web_search_context
 from localmesh.registry.catalog import ModelRegistry, SpecialistRole
 from localmesh.runtime.media import ImageWorker, MediaError, SpeechService
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
@@ -435,10 +435,8 @@ def iter_pipeline_sse(
     if guidance:
         base_prompt = f"{guidance}\n\n{base_prompt}"
     if req.web_search:
-        web_results = search_web_local(req.prompt, max_results=5)
-        web_ctx = format_search_context(web_results)
-        if web_ctx:
-            base_prompt = f"{base_prompt}\n\n{web_ctx}"
+        # results, "no results" or "the search failed": each is said plainly, never an empty context
+        base_prompt = f"{base_prompt}\n\n{web_search_context(req.prompt, max_results=5)}"
     if req.use_kb and kb is not None:
         kb_ctx = kb.format_context(req.prompt, top_k=4)
         if kb_ctx:

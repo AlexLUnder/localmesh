@@ -285,6 +285,13 @@ export async function sendMusicPrompt(text) {
       <div class="gen-image-meta">${Math.round(job.duration || 0)} s · ${escapeHtml(instrumental ? t("Instrumental") : (job.language || "").toUpperCase())} · ${t("ready in")} ${Math.floor(secs / 60)} min ${secs % 60} s · <a href="${url}" download="${escapeHtml(fname)}">${escapeHtml(t("Download"))}</a></div>
       ${instrumental ? "" : `<details class="song-lyrics"><summary>${escapeHtml(t("Lyrics"))}</summary><pre></pre></details>`}`;
     answer.querySelector(".song-title").textContent = job.title || "";
+    if (job.notice) {
+      // e.g. the lyrics could not be written: the person asked for a song and gets an instrumental, said plainly
+      const note = document.createElement("div");
+      note.className = "step-notice";
+      note.textContent = t(job.notice);
+      answer.prepend(note);
+    }
     if (!instrumental) answer.querySelector(".song-lyrics pre").textContent = job.lyrics;
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Music not created:"))} ${escapeHtml(err.message || String(err))}</div>`;

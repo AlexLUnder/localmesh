@@ -21,6 +21,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from localmesh.registry.catalog import SpecialistRole
+from localmesh.runtime.media import evict_finished
 
 _log = logging.getLogger("localmesh.music")
 
@@ -38,6 +39,24 @@ chorus); names, brands and invented words written the way they are sung (e.g. "L
 ([Instrumental]) when the user asks for instrumental music, a beat, a background or a soundtrack."""
 
 MAX_SECONDS = 240
+
+#: shown with the song when the person asked for words and the chat model could not write them
+NO_LYRICS_NOTICE = "The lyrics could not be written: composed as an instrumental"
+
+#: words that ask for music without singing (English and Italian)
+_INSTRUMENTAL_RE = re.compile(
+    r"\b(instrumentals?|strumental[ei]|beats?|backgrounds?|soundtracks?|colonna sonora|sottofondo|lo-?fi|ambient|"
+    r"no (lyrics|vocals|words|singing)|without (lyrics|vocals|words|singing)|senza (parole|voce|testo|canto))\b",
+    re.IGNORECASE)
+
+
+def wants_instrumental(req: "MusicRequest") -> bool:
+    """True when the request clearly asks for music without words, so no lyrics are owed to the person."""
+    if req.instrumental:
+        return True
+    if req.lyrics is not None:
+        return not req.lyrics.strip() or req.lyrics.strip().lower() == "[instrumental]"
+    return bool(_INSTRUMENTAL_RE.search(f"{req.prompt} {req.caption or ''}"))
 
 
 class MusicRequest(BaseModel):
@@ -95,26 +114,37 @@ def register(app, ctx) -> None:
     jobs: dict[str, dict] = ctx.music_jobs
     jobs_lock = threading.Lock()
 
-    def _write_song(req: MusicRequest, job: dict) -> dict:
-        """The chat model plans the song; when it cannot (no model, a reply that is not JSON) the request itself
-        becomes the style caption of an instrumental, so the user still gets music."""
-        if req.caption and (req.lyrics is not None or req.instrumental):
-            return {}
+    def _plan_once(req: MusicRequest, job: dict) -> dict:
         writer = getattr(ctx, "music_writer", None)  # tests swap it
-        try:
-            if writer is not None:
-                return writer(req.prompt)
-            cancel = job["_cancel"]
-            ctx._wait_for_external(SpecialistRole.WRITER, cancel, lambda m: None)
-            spec = ctx._resolve_direct_model("localmesh-writer", False)
-            messages = [{"role": "system", "content": WRITER_SYSTEM}, {"role": "user", "content": req.prompt}]
-            payload = ctx._build_direct_payload(spec, messages, max_tokens=2000, temperature=0.7, tools=None,
-                                                tool_choice=None, stop=None, thinking=False, default_system=False)
-            reply = ctx._direct_completion(spec, payload)
-            return parse_song_json(reply["choices"][0]["message"].get("content") or "")
-        except Exception as exc:
-            _log.warning("music: the chat model did not plan the song (%s); composing from the request", exc)
-            return {}
+        if writer is not None:
+            return writer(req.prompt)
+        cancel = job["_cancel"]
+        ctx._wait_for_external(SpecialistRole.WRITER, cancel, lambda m: None)
+        spec = ctx._resolve_direct_model("localmesh-writer", False)
+        messages = [{"role": "system", "content": WRITER_SYSTEM}, {"role": "user", "content": req.prompt}]
+        payload = ctx._build_direct_payload(spec, messages, max_tokens=2000, temperature=0.7, tools=None,
+                                            tool_choice=None, stop=None, thinking=False, default_system=False)
+        reply = ctx._direct_completion(spec, payload)
+        return parse_song_json(reply["choices"][0]["message"].get("content") or "")
+
+    def _write_song(req: MusicRequest, job: dict) -> tuple[dict, bool]:
+        """The chat model plans the song: (plan, planned). When it cannot (no model, a reply that is not JSON) the
+        request itself becomes the style caption of an instrumental, so the user still gets music; a request that
+        expects words gets a second try first, and the caller says so when that fails too."""
+        if req.caption and (req.lyrics is not None or req.instrumental):
+            return {}, True
+        tries = 1 if wants_instrumental(req) else 2
+        for attempt in range(1, tries + 1):
+            if job["_cancel"].is_set():
+                break
+            try:
+                plan = _plan_once(req, job)
+                if not isinstance(plan, dict):
+                    raise ValueError("the plan is not a JSON object")
+                return plan, True
+            except Exception as exc:
+                _log.warning("music: the chat model did not plan the song (try %d of %d: %s)", attempt, tries, exc)
+        return {}, False
 
     def _snapshot(job: dict) -> dict:
         return {k: v for k, v in job.items() if not k.startswith("_")}
@@ -127,7 +157,11 @@ def register(app, ctx) -> None:
         cancel = job["_cancel"]
         try:
             job["status"] = "writing"
-            song = _clean(_write_song(req, job), req)
+            plan, planned = _write_song(req, job)
+            song = _clean(plan, req)
+            if not planned and song["instrumental"] and not wants_instrumental(req):
+                # the person asked for a song with words: never hand back an instrumental without saying so
+                song["notice"] = NO_LYRICS_NOTICE
             job.update(song)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
@@ -145,7 +179,8 @@ def register(app, ctx) -> None:
             name = "song.mp3" if media_type == "audio/mpeg" else "song.flac"
             stored = ctx._library_add("music", job["prompt"] or song["title"], {name: data}, item_id=job["id"],
                                       session_id=job.get("session_id"),
-                                      extra={k: song[k] for k in ("title", "caption", "lyrics", "language", "duration")})
+                                      extra={k: song[k] for k in ("title", "caption", "lyrics", "language", "duration",
+                                                                  "notice") if k in song})
             job["_audio"] = None if stored else (data, media_type)  # kept in memory only when the library failed
             job.update(status="completed", completed_at=int(time.time()), file=name, media_type=media_type,
                        render_s=round(time.perf_counter() - t0), library_id=job["id"] if stored else None)
@@ -168,7 +203,7 @@ def register(app, ctx) -> None:
         name = next((f for f in meta.get("files", []) if f.startswith("song.")), "song.mp3")
         return {"id": music_id, "object": "music", "status": "completed", "created_at": int(meta.get("created", 0)),
                 "prompt": meta.get("prompt"), "file": name, "library_id": music_id, "error": None,
-                **{k: ex.get(k) for k in ("title", "caption", "lyrics", "language", "duration")}}
+                **{k: ex.get(k) for k in ("title", "caption", "lyrics", "language", "duration", "notice")}}
 
     @app.post("/api/music")
     def create_music(req: MusicRequest) -> Any:
@@ -186,8 +221,7 @@ def register(app, ctx) -> None:
                "_cancel": threading.Event()}
         with jobs_lock:
             jobs[job["id"]] = job
-            while len(jobs) > 100:
-                jobs.pop(next(iter(jobs)))
+            evict_finished(jobs, 100)
         threading.Thread(target=_run, args=(job, req), daemon=True, name="music-job").start()
         return _snapshot(job)
 

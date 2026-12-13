@@ -12,7 +12,7 @@ import uuid
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from localmesh.compat import openai_error
-from localmesh.runtime.media import MediaError, fit_size, parse_multipart
+from localmesh.runtime.media import MediaError, evict_finished, fit_size, parse_multipart
 from typing import Any
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 
@@ -176,8 +176,7 @@ def register(app, ctx) -> None:
                "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}
         with ctx._video_lock:
             ctx.video_jobs[job["id"]] = job
-            while len(ctx.video_jobs) > 100:
-                ctx.video_jobs.pop(next(iter(ctx.video_jobs)))
+            evict_finished(ctx.video_jobs, 100)
         threading.Thread(target=ctx._run_video, args=(job, body), daemon=True).start()
         return ctx._video_snapshot(job)
 
@@ -245,8 +244,7 @@ def register(app, ctx) -> None:
                "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id,
                "_cancel": threading.Event()}
         ctx.image_jobs[job["id"]] = job
-        while len(ctx.image_jobs) > 50:
-            ctx.image_jobs.pop(next(iter(ctx.image_jobs)))
+        evict_finished(ctx.image_jobs, 50)
         for i in range(req.n):
             t0 = time.perf_counter()
             if job["_cancel"].is_set():  # Stop in Activity: the images already made stay

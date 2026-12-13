@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 
-from localmesh.routes_music import MusicRequest, _clean, parse_song_json
+from localmesh.routes_music import NO_LYRICS_NOTICE, MusicRequest, _clean, parse_song_json, wants_instrumental
 from localmesh.runtime.gpu_governor import GpuGovernor, MusicTenant
 
 
@@ -138,6 +138,67 @@ def test_a_chat_model_that_does_not_answer_json_still_gives_music(tmp_path) -> N
     assert snap["status"] == "completed", snap
     assert music.bodies[0]["caption"] == "epic orchestral battle music"
     assert music.bodies[0]["instrumental"] is True and music.bodies[0]["duration"] == 60
+    # words were not ruled out, so the instrumental is not handed back silently
+    assert snap["notice"] == NO_LYRICS_NOTICE
+    assert client.get(f"/api/library/{snap['id']}").json()["extra"]["notice"] == NO_LYRICS_NOTICE
+
+
+def test_the_lyrics_writer_gets_a_second_try_before_the_notice(tmp_path) -> None:
+    log: list[str] = []
+    music = FakeMusic(log)
+    asked: list[str] = []
+
+    def flaky(prompt):
+        asked.append(prompt)
+        if len(asked) == 1:
+            raise ValueError("no JSON object in the reply")
+        return {"title": "Mare", "caption": "italian pop", "language": "it", "lyrics": "[Verse]\nIl mare"}
+
+    client, _ = _app(tmp_path, music, log, flaky)
+    snap = _wait(client, client.post("/api/music", json={"prompt": "una canzone sul mare"}).json()["id"])
+    assert snap["status"] == "completed", snap
+    assert len(asked) == 2 and "notice" not in snap
+    assert music.bodies[0]["instrumental"] is False and music.bodies[0]["lyrics"].startswith("[Verse]")
+
+    def broken(prompt):
+        asked.append(prompt)
+        raise ValueError("no JSON object in the reply")
+
+    asked.clear()
+    client.app.state.ctx.music_writer = broken
+    snap = _wait(client, client.post("/api/music", json={"prompt": "una canzone sul mare"}).json()["id"])
+    assert snap["status"] == "completed" and len(asked) == 2 and snap["notice"] == NO_LYRICS_NOTICE
+
+
+def test_a_clearly_instrumental_request_keeps_the_quiet_fallback(tmp_path) -> None:
+    log: list[str] = []
+    music = FakeMusic(log)
+    asked: list[str] = []
+
+    def broken(prompt):
+        asked.append(prompt)
+        raise ValueError("no JSON object in the reply")
+
+    client, _ = _app(tmp_path, music, log, broken)
+    snap = _wait(client, client.post("/api/music", json={"prompt": "a lo-fi beat to study, instrumental"}).json()["id"])
+    assert snap["status"] == "completed", snap
+    assert len(asked) == 1 and "notice" not in snap and music.bodies[0]["instrumental"] is True
+    assert wants_instrumental(MusicRequest(prompt="musica di sottofondo per un video"))
+    assert wants_instrumental(MusicRequest(prompt="una canzone", instrumental=True))
+    assert not wants_instrumental(MusicRequest(prompt="una canzone d'amore in italiano"))
+
+
+def test_a_running_song_is_never_evicted_from_the_job_list(tmp_path) -> None:
+    log: list[str] = []
+    music = FakeMusic(log)
+    client, _ = _app(tmp_path, music, log, lambda p: {"caption": "x", "lyrics": "[Instrumental]"})
+    jobs = client.app.state.ctx.music_jobs
+    jobs["music_running"] = {"id": "music_running", "status": "in_progress", "prompt": "x"}
+    for i in range(100):
+        jobs[f"music_done{i}"] = {"id": f"music_done{i}", "status": "completed", "prompt": "x"}
+    snap = _wait(client, client.post("/api/music", json={"prompt": "instrumental"}).json()["id"])
+    assert snap["status"] == "completed"
+    assert "music_running" in jobs and "music_done0" not in jobs and len(jobs) == 100
 
 
 def test_a_node_without_music_says_so(tmp_path) -> None:
