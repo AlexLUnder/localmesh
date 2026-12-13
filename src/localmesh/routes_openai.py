@@ -5,6 +5,7 @@
 import time
 import uuid
 from fastapi.responses import JSONResponse, StreamingResponse
+from localmesh.runtime.embedder import EmbedderUnavailable
 from localmesh.compat import UnsupportedContent, aggregate_chunks, anthropic_error, anthropic_error_type, anthropic_parallel_tools, anthropic_to_openai_messages, anthropic_tool_choice_to_openai, anthropic_tools_to_openai, apply_stop_sequences, estimate_message_tokens, estimate_tokens, flatten_text, is_context_overflow, openai_error, openai_to_anthropic_response
 from localmesh.responses_api import ResponseStore, ResponsesInputError, ResponsesStreamTranslator, chat_to_response, input_to_messages, response_to_messages, text_format_to_chat, tool_choice_to_chat, tools_to_chat
 from typing import Any, Iterator
@@ -266,7 +267,7 @@ def register(app, ctx) -> None:
             t0 = time.perf_counter()
             try:
                 vecs, tokens = ctx.embedder.embed(texts, query=(req.input_type == "query"), dims=req.dimensions or 0)
-            except ctx.EmbedderUnavailable as exc:
+            except EmbedderUnavailable as exc:
                 return JSONResponse(status_code=503, content=openai_error(str(exc), status=503, err_type="server_error"))
             if ctx._record_metric is not None:
                 m = ctx.embedder.model()
