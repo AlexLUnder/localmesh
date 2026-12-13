@@ -9,7 +9,7 @@ import { trapFocus } from "/assets/layout.js";
 const HOLD_MS = 350; // a press shorter than this is a tap: recording stays on until the next tap
 const MIN_AUDIO_MS = 350;
 
-/** helpers: { showToast, sessionId(), guardRunActive(), onTurnDone(compaction) } */
+/** helpers: { showToast, sessionId(), pendingProject(sid), guardRunActive(), onTurnDone(compaction, sent, done) } */
 export function initVoice(helpers) {
   const panel = document.createElement("section");
   panel.id = "voicePanel";
@@ -148,8 +148,9 @@ export function initVoice(helpers) {
     if (turn) { turn.ac.abort(); turn = null; }
     stopPlayback();
   }
-  async function sendTurn(form, url = "/api/voice/turn") {
-    const myTurn = { ac: new AbortController(), done: false, pending: 0 };
+  async function sendTurn(form, url = "/api/voice/turn", sent = null) {
+    // sent: { sid, projectId } as the request left (the chip it carried), for the done event to settle
+    const myTurn = { ac: new AbortController(), done: false, pending: 0, sent };
     turn = myTurn;
     setState("sending");
     try {
@@ -197,7 +198,8 @@ export function initVoice(helpers) {
       if (ev.audio) enqueue(ev.audio, myTurn, span, ev);
     } else if (ev.type === "done") {
       if (ev.voice_failed) helpers.showToast(t("The voice is not available: the answer is shown as text."));
-      if (!character) helpers.onTurnDone(ev.compaction); // a character talks in its own chat, not the open one
+      // a character talks in its own chat, not the open one; ev.project_id: the project the chat really is in (#152)
+      if (!character) helpers.onTurnDone(ev.compaction, myTurn.sent, { saved: ev.saved, projectId: ev.project_id || null });
     } else if (ev.type === "error") {
       turn = null;
       stopPlayback();
@@ -241,9 +243,11 @@ export function initVoice(helpers) {
       const form = new FormData();
       form.append("file", blob, type.includes("mp4") ? "voice.m4a" : type.includes("ogg") ? "voice.ogg" : "voice.webm");
       form.append("lang", (currentLang() || "en").slice(0, 2));
-      form.append("session_id", turnSession());
+      const sent = turnSent();
+      form.append("session_id", sent.sid);
+      if (sent.projectId) form.append("project_id", sent.projectId);
       if (character) { form.append("character", character.id); if (face) form.append("face", "1"); }
-      sendTurn(form);
+      sendTurn(form, undefined, sent);
     };
     recStart = performance.now();
     recorder.start();
@@ -304,9 +308,10 @@ export function initVoice(helpers) {
     if (json) opts.headers = { "Content-Type": "application/json" };
     return apiFetch(path, opts);
   }
-  async function hfBeginUtterance() {
-    const res = await hfSend("/api/voice/live", JSON.stringify({ lang: (currentLang() || "en").slice(0, 2), session_id: turnSession(),
-      character: character ? character.id : undefined, face: face ? "1" : undefined }), true);
+  async function hfBeginUtterance(u) {
+    u.sent = turnSent();
+    const res = await hfSend("/api/voice/live", JSON.stringify({ lang: (currentLang() || "en").slice(0, 2), session_id: u.sent.sid,
+      project_id: u.sent.projectId || undefined, character: character ? character.id : undefined, face: face ? "1" : undefined }), true);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()).id;
   }
@@ -327,7 +332,7 @@ export function initVoice(helpers) {
     interrupt(); // talking over the answer stops it
     const u = { id: null, chain: null, started: performance.now() };
     hf.utter = u;
-    u.chain = hfBeginUtterance().then((id) => { u.id = id; }).catch((err) => {
+    u.chain = hfBeginUtterance(u).then((id) => { u.id = id; }).catch((err) => {
       hf.utter = null;
       helpers.showToast(t("Voice turn failed:") + " " + (err.message || err));
     });
@@ -350,7 +355,7 @@ export function initVoice(helpers) {
     hfFlush(true);
     u.chain.then(() => {
       if (!u.id) return;
-      sendTurn(null, `/api/voice/live/${u.id}/end`);
+      sendTurn(null, `/api/voice/live/${u.id}/end`, u.sent);
     });
   }
   function hfFrame(f32) {
@@ -429,6 +434,12 @@ export function initVoice(helpers) {
   let face = null;      // the character's own module: {setExpression, speak, stop, destroy}
   function faceCall(name, ...args) {
     try { face?.[name]?.(...args); } catch (err) { console.warn("face:", err); }
+  }
+  /** The chat a turn goes to, and the project chip it carries (#152): a turn that creates the open chat creates it in
+   * the project of the project home it was started from (a character's own chat has no project). */
+  function turnSent() {
+    const sid = turnSession();
+    return { sid, projectId: character ? null : (helpers.pendingProject?.(sid) || null) };
   }
   function turnSession() {
     if (!character) return helpers.sessionId();

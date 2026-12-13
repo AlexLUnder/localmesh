@@ -239,8 +239,9 @@ class StreamRunRequest(BaseModel):
     #: the chat's own model (#149): an id from /api/system "chat_models", null for Auto. Left out: the one saved
     #: with the chat. Used for this request only (never the node default); stored with the turn when given.
     model_pref: Optional[str] = Field(default=None, max_length=200)
-    #: the project a new chat is created in (#152): used only when this turn creates the chat. An existing chat
-    #: keeps its own project (moved with PATCH /api/sessions/{id}).
+    #: the project a new chat is created in (#152): used only when this turn creates the chat, and only if the
+    #: project is live (not deleted, not archived). An existing chat keeps its own project (moved with PATCH
+    #: /api/sessions/{id}). The done event says the project the chat really is in ("project_id").
     project_id: Optional[str] = Field(default=None, max_length=64)
 
 
@@ -769,6 +770,13 @@ def iter_pipeline_sse(
                 except Exception as exc:
                     _log.exception("could not save the chat turn to the session store")
                     saved, save_error = False, f"{type(exc).__name__}: {exc}"[:300]
+            # the project the chat is really in now (#152): the page's breadcrumb follows it, never the chip it sent
+            chat_project: Optional[str] = None
+            if saved and store is not None and req.session_id:
+                try:
+                    chat_project = store.session_project(req.session_id)
+                except Exception:
+                    _log.warning("could not read the project of chat %s", req.session_id)
 
             _update_run_state(
                 {
@@ -797,6 +805,7 @@ def iter_pipeline_sse(
                         "saved": saved,
                         "save_error": save_error,
                         "replaced": replaced,
+                        "project_id": chat_project,
                         "model": telemetry_payload.get("model"),
                         # the chat's model as this run read it (the web app's chip follows another device's change)
                         "model_pref": scope.pref if scope is not None else None,

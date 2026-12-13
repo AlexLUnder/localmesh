@@ -260,7 +260,8 @@ def register(app, ctx) -> None:
         # an allowed GPU node composes it (#151): the request goes there, the song comes back here
         fj, refused, notice = fwd_mod.route(ctx.forwarder, "music", hop=hop, fields=req.model_dump(),
                                             session_id=session_id, prompt=req.prompt.strip() or req.caption or "",
-                                            stored=stored, in_retry=ctx._in_retry())
+                                            stored=stored, in_retry=ctx._in_retry(),
+                                            project_id=media_chat.project_of(req))
         if refused is not None:
             return refused
         if fj is not None:
@@ -290,7 +291,8 @@ def register(app, ctx) -> None:
         job = ctx._track_job("music", job, stored)
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
         if not ctx._in_retry():  # a retry: the request is already in its chat
-            media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "")
+            media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "",
+                             media_chat.project_of(req))
         with jobs_lock:
             jobs[job["id"]] = job
             evict_finished(jobs, 100)

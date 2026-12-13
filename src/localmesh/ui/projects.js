@@ -343,36 +343,31 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     renderCrumb();
   }
 
-  /** The project a request for `sid` should create its chat in (the chip), or null. */
+  /** The project a request for `sid` should create its chat in (the chip), or null. An archived project is never
+   * applied (its new chat would vanish from the sidebar; the server refuses it too). */
   function pendingProject(sid) {
     const np = state.newChatProject;
-    return np && np.sid === sid ? np.projectId : null;
+    if (!np || np.sid !== sid) return null;
+    return archived.some((p) => p.project_id === np.projectId) ? null : np.projectId;
   }
-  /** The first turn of a chat with a chip was saved: it is a chat of the project now. */
-  function settled(sid) {
-    const pid = pendingProject(sid);
-    if (!pid) return;
-    state.newChatProject = null;
-    if (state.sessionId === sid) state.chatProjectId = pid;
+  /** The first turn of chat `sid`, sent with the chip `sentPid`, was saved and the server says the chat is in
+   * `actual` (its real project, null for none: a project deleted or archived meanwhile is not applied). The
+   * breadcrumb shows what the chat really is; the chip is cleared only if it is still the one that was sent. */
+  function settled(sid, actual, sentPid) {
+    const np = state.newChatProject;
+    if (np && np.sid === sid && np.projectId === sentPid) state.newChatProject = null;
+    if (state.sessionId === sid && !pendingProject(sid)) state.chatProjectId = actual || null;
     renderChip();
     renderCrumb();
     refresh();
   }
-  /** A chat that is not made by a chat turn (images, video, music, parts): moved into the chip's project once the
-   * server has it. */
-  async function settleByMove(sid) {
-    const pid = pendingProject(sid);
-    if (!pid) return;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ project_id: pid }),
-      }).catch(() => null);
-      if (res && res.ok) { settled(sid); return; }
-      if (res && res.status !== 404) return;
-      await new Promise((r) => setTimeout(r, 1500));
-    }
+  /** A chat made by a media request (images, video, music, parts): the server created it in the project the request
+   * carried; read where it really is (keyed by the sid and project captured at send, never the live chip). */
+  async function confirm(sid, sentPid) {
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`).catch(() => null);
+    if (!res || !res.ok) return;
+    const data = await res.json().catch(() => null);
+    if (data) settled(sid, data.project_id || null, sentPid);
   }
 
   // ---- the composer chip ----
@@ -690,13 +685,26 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     }
   }
 
+  /** Archive a project: the composer chip leaves it (a next chat is never created in an archived project), and its
+   * home, if open, gives way to the Projects page. */
+  async function archiveProject(p) {
+    const wasHome = state.view === "project" && state.viewProjectId === p.project_id;
+    const np = state.newChatProject;
+    if (!(await patchProject(p, { archived: true }, t("Project archived")))) return false;
+    if (np && state.newChatProject === np && np.projectId === p.project_id) state.newChatProject = null;
+    if (wasHome && state.view === "project" && state.viewProjectId === p.project_id) await openList({ focus: true });
+    renderChip();
+    renderCrumb();
+    return true;
+  }
+
   function projectMenu(btn, p) {
     popupMenu(btn, [
       { id: "rename", ico: "edit", label: t("Rename"), run: () => newProjectDialog({ project: p, returnTo: btn }), keepFocus: true },
       { id: "pin", ico: "pin", label: p.pinned ? t("Unpin") : t("Pin to top"),
         run: () => patchProject(p, { pinned: !p.pinned }, p.pinned ? t("Project unpinned") : t("Project pinned")) },
       { id: "archive", ico: "archive", label: p.archived ? t("Unarchive") : t("Archive"),
-        run: () => patchProject(p, { archived: !p.archived }, p.archived ? t("Project moved back to the list") : t("Project archived")) },
+        run: () => (p.archived ? patchProject(p, { archived: false }, t("Project moved back to the list")) : archiveProject(p)) },
       { divider: true },
       { id: "delete", ico: "trash", label: t("Delete…"), danger: true, run: () => deleteDialog(p, btn), keepFocus: true },
     ]);
@@ -835,7 +843,8 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
         }));
         if (!n) body.querySelector("fieldset").hidden = true;
       },
-      initial: () => document.querySelector('.pdlg input[name="projDelChats"][value="keep"]'),
+      // no chats: the choice is hidden, so focus goes to the dialog's first control instead
+      initial: () => (n ? document.querySelector('.pdlg input[name="projDelChats"][value="keep"]') : null),
       actions: [
         { id: "cancel", label: t("Cancel") },
         { id: "delete", label: t("Delete"), kind: "danger", run: async () => {
@@ -945,7 +954,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
 
   return {
     refresh, renderNav, openList, openProject, moveChat, newProjectDialog,
-    onNewChat, onChatOpened, onEmptyState, pendingProject, settled, settleByMove,
+    onNewChat, onChatOpened, onEmptyState, pendingProject, settled, confirm,
     topbarTitle, renderChip, renderCrumb, byId,
   };
 }

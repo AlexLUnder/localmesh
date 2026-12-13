@@ -22,18 +22,32 @@ FAILED = {"image": "Image not created", "video": "Video not created", "music": "
           "part": "Part not created"}
 
 
-def start(store: Any, session_id: Any, kind: str, prompt: str) -> bool:
-    """Record the request in its chat, creating the chat when it does not exist. True when it was recorded."""
+def start(store: Any, session_id: Any, kind: str, prompt: str, project_id: Any = None) -> bool:
+    """Record the request in its chat, creating the chat when it does not exist. True when it was recorded.
+
+    `project_id` (#152, the composer's project chip): the project a chat created here is born in (only when this
+    request creates the chat, and only a live project), so it is in the project from its first second, whatever the
+    page does next (New chat, a reload)."""
     if store is None or not session_id or not (prompt or "").strip():
         return False
     try:
         if not store.session_exists(session_id):
-            store.upsert_session(session_id, title=prompt)
+            pid = project_id.strip() if isinstance(project_id, str) else ""
+            if pid:
+                store.upsert_session(session_id, title=prompt, project_id=pid[:64])
+            else:
+                store.upsert_session(session_id, title=prompt)
         store.append_message(session_id, "user", prompt.strip(), telemetry={"media": kind})
         return True
     except Exception:
         _log.exception("could not record a %s request in chat %s", kind, session_id)
         return False
+
+
+def project_of(req: Any) -> Optional[str]:
+    """The `project_id` a media request carries (#152): the project its new chat is born in, or None."""
+    pid = (getattr(req, "model_extra", None) or {}).get("project_id")
+    return (pid.strip()[:64] or None) if isinstance(pid, str) else None
 
 
 def _append(store: Any, session_id: Any, content: str, telemetry: dict) -> None:

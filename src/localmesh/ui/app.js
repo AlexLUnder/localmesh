@@ -195,7 +195,7 @@ const mNavMesh = document.getElementById("mNavMesh");
 const mNavSystem = document.getElementById("mNavSystem");
 
 // media-jobs.js and dictation.js read the live session id and media flags through these
-bindMediaJobs({ media, showToast, sessionId: () => state.sessionId, scrollFeedToBottom, setEmptyState });
+bindMediaJobs({ media, showToast, sessionId: () => state.sessionId, chatJobBody, scrollFeedToBottom, setEmptyState });
 bindDictation({ media, showToast });
 // Session id of the run currently streaming (Stop must cancel THIS run even if the user navigated).
 
@@ -414,7 +414,7 @@ async function sendImagePrompt(text) {
   const t0 = performance.now();
   try {
     // with a resubmit key: a reconnect gets the first request's image instead of drawing a second one
-    const res = await submitJob("/v1/images/generations", { prompt: text, size: "1280x768", session_id: state.sessionId });
+    const res = await submitJob("/v1/images/generations", chatJobBody({ prompt: text, size: "1280x768" }));
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
       try { msg = (await res.json()).error?.message || msg; } catch (_) {}
@@ -3027,13 +3027,23 @@ canvas.onFixRequest = (prompt) => {
  * chat list shows it once the job has started and again when it ends, and a reload comes back to it. */
 function mediaTurn(send, text) {
   const sid = state.sessionId;
+  // the project chip goes with the request (chatJobBody): the server creates the chat in it when the job starts, so
+  // New chat or a reload meanwhile changes nothing. Here only the breadcrumb learns where the chat really is.
+  const pid = projects.pendingProject(sid);
   rememberSession(sid);
-  setTimeout(loadSessions, 1500);
-  // a media job creates its chat on the server when it starts: a project chip moves it in once it exists
+  setTimeout(() => { loadSessions(); if (pid) projects.confirm(sid, pid); }, 1500);
   return Promise.resolve(send(text)).finally(() => {
-    if (projects.pendingProject(sid)) projects.settleByMove(sid).finally(loadSessions);
-    else loadSessions();
+    loadSessions();
+    if (pid) projects.confirm(sid, pid);
   });
+}
+
+/** The chat fields of a media request: this chat, and the project chip when the request creates the chat (#152). */
+function chatJobBody(fields) {
+  const body = { ...fields, session_id: state.sessionId };
+  const pid = projects.pendingProject(state.sessionId);
+  if (pid) body.project_id = pid;
+  return body;
 }
 
 async function sendPrompt(text, opts = {}) {
@@ -3386,7 +3396,7 @@ async function sendChatPrompt(text, regenerate, previous) {
           `;
           renderModelNotice(botEl, timeline, payload.model);
           if (payload.saved && "model_pref" in body) settlePendingModel(body.session_id, body.model_pref);
-          if (payload.saved && body.project_id) projects.settled(body.session_id);
+          if (payload.saved && body.project_id) projects.settled(body.session_id, payload.project_id || null, body.project_id);
           // the model the chat really has now (another device may have changed it): the chip follows it
           if ("model_pref" in payload && state.sessionId === body.session_id
               && pendingModelPrefs.get(body.session_id) === undefined && (state.chatModelPref || null) === chipPrefAtSend
@@ -3708,9 +3718,12 @@ if (mNavSystem) {
 initVoice({
   showToast,
   sessionId: () => state.sessionId,
+  pendingProject: (sid) => projects.pendingProject(sid),
   guardRunActive,
-  onTurnDone: (compaction) => {
+  onTurnDone: (compaction, sent, done) => {
     if (compaction) updateContextMeter(compaction);
+    // a voice turn that carried the project chip: the breadcrumb follows the chat's real project, never the chip
+    if (sent && sent.projectId && done && done.saved) projects.settled(sent.sid, done.projectId, sent.projectId);
     restoreSession(state.sessionId); // the spoken turn is a chat turn: show it in the chat
     loadSessions();
   },

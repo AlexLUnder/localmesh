@@ -174,7 +174,7 @@ def register(app, ctx) -> None:
         # an allowed GPU node designs it (#151): the request goes there, the files come back here
         fj, refused, notice = fwd_mod.route(ctx.forwarder, "part", hop=hop, fields=req.model_dump(), session_id=chat_sid,
                                             prompt=req.prompt.strip() or "OpenSCAD part", stored=stored,
-                                            in_retry=ctx._in_retry())
+                                            in_retry=ctx._in_retry(), project_id=media_chat.project_of(req))
         if refused is not None:
             return refused
         if fj is not None:
@@ -215,7 +215,8 @@ def register(app, ctx) -> None:
         job._phases = PhaseClock(ctx.job_log, job_id)
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
         if not ctx._in_retry():  # a retry: the request is already in its chat
-            media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
+            media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part",
+                             media_chat.project_of(req))
         cad_jobs[job_id] = job
         while len(cad_jobs) > 50:
             old = cad_jobs.pop(next(iter(cad_jobs)))

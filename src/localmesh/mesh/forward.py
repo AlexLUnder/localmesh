@@ -502,7 +502,7 @@ class MediaForwarder:
 
     def start(self, kind: str, d: Decision, fields: dict[str, Any], *, session_id: Optional[str], prompt: str,
               stored: Optional[dict] = None, retryable: bool = True, not_retryable_reason: str = "",
-              in_retry: bool = False) -> tuple[Optional[ForwardedJob], Any]:
+              in_retry: bool = False, project_id: Optional[str] = None) -> tuple[Optional[ForwardedJob], Any]:
         """(job, None) once the peer took it, or (None, response) when it refused (the route returns it), or
         (None, Decision) when "prefer" falls back here (the route runs it locally and says so)."""
         assert d.peer is not None
@@ -548,7 +548,7 @@ class MediaForwarder:
                 self.job_log.phase_end(job.id, seq, item["ended_at"], item.get("duration_s"))
         job.persist()
         if not in_retry:
-            media_chat.start(self._store(), session_id, kind, prompt)
+            media_chat.start(self._store(), session_id, kind, prompt, project_id)
         with self.lock:
             self.jobs[job.id] = job
             self._evict()
@@ -1124,7 +1124,7 @@ def is_hop(request: Any) -> bool:
 
 def route(fw: MediaForwarder, kind: str, *, hop: bool, fields: dict[str, Any], session_id: Optional[str], prompt: str,
           stored: Optional[dict], retryable: bool = True, not_retryable_reason: str = "",
-          in_retry: bool = False) -> tuple[Optional[ForwardedJob], Any, Optional[str]]:
+          in_retry: bool = False, project_id: Optional[str] = None) -> tuple[Optional[ForwardedJob], Any, Optional[str]]:
     """What a media route does with a new request: (job, None, None) forwarded; (None, response, None) refused (the
     route returns the response); (None, None, notice) made here, with the notice when "prefer" fell back."""
     d = fw.decide(kind, hop=hop, fetch=True)
@@ -1133,7 +1133,7 @@ def route(fw: MediaForwarder, kind: str, *, hop: bool, fields: dict[str, Any], s
     if d.action == "refuse":
         return None, fw.refusal_response(d), None
     job, resp = fw.start(kind, d, fields, session_id=session_id, prompt=prompt, stored=stored, retryable=retryable,
-                         not_retryable_reason=not_retryable_reason, in_retry=in_retry)
+                         not_retryable_reason=not_retryable_reason, in_retry=in_retry, project_id=project_id)
     if isinstance(resp, Decision):
         return None, None, resp.notice
     return job, resp, None

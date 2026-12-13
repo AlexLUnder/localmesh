@@ -648,6 +648,34 @@ with sync_playwright() as p:
         check(kept.get("session_id") == sid_kept and kept.get("project_id") is None, f"chat {sid_kept} kept, with no project")
     page.screenshot(path=f"{SHOTS}/projects.png")
 
+    # a project with no chats: its delete dialog hides the choice, so the focus goes to a visible control; archiving
+    # it from its home takes the composer chip off it (a next chat is never created in an archived project)
+    add_btn.click()
+    page.fill("#projNameInput", "Smoke empty")
+    page.locator('.pdlg [data-action="save"]').click()
+    page.wait_for_selector(".app-shell.view-project .project-home h1", timeout=8000)
+    page.wait_for_selector("#projectChip .proj-chip", timeout=5000)
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="delete"]').click()
+    page.wait_for_selector(".pdlg-delete", timeout=3000)
+    page.wait_for_timeout(100)
+    check(page.evaluate("(() => { const a = document.activeElement; return !!a && !!a.closest('.pdlg')"
+                        " && a.getClientRects().length > 0 && a.name !== 'projDelChats'; })()"),
+          "delete dialog of a project with no chats: the focus is on a visible control")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    page.locator(".project-home .ph-more").click()
+    page.locator('.session-menu-item[data-action="archive"]').click()
+    try:
+        page.wait_for_selector(".app-shell.view-projects", timeout=8000)
+        check(True, "archiving a project from its home goes to the Projects page")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"archiving a project from its home goes to the Projects page ({exc})")
+    check(page.locator("#projectChip .proj-chip").count() == 0
+          and page.evaluate("(async () => { const m = await import('/assets/state.js');"
+                            " return m.state.newChatProject === null; })()"),
+          "archiving a project takes the composer chip off it")
+
     # Pro: "Compact context" in the + menu's Tools, reachable by keyboard; no Node.js: the 3D tile stays, disabled
     pro_ctx = browser.new_context(viewport={"width": 1280, "height": 860})
     pro_ctx.add_init_script("localStorage.setItem('lm_ux', 'pro')")
