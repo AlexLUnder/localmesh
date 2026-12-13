@@ -1826,6 +1826,10 @@ def create_app(
             state["pool"].close()
             forwarder.close()
             job_log.close()  # this instance's jobs count as gone for the next start
+            if gpu_leases is not None:
+                gpu_leases.close()  # their locks go: a stopped LocalMesh never keeps the GPU lock file
+            if gov is not None:
+                gov.close()  # and its park lock
 
     app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
     active_cancels: dict[str, threading.Event] = {}

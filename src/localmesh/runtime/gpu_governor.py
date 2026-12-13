@@ -201,8 +201,13 @@ class GpuLockFile:
                 os.rename(tmp, self.path)  # no hard links here: rename only onto a path that is free
                 self.aside.discard(tmp)
                 return
-            os.remove(tmp)
+            # the lock is back at its path: tmp is only a second name of the same file now. Forget it first, so a
+            # failed delete (Windows: a reader has it open) can never put a released lock back later.
             self.aside.discard(tmp)
+            try:
+                os.remove(tmp)
+            except OSError as exc:
+                self.log(f"could not remove the spare name {tmp} of a GPU lock that is back in place: {exc}")
         except FileNotFoundError:
             self.aside.discard(tmp)
         except OSError as exc:
@@ -688,7 +693,11 @@ class GpuGovernor:
                 self.log(f"tick failed: {exc}")
 
     def close(self) -> None:
+        """Stop the loop and never leave our park lock behind: a LocalMesh that is not started again must not
+        keep the other programs (and the node's own turn guard) waiting on it."""
         self._stop.set()
+        if self.park_lock:
+            self._drop_park_lock()
 
 
 # --------------------------------------------------------------------------------------------
@@ -946,7 +955,12 @@ class ExternalLeases:
                 self.gov.log(f"lease check failed: {exc}")
 
     def close(self) -> None:
+        """Stop the loop and remove the locks of the leases still open (only while they still name them)."""
         self._stop.set()
+        with self._mu:
+            ids = list(self.leases)
+        for lease_id in ids:
+            self._drop_lock(lease_id)
 
 
 class GpuLend:

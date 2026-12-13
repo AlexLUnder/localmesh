@@ -446,3 +446,48 @@ def test_a_lend_cut_by_a_restart_is_told_once(tmp_path) -> None:
     assert "interrupted_at" not in lend.status()
     gov2, leases2, *_ = make(lock)  # a clean start says nothing
     assert "interrupted_at" not in GpuLend(leases2, background=False).status()
+
+
+def test_a_put_back_lock_is_never_put_back_twice_when_its_spare_name_cannot_be_removed(tmp_path, monkeypatch) -> None:
+    """Re-check of #200: after the set-aside lock is linked back, a failed delete of the spare name must not keep it
+    'aside', or a lock its owner released later would be put back by a retry and stay there for good."""
+    import os
+
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = make(lock)
+    lf = gov.lockfile
+    spare = tmp_path / ".gpu.lock.drop-test"
+    spare.write_text("other-app")
+    lf.aside.add(str(spare))
+    real = os.remove
+
+    def busy(path, *a, **k):
+        if str(path) == str(spare):
+            raise PermissionError("in use")
+        real(path, *a, **k)
+
+    monkeypatch.setattr(os, "remove", busy)
+    lf.retry()
+    assert lock.read_text() == "other-app" and not lf.aside
+    monkeypatch.setattr(os, "remove", real)
+    lock.unlink()  # the owner lets go
+    lf.retry()
+    assert not lock.exists()  # never brought back
+
+
+def test_close_removes_our_park_and_lease_locks_but_no_other(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = _parked(lock)
+    assert lock.read_text() == gov.park_owner
+    gov.close()
+    assert not lock.exists()
+    gov2, leases2, *_ = make(lock)
+    lease = leases2.acquire("blender", ttl_s=100)
+    assert lock.read_text() == LEASE_LOCK_PREFIX + lease["lease_id"]
+    leases2.close()
+    assert not lock.exists()
+    lock.write_text("other-app")
+    gov3, leases3, *_ = make(lock)
+    leases3.close()
+    gov3.close()
+    assert lock.read_text() == "other-app"
