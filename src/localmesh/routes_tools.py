@@ -15,6 +15,7 @@ from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from localmesh import media_chat
 from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest
 from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
@@ -117,7 +118,10 @@ def register(app, ctx) -> None:
         job = cad_mod.CadJob(job_id, req.prompt.strip(), cad_dir / job_id, max_rounds=req.max_rounds,
                              check_size=req.check_size, bin_dir=ctx.resolved_bin_dir, code=req.code)
         chat = None if (req.code and not req.prompt.strip()) else _agent_chat_for(job)
-        job.session_id = (req.model_extra or {}).get("session_id")
+        chat_sid = (req.model_extra or {}).get("session_id")
+        job.session_id = chat_sid
+        # the chat exists before the job: a first request in a new chat creates it (with the request in it)
+        media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
         cad_jobs[job_id] = job
         while len(cad_jobs) > 50:
             old = cad_jobs.pop(next(iter(cad_jobs)))
@@ -131,6 +135,11 @@ def register(app, ctx) -> None:
                                       session_id=getattr(job, "session_id", None),
                                       extra={"report": job.report, "summary": getattr(job, "summary", "")})
                 job.library_id = stored["id"] if stored else None
+            if job.status == "done":
+                media_chat.done(ctx.store, chat_sid, "part", job.request or "OpenSCAD part",
+                                [getattr(job, "library_id", None)])
+            else:
+                media_chat.failed(ctx.store, chat_sid, "part", job.error, cancelled=job.status == "cancelled")
 
         threading.Thread(target=_run_and_keep, daemon=True).start()
         return job.snapshot()
@@ -166,10 +175,18 @@ def register(app, ctx) -> None:
                         headers={"Content-Disposition": f'attachment; filename="{nice}.{name.split(".")[1]}"'})
 
     # -- library and jobs overview (the backend of the Activity and Library views) ----------------
+    def _mark_chats(entries: list) -> None:
+        """session_exists on each entry made in a chat: "Open chat" says so when that chat was deleted."""
+        alive = media_chat.existing_sessions(ctx.store, (e.get("session_id") for e in entries))
+        for e in entries:
+            if e.get("session_id"):
+                e["session_exists"] = e["session_id"] in alive
+
     @app.get("/api/library")
     def library_list(kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
                      before: Optional[float] = None) -> dict:
         items = ctx.library.list(kind=kind, session_id=session_id, limit=limit, before=before)
+        _mark_chats(items)
         return {"items": items, "next_before": items[-1]["created"] if len(items) >= max(1, limit) else None}
 
     @app.get("/api/library/{item_id}")
@@ -180,6 +197,7 @@ def register(app, ctx) -> None:
             meta = None
         if meta is None:
             raise HTTPException(status_code=404, detail="No such item.")
+        _mark_chats([meta])
         return meta
 
     @app.get("/api/library/{item_id}/files/{name}")
@@ -240,6 +258,7 @@ def register(app, ctx) -> None:
                     out.append({"id": sid, "kind": "chat", "status": "running", "title": str(run.get("prompt") or "")[:120],
                                 "created_at": int(run.get("started_at") or 0), "progress": None, "session_id": sid,
                                 "error": None})
+        _mark_chats([x for x in out if x["status"] not in {"running", "queued", "pending"}])  # a new chat's first answer
         out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         running = sum(1 for x in out if x["status"] in {"running", "queued", "pending"})
         gpu = ctx.gov.status() if ctx.gov is not None else None

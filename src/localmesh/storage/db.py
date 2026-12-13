@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from localmesh.runtime.downloader import default_localmesh_dir
 
@@ -251,6 +251,23 @@ class SessionStore:
                 (limit,),
             ).fetchall()
         return [dict(r) for r in rows]
+
+    def session_exists(self, session_id: str) -> bool:
+        with self._connect() as conn:
+            return conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone() is not None
+
+    def existing_sessions(self, session_ids: Iterable[str]) -> set[str]:
+        """The ones of these session ids that exist."""
+        ids = list(dict.fromkeys(session_ids))
+        found: set[str] = set()
+        with self._connect() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows = conn.execute(
+                    f"SELECT session_id FROM sessions WHERE session_id IN ({','.join('?' * len(chunk))})", chunk
+                ).fetchall()
+                found.update(r[0] for r in rows)
+        return found
 
     def get_session(self, session_id: str) -> Optional[dict]:
         with self._connect() as conn:

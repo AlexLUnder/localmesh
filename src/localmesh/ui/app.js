@@ -1761,7 +1761,7 @@ async function loadSessions() {
 async function restoreSession(sid) {
   if (sid !== state.sessionId && guardRunActive()) return;
   const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
-  if (!res.ok) return;
+  if (!res.ok) return res.status === 404 ? "missing" : undefined;
   const data = await res.json();
   state.sessionId = data.session_id;
   updateContextMeter(data.compaction || { used_chars: 0 });
@@ -1788,8 +1788,14 @@ async function restoreSession(sid) {
     card.timeline.remove();
     card.telemetryEl.remove();
     card.answerEl.style.color = "";
-    card.answerEl.appendChild(renderMarkdown(m.content, showToast));
-    card.setFinal(m.content);
+    const media = mediaResultText(m);
+    // a media result is not a chat answer: Regenerate would re-ask the image/song request as a chat question
+    if (m.telemetry && m.telemetry.media) card.botEl.querySelector(".regen-msg-btn")?.remove();
+    card.answerEl.appendChild(renderMarkdown(media ?? m.content, showToast));
+    card.setFinal(media ?? m.content);
+    // an image, video, song or part made here: the library item takes this place (restoreLibraryItems)
+    const libIds = (m.telemetry && m.telemetry.library_ids) || [];
+    if (libIds.length) card.botEl.dataset.libraryIds = libIds.join(" ");
     if (m.artifacts && m.artifacts.length) {
       canvas.register(m.artifacts, false);
       appendArtifactCards(card.answerEl, m.artifacts);
@@ -1811,6 +1817,14 @@ function lastSession() {
   try { return localStorage.getItem(LAST_SESSION_KEY) || ""; } catch (_) { return ""; }
 }
 
+// a media result saved by the server (media_chat.py): failures in the UI's language, results as saved
+const MEDIA_FAILED = { image: "Image not created:", video: "Video not created:", music: "Music not created:", part: "Part not created:" };
+function mediaResultText(m) {
+  const tm = m.telemetry || {};
+  if (!tm.media || !MEDIA_FAILED[tm.media] || (tm.status !== "failed" && tm.status !== "cancelled")) return null;
+  return `${t(MEDIA_FAILED[tm.media])} ${tm.status === "cancelled" ? t("stopped") : tm.error || ""}`;
+}
+
 async function restoreLibraryItems(sid) {
   let items = [];
   try {
@@ -1819,14 +1833,19 @@ async function restoreLibraryItems(sid) {
   } catch (_) { return; }
   // each image, video or part goes back where it was made among the chat's messages (not all at the bottom)
   const msgs = [...feedInner.querySelectorAll(".msg[data-ts]")];
+  const placed = new Set();
   items.reverse().forEach((item) => {
     const el = renderLibraryItem(item);
     const at = Number(item.created) || 0;
     el.dataset.ts = String(at);
-    const next = at ? msgs.find((m) => Number(m.dataset.ts) > at) : null;
+    // the result message saved with the chat says where it goes; older items go by time
+    const marker = msgs.find((m) => (m.dataset.libraryIds || "").split(" ").includes(item.id));
+    const next = marker || (at ? msgs.find((m) => Number(m.dataset.ts) > at) : null);
+    if (marker) placed.add(marker);
     if (next) feedInner.insertBefore(el, next);
     else feedInner.appendChild(el);
   });
+  placed.forEach((m) => m.remove()); // the item replaces its "🎵 title" line (kept when the item was deleted)
   if (items.length) scrollFeedToBottom(true);
 }
 
@@ -2379,6 +2398,14 @@ canvas.onFixRequest = (prompt) => {
   sendPrompt(t(prompt)); // in the UI language, so the model answers in it too
 };
 
+/** A media request is a chat turn too: the server saves it in this chat (creating the chat if it is new), so the
+ * chat list shows it once the job has started and again when it ends, and a reload comes back to it. */
+function mediaTurn(send, text) {
+  rememberSession(state.sessionId);
+  setTimeout(loadSessions, 1500);
+  return Promise.resolve(send(text)).finally(loadSessions);
+}
+
 async function sendPrompt(text, opts = {}) {
   if (!text.trim()) return;
   const regenerate = Boolean(opts.regenerate);
@@ -2386,19 +2413,19 @@ async function sendPrompt(text, opts = {}) {
   if (regenerate) return sendChatPrompt(text, regenerate, previous);
   if (imageModeToggle && imageModeToggle.checked && media.images) {
     consumeOneShotMode(imageModeToggle);
-    return sendImagePrompt(text.trim());
+    return mediaTurn(sendImagePrompt, text.trim());
   }
   if (cadModeToggle && cadModeToggle.checked) {
     consumeOneShotMode(cadModeToggle);
-    return sendCadPrompt(text.trim());
+    return mediaTurn(sendCadPrompt, text.trim());
   }
   if (videoModeToggle && videoModeToggle.checked && media.video) {
     consumeOneShotMode(videoModeToggle);
-    return sendVideoPrompt(text.trim());
+    return mediaTurn(sendVideoPrompt, text.trim());
   }
   if (musicModeToggle && musicModeToggle.checked && media.music) {
     consumeOneShotMode(musicModeToggle);
-    return sendMusicPrompt(text.trim());
+    return mediaTurn(sendMusicPrompt, text.trim());
   }
   return sendChatPrompt(text, false, []);
 }
@@ -2951,7 +2978,9 @@ initPalette();
 
 // Activity (jobs) and Library (everything made), in a panel over the chat
 const hub = initHub({
-  openChat: (sid) => restoreSession(sid),
+  openChat: async (sid) => {
+    if ((await restoreSession(sid)) === "missing") showToast(t("The chat of this item no longer exists"));
+  },
   showToast,
   onOpenChange: (open) => {
     if (open) { closeModal(); appShell.classList.remove("mobile-drawer-open"); setMobileNavActive(null); }
