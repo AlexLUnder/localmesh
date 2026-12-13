@@ -3155,6 +3155,8 @@ async function sendChatPrompt(text, regenerate, previous) {
   // may have changed it). Regenerate goes the same way.
   const pendingPref = pendingModelPrefs.get(state.sessionId);
   if (pendingPref !== undefined) body.model_pref = pendingPref || null;
+  // the chip as it was when this message left: the done event only corrects it if the user did not change it meanwhile
+  const chipPrefAtSend = state.chatModelPref || null;
 
   const chips = {};
   let streamedText = "";
@@ -3339,7 +3341,8 @@ async function sendChatPrompt(text, regenerate, previous) {
           if (payload.saved && "model_pref" in body) settlePendingModel(body.session_id, body.model_pref);
           // the model the chat really has now (another device may have changed it): the chip follows it
           if ("model_pref" in payload && state.sessionId === body.session_id
-              && pendingModelPrefs.get(body.session_id) === undefined && (payload.model_pref || null) !== state.chatModelPref) {
+              && pendingModelPrefs.get(body.session_id) === undefined && (state.chatModelPref || null) === chipPrefAtSend
+              && (payload.model_pref || null) !== state.chatModelPref) {
             state.chatModelPref = payload.model_pref || null;
             renderWorkModeChip();
           }
