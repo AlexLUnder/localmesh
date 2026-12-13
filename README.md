@@ -351,7 +351,9 @@ are reached by naming them in a request. The catalog has `qwen4-cyber` (Qwen4 wi
 security prompts, Apache-2.0) for this: measured on an RTX 4090 at 128K context it takes 22.1 GB and runs at about
 100 tok/s. Its GGUF has no MTP layers, so it runs without speculative decoding.
 
-To make the alternate model answer for the main one everywhere (the web app's chat, and OpenAI, Anthropic, Ollama endpoints, agents, apps), pick it under Settings → Models → Chat model, or set `LOCALMESH_GPU_ALT_DEFAULT=1`, or `POST /api/gpu/variant {"default": "alt"}` (`"main"` to switch back); `GET /api/gpu` shows it. Requests with images stay on the main model (the alternate one has no vision).
+To make the alternate model the node default (the web app's chats on Auto, and OpenAI, Anthropic, Ollama endpoints, agents, apps), pick it under Settings → Models → Default for this node, or set `LOCALMESH_GPU_ALT_DEFAULT=1`, or `POST /api/gpu/variant {"default": "alt"}` (`"main"` to switch back); `GET /api/gpu` shows it. Requests with images stay on the main model (the alternate one has no vision).
+
+Each chat can also choose its own model in the composer's chip (Auto, the main model or any alternate): it is saved with the chat (`PATCH /api/sessions/{id} {"model_pref": "qwen4-abliterated"}`, `null` for Auto; the choices are `chat_models` in `GET /api/system`) and used for that chat's requests only, through the GPU turn of that model, without changing the node default. If the chosen model is gone or cannot load, the answer comes from Auto and says so.
 
 Catalog entries marked `explicit_only` (such as `qwen4-abliterated`) are never picked for a role or a pipeline
 step: agents keep the main model unless they ask for the other by name. Its output goes to

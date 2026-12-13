@@ -52,6 +52,17 @@ with sync_playwright() as p:
             d.accept()
 
     page.on("dialog", on_dialog)
+    # the composer's model chip must never change the node default (#149)
+    variant_posts: list[str] = []
+    stream_bodies: list[str] = []
+
+    def on_request(r):
+        if "/api/gpu/variant" in r.url:
+            variant_posts.append(r.url)
+        if r.url.endswith("/api/run/stream"):
+            stream_bodies.append(r.post_data or "")
+
+    page.on("request", on_request)
 
     page.goto(BASE + "/", wait_until="networkidle")
     page.wait_for_timeout(1500)
@@ -329,13 +340,16 @@ with sync_playwright() as p:
     except Exception as exc:  # noqa: BLE001
         check(False, f"attachment chip with × ({exc})")
 
+    check(page.locator("#workModeLabel").inner_text().strip() == "Auto", "a new chat's chip shows Auto")
     page.locator("#workModeBtn").click()
     page.wait_for_selector("#workModeMenu.open", timeout=2000)
-    check(page.locator("#workModeMenu [data-profile]").count() == 4 and page.locator("#workModeMenu [data-variant]").count() >= 1,
-          "work-mode chip menu: Mode (4) and Model sections")
+    model_items = page.locator("#workModeMenu [data-model-pref]")
+    check(page.locator("#workModeMenu [data-profile]").count() == 4 and model_items.count() >= 2
+          and model_items.first.get_attribute("data-model-pref") == "",
+          "work-mode chip menu: Mode (4) and Model sections, Auto first")
     page.locator('#workModeMenu [data-profile="developer"]').click()
     check(page.evaluate("document.getElementById('profileSelect').value") == "developer"
-          and page.locator("#workModeLabel").inner_text().strip() == "Developer", "work-mode chip sets #profileSelect")
+          and page.locator("#workModeLabel").inner_text().strip() == "Developer · Auto", "work-mode chip sets #profileSelect")
     page.locator("#workModeBtn").click()
     page.locator('#workModeMenu [data-profile="general"]').click()
 
@@ -356,6 +370,58 @@ with sync_playwright() as p:
         check(True, "the draft comes back when its chat is opened again")
     except Exception as exc:  # noqa: BLE001
         check(False, f"the draft comes back when its chat is opened again ({exc})")
+
+    # the chat's own model (#149): saved with the chat, a new chat on Auto, back when the chat is opened again
+    try:
+        page.locator("#workModeBtn").click()
+        page.wait_for_selector("#workModeMenu.open", timeout=2000)
+        first = page.locator('#workModeMenu [data-model-pref]:not([data-model-pref=""])').first
+        model_id = first.get_attribute("data-model-pref")
+        model_name = first.locator(".wm-label").inner_text().strip()
+        variant_before = page.evaluate("document.getElementById('variantSelect').value")
+        first.click()
+        page.wait_for_function(f"document.getElementById('workModeLabel').textContent.trim() === {model_name!r}", timeout=3000)
+        saved = page.evaluate("""async (sid) => { const { apiFetch } = await import('/assets/api.js');
+            return (await (await apiFetch('/api/sessions/' + encodeURIComponent(sid))).json()).model_pref; }""", draft_sid)
+        check(saved == model_id, f"choosing a model saves it for this chat ({saved!r})")
+        check(page.evaluate("document.getElementById('variantSelect').value") == variant_before and not variant_posts,
+              "the chat's model leaves the node default alone (no /api/gpu/variant)")
+        page.locator("#newChatBtn").click()
+        page.wait_for_timeout(300)
+        check(page.locator("#workModeLabel").inner_text().strip() == "Auto", "a brand-new chat starts on Auto")
+        page.locator(f'#sessionList .session-item[data-sid="{draft_sid}"] .session-open, #sessionList [data-sid="{draft_sid}"]').first.click()
+        page.wait_for_function(f"document.getElementById('workModeLabel').textContent.trim() === {model_name!r}", timeout=5000)
+        check(True, "switching back to a chat restores its model")
+        page.locator("#workModeBtn").click()
+        page.locator('#workModeMenu [data-model-pref=""]').click()
+        page.wait_for_function("document.getElementById('workModeLabel').textContent.trim() === 'Auto'", timeout=3000)
+        # a chat with no message yet: the choice waits beside its draft and is saved with the first turn
+        page.locator("#newChatBtn").click()
+        page.wait_for_timeout(300)
+        new_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+        page.locator("#workModeBtn").click()
+        page.locator(f'#workModeMenu [data-model-pref="{model_id}"]').click()
+        pending = page.evaluate(f"localStorage.getItem('lm_model_pref:{new_sid}')")
+        check(pending is not None and model_id in pending, "a new chat's model waits beside its draft (no request yet)")
+        page.fill("#promptInput", "first message with a chosen model")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+        page.wait_for_timeout(500)
+        saved_new = page.evaluate("""async (sid) => { const { apiFetch } = await import('/assets/api.js');
+            return (await (await apiFetch('/api/sessions/' + encodeURIComponent(sid))).json()).model_pref; }""", new_sid)
+        check(saved_new == model_id and page.evaluate(f"localStorage.getItem('lm_model_pref:{new_sid}')") is None,
+              f"the first turn saves the new chat's model ({saved_new!r})")
+        check('"model_pref"' in stream_bodies[-1], "the first request carries the new chat's pending model")
+        page.fill("#promptInput", "second message, model already saved")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
+        page.wait_for_timeout(300)
+        check('"model_pref"' not in stream_bodies[-1], "once saved, the server's choice applies (not this device's copy)")
+        page.evaluate("document.getElementById('appShell').classList.remove('canvas-open')")  # the sidebar back
+        page.locator(f'#sessionList .session-item[data-sid="{draft_sid}"] .session-open, #sessionList [data-sid="{draft_sid}"]').first.click()
+        page.wait_for_function("document.getElementById('workModeLabel').textContent.trim() === 'Auto'", timeout=5000)
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"the chat's own model ({exc})")
 
     # resend: the stream fails (409), the prompt is kept, Resend sends it once
     page.fill("#promptInput", "")

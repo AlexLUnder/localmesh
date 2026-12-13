@@ -55,6 +55,15 @@ class GpuBusy(RuntimeError):
     """The lease could not be had in time (or was cancelled)."""
 
 
+class TenantStartError(RuntimeError):
+    """The tenant taking the card could not be started (its prepare() failed): not the previous holder's stop."""
+
+    def __init__(self, tenant: str, cause: BaseException) -> None:
+        super().__init__(str(cause) or type(cause).__name__)
+        self.tenant = tenant
+        self.cause = cause
+
+
 class GpuGovernor:
     def __init__(
         self,
@@ -304,7 +313,10 @@ class GpuGovernor:
                 self.janitor.free(everything=True)
             if on_phase is not None:
                 _tell(on_phase, "load", to)
-            self.tenants[to].prepare()
+            try:
+                self.tenants[to].prepare()
+            except Exception as exc:
+                raise TenantStartError(to, exc) from exc
             ok = True
         finally:
             with self._cv:

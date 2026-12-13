@@ -853,6 +853,10 @@ function applySystemData(data) {
   }
 
   renderVariant(data.variant);
+  if (Array.isArray(data.chat_models)) {
+    state.chatModels = data.chat_models;
+    renderWorkModeChip();
+  }
 
   const gpuShort = hw.gpus.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : `CPU (${hw.ram_total_gb} GB)`;
   const readyCount = data.specialists.filter((s) => s.downloaded).length;
@@ -1828,7 +1832,8 @@ tierSelect.addEventListener("change", async () => {
   showToast(`Active profile: ${data.hardware.tier_label}`);
 });
 
-// Which chat model answers: the main one or the alternate one the node offers (e.g. an abliterated variant).
+// The node default (Settings · Models): which chat model answers when a chat is on Auto, and for IDEs and the API
+// (/v1). The composer never changes it: each chat has its own model (#149), chosen in the work-mode chip.
 const variantSelect = document.getElementById("variantSelect");
 function renderVariant(v) {
   const row = document.getElementById("variantRow");
@@ -1849,14 +1854,115 @@ variantSelect?.addEventListener("change", async () => {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
     renderVariant(data);
-    showToast(want === "alt" ? t("The chat now uses the alternate model") : t("The chat now uses the main model"));
+    showToast(want === "alt" ? t("This node now defaults to the alternate model") : t("This node now defaults to the main model"));
+    loadSystemInfo(); // the chat models' "default" mark moves with it
   } catch (err) {
     variantSelect.value = want === "alt" ? "main" : "alt";
     showToast(t("Could not change the chat model:") + " " + (err.message || err));
   }
 });
 
-// ---- The work-mode chip in the composer (#141): Mode (#profileSelect) and Model (#variantSelect and its node) ----
+// ---- The chat's own model (#149): per chat, saved with it, Auto for a new chat; never the node default ----
+/**
+ * Models chosen in chats the server does not have yet (no message sent, or the first turn not saved), kept in
+ * localStorage["lm_model_pref:<sessionId>"] beside the chat's draft: sent with the next request (the server saves
+ * it when that turn creates the chat), else PATCHed once the chat exists. "" means Auto; undefined: nothing pending.
+ */
+const MODEL_PREF_PREFIX = "lm_model_pref:";
+const pendingModelPrefs = {
+  get(sid) {
+    try {
+      const raw = localStorage.getItem(MODEL_PREF_PREFIX + sid);
+      if (raw === null) return undefined;
+      const v = JSON.parse(raw);
+      return typeof v?.id === "string" ? v.id : undefined;
+    } catch (_) { return undefined; }
+  },
+  set(sid, id) {
+    try {
+      localStorage.setItem(MODEL_PREF_PREFIX + sid, JSON.stringify({ id: id || "", at: Date.now() }));
+      const keys = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith(MODEL_PREF_PREFIX)) keys.push(k);
+      }
+      if (keys.length > 40) {
+        const at = (k) => { try { return Number(JSON.parse(localStorage.getItem(k))?.at) || 0; } catch (_) { return 0; } };
+        keys.sort((x, y) => at(x) - at(y)).slice(0, keys.length - 40).forEach((k) => localStorage.removeItem(k));
+      }
+    } catch (_) { /* storage full or blocked: kept for this page only */ }
+  },
+  delete(sid) {
+    try { localStorage.removeItem(MODEL_PREF_PREFIX + sid); } catch (_) {}
+  },
+};
+function chatModelById(id) {
+  return (state.chatModels || []).find((m) => m.id === id) || null;
+}
+function chatModelLabel() {
+  if (!state.chatModelPref) return t("Auto");
+  const m = chatModelById(state.chatModelPref);
+  return m ? m.name : state.chatModelPref;
+}
+/** The open chat changed (opened, new, restored): its model comes with it (a pending choice first). */
+function setOpenChatModel(pref) {
+  const pending = pendingModelPrefs.get(state.sessionId);
+  state.chatModelPref = (pending !== undefined ? pending : pref) || null;
+  renderWorkModeChip();
+}
+/** PATCH the chat's model. True when saved; false when the chat is not on the server yet (kept pending). */
+async function saveChatModel(sid, id) {
+  const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model_pref: id || null }),
+  });
+  if (res.status === 404) {
+    pendingModelPrefs.set(sid, id);
+    return false;
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  pendingModelPrefs.delete(sid);
+  const row = (state.allSessions || []).find((s) => s.session_id === sid);
+  if (row) row.model_pref = id || null;
+  return true;
+}
+async function chooseChatModel(id) {
+  const sid = state.sessionId;
+  const prev = state.chatModelPref;
+  state.chatModelPref = id || null;
+  renderWorkModeChip();
+  // a chat the server does not have yet (no message, or its first answer still running or not saved): the choice
+  // waits in pendingModelPrefs and goes with the next request; no request that would only answer 404
+  const known = (state.allSessions || []).some((s) => s.session_id === sid)
+    || state.chatTranscript.some((m) => m.role === "assistant");
+  if (!known) {
+    pendingModelPrefs.set(sid, id);
+    return;
+  }
+  try {
+    await saveChatModel(sid, id);
+  } catch (err) {
+    if (state.sessionId === sid) {
+      state.chatModelPref = prev;
+      renderWorkModeChip();
+    }
+    showToast(t("Could not change the chat model:") + " " + (err.message || err));
+  }
+}
+/** After a saved turn: a choice made while the chat did not exist yet is stored now (unless it was the one sent). */
+async function settlePendingModel(sid, sent) {
+  const pending = pendingModelPrefs.get(sid);
+  if (pending === undefined) return;
+  if ((pending || null) === (sent || null)) {
+    pendingModelPrefs.delete(sid);
+    return;
+  }
+  try { await saveChatModel(sid, pending); } catch (_) { /* stays pending: sent with the next request */ }
+}
+
+// ---- The work-mode chip in the composer (#141): Mode (#profileSelect) and Model (the chat's own, #149) ----
 const workModeBtn = document.getElementById("workModeBtn");
 const workModeMenuEl = document.getElementById("workModeMenu");
 const workModeLabel = document.getElementById("workModeLabel");
@@ -1869,8 +1975,12 @@ const WORK_MODES = [
 ];
 function renderWorkModeChip() {
   if (!workModeLabel) return;
+  // the chat's model ("Auto" or its short name), after the mode when it is not the general one
   const mode = WORK_MODES.find(([v]) => v === profileSelect.value);
-  workModeLabel.textContent = t(mode ? mode[1] : profileSelect.selectedOptions[0]?.textContent || "Auto");
+  const modeLabel = t(mode ? mode[1] : profileSelect.selectedOptions[0]?.textContent || "Auto");
+  const model = chatModelLabel();
+  workModeLabel.textContent = profileSelect.value === "general" ? model : `${modeLabel} · ${model}`;
+  workModeBtn.dataset.modelPref = state.chatModelPref || "";
   workModeBtn.setAttribute("aria-label", `${t("Mode and model")}: ${workModeLabel.textContent}`);
 }
 /** The node that runs the chat model: this one, or the mesh peer the requests go to. */
@@ -1883,7 +1993,7 @@ function chatNodeLabel() {
   if (coder?.name && pill.endsWith(` · ${coder.name}`)) pill = pill.slice(0, -` · ${coder.name}`.length);
   return pill || (gpu ? `${t("This node")} · ${gpu}` : t("This node"));
 }
-function workModeItem(role, label, sub, checked) {
+function workModeItem(role, label, sub, checked, { literal = false } = {}) {
   const b = document.createElement("button");
   b.type = "button";
   b.className = "tool-row work-mode-item";
@@ -1891,7 +2001,9 @@ function workModeItem(role, label, sub, checked) {
   if (role !== "menuitem") b.setAttribute("aria-checked", checked ? "true" : "false");
   b.innerHTML = `<span class="tool-row-left"><span><span class="wm-label"></span><span class="wm-sub" data-no-i18n></span></span></span>`
     + (role === "menuitem" ? "" : `<span class="wm-check">${icon("check", 15)}</span>`);
-  b.querySelector(".wm-label").textContent = label;
+  const labelEl = b.querySelector(".wm-label");
+  labelEl.textContent = label;
+  if (literal) labelEl.setAttribute("data-no-i18n", ""); // a model's name: never run through the dictionary
   const subEl = b.querySelector(".wm-sub");
   if (sub) subEl.textContent = sub;
   else subEl.remove();
@@ -1921,29 +2033,31 @@ function buildWorkModeMenu() {
     });
     modes.appendChild(item);
   });
+  // Model: Auto first (always there: the node default), then every chat model of the node with its node
   const models = group("workModeGroupModel", "Model");
-  const node = chatNodeLabel();
-  const variantRow = document.getElementById("variantRow");
-  if (variantSelect && variantRow && !variantRow.hidden) {
-    [...variantSelect.options].forEach((o) => {
-      const label = o.value === "alt" ? o.textContent : t("Main model");
-      const item = workModeItem("menuitemradio", label, node, variantSelect.value === o.value);
-      item.dataset.variant = o.value;
-      item.addEventListener("click", () => {
-        workModeMenu.close(true);
-        if (variantSelect.value === o.value) return;
-        variantSelect.value = o.value;
-        variantSelect.dispatchEvent(new Event("change", { bubbles: true }));
-      });
-      models.appendChild(item);
-    });
-  } else {
-    // one chat model on this node: shown, nothing to choose
-    const coder = (state.lastSystemData?.specialists || []).find((sp) => sp.role === "coder");
-    const item = workModeItem("menuitemradio", coder?.name || t("Main model"), node, true);
-    item.setAttribute("aria-disabled", "true");
-    item.dataset.variant = "only";
+  const list = state.chatModels || [];
+  const def = list.find((m) => m.default);
+  const pick = (id) => {
+    workModeMenu.close(true);
+    if ((state.chatModelPref || null) === (id || null)) return;
+    chooseChatModel(id);
+  };
+  const auto = workModeItem("menuitemradio", t("Auto"), def ? `${t("Node default")}: ${def.name}` : t("Node default"), !state.chatModelPref);
+  auto.dataset.modelPref = "";
+  auto.addEventListener("click", () => pick(null));
+  models.appendChild(auto);
+  list.forEach((m) => {
+    const item = workModeItem("menuitemradio", m.name, m.node || chatNodeLabel(), state.chatModelPref === m.id, { literal: true });
+    item.dataset.modelPref = m.id;
+    item.addEventListener("click", () => pick(m.id));
     models.appendChild(item);
+  });
+  if (state.chatModelPref && !chatModelById(state.chatModelPref)) {
+    // chosen earlier, gone now: shown so the person sees why the answers come from Auto
+    const gone = workModeItem("menuitemradio", state.chatModelPref, t("Not available: answers use Auto"), true, { literal: true });
+    gone.setAttribute("aria-disabled", "true");
+    gone.dataset.modelPref = state.chatModelPref;
+    models.appendChild(gone);
   }
   const more = workModeItem("menuitem", t("More options…"), "", false);
   more.classList.add("work-mode-more");
@@ -2152,6 +2266,27 @@ function highlightMessage(index) {
   setTimeout(() => el.classList.remove("msg-hit"), 2600);
 }
 
+/** Which model answered when the chat has its own (#149): a fallback to Auto is said, never silent (D4). */
+function renderModelNotice(botEl, anchor, info, before = false) {
+  if (!info || !botEl || !anchor) return;
+  if (info.notice) {
+    const note = document.createElement("div");
+    note.className = "step-notice model-notice";
+    note.textContent = `⚠ ${t(info.notice)}`;
+    if (before) anchor.before(note);
+    else anchor.after(note);
+    if (!before) setTimeout(() => announce(note.textContent), 0);
+  }
+  const tele = botEl.querySelector(".telemetry");
+  if (tele && info.pref && !info.fallback) {
+    const chip = document.createElement("span");
+    chip.className = "model-used";
+    chip.setAttribute("data-no-i18n", "");
+    chip.textContent = info.node ? `${info.name} · ${info.node}` : String(info.name || info.pref);
+    tele.prepend(chip);
+  }
+}
+
 async function restoreSession(sid, { keepTyped = false } = {}) {
   if (sid !== state.sessionId && guardRunActive()) return;
   const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
@@ -2162,7 +2297,8 @@ async function restoreSession(sid, { keepTyped = false } = {}) {
   drafts.switchTo(state.sessionId, { keepTyped });
   updateContextMeter(data.compaction || { used_chars: 0 });
   profileSelect.value = data.profile || "general";
-  renderWorkModeChip();
+  setOpenChatModel(data.model_pref || null);
+  if (pendingModelPrefs.get(state.sessionId) !== undefined) settlePendingModel(state.sessionId, data.model_pref || null);
   state.chatTitle = String(data.title || "").trim();
   state.attachedFiles = data.attached_files || [];
   renderAttachments();
@@ -2202,6 +2338,7 @@ async function restoreSession(sid, { keepTyped = false } = {}) {
       canvas.register(m.artifacts, false);
       appendArtifactCards(card.answerEl, m.artifacts);
     }
+    if (m.telemetry && m.telemetry.model) renderModelNotice(card.botEl, card.answerEl, m.telemetry.model, true);
     card.botEl.dataset.msgIndex = String(msgIndex);
     feedInner.appendChild(stamp(card.botEl, m));
   });
@@ -2324,6 +2461,7 @@ async function startNewChat(notify = true) {
   state.sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
   hideResend();
   drafts.switchTo(state.sessionId);
+  setOpenChatModel(null); // a brand-new chat starts on Auto
   state.attachedFiles = [];
   state.chatTranscript = [];
   renderAttachments();
@@ -3012,6 +3150,13 @@ async function sendChatPrompt(text, regenerate, previous) {
     use_kb: Boolean(useKbToggle && useKbToggle.checked),
     think_mode: deepThinkToggle && deepThinkToggle.checked ? "deep" : "fast",
   };
+  // the chat's own model: sent only while the choice is not saved on the server yet (a chat with no turn); once
+  // saved the server uses the chat's stored one, so a device with an old choice never applies it (another device
+  // may have changed it). Regenerate goes the same way.
+  const pendingPref = pendingModelPrefs.get(state.sessionId);
+  if (pendingPref !== undefined) body.model_pref = pendingPref || null;
+  // the chip as it was when this message left: the done event only corrects it if the user did not change it meanwhile
+  const chipPrefAtSend = state.chatModelPref || null;
 
   const chips = {};
   let streamedText = "";
@@ -3192,6 +3337,15 @@ async function sendChatPrompt(text, regenerate, previous) {
             <span class="nerd-only">Gen: <strong>${(payload.total_generation_time_ms / 1000).toFixed(2)}s</strong></span>
             <span class="nerd-only">VRAM: <strong>${payload.peak_memory_gb.toFixed(2)} / ${payload.memory_budget_gb.toFixed(2)} GB</strong></span>
           `;
+          renderModelNotice(botEl, timeline, payload.model);
+          if (payload.saved && "model_pref" in body) settlePendingModel(body.session_id, body.model_pref);
+          // the model the chat really has now (another device may have changed it): the chip follows it
+          if ("model_pref" in payload && state.sessionId === body.session_id
+              && pendingModelPrefs.get(body.session_id) === undefined && (state.chatModelPref || null) === chipPrefAtSend
+              && (payload.model_pref || null) !== state.chatModelPref) {
+            state.chatModelPref = payload.model_pref || null;
+            renderWorkModeChip();
+          }
 
           if (payload.compaction) {
             updateContextMeter(payload.compaction);
@@ -3229,6 +3383,7 @@ async function sendChatPrompt(text, regenerate, previous) {
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
+          renderModelNotice(botEl, timeline, payload.model);
           settlePrevious(false);
           if (!regenerate) offerResend(text, payload.message, [userEl, botEl]);
         }
@@ -3738,6 +3893,7 @@ loadSessions().then(async () => {
       if (out === "missing" && drafts.has(last) && !isRunActive()) {
         state.sessionId = last;
         drafts.switchTo(last, { keepTyped: true });
+        setOpenChatModel(null); // with the model chosen for it, if any
       }
     } catch (_) {}
   }

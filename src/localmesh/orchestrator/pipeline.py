@@ -305,11 +305,17 @@ class CollaborationPipeline:
         on_step_start: Optional[StepStartCallback] = None,
         on_step_done: Optional[StepDoneCallback] = None,
         on_token: Optional[StepTokenCallback] = None,
+        on_plan: Optional[Callable[[RoutePlan], None]] = None,
+        on_last_generated: Optional[Callable[[], None]] = None,
     ) -> PipelineRunResult:
-        """Route, execute specialists sequentially with hot-swapping, and return the result."""
+        """Route, execute specialists sequentially with hot-swapping, and return the result. `on_plan` hears the
+        steps before the first one runs (e.g. the chat's own model cannot do one of them); `on_last_generated`
+        runs once the last step's text exists, before tests, fixes and tools (e.g. the run's GPU lease ends)."""
         plan = self.plan_steps(user_request, routing_prompt=routing_prompt, has_images=bool(attached_images),
                                use_router_model=use_router_model, explicit_roles=explicit_roles)
 
+        if on_plan is not None:
+            on_plan(plan)
         handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
         total_steps = len(plan.steps)
         mcp_hint = self._mcp_tools_hint()
@@ -509,7 +515,12 @@ class CollaborationPipeline:
                     )
                     if cancel_event is not None and cancel_event.is_set():
                         break
-                model = self.local_model_for(role)
+                asked = model = self.local_model_for(role)
+                # name the model that really answers (the chat's own model, the node's alternate); the pool gets the
+                # one asked for, so a substitute that cannot load falls back to it (Auto)
+                effective = getattr(self.pool, "effective_model", None)
+                if effective is not None:
+                    model = effective(model, bool(attached_images) and role == SpecialistRole.VISION)
                 if on_step_start:
                     on_step_start(idx + 1, total_steps, role, model.id)
 
@@ -527,8 +538,8 @@ class CollaborationPipeline:
                         on_step_start(_i, total_steps, _r, f"{_m} · queued ({ahead} ahead)" if ahead else _m)
 
                 gen, swap_ms = self.pool.generate(
-                    model,
-                    model.system_prompt,
+                    asked,
+                    asked.system_prompt,
                     _continuation_prompt(prompt, partial) if partial else prompt,
                     on_queue=_queued,
                     max_tokens=step_max_tokens,
@@ -539,7 +550,7 @@ class CollaborationPipeline:
 
                 step_result = StepResult(
                     role=role,
-                    model_id=model.id,
+                    model_id=gen.model_id or model.id,  # a fallback at load time (Auto) answered: say which
                     output=partial + gen.content,
                     compressed_summary=HandoffPacket.compress_text(partial + gen.content),
                     ttft_ms=gen.ttft_ms,
@@ -552,6 +563,8 @@ class CollaborationPipeline:
                             if peer_failure else None),
                 )
 
+            if on_last_generated is not None and idx == total_steps - 1:
+                on_last_generated()
             next_role = plan.steps[idx + 1] if (idx + 1) < total_steps else None
             handoff = handoff.record_step(step_result, next_role=next_role)
             if self.mcp_client is not None and "<mcp_call>" in step_result.output.lower():

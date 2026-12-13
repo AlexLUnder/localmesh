@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import base64
+import contextlib
+import contextvars
 import itertools
 import hmac
 import os
+import platform
 from contextlib import asynccontextmanager
 import ipaddress
 import json
@@ -45,7 +48,7 @@ from localmesh.orchestrator.memory import ConversationMemory
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
 from localmesh.orchestrator.web_search import web_search_context
-from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.registry.catalog import ModelRegistry, ModelSpec, SpecialistRole
 from localmesh.runtime.media import ImageWorker, MediaError, SpeechService
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_localmesh_dir, default_models_dir, download_model, find_llama_server
@@ -223,6 +226,9 @@ class StreamRunRequest(BaseModel):
     #: Regenerate: answer the last question again; the saved exchange is replaced only once the new answer is
     #: stored, and an interrupted regeneration leaves the old one in place
     regenerate: bool = False
+    #: the chat's own model (#149): an id from /api/system "chat_models", null for Auto. Left out: the one saved
+    #: with the chat. Used for this request only (never the node default); stored with the turn when given.
+    model_pref: Optional[str] = Field(default=None, max_length=200)
 
 
 class RoutePreviewRequest(BaseModel):
@@ -265,6 +271,8 @@ class SessionUpdateRequest(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     pinned: Optional[bool] = None
     archived: Optional[bool] = None
+    #: the chat's own model: an id from /api/system "chat_models", or null for Auto
+    model_pref: Optional[str] = Field(default=None, max_length=200)
 
 
 class RemoveUploadRequest(BaseModel):
@@ -453,6 +461,10 @@ def resolve_explicit_roles(roles: Optional[list[str]], profile: str) -> Optional
     return list(work_profile.preferred_roles) if work_profile.preferred_roles else None
 
 
+class _GpuSwitchError(RuntimeError):
+    """The GPU could not change hands because the previous holder did not let go (not the new model's fault)."""
+
+
 def iter_pipeline_sse(
     pipeline: CollaborationPipeline,
     req: StreamRunRequest,
@@ -468,8 +480,12 @@ def iter_pipeline_sse(
     run_state_lock: Optional[threading.Lock] = None,
     guidance: Optional[str] = None,
     answer_filter: Optional[Callable[[str], str]] = None,
+    model_scope: Optional[Callable[[], Any]] = None,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
+
+    `model_scope` makes the chat's own model (#149) apply to this run only: a context manager entered in the worker
+    thread around the pipeline, whose `result(steps)` says which model answered and whether it fell back to Auto.
 
     `guidance` is put before the request for the model only (e.g. the voice mode's "answer for speech"): the
     saved chat and the memory keep the person's own words. `answer_filter` cleans the answer before it is saved
@@ -516,6 +532,7 @@ def iter_pipeline_sse(
             run_state.update(updates)
 
     def worker() -> None:
+        scope: Any = None
         try:
             def _on_start(idx: int, total: int, role: SpecialistRole, model_id: str) -> None:
                 _update_run_state({"role": role.value, "model_id": model_id})
@@ -579,21 +596,27 @@ def iter_pipeline_sse(
                 if memory is not None and req.session_id
                 else req.prompt
             )
-            res = pipeline.run(
-                enriched_prompt,
-                routing_prompt=routing_text,
-                attached_files=raw_files,
-                attached_images=raw_images,
-                use_router_model=req.use_router_model,
-                explicit_roles=explicit_roles,
-                token_budget=token_budget,
-                max_tokens=req.max_tokens or default_max_tokens,
-                think_mode=req.think_mode,
-                cancel_event=cancel_event,
-                on_step_start=_on_start,
-                on_step_done=_on_done,
-                on_token=_on_token,
-            )
+            scope = model_scope() if model_scope is not None else None
+            if scope is not None:
+                scope.has_images = bool(raw_images)  # the vision step needs a model that reads them
+            with scope if scope is not None else contextlib.nullcontext():
+                res = pipeline.run(
+                    enriched_prompt,
+                    routing_prompt=routing_text,
+                    attached_files=raw_files,
+                    attached_images=raw_images,
+                    use_router_model=req.use_router_model,
+                    explicit_roles=explicit_roles,
+                    token_budget=token_budget,
+                    max_tokens=req.max_tokens or default_max_tokens,
+                    think_mode=req.think_mode,
+                    cancel_event=cancel_event,
+                    on_step_start=_on_start,
+                    on_step_done=_on_done,
+                    on_token=_on_token,
+                    on_plan=scope.planned if scope is not None else None,
+                    on_last_generated=scope.drop_lease if scope is not None else None,
+                )
 
             if cancel_event is not None and cancel_event.is_set():
                 _restore_dropped()
@@ -621,7 +644,7 @@ def iter_pipeline_sse(
             )
             ui_artifacts_dicts = [a.model_dump() for a in ui_artifacts]
 
-            telemetry_payload = {
+            telemetry_payload: dict[str, Any] = {
                 "plan_steps": [r.value for r in res.plan.steps],
                 "total_generation_time_ms": res.total_generation_time_ms,
                 "total_swap_time_ms": res.total_swap_time_ms,
@@ -630,6 +653,16 @@ def iter_pipeline_sse(
                 "swap_count": res.pool_stats.swap_count,
                 "notices": [s.notice for s in res.steps if s.notice],
             }
+            # the chat's own model: which one answered, and a fallback to Auto said in the answer (never silent)
+            save_pref: dict[str, Any] = {}
+            if scope is not None:
+                model_info = scope.result(res.steps)
+                if model_info.get("pref") or model_info.get("notice"):
+                    telemetry_payload["model"] = model_info
+                if model_info.get("notice"):
+                    telemetry_payload["notices"].append(model_info["notice"])
+                if scope.persist:
+                    save_pref["model_pref"] = scope.pref
 
             # saved: True (stored), False (the store failed: the person must know the answer is not kept),
             # None (no store or no session)
@@ -649,6 +682,7 @@ def iter_pipeline_sse(
                         telemetry=telemetry_payload,
                         artifacts=ui_artifacts_dicts,
                         replace_last=req.regenerate,
+                        **save_pref,
                     )
                     saved = True
                     if not req.regenerate:
@@ -684,6 +718,9 @@ def iter_pipeline_sse(
                         "saved": saved,
                         "save_error": save_error,
                         "replaced": replaced,
+                        "model": telemetry_payload.get("model"),
+                        # the chat's model as this run read it (the web app's chip follows another device's change)
+                        "model_pref": scope.pref if scope is not None else None,
                         "total_generation_time_ms": res.total_generation_time_ms,
                         "total_swap_time_ms": res.total_swap_time_ms,
                         "peak_memory_gb": res.pool_stats.peak_memory_gb,
@@ -694,8 +731,16 @@ def iter_pipeline_sse(
             )
         except Exception as exc:
             _restore_dropped()
+            if cancel_event is not None and cancel_event.is_set():
+                # Stop while the run waited (e.g. for the GPU): a cancelled run, not a failure
+                _update_run_state({"status": "cancelled"})
+                event_queue.put(_format_sse("cancelled", {"message": "Generation cancelled by user."}))
+                return
             _update_run_state({"status": "error", "error": str(exc)})
-            event_queue.put(_format_sse("error", {"message": str(exc)}))
+            err: dict[str, Any] = {"message": str(exc)}
+            if scope is not None and scope.failed:
+                err["model"] = scope.result([])  # the fallback to Auto is said even when the answer failed
+            event_queue.put(_format_sse("error", err))
         finally:
             _restore_dropped()
             if on_finished is not None:
@@ -1083,7 +1128,19 @@ def create_app(
             tenant = self._tenant(model)
             if tenant is None:
                 return False
-            gov.acquire(tenant)
+            scope = _chat_scope.get()
+            if scope is not None and scope.holding:
+                if tenant == scope.tenant:
+                    # the run already holds this tenant: a counted no-op (never queued behind its own lease, never
+                    # asked to drain it for another tenant)
+                    scope.nested += 1
+                    return True
+                scope.drop_lease()  # never wait for another tenant while holding the run's lease
+            if scope is not None:
+                _governor_acquire(tenant, scope.cancel)
+            else:
+                gov.acquire(tenant)
+            _load_failures.pop(model.filename, None)  # it loaded: no cool-down any more
             # the switch may just have started this server (the alternate model): forget a cached "down"
             external_map[model.filename].healthy(fresh=True)
             return True
@@ -1094,26 +1151,79 @@ def create_app(
             except KeyError:
                 return
             tenant = self._tenant(model)
-            if tenant is not None:
-                gov.release(tenant)
+            if tenant is None:
+                return
+            scope = _chat_scope.get()
+            if scope is not None and scope.nested and tenant == scope.tenant:
+                scope.nested -= 1
+                return
+            gov.release(tenant)
 
     _governor_gate = _GovernorGate() if gov is not None else None
     gpu_leases = (_gg.ExternalLeases(gov) if gov is not None
                   and isinstance(gov.tenants.get("external"), _gg.ExternalProgramTenant) else None)
 
-    def _governor_bring_llm(notify=None, cancel=None) -> None:
-        """Make sure the chat model holds the card before a model is picked (it may be stopped for a turn)."""
-        if gov is None or gov.holder == "llm" and not gov.switching:
+    #: longest wait for the GPU inside a chat run (a lease, a switch): then a clear error instead of a frozen chat
+    _chat_gpu_wait = {"s": float(os.environ.get("LOCALMESH_CHAT_GPU_WAIT_S", "900"))}
+
+    def _governor_acquire(tenant: str, cancel: Optional[threading.Event] = None,
+                          notify: Optional[Callable[[str], None]] = None) -> None:
+        """A lease for a chat run: Stop ends the wait, and so does the time limit (with words a person reads)."""
+        assert gov is not None
+        try:
+            gov.acquire(tenant, cancel=cancel, notify=notify, timeout_s=_chat_gpu_wait["s"])
+        except _gg.TenantStartError:
+            raise
+        except _gg.GpuBusy as exc:
+            if cancel is not None and cancel.is_set():
+                raise
+            raise _gg.GpuBusy(f"The GPU did not become free for {tenant} within {_chat_gpu_wait['s']:.0f} s "
+                              f"({exc}): stop the other job or try again later.") from exc
+        except Exception as exc:  # the previous holder did not stop (its own start is a TenantStartError)
+            raise _GpuSwitchError(str(exc) or type(exc).__name__) from exc
+
+    def _governor_bring_llm(notify=None, cancel=None, role=None, tenant: Optional[str] = None) -> None:
+        """Make sure the chat model this request will use holds the card before a model is picked (it may be
+        stopped for a turn): the tenant that will really run the step (the chat's own model, the node-default
+        alternate, the main model for images), or `tenant` when the caller knows it (an API request).
+        A chat's own model is taken once and kept for the whole run."""
+        if gov is None:
             return
-        gov.acquire("llm", cancel=cancel, notify=notify)
-        gov.release("llm")
+        scope = _chat_scope.get()
+        if tenant is not None:
+            if gov.holder == tenant and not gov.switching:
+                return
+            gov.acquire(tenant, cancel=cancel, notify=notify)
+            gov.release(tenant)
+            return
+        tenant = _chat_target_tenant(role)
+        if scope is not None:
+            if scope.holding and tenant == scope.tenant:
+                return
+            if scope.active and tenant == scope.tenant and scope.lease_ok and scope.hold(notify):
+                return
+            tenant = _chat_target_tenant(role)  # a failed hold falls back to Auto
+            if scope.holding and tenant != scope.tenant:
+                scope.drop_lease()
+        if gov.holder == tenant and not gov.switching:
+            return
+        if scope is not None:
+            _governor_acquire(tenant, cancel, notify)
+        else:
+            gov.acquire(tenant, cancel=cancel, notify=notify)
+        gov.release(tenant)
 
     def _wait_for_external(role, cancel_event, notify) -> None:
         """Hold a step while the external server for its role is paused (e.g. Qwen4 stopped for a FLUX turn)."""
         if not external_map:
             return
         if gov is not None:
-            _governor_bring_llm(notify, cancel_event)
+            try:
+                _governor_bring_llm(notify, cancel_event, role)
+            except _gg.GpuBusy:
+                if cancel_event is not None and cancel_event.is_set():
+                    return  # Stop: the pipeline sees it and ends the run as cancelled
+                raise
             return
         from localmesh.runtime.external import paused_server_for_role
 
@@ -1275,6 +1385,7 @@ def create_app(
         pool.on_generation = _record_metric
         pool.gpu_gate = _governor_gate
         pool.substitute = lambda model, has_images: _variant_for(model, has_images)  # noqa: E731
+        pool.substitute_failed = lambda model, exc: _chat_substitute_failed(model, exc)  # noqa: E731
         return pool
 
     state: dict = {
@@ -1727,10 +1838,10 @@ def create_app(
     def system_info() -> dict:
         from localmesh import build_info
 
-        import platform
-
         # node_name: the top bar shows it on Home ("home-pc · 6 models ready")
+        # chat_models: what a chat may choose in the composer (#149), "Auto" (null) besides; never the node default
         return {**_build_system_payload(), "build": build_info(), "variant": _variant_payload(),
+                "chat_models": [{k: v for k, v in m.items() if k != "filename"} for m in _chat_models()],
                 "node_name": (platform.node() or "").split(".")[0][:40]}
 
     @app.post("/api/models/import-local")
@@ -2113,7 +2224,17 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session storage unavailable.")
         if req.title is not None and not clean_title(req.title):  # blank or only zero-width characters
             raise HTTPException(status_code=422, detail="The title cannot be empty.")
-        row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived)
+        extra: dict[str, Any] = {}
+        if "model_pref" in req.model_fields_set:
+            # the chat's own model: one of this node's chat models, or null / "auto" for Auto
+            pref = (req.model_pref or "").strip().lower()
+            if pref == "auto":
+                pref = ""
+            if pref and pref not in _chat_model_ids():
+                raise HTTPException(status_code=422, detail=f"Unknown chat model {pref!r}: choose one of "
+                                    f"{sorted(_chat_model_ids())} or null (Auto).")
+            extra["model_pref"] = pref or None
+        row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived, **extra)
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
@@ -2514,6 +2635,18 @@ def create_app(
 
         # re-read per run: the external server may have come back (or gone), a mesh peer may write the answers
         budget = _effective_budget()
+        # the chat's own model (#149): the one the request carries (null = Auto), else the one saved with the chat
+        # (Regenerate, the voice mode); stored with the turn only when the request names a valid one or Auto
+        if "model_pref" in req.model_fields_set:
+            pref = (req.model_pref or "").strip().lower()
+            pref = "" if pref == "auto" else pref
+            persist = bool(req.session_id) and (not pref or pref in _chat_model_ids())
+        else:
+            pref = (store.get_model_pref(req.session_id) or "") if store is not None and req.session_id else ""
+            persist = False
+
+        def _model_scope() -> "_ChatModelScope":
+            return _ChatModelScope(pref or None, persist=persist, cancel=cancel_ev)
 
         def _guarded() -> Iterator[str]:
             """A run that fails before its worker starts (bad role, web search, KB) must not stay "running" and
@@ -2535,6 +2668,7 @@ def create_app(
                     run_state_lock=active_runs_lock,
                     guidance=guidance,
                     answer_filter=answer_filter,
+                    model_scope=_model_scope,
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
@@ -2639,7 +2773,15 @@ def create_app(
                 return _UpstreamError(503, f"The GPU is in use by {holder}, so {label} is paused. Retry in about {retry} s.",
                                       err_type="gpu_turn", extra={"holder": holder, "model": label, "retry_after_s": retry})
             try:
-                _governor_bring_llm()  # idle holder: switch now (about a minute) and serve the request
+                # idle holder: switch now (about a minute) and serve the request, on the model it will really use
+                # (an image stays on the main model even with the alternate as the node default)
+                need = None
+                try:
+                    need = _governor_gate._tenant(_resolve_direct_model(model_name, has_images)) \
+                        if _governor_gate is not None else None
+                except Exception:
+                    need = None
+                _governor_bring_llm(tenant=need or "llm")
             except _gg.GpuBusy as exc:
                 return _UpstreamError(503, str(exc), err_type="gpu_turn", extra={"holder": gov.holder or "other", "retry_after_s": 60})
             return None
@@ -2709,7 +2851,17 @@ def create_app(
             next((m for m in registry.models if m.filename in alt_filenames), None)
 
     def _variant_for(spec, has_images: bool):
-        """The alternate chat model in place of the main one, when the owner switched to it (it has no vision)."""
+        """The alternate chat model in place of the main one, when the owner switched to it (it has no vision).
+        Inside a chat run with its own model (#149) that one decides instead, for that run only."""
+        scope = _chat_scope.get()
+        if scope is not None and spec is not None:
+            chosen = scope.substitute(spec, has_images)
+            if chosen is not None:
+                return chosen
+        return _node_default_for(spec, has_images)
+
+    def _node_default_for(spec: Optional[ModelSpec], has_images: bool) -> Optional[ModelSpec]:
+        """The node default: what IDEs, the API and every chat on Auto get."""
         if alt_default["on"] and not has_images and spec is not None and spec.filename in external_map \
                 and spec.filename not in alt_filenames:
             alt = _alt_spec()
@@ -2721,6 +2873,256 @@ def create_app(
         alt = _alt_spec() if alt_filenames else None
         return {"available": alt is not None, "default": "alt" if alt_default["on"] and alt is not None else "main",
                 "alt_model": alt.id if alt is not None else None}
+
+    # ---- the chat's own model (#149): per chat, per request, never the node default ------------------------
+    #: the run's _ChatModelScope, set in the chat's worker thread only (IDE and API requests never see one)
+    _chat_scope: contextvars.ContextVar[Optional["_ChatModelScope"]] = contextvars.ContextVar("lm_chat_model",
+                                                                                              default=None)
+
+    def _spec_of_file(filename: str) -> Optional[ModelSpec]:
+        """The catalog entry for a weights file: its coder entry (the chat's), else the first one."""
+        same = [m for m in registry.models if m.filename == filename]
+        return next((m for m in same if m.role == SpecialistRole.CODER), same[0] if same else None)
+
+    def _main_chat_spec() -> Optional[ModelSpec]:
+        """The node's main chat model: the external server's (the "llm" GPU tenant), else the best local one."""
+        main_file = next((f for f in external_map if f not in alt_filenames), None)
+        if main_file is not None:
+            return _spec_of_file(main_file)
+        try:
+            return registry.select_best_model(SpecialistRole.CODER, state["profile"], prefer_available=True)
+        except Exception:
+            return None
+
+    def _short_model_name(spec: ModelSpec) -> str:
+        return re.sub(r"\s*\((coder|writer|reasoner|vision|router)\)\s*$", "", spec.name, flags=re.I).strip() or spec.id
+
+    def _chat_models() -> list[dict[str, Any]]:
+        """Every chat model a chat may choose on this node, main first, then each alternate (llm-alt, llm-alt-2,
+        ...). "default" marks the node default (Settings: also used by IDEs and the API)."""
+        from localmesh.runtime.external import _base_id
+
+        node = (platform.node() or "").split(".")[0][:40] or "this node"
+        out: list[dict[str, Any]] = []
+        main = _main_chat_spec()
+        alt_on = bool(alt_default["on"] and alt_filenames)
+        first_alt = _alt_spec() if alt_filenames else None
+        if main is not None:
+            out.append({"id": _base_id(main.id), "name": _short_model_name(main), "node": node,
+                        "tenant": "llm" if gov is not None else None, "filename": main.filename,
+                        "vision": bool(main.mmproj_filename), "default": not alt_on})
+        tenants = sorted({f: alt_tenant_of.get(f, "llm-alt") for f in alt_filenames}.items(),
+                         key=lambda ft: (len(ft[1]), ft[1]))
+        for fname, tname in tenants:
+            spec = _spec_of_file(fname)
+            if spec is None:
+                continue
+            out.append({"id": _base_id(spec.id), "name": _short_model_name(spec), "node": node, "tenant": tname,
+                        "filename": fname, "vision": bool(spec.mmproj_filename),
+                        "default": bool(alt_on and first_alt is not None and first_alt.filename == fname)})
+        return out
+
+    def _chat_model_ids() -> set[str]:
+        return {m["id"] for m in _chat_models()}
+
+    #: a chat model that could not be loaded, by weights file: (when, why). For a few minutes chats that chose it go
+    #: straight to Auto (with the notice) instead of stopping the main model again on every message.
+    _load_failures: dict[str, tuple[float, str]] = {}
+    _LOAD_COOLDOWN_S = float(os.environ.get("LOCALMESH_CHAT_MODEL_COOLDOWN_S", "300"))
+
+    class _ChatModelScope:
+        """One chat run, with the chat's own model or on Auto (pref None). Every text generation of the run (each
+        step of the pipeline, not the small router model) goes to the chosen one. On a GPU node the run takes that
+        model's governor tenant once, before its first step, and keeps the lease until the run ends: one switch per
+        message. A step's own acquire of that tenant is then a counted no-op; the lease is never held while waiting
+        for another tenant, and it is not taken at all when the chat has images the chosen model cannot read (the
+        vision step runs on the main model). Every wait honours Stop and a time limit. If the model is gone or
+        cannot be started, the run falls back to Auto and says so in the answer: never silently."""
+
+        def __init__(self, pref: Optional[str], *, persist: bool = False,
+                     cancel: Optional[threading.Event] = None) -> None:
+            self.pref = pref or None
+            self.persist = persist
+            self.cancel = cancel
+            self.has_images = False
+            self.vision_planned = True  # until the plan is known, assume the worst
+            self.entry: Optional[dict[str, Any]] = None
+            self.spec: Optional[ModelSpec] = None
+            self.failed = ""
+            self.used = False
+            self.holding = False
+            self.nested = 0
+            self.notes: list[str] = []
+            self._token: Optional[contextvars.Token] = None
+            if self.pref:
+                self.entry = next((m for m in _chat_models() if m["id"] == self.pref), None)
+                self.spec = _spec_of_file(self.entry["filename"]) if self.entry else None
+                if self.spec is None:
+                    self.failed = (f"The model chosen for this chat ({self.pref}) is not available on this node "
+                                   "any more: answered with Auto.")
+                elif gov is not None and self.tenant and self.tenant not in gov.tenants:
+                    self.failed = (f"The model chosen for this chat ({self._label()}) is not configured on "
+                                   "this node's GPU: answered with Auto.")
+                else:
+                    failed_at = _load_failures.get(self.spec.filename)
+                    if failed_at is not None and time.time() - failed_at[0] < _LOAD_COOLDOWN_S:
+                        self.failed = (f"The model chosen for this chat ({self._label()}) could not be loaded "
+                                       f"({failed_at[1]}): answered with Auto.")
+
+        @property
+        def tenant(self) -> Optional[str]:
+            return (self.entry or {}).get("tenant")
+
+        @property
+        def active(self) -> bool:
+            return bool(self.pref and not self.failed and self.spec is not None)
+
+        @property
+        def lease_ok(self) -> bool:
+            """The run may keep the chosen tenant: not when a step needs another one (images it cannot read)."""
+            return bool(self.active and self.spec is not None and not (self.has_images and not self.spec.mmproj_filename
+                                                                        and self.vision_planned))
+
+        def planned(self, plan: Any) -> None:
+            """The run's steps are known. A vision step on images the chosen model cannot read: the whole message
+            goes to Auto (one model, one GPU turn) instead of switching back and forth inside it; said in the answer."""
+            self.vision_planned = SpecialistRole.VISION in list(getattr(plan, "steps", []) or [])
+            if self.active and self.spec is not None and self.has_images and self.vision_planned \
+                    and not self.spec.mmproj_filename:
+                self.failed = (f"{self._label()} cannot read images: this answer came from the node's default "
+                               "model (Auto).")
+
+        def __enter__(self) -> "_ChatModelScope":
+            self._token = _chat_scope.set(self)
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            self.drop_lease()
+            if self._token is not None:
+                _chat_scope.reset(self._token)
+                self._token = None
+
+        def drop_lease(self) -> None:
+            if self.holding and gov is not None and self.tenant:
+                self.holding = False
+                self.nested = 0
+                gov.release(self.tenant)
+
+        def _label(self) -> str:
+            return self.entry["name"] if self.entry else str(self.pref)
+
+        def hold(self, notify: Optional[Callable[[str], None]] = None) -> bool:
+            """Take the chosen model's GPU tenant for the rest of the run (once). False when it could not be had
+            (the run then goes on with Auto, said in the answer)."""
+            if not self.lease_ok or gov is None or not self.tenant:
+                return False
+            if self.holding:
+                return True
+            try:
+                _governor_acquire(self.tenant, self.cancel, notify)
+            except _gg.GpuBusy:
+                raise  # Stop or the time limit: the run ends with that, it does not quietly change model
+            except Exception as exc:
+                self._switch_failed(exc)
+                return False
+            assert self.spec is not None
+            _load_failures.pop(self.spec.filename, None)
+            self.holding = True
+            return True
+
+        def _pick(self, spec: ModelSpec, has_images: bool, mark: bool) -> Optional[ModelSpec]:
+            if not self.active or self.spec is None:
+                return None
+            if spec.role == SpecialistRole.ROUTER:
+                return spec  # the small router model only picks the steps: never swapped (nor a GPU switch)
+            if spec.filename == self.spec.filename:
+                self.used = self.used or mark
+                return spec  # already the chosen weights (keeps the step's own role entry)
+            if has_images and not self.spec.mmproj_filename:
+                note = f"{self._label()} cannot read images: this step used the node's default model."
+                if mark and note not in self.notes:
+                    self.notes.append(note)
+                return None
+            self.used = self.used or mark
+            return self.spec
+
+        def substitute(self, spec: ModelSpec, has_images: bool) -> Optional[ModelSpec]:
+            """The model that answers for `spec` in this run; None leaves it to the node default (Auto)."""
+            return self._pick(spec, has_images, True)
+
+        def peek(self, spec: ModelSpec, has_images: bool) -> Optional[ModelSpec]:
+            """The same choice, without counting it (to bring the right tenant before a step)."""
+            return self._pick(spec, has_images, False)
+
+        def _switch_failed(self, exc: BaseException) -> None:
+            """The switch to the chosen model failed. Its own start or load failing puts it in the cool-down (and
+            names it); the previous holder failing to stop says what happened without blaming the chosen model."""
+            reason = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+            own = not isinstance(exc, _GpuSwitchError) and not (
+                isinstance(exc, _gg.TenantStartError) and exc.tenant != self.tenant)
+            if own and self.spec is not None:  # its server did not start, or its weights did not load
+                _load_failures[self.spec.filename] = (time.time(), reason)
+                self.failed = (f"The model chosen for this chat ({self._label()}) could not be loaded ({reason}): "
+                               "answered with Auto.")
+                _log.warning("chat model %s could not start, Auto for %.0f s: %s", self.pref, _LOAD_COOLDOWN_S, reason)
+            else:
+                self.failed = f"The GPU could not switch models ({reason}): answered with Auto."
+                _log.warning("switch to chat model %s failed (not its own start): %s", self.pref, reason)
+
+        def load_failed(self, model: ModelSpec, exc: BaseException) -> bool:
+            """The chosen model could not be brought up at a step: Auto from here on, said in the answer. A Stop or
+            the time limit is not a load failure: it ends the run."""
+            if not self.active or self.spec is None or model.filename != self.spec.filename:
+                return False
+            if isinstance(exc, _gg.GpuBusy):
+                return False
+            self._switch_failed(exc)
+            return True
+
+        def result(self, steps: list) -> dict[str, Any]:
+            used_ids = list(dict.fromkeys(str(getattr(st, "model_id", "") or "") for st in steps if getattr(st, "model_id", "")))
+            notice = self.failed
+            if self.pref and not self.failed and not self.used:
+                peers = [m for m in used_ids if "/" in m]
+                if peers:
+                    notice = (f"The model chosen for this chat ({self._label()}) did not answer this request: it ran "
+                              f"on a mesh peer ({', '.join(peers)}).")
+                elif steps:
+                    notice = (f"The model chosen for this chat ({self._label()}) did not answer this request: "
+                              f"it was answered by {', '.join(used_ids) or 'another model'} (Auto).")
+            if not notice and self.notes:
+                notice = " ".join(self.notes)
+            return {"pref": self.pref, "name": self._label() if self.pref else None,
+                    "node": (self.entry or {}).get("node"), "used": used_ids,
+                    "fallback": bool(self.pref and (self.failed or not self.used)), "notice": notice}
+
+    def _chat_target_tenant(role: Optional[SpecialistRole] = None) -> str:
+        """The chat-slot tenant the next step will run on: the one of the model the pipeline will pick for `role`
+        as the run's scope (or the node default) substitutes it, images included; without a role, the chat's own
+        model, else the node default."""
+        scope = _chat_scope.get()
+        if role is not None and _governor_gate is not None:
+            step_images = bool(scope is not None and scope.has_images and role == SpecialistRole.VISION)
+            try:
+                spec = registry.select_best_model(role, state["profile"], prefer_available=True)
+            except Exception:
+                spec = None
+            if spec is not None:
+                chosen = scope.peek(spec, step_images) if scope is not None else None
+                tenant = _governor_gate._tenant(chosen if chosen is not None else _node_default_for(spec, step_images))
+                if tenant is not None:
+                    return tenant
+        if scope is not None and scope.active and scope.tenant:
+            return scope.tenant
+        if alt_default["on"] and alt_filenames:
+            alt = _alt_spec()
+            if alt is not None:
+                return alt_tenant_of.get(alt.filename, "llm-alt")
+        return "llm"
+
+    def _chat_substitute_failed(model: ModelSpec, exc: BaseException) -> bool:
+        scope = _chat_scope.get()
+        return scope.load_failed(model, exc) if scope is not None else False
 
     def _resolve_direct_model(model_name: str, has_images: bool):
         return _variant_for(_resolve_direct_model_main(model_name, has_images), has_images)
