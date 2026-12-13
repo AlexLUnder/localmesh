@@ -89,6 +89,89 @@ with sync_playwright() as p:
     toasts = page.locator("#toastWrap .toast").all_inner_texts()
     check(any("copied" in t.lower() or "copy failed" in t.lower() for t in toasts), f"copy gives feedback ({toasts[-1:]})")
 
+    # Chat list: server-side search with a snippet, the ⋯ menu (keyboard, Esc, focus return), pin, rename
+    page.wait_for_selector("#sessionList .session-item .session-more", timeout=10000)
+    page.fill("#sessionSearch", "snake")
+    try:
+        page.wait_for_selector("#sessionList .search-hit mark", timeout=5000)
+        check(True, "chat search shows results with highlighted matches")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"chat search shows results with highlighted matches ({exc})")
+    page.locator("#sessionList .search-hit").first.click()
+    page.wait_for_timeout(800)
+    check(page.locator("#feedInner [data-msg-index]").count() >= 2, "restored messages carry data-msg-index")
+    page.fill("#sessionSearch", "")
+    page.wait_for_timeout(400)
+    more = page.locator("#sessionList .session-item .session-more").first
+    more.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    check(page.locator(".session-menu[role=menu] [role=menuitem]").count() == 4, "chat ⋯ menu opens with 4 actions")
+    page.keyboard.press("ArrowDown")
+    focused = page.evaluate("document.activeElement.textContent.trim()")
+    check(focused in ("Pin", "Unpin"), f"arrow keys move through the menu ({focused!r})")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".session-menu").count() == 0 and page.evaluate(
+        "document.activeElement.classList.contains('session-more')"), "Esc closes the menu and focus returns")
+    more.click()
+    page.wait_for_selector(".session-menu[role=menu]", timeout=3000)
+    page.get_by_role("menuitem", name="Pin", exact=True).click()
+    try:  # the list re-renders once the PATCH and the reload are done: wait for it, do not read it once
+        page.wait_for_selector("#sessionList .session-item.pinned .session-pin", timeout=8000)
+        check(True, "pinned chat shows a pin icon")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"pinned chat shows a pin icon ({exc})")
+    page.locator("#sessionList .session-item .session-more").first.click()
+    page.locator(".session-menu-item", has_text="Rename").click()
+    page.wait_for_selector("#sessionList .session-rename", timeout=2000)
+    page.fill("#sessionList .session-rename", "Smoke renamed chat")
+    page.keyboard.press("Enter")
+    try:
+        page.wait_for_function("[...document.querySelectorAll('#sessionList .session-title')]"
+                               ".some((el) => el.textContent.trim() === 'Smoke renamed chat')", timeout=8000)
+        check(True, "inline rename saves on Enter")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"inline rename saves on Enter ({exc})")
+    check(page.locator("#sessionList .session-archive-toggle").count() == 1, "Archived toggle at the bottom of the list")
+
+    # A list reload (after every turn) waits while the ⋯ menu or a rename is open
+    reload_list = "window.dispatchEvent(new Event('lm:sessions-changed'))"
+    page.locator("#sessionList .session-item .session-more").first.click()
+    page.evaluate(reload_list)
+    page.wait_for_timeout(800)  # the reload is done by then; the menu must still be open
+    check(page.locator(".session-menu").count() == 1, "the open ⋯ menu survives a list reload")
+    page.locator(".session-menu-item", has_text="Rename").click()
+    page.wait_for_selector("#sessionList .session-rename", timeout=2000)
+    page.fill("#sessionList .session-rename", "half typed")
+    page.evaluate(reload_list)
+    page.wait_for_timeout(600)
+    still = page.evaluate("(() => { const i = document.querySelector('#sessionList .session-rename');"
+                          " return i && i.value === 'half typed' && document.activeElement === i; })()")
+    check(bool(still), "an inline rename survives a list reload (text and focus kept)")
+    page.keyboard.press("Escape")
+    page.wait_for_selector("#sessionList .session-rename", state="detached", timeout=5000)
+    titles = page.locator("#sessionList .session-title").all_inner_texts()
+    check("Smoke renamed chat" in titles and "half typed" not in titles, "Esc after a reload cancels the rename")
+
+    # Open search results follow a deleted chat
+    page.fill("#sessionSearch", "Smoke renamed")
+    page.wait_for_selector("#sessionList .search-hit", timeout=5000)
+    sid = page.locator("#sessionList .search-hit").first.get_attribute("data-sid")
+    page.evaluate("""async (sid) => {
+        const { apiFetch } = await import('/assets/api.js');
+        await apiFetch('/api/sessions/' + encodeURIComponent(sid), { method: 'DELETE' });
+        window.dispatchEvent(new Event('lm:sessions-changed'));
+    }""", sid)
+    try:
+        page.wait_for_selector(f'#sessionList .search-hit[data-sid="{sid}"]', state="detached", timeout=8000)
+        check(True, "search results refresh after a delete")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"search results refresh after a delete ({exc})")
+    page.fill("#sessionSearch", "")
+    page.wait_for_timeout(400)
+    page.screenshot(path=f"{SHOTS}/chat-list.png")
+
     # Switching chats while idle works; modal + KB tab + Esc
     page.locator("#statusPillBtn").click()
     page.wait_for_timeout(300)

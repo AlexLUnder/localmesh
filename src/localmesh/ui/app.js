@@ -14,6 +14,7 @@ import {
 import { bindMediaJobs, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
 import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
+import { initSessionList } from "/assets/sessions.js";
 import { initVoice } from "/assets/voice.js";
 import { state } from "/assets/state.js";
 
@@ -1716,55 +1717,47 @@ function renderConnectSnippets() {
 }
 renderConnectSnippets();
 
-// Sessions
-function renderSessions(filter = "") {
-  const q = filter.trim().toLowerCase();
-  const list = q ? state.allSessions.filter((s) => s.title.toLowerCase().includes(q)) : state.allSessions;
-  if (!list.length) {
-    sessionListEl.innerHTML = `<div style="padding:10px;font-size:var(--fs-sm);color:var(--muted);">No conversations yet.</div>`;
-    return;
-  }
-  sessionListEl.innerHTML = "";
-  list.forEach((s) => {
-    const row = document.createElement("div");
-    row.className = "session-item" + (s.session_id === state.sessionId ? " active" : "");
-    row.innerHTML = `
-      <span class="session-title" title="${escapeHtml(s.title)}">${escapeHtml(s.title)}</span>
-      <span class="session-count">${s.message_count}</span>
-      <button class="session-del" type="button" title="Delete chat">${icon("trash", 13)}</button>
-    `;
-    row.setAttribute("role", "button");
-    row.tabIndex = 0;
-    row.addEventListener("click", () => restoreSession(s.session_id));
-    row.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault();
-        restoreSession(s.session_id);
-      }
-    });
-    row.querySelector(".session-del").setAttribute("aria-label", `Delete chat: ${s.title}`);
-    row.querySelector(".session-del").addEventListener("click", async (e) => {
-      e.stopPropagation();
-      if (s.session_id === state.sessionId && guardRunActive()) return;
-      if (!window.confirm(t(`Delete the chat "${s.title}"? This cannot be undone.`))) return;
-      await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
-      if (s.session_id === state.sessionId) startNewChat(false);
-      await loadSessions();
-      showToast("Chat deleted");
-    });
-    sessionListEl.appendChild(row);
-  });
+// Sessions: the sidebar list (pages, server search, archive, the ⋯ menu) lives in sessions.js
+const sessionList = initSessionList({
+  listEl: sessionListEl,
+  searchEl: sessionSearchEl,
+  toast: showToast,
+  openSession: async (sid, opts = {}) => {
+    const out = await restoreSession(sid);
+    if (out === "missing") {
+      showToast(t("This chat no longer exists."));
+      return;
+    }
+    if (Number.isInteger(opts.messageIndex) && sid === state.sessionId) highlightMessage(opts.messageIndex);
+  },
+  deleteSession: async (s) => {
+    if (s.session_id === state.sessionId && guardRunActive()) return;
+    if (!window.confirm(t(`Delete the chat "${s.title}"? This cannot be undone.`))) return;
+    await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
+    if (s.session_id === state.sessionId) startNewChat(false);
+    await loadSessions();
+    showToast("Chat deleted");
+  },
+});
+
+function renderSessions() {
+  sessionList.render();
 }
 
-sessionSearchEl.addEventListener("input", () => renderSessions(sessionSearchEl.value));
-
 async function loadSessions() {
-  try {
-    const res = await apiFetch("/api/sessions");
-    const data = await res.json();
-    state.allSessions = data.sessions || [];
-    renderSessions(sessionSearchEl.value);
-  } catch (_) {}
+  await sessionList.load();
+}
+
+/** A search result opens its chat at the matching message, highlighted for a moment. */
+function highlightMessage(index) {
+  const el = feedInner.querySelector(`[data-msg-index="${index}"]`);
+  if (!el) return;
+  state.autoScrollEnabled = false;
+  el.scrollIntoView({ block: "center", behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+  el.classList.remove("msg-hit");
+  void el.offsetWidth; // restart the highlight when the same message is opened again
+  el.classList.add("msg-hit");
+  setTimeout(() => el.classList.remove("msg-hit"), 2600);
 }
 
 async function restoreSession(sid) {
@@ -1787,10 +1780,13 @@ async function restoreSession(sid) {
   // restored turns get the same message cards (and actions) as live ones
   let lastPrompt = "";
   const stamp = (el, m) => { const ts = Date.parse(m.created_at || ""); if (!Number.isNaN(ts)) el.dataset.ts = String(ts / 1000); return el; };
-  data.messages.forEach((m) => {
+  // data-msg-index: the message's position in the chat, where a search result opens it
+  data.messages.forEach((m, msgIndex) => {
     if (m.role === "user") {
       lastPrompt = m.content;
-      feedInner.appendChild(stamp(createUserMessage(m.content), m));
+      const userEl = stamp(createUserMessage(m.content), m);
+      userEl.dataset.msgIndex = String(msgIndex);
+      feedInner.appendChild(userEl);
       return;
     }
     const card = createBotMessageCard(lastPrompt);
@@ -1810,10 +1806,11 @@ async function restoreSession(sid) {
       canvas.register(m.artifacts, false);
       appendArtifactCards(card.answerEl, m.artifacts);
     }
+    card.botEl.dataset.msgIndex = String(msgIndex);
     feedInner.appendChild(stamp(card.botEl, m));
   });
   appShell.classList.remove("mobile-drawer-open");
-  renderSessions(sessionSearchEl.value);
+  renderSessions();
   rememberSession(sid);
   await restoreLibraryItems(sid);
 }
@@ -1852,7 +1849,10 @@ async function restoreLibraryItems(sid) {
     // the result message saved with the chat says where it goes; older items go by time
     const marker = msgs.find((m) => (m.dataset.libraryIds || "").split(" ").includes(item.id));
     const next = marker || (at ? msgs.find((m) => Number(m.dataset.ts) > at) : null);
-    if (marker) placed.add(marker);
+    if (marker) {
+      placed.add(marker);
+      if (marker.dataset.msgIndex) el.dataset.msgIndex = marker.dataset.msgIndex; // a search can open it
+    }
     if (next) feedInner.insertBefore(el, next);
     else feedInner.appendChild(el);
   });
@@ -1934,7 +1934,7 @@ async function startNewChat(notify = true) {
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   setEmptyState("block");
   appShell.classList.remove("mobile-drawer-open");
-  renderSessions(sessionSearchEl.value);
+  renderSessions();
   rememberSession("");
   if (notify) showToast("Started new chat");
 }

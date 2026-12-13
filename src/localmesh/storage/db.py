@@ -14,6 +14,48 @@ from localmesh.runtime.downloader import default_localmesh_dir
 
 
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
+#: 1: sessions.pinned/archived, FTS5 indexes over messages and titles (backfilled once)
+_SCHEMA_VERSION = 1
+_SEARCH_TERM_RE = re.compile(r"\w+", re.UNICODE)
+#: snippet markers: private-use characters no chat text contains, turned into <mark> after HTML escaping
+MARK_OPEN = "\ue000"
+MARK_CLOSE = "\ue001"
+
+_FTS_SCHEMA = (
+    """CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content, content='messages', content_rowid='id', tokenize='unicode61 remove_diacritics 2')""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, old.content);
+        INSERT INTO messages_fts(rowid, content) VALUES (new.id, new.content);
+    END""",
+    """CREATE VIRTUAL TABLE IF NOT EXISTS sessions_fts USING fts5(
+        session_id UNINDEXED, title, tokenize='unicode61 remove_diacritics 2')""",
+    """CREATE TRIGGER IF NOT EXISTS sessions_fts_ai AFTER INSERT ON sessions BEGIN
+        INSERT INTO sessions_fts(session_id, title) VALUES (new.session_id, new.title);
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS sessions_fts_ad AFTER DELETE ON sessions BEGIN
+        DELETE FROM sessions_fts WHERE session_id = old.session_id;
+    END""",
+    """CREATE TRIGGER IF NOT EXISTS sessions_fts_au AFTER UPDATE OF title ON sessions BEGIN
+        DELETE FROM sessions_fts WHERE session_id = old.session_id;
+        INSERT INTO sessions_fts(session_id, title) VALUES (new.session_id, new.title);
+    END""",
+)
+_FTS_TRIGGERS = ("messages_fts_ai", "messages_fts_ad", "messages_fts_au", "sessions_fts_ai", "sessions_fts_ad",
+                 "sessions_fts_au")
+#: zero-width characters (space, non-joiner, joiner, BOM): a title made only of them is empty
+_ZERO_WIDTH_RE = re.compile("[\u200b-\u200d\ufeff]")
+
+
+def clean_title(title: str) -> str:
+    """A chat title as stored: no zero-width characters, whitespace collapsed, at most 64 characters."""
+    return " ".join(_ZERO_WIDTH_RE.sub("", title).split())[:64]
 
 
 def default_db_path() -> Path:
@@ -26,6 +68,7 @@ class SessionStore:
     """Lightweight stdlib SQLite store so chats and artifacts survive page reloads and restarts."""
 
     def __init__(self, db_path: Optional[Path] = None) -> None:
+        self.fts_enabled = False
         self.db_path = db_path or default_db_path()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_schema()
@@ -60,6 +103,74 @@ class SessionStore:
                 );
                 """
             )
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Additive migrations, recorded in PRAGMA user_version so each runs once on an old database.
+
+        Runs in one BEGIN IMMEDIATE transaction (the write lock is taken first and the schema read inside it): two
+        processes opening an old database at once do not both add the same column, the second waits and finds
+        the work done."""
+        conn = sqlite3.connect(str(self.db_path), timeout=30.0, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+                for name in ("pinned", "archived"):
+                    if name not in columns:
+                        try:
+                            conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0")
+                        except sqlite3.OperationalError as exc:  # added meanwhile by an older, unlocked opener
+                            if "duplicate column" not in str(exc).lower():
+                                raise
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions (archived, pinned, updated_at, session_id)"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id)")
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if self._fts5_available(conn):
+                    self._ensure_fts(conn, backfill=version < _SCHEMA_VERSION)
+                    self.fts_enabled = True
+                    if version < _SCHEMA_VERSION:
+                        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                else:
+                    # a SQLite without FTS5 (search falls back to LIKE): the triggers a newer SQLite left behind
+                    # would make every save fail, and the index they kept will be stale: drop them and mark the
+                    # database for a rebuild the next time it is opened with FTS5
+                    self.fts_enabled = False
+                    for trig in _FTS_TRIGGERS:
+                        conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+                    conn.execute("PRAGMA user_version = 0")
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _fts5_available(conn: sqlite3.Connection) -> bool:
+        """Whether this SQLite has FTS5. Only "no such module" means no: a locked or full database is an error."""
+        try:
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS temp.lm_fts5_probe USING fts5(x)")
+            conn.execute("DROP TABLE IF EXISTS temp.lm_fts5_probe")
+        except sqlite3.OperationalError as exc:
+            if "no such module" in str(exc).lower():
+                return False
+            raise
+        return True
+
+    @staticmethod
+    def _ensure_fts(conn: sqlite3.Connection, *, backfill: bool) -> None:
+        """Full-text indexes over message text and chat titles (messages: external content, the text lives once),
+        kept in sync by triggers so every write path (save_turn, Regenerate, delete, rename) follows. Statement by
+        statement (executescript would commit the caller's transaction)."""
+        for stmt in _FTS_SCHEMA:
+            conn.execute(stmt)
+        if backfill:  # once, for the rows written before the index existed
+            conn.execute("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')")
+            conn.execute("DELETE FROM sessions_fts")
+            conn.execute("INSERT INTO sessions_fts(session_id, title) SELECT session_id, title FROM sessions")
 
     @staticmethod
     def _now() -> str:
@@ -236,21 +347,237 @@ class SessionStore:
             conn.close()
         return replaced
 
-    def list_sessions(self, limit: int = 20) -> list[dict]:
+    @staticmethod
+    def _cursor(row: dict) -> str:
+        return f"{int(row.get('pinned') or 0)}|{row['updated_at']}|{row['session_id']}"
+
+    def list_sessions(
+        self, limit: int = 20, *, before: Optional[str] = None, archived: bool = False
+    ) -> list[dict]:
+        """One page of chats, pinned first then the most recently updated. `before` is the `next_cursor` of the
+        previous page ("pinned|updated_at|session_id"); a bare updated_at is accepted and means older unpinned
+        chats."""
+        where = ["s.archived = ?"]
+        params: list = [1 if archived else 0]
+        if before:
+            parts = before.split("|", 2)
+            if len(parts) == 3:
+                try:
+                    pinned = int(parts[0])
+                except ValueError:
+                    pinned = 0
+                updated, sid = parts[1], parts[2]
+            else:
+                pinned, updated, sid = 0, before, ""
+            where.append(
+                "(s.pinned < ? OR (s.pinned = ? AND (s.updated_at < ? OR (s.updated_at = ? AND s.session_id < ?))))"
+            )
+            params += [pinned, pinned, updated, updated, sid]
+        params.append(max(1, int(limit)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT s.session_id, s.title, s.profile, s.compacted_turns, s.updated_at, s.pinned, s.archived,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count
+                FROM sessions s
+                WHERE {' AND '.join(where)}
+                ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_sessions_page(
+        self, limit: int = 50, *, before: Optional[str] = None, archived: bool = False
+    ) -> tuple[list[dict], Optional[str]]:
+        """A page and the cursor of the next one (None on the last page)."""
+        rows = self.list_sessions(limit + 1, before=before, archived=archived)
+        more = len(rows) > limit
+        rows = rows[:limit]
+        return rows, (self._cursor(rows[-1]) if more and rows else None)
+
+    def update_session(
+        self,
+        session_id: str,
+        *,
+        title: Optional[str] = None,
+        pinned: Optional[bool] = None,
+        archived: Optional[bool] = None,
+    ) -> Optional[dict]:
+        """Rename, pin or archive a chat (only the fields given change). Returns the updated row, None if the
+        chat does not exist. The order of the list does not move: updated_at is left alone."""
+        sets: list[str] = []
+        params: list = []
+        if title is not None:
+            clean = clean_title(title)
+            if clean:
+                sets.append("title = ?")
+                params.append(clean)
+        if pinned is not None:
+            sets.append("pinned = ?")
+            params.append(1 if pinned else 0)
+        if archived is not None:
+            sets.append("archived = ?")
+            params.append(1 if archived else 0)
+        with self._connect() as conn:
+            if sets:
+                conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE session_id = ?", (*params, session_id))
+            row = conn.execute(
+                "SELECT session_id, title, profile, compacted_turns, updated_at, pinned, archived FROM sessions"
+                " WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def fts_query(query: str) -> str:
+        """User text as a safe FTS5 query: every word quoted (operators, '-', '*', quotes taken literally),
+        all words required, the last one matched as a prefix (search as you type)."""
+        terms = list(dict.fromkeys(_SEARCH_TERM_RE.findall(query)))[:12]
+        if not terms:
+            return ""
+        quoted = ['"' + t.replace('"', "") + '"' for t in terms]
+        quoted[-1] += "*"
+        return " ".join(quoted)
+
+    def search_sessions(self, query: str, limit: int = 20) -> list[dict]:
+        """Chats whose title or messages contain the query, best match first, one result per chat: the
+        snippet (with MARK_OPEN/MARK_CLOSE around the matched words) and the position of the matching message
+        in the chat (`message_index`, the order of get_session's messages; None for a title match)."""
+        limit = max(1, int(limit))
+        if not self.fts_enabled:
+            return self._search_like(query, limit)
+        match = self.fts_query(query)
+        if not match:
+            return []
+        results: dict[str, dict] = {}
+        with self._connect() as conn:
+            # the best-ranked message of each chat, chosen in SQL: a chat with hundreds of matches takes one
+            # place, not all of them
+            best = conn.execute(
+                """
+                WITH hits AS (
+                    SELECT m.id, m.session_id, bm25(messages_fts) AS score
+                    FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+                    WHERE messages_fts MATCH ?
+                ), ranked AS (
+                    SELECT id, session_id, score,
+                           ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY score, id) AS rn
+                    FROM hits
+                )
+                SELECT r.id, r.session_id, s.title, s.updated_at, s.pinned, s.archived
+                FROM ranked r JOIN sessions s ON s.session_id = r.session_id
+                WHERE r.rn = 1
+                ORDER BY r.score, r.id
+                LIMIT ?
+                """,
+                (match, limit),
+            ).fetchall()
+            snippets: dict[int, str] = {}
+            if best:
+                ids = [int(r["id"]) for r in best]
+                for row in conn.execute(
+                    f"""
+                    SELECT rowid, snippet(messages_fts, 0, '{MARK_OPEN}', '{MARK_CLOSE}', '…', 16)
+                    FROM messages_fts WHERE messages_fts MATCH ? AND rowid IN ({','.join('?' * len(ids))})
+                    """,
+                    (match, *ids),
+                ).fetchall():
+                    snippets[int(row[0])] = row[1]
+            msg_rows = [{**dict(r), "snippet": snippets.get(int(r["id"]), "")} for r in best]
+            title_rows = conn.execute(
+                f"""
+                SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived,
+                       highlight(sessions_fts, 1, '{MARK_OPEN}', '{MARK_CLOSE}') AS title_marked
+                FROM sessions_fts
+                JOIN sessions s ON s.session_id = sessions_fts.session_id
+                WHERE sessions_fts MATCH ?
+                ORDER BY rank
+                LIMIT ?
+                """,
+                (match, limit),
+            ).fetchall()
+            for r in msg_rows:
+                if r["session_id"] in results or len(results) >= limit:
+                    continue
+                results[r["session_id"]] = {
+                    "session_id": r["session_id"],
+                    "title": r["title"],
+                    "snippet": r["snippet"],
+                    "message_id": r["id"],
+                    "message_index": None,
+                    "updated_at": r["updated_at"],
+                    "pinned": r["pinned"],
+                    "archived": r["archived"],
+                }
+            for r in title_rows:
+                hit = results.get(r["session_id"])
+                if hit is not None:
+                    hit["title_marked"] = r["title_marked"]
+                elif len(results) < limit:
+                    results[r["session_id"]] = {
+                        "session_id": r["session_id"],
+                        "title": r["title"],
+                        "title_marked": r["title_marked"],
+                        "snippet": "",
+                        "message_id": None,
+                        "message_index": None,
+                        "updated_at": r["updated_at"],
+                        "pinned": r["pinned"],
+                        "archived": r["archived"],
+                    }
+            for hit in results.values():
+                if hit["message_id"] is not None:
+                    hit["message_index"] = conn.execute(
+                        "SELECT COUNT(*) FROM messages WHERE session_id = ? AND id < ?",
+                        (hit["session_id"], hit["message_id"]),
+                    ).fetchone()[0]
+        return list(results.values())
+
+    def _search_like(self, query: str, limit: int) -> list[dict]:
+        """Without FTS5: a plain substring search over titles and messages, newest chats first."""
+        needle = query.strip()
+        if not needle:
+            return []
+        pattern = "%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        out: list[dict] = []
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT s.session_id, s.title, s.profile, s.compacted_turns, s.updated_at,
-                       COUNT(m.id) AS message_count
+                SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived,
+                       (SELECT m.id FROM messages m WHERE m.session_id = s.session_id
+                        AND m.content LIKE ? ESCAPE '\\' ORDER BY m.id LIMIT 1) AS message_id
                 FROM sessions s
-                LEFT JOIN messages m ON m.session_id = s.session_id
-                GROUP BY s.session_id
+                WHERE s.title LIKE ? ESCAPE '\\' OR message_id IS NOT NULL
                 ORDER BY s.updated_at DESC
                 LIMIT ?
                 """,
-                (limit,),
+                (pattern, pattern, limit),
             ).fetchall()
-        return [dict(r) for r in rows]
+            for r in rows:
+                hit = dict(r)
+                hit["snippet"] = ""
+                hit["message_index"] = None
+                if r["message_id"] is not None:
+                    content, index = conn.execute(
+                        "SELECT content, (SELECT COUNT(*) FROM messages WHERE session_id = ? AND id < ?)"
+                        " FROM messages WHERE id = ?",
+                        (r["session_id"], r["message_id"], r["message_id"]),
+                    ).fetchone()
+                    found = re.search(re.escape(needle), content, re.IGNORECASE)
+                    if found:  # positions in the original text: lower() can change the length (İ -> i̇)
+                        pos, end = found.span()
+                        start = max(0, pos - 60)
+                        hit["snippet"] = (
+                            ("…" if start else "") + content[start:pos] + MARK_OPEN + content[pos:end]
+                            + MARK_CLOSE + content[end:end + 60]
+                        )
+                    else:  # matched by SQLite's LIKE but not here: the opening text, no highlight
+                        hit["snippet"] = content[:120]
+                    hit["message_index"] = index
+                out.append(hit)
+        return out
 
     def session_exists(self, session_id: str) -> bool:
         with self._connect() as conn:
