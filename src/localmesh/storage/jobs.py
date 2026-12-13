@@ -384,7 +384,8 @@ class JobLog:
                 if "bucket" not in cols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN bucket TEXT NOT NULL DEFAULT ''")
                 conn.execute("CREATE INDEX IF NOT EXISTS jobs_bucket ON jobs (kind, bucket, state)")
-            if version < 4:
+            if version <= 4:
+                # (<= 4: a jobs.db opened by a pre-release build of #151 is at 4 without "origin"; both checks are cheap)
                 # media jobs forwarded to another node (#151): {peer, remote_id, limited, copy, copy_error, ...}
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
                 if "forward" not in cols:

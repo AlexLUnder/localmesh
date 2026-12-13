@@ -844,3 +844,23 @@ def test_unique_ids_for_peer_names_that_differ_only_in_dropped_characters() -> N
 
     js = (Path(__file__).resolve().parents[1] / "src" / "localmesh" / "ui" / "settings-panels.js").read_text()
     assert re.search(r"fwd-\$\{kind\}-\$\{peerName\.replace\([^)]*\)\}-\$\{nameHash\(peerName\)\}", js)
+
+
+def test_a_v4_jobs_db_without_origin_gets_the_column(tmp_path: Path) -> None:
+    """A jobs.db opened by a pre-release build of #151 is at user_version 4 with "forward" but no "origin"."""
+    import sqlite3
+
+    from localmesh.storage.jobs import JobLog
+
+    path = tmp_path / "jobs.db"
+    JobLog(path).close()
+    conn = sqlite3.connect(path)
+    conn.execute("ALTER TABLE jobs DROP COLUMN origin")
+    conn.execute("PRAGMA user_version = 4")
+    conn.commit()
+    conn.close()
+    JobLog(path).close()
+    conn = sqlite3.connect(path)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+    conn.close()
+    assert {"forward", "origin"} <= cols
