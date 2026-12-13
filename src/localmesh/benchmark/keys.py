@@ -21,6 +21,7 @@ import platform
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -34,6 +35,8 @@ TEST_VERSION = 1
 
 #: prefix of a weights id that is a file name, not a digest (a model only an external server holds)
 UNHASHED_PREFIX = "name:"
+#: the engine build of an external server that answers but does not report one
+UNREPORTED_BUILD = "unreported"
 
 _CHUNK = 8 * 1024 * 1024
 
@@ -244,6 +247,9 @@ class BenchKeys:
         self._engine: dict[str, Any] = {"stamp": None, "build": "", "backend": ""}
         self._engine_lock = threading.Lock()
         self._probing = False
+        self._engine_failed: Optional[tuple[Any, float]] = None  # (binary stamp, when) of a probe that gave no build
+        self._ext_probing: set[str] = set()
+        self._ext_asked: dict[str, float] = {}
 
     # -- engine --------------------------------------------------------------------------------------------
     def _binary(self) -> Optional[Path]:
@@ -267,6 +273,9 @@ class BenchKeys:
             return self._engine["build"], self._engine["backend"]
         if not block:
             with self._engine_lock:
+                failed = self._engine_failed
+                if failed and failed[0] == stamp and time.monotonic() - failed[1] < 300.0:
+                    return "", ""  # this binary gave no build a moment ago: not asked again on every request
                 if not self._probing:
                     self._probing = True
                     threading.Thread(target=self._probe_in_background, daemon=True, name="localmesh-engine-id").start()
@@ -276,9 +285,38 @@ class BenchKeys:
                 return self._engine["build"], self._engine["backend"]
             out = self._probe(Path(binary))
             build, backend = build_from(out), backend_from(out, Path(binary).parent) or "unknown"
-            if build:  # a failed probe is asked again next time
+            if build:
                 self._engine.update(stamp=stamp, build=build, backend=backend)
+                self._engine_failed = None
+            else:  # asked again after a back-off (a benchmark run, block=True, always asks)
+                self._engine_failed = (stamp, time.monotonic())
             return build, backend
+
+    def _external_build(self, srv: Any) -> str:
+        """The external server's build without waiting: read the cached one, else ask it in the background (at most
+        once a minute per server), so a restart of LocalMesh or of that server does not make its results stale."""
+        known = getattr(srv, "_build", None)
+        if known is not None:
+            return known or UNREPORTED_BUILD
+        url = str(getattr(srv, "base_url", "") or id(srv))
+        now = time.monotonic()
+        with self._engine_lock:
+            if url in self._ext_probing or now - self._ext_asked.get(url, -1e9) < 60.0:
+                return ""
+            self._ext_probing.add(url)
+            self._ext_asked[url] = now
+
+        def ask() -> None:
+            try:
+                srv.build_info()
+            except Exception:  # noqa: BLE001 - a probe; asked again later
+                pass
+            finally:
+                with self._engine_lock:
+                    self._ext_probing.discard(url)
+
+        threading.Thread(target=ask, daemon=True, name="localmesh-external-build").start()
+        return ""
 
     def _probe_in_background(self) -> None:
         try:
@@ -317,7 +355,9 @@ class BenchKeys:
         srv = self.external.get(model.filename)
         if srv is not None:
             # the GGUF is on the other server: its file name stands for it, the server and its build for the engine
-            build = srv.build_info() if compute else (getattr(srv, "_build", None) or "")
+            build = srv.build_info() if compute else self._external_build(srv)
+            if compute and not build and getattr(srv, "_build", None) == "":
+                build = UNREPORTED_BUILD  # the server answered but names no build: a stable value, not "unknown"
             return key.model_copy(update={"weights_id": UNHASHED_PREFIX + model.filename, "engine_build": build,
                                           "engine_backend": "external",
                                           "engine_server": str(getattr(srv, "base_url", "") or "")})

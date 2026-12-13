@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import hashlib
 import inspect
 import json
@@ -146,7 +148,13 @@ def test_an_external_server_is_part_of_the_engine(tmp_path: Path) -> None:
 
     ext = BenchKeys(models_dir=None, bin_dir=None, cache_path=tmp_path / "w.json", external={model.filename: Srv()},
                     node="omen")
-    assert not ext.key_for(model).complete()  # build not asked yet: nothing can match it
+    first = ext.key_for(model)  # build not asked yet: asked in the background, nothing matches meanwhile
+    assert not first.complete()
+    for _ in range(100):
+        if ext.key_for(model).complete():
+            break
+        time.sleep(0.01)
+    assert ext.key_for(model).complete()  # after a restart its results are usable again without a benchmark run
     k = ext.key_for(model, compute=True)
     assert k.engine_server == "http://10.0.0.5:8080" and k.engine_backend == "external" and k.complete()
     assert "http://10.0.0.5:8080" in k.engine_id and ext.key_for(model) == k
@@ -263,3 +271,22 @@ def test_model_selection_ignores_stale_and_unknown_results(tmp_path: Path) -> No
     assert pick() == SMALL
     (keys.models_dir / small.filename).write_bytes(b"new upload" * 1000)
     assert pick() == BIG
+
+
+def test_a_failed_engine_probe_is_not_repeated_on_every_selection(tmp_path) -> None:
+    """Review of #205: a binary whose --version gives no build must not start a probe per request."""
+    calls = {"n": 0}
+    binary = tmp_path / "llama-server"
+    binary.write_text("x")
+
+    def probe(_path):
+        calls["n"] += 1
+        return "garbage"
+
+    keys = BenchKeys(models_dir=None, bin_dir=None, cache_path=tmp_path / "w.json", find_binary=lambda: binary,
+                     probe=probe, node="n")
+    keys.local_engine(block=True)
+    for _ in range(200):
+        keys.local_engine(block=False)
+    time.sleep(0.05)
+    assert calls["n"] == 1
