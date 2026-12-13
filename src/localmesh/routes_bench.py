@@ -5,7 +5,7 @@ Moved out of api.create_app (#159)."""
 from __future__ import annotations
 
 import threading
-from typing import Any, Optional
+from typing import Any
 
 from fastapi import HTTPException, Request
 
@@ -16,15 +16,6 @@ from localmesh.benchmark.model_bench import bench_candidates, bench_model
 def register(app: Any, ctx: Any) -> None:
     bench_job: dict[str, Any] = {"running": False, "progress": "", "done": 0, "total": 0, "error": "", "cancel": None}
     bench_lock = threading.Lock()
-
-    def _bench_summary(res) -> Optional[dict]:
-        if res is None or res.error:
-            return None
-        return {
-            "tasks_passed": res.tasks_passed, "tasks_total": res.tasks_total, "write_tok_s": res.write_tok_s,
-            "ttft_ms": res.ttft_ms, "read_tok_s": res.read_tok_s, "needle_ok": res.needle_ok,
-            "timestamp_utc": res.timestamp_utc, "source": res.source,
-        }
 
     def _bench_available(model) -> bool:
         avail = ctx.registry.availability
@@ -43,8 +34,9 @@ def register(app: Any, ctx: Any) -> None:
                 if cancel.is_set():
                     break
                 with bench_lock:
-                    bench_job.update(done=i, progress=f"{model.id}: starting")
-                res = bench_model(ctx.state["pool"], model, cancel_event=cancel,
+                    bench_job.update(done=i, progress=f"{model.id}: weights id")
+                key = ctx.bench_store.key_for(model, compute=True, cancel=cancel)  # hashes the GGUF once
+                res = bench_model(ctx.state["pool"], model, cancel_event=cancel, key=key,
                                   on_progress=lambda text: bench_job.update(progress=text))
                 if res.error != "cancelled":
                     ctx.bench_store.save(res)
@@ -60,7 +52,7 @@ def register(app: Any, ctx: Any) -> None:
     def _bench_payload() -> dict:
         with bench_lock:
             job = {k: bench_job[k] for k in ("running", "progress", "done", "total", "error")}
-        return {"job": job, "results": {k: v.model_dump() for k, v in ctx.bench_store.all().items()}}
+        return {"job": job, **ctx.bench_store.payload(ctx.registry)}
 
     @app.get("/api/bench")
     def bench_status() -> dict:
@@ -93,6 +85,3 @@ def register(app: Any, ctx: Any) -> None:
             if bench_job["cancel"] is not None:
                 bench_job["cancel"].set()
         return _bench_payload()
-
-    # what the rest of create_app and the other route modules use
-    ctx._bench_summary = _bench_summary

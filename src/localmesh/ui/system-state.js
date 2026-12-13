@@ -7,7 +7,7 @@ import { renderWorkModeChip } from "/assets/chat-model.js";
 import { deleteDiskFile, loadDiskModels, renderGpuBusy, renderGpuStatus } from "/assets/diagnostics.js";
 import { t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
-import { initBenchButton, initCustomModels, initDevices, initMetricsDashboard } from "/assets/settings-panels.js";
+import { benchHtml, initBenchButton, initCustomModels, initDevices, initMetricsDashboard } from "/assets/settings-panels.js";
 import { state } from "/assets/state.js";
 import {
   applyCreateModes, bannerDismissed, contextBudgetInfo, contextPresetSelect, downloadAllBtn, onboardingBanner,
@@ -91,7 +91,7 @@ export function applySystemData(data) {
       ${outdatedBadge}
       ${s.served_by ? `<div class="spec-external">Served by the external llama-server at ${escapeHtml(s.served_by)}</div>` : ""}
       ${s.in_use_reason ? `<div class="spec-bench">In use now: ${escapeHtml(s.in_use_name)} (${escapeHtml(s.in_use_reason)})</div>` : ""}
-      ${s.bench ? `<div class="spec-bench">Measured here: ${s.bench.tasks_passed}/${s.bench.tasks_total} code tasks · ${Math.round(s.bench.write_tok_s)} tok/s</div>` : ""}
+      ${benchHtml(s.bench)}
       <div class="dl-bar-wrap">
         <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
         <div class="meter"><div class="meter-fill dl-fill"></div></div>

@@ -835,9 +835,12 @@ def create_app(
         metrics = None  # read-only home: run without metrics
     _record_metric = metrics.record if metrics is not None else None
 
+    from localmesh.benchmark.keys import BenchKeys
     from localmesh.benchmark.model_bench import BenchStore
 
     bench_store = BenchStore((db_path.parent / "model_bench.json") if db_path is not None else None)
+    bench_store.keys = BenchKeys(models_dir=resolved_models_dir, bin_dir=resolved_bin_dir, external=external_map,
+                                 cache_path=bench_store.path.parent / "weights_ids.json", mock=mock)
     if not mock:
         registry.measured = bench_store.get  # model selection prefers what was measured to be better here
 
@@ -1040,7 +1043,6 @@ def create_app(
 
         from localmesh.runtime.external import external_for
 
-        bench_results = bench_store.all()
         specialists = []
         for role, model in list(lineup.items()):
             # a role your own model server covers (--external) is shown as that model even while it is paused
@@ -1088,7 +1090,7 @@ def create_app(
                     # the specialists needed for everyday use; router/summarizer/vision are optional
                     "essential": role.value in {"coder", "reasoner", "writer"},
                     # measured on this machine by the model benchmark (None until it has run)
-                    "bench": app.state.ctx._bench_summary(bench_results.get(model.filename)),
+                    "bench": bench_store.summary(model),
                     "in_use_model_id": in_use.id,
                     "in_use_name": in_use.name,
                     "in_use_reason": in_use_reason,

@@ -101,6 +101,11 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
   long prompt with a fact to find, load time. One run per weights file, stored per machine in
   `~/.localmesh/model_bench.json`, shown next to each model (`GET /api/bench`, `bench` in `/api/system`).
   The old `localmesh bench` (pipeline run with keyword checks, mock by default) is unchanged.
+- [x] **Results keyed by what they measured (#160).** Each result carries its key: the SHA-256 of the GGUF
+  (cached by path + size + mtime in `weights_ids.json`, so a file is hashed once), the engine (llama.cpp build,
+  backend, external server), the test version (`TEST_VERSION` in `benchmark/keys.py`) and the node. Only a
+  result whose key equals the model's current key picks models; older and pre-#160 results ("unknown version")
+  stay in the file and are shown, flagged. `GET /api/bench` adds the key of each result and a `history`.
 - [x] **Selection uses the measurements.** Among the downloaded models that fit, the largest is used unless the
   benchmark of this machine shows a smaller one passed at least 2 more code tasks (coder and reasoner only),
   or the largest writes under 3 tok/s and a 3x faster one is about as good (any role). The system panel says

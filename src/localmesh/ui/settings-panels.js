@@ -284,11 +284,11 @@ function renderCustomList(data) {
     const row = document.createElement("div");
     row.className = "custom-item";
     row.dataset.role = m.role;
-    const measured = m.bench ? ` · ${m.bench.tasks_passed}/${m.bench.tasks_total} code tasks · ${Math.round(m.bench.write_tok_s)} tok/s` : "";
     const fit = m.fits ? "" : " · does not fit the memory free now";
     row.innerHTML = `
       <div class="custom-item-name"><strong>${escapeHtml(m.name)}</strong> <span class="spec-role-wrap">${escapeHtml(m.role)}</span>
-        <div class="custom-item-meta">${escapeHtml(m.hf_repo)} · ${m.params_b}B · ${escapeHtml(m.quantization)} · ~${m.est_memory_gb} GB${escapeHtml(t(fit))}${escapeHtml(measured)}</div>
+        <div class="custom-item-meta">${escapeHtml(m.hf_repo)} · ${m.params_b}B · ${escapeHtml(m.quantization)} · ~${m.est_memory_gb} GB${escapeHtml(t(fit))}</div>
+        ${benchHtml(m.bench)}
         <div class="dl-bar-wrap"><div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div><div class="meter"><div class="meter-fill dl-fill"></div></div></div>
       </div>
       <span style="display:inline-flex;gap:6px;align-items:center;">
@@ -708,6 +708,50 @@ function loadQrLib() {  // vendored qrcode-generator 1.4.4 (MIT), loaded only wh
     });
   }
   return _qrLib;
+}
+
+// A benchmark result next to a model, with what it was measured on (#160): weights digest, engine, test
+// version, node. Hashes are shortened; the details (tap or hover) give every value in full. A result of an older
+// engine, file or test, or one stored before results had keys, is shown but flagged: it does not pick models.
+const BENCH_CHANGED = {
+  weights: "the model file changed",
+  engine: "the engine changed",
+  test: "the test changed",
+  node: "measured on another node",
+};
+export function shortHash(id) {
+  const v = String(id || "").replace(/^parts:/, "");
+  return v.length > 12 ? v.slice(0, 12) : v;
+}
+export function benchHtml(b) {
+  if (!b) return "";
+  const nums = `${b.tasks_passed}/${b.tasks_total} code tasks · ${Math.round(b.write_tok_s)} tok/s`;
+  const head = b.key_status === "current" ? `Measured here: ${nums}` : `Measured earlier: ${nums}`;
+  let notes = "";
+  if (b.key_status === "unknown") {
+    notes = `<div class="spec-bench-old">${escapeHtml(t("Not used to pick models: measured before results had a version (unknown version)."))}</div>`;
+  } else if (b.key_status === "stale") {
+    const why = (b.key_changed || []).map((k) => BENCH_CHANGED[k]).filter(Boolean).map((w) => t(w));
+    const text = why.length ? `${t("Not used to pick models:")} ${why.join(", ")}.` : t("Not used to pick models: the engine or the model file is not known yet.");
+    notes = `<div class="spec-bench-old">${escapeHtml(text)}</div>`;
+  }
+  let key = "";
+  if (b.key_status !== "unknown" && b.engine_id) {
+    const hashed = !!b.weights_hashed;
+    const weights = hashed ? shortHash(b.weights_id) : t("not hashed");
+    const short = [b.engine_build || "?", b.engine_backend || "?", `${t("test")} v${b.test_version}`, weights].join(" · ");
+    const full = [
+      [t("Weights"), hashed ? `sha256 ${b.weights_id}` : `${b.weights_id.replace(/^name:/, "")} (${t("not hashed")})`],
+      [t("Engine"), b.engine_id],
+      [t("Test version"), String(b.test_version)],
+      [t("Node"), b.node],
+      [t("Measured"), b.timestamp_utc],
+    ];
+    const title = full.map(([k, v]) => `${k}: ${v}`).join("\n");
+    key = `<details class="bench-key" data-no-i18n><summary title="${escapeHtml(title)}">${escapeHtml(short)}</summary>
+      <dl>${full.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v || "?")}</dd>`).join("")}</dl></details>`;
+  }
+  return `<div class="spec-bench">${escapeHtml(head)}</div>${notes}${key}`;
 }
 
 // Model benchmark: start a measurement of the usable models and show its progress; numbers land in the list.

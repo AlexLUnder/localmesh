@@ -172,3 +172,13 @@ restarts (0.8.0), so an update cannot cut a render.
 `LOCALMESH_REF` and `LOCALMESH_REPO_URL` (testing only; CI installs the PR's own commit with them). A release must
 be published (not left as a draft) for anyone to get it. Rules out: updating while a job runs, an updater that
 deletes or rewrites files it did not create, and a second "channel" for users.
+
+## D11 · 2026-12-13 · A benchmark result counts only for the key it was measured on
+
+A model benchmark result is stored with its key: weights digest, engine build and backend (plus the external
+server, for a model another server holds), test version and node. Model selection uses a result only when every
+part equals the model's key now; a result from an older engine, file or test is kept and shown, never reused.
+Results written before keys existed are "unknown version": readable, never deleted, never used to pick models.
+Selection never hashes a file: it reads the digest cache (path + size + mtime), and a benchmark run fills it.
+A model served only by an external server has no local file to hash: its file name stands in, and the server's
+address and build are part of the engine. Rules out reusing a measurement after an engine update or a new upload.

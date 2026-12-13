@@ -5,7 +5,9 @@ For every model (one run per weights file, shared by the roles built on it) it m
   - writing speed (tokens/s, median) and first-token time;
   - reading speed on a long prompt, with a fact to find in it ("needle");
   - load time and the settings it ran with (context, MTP, KV cache).
-Results are stored per machine in ~/.localmesh/model_bench.json and shown next to each model.
+Results are stored per machine in ~/.localmesh/model_bench.json and shown next to each model, each with the key
+it was measured on (weights digest, engine, test version, node: see keys.py). Only a result whose key equals the
+model's current key counts for model selection; older ones stay readable and are shown as such.
 """
 
 from __future__ import annotations
@@ -21,7 +23,8 @@ from typing import Callable, Optional
 
 from pydantic import BaseModel, Field
 
-from localmesh.registry.catalog import ModelSpec
+from localmesh.benchmark.keys import TEST_VERSION, UNHASHED_PREFIX, BenchKey, BenchKeys
+from localmesh.registry.catalog import ModelRegistry, ModelSpec
 from localmesh.runtime.code_exec import execute_python_in_tempdir
 from localmesh.runtime.downloader import default_localmesh_dir
 from localmesh.runtime.pool import ModelPoolManager
@@ -132,6 +135,8 @@ class ModelBenchResult(BaseModel):
     settings: str = ""
     duration_s: float = 0.0
     error: str = ""
+    #: what it was measured on; None for results stored before #160 ("unknown version")
+    key: Optional[BenchKey] = None
 
     @property
     def pass_rate(self) -> float:
@@ -145,15 +150,18 @@ def bench_model(
     tasks: Optional[list[BenchTask]] = None,
     cancel_event: Optional[threading.Event] = None,
     on_progress: Optional[Callable[[str], None]] = None,
+    key: Optional[BenchKey] = None,
 ) -> ModelBenchResult:
-    """Run the task set and the long read on one model through the pool (queued with normal requests)."""
+    """Run the task set and the long read on one model through the pool (queued with normal requests).
+    `key` is what the result is measured on (BenchKeys.key_for(model, compute=True)); without one the
+    result is stored as of unknown version and never used to pick models."""
     tasks = tasks if tasks is not None else TASKS
     t_start = time.perf_counter()
     backend = pool.backend
     external = bool(getattr(backend, "serves_externally", lambda m: False)(model))
     out = ModelBenchResult(model_id=model.id, filename=model.filename, family=model.family,
                            source="external" if external else "local", tasks_total=len(tasks),
-                           timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+                           timestamp_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), key=key)
 
     def cancelled() -> bool:
         return cancel_event is not None and cancel_event.is_set()
@@ -212,18 +220,32 @@ def default_bench_path() -> Path:
     return base / "model_bench.json"
 
 
-class BenchStore:
-    """Benchmark results of this machine, keyed by weights file (roles built on one GGUF share a result)."""
+#: keyed results kept per weights file (older engines, tests...); results without a key are never removed
+KEEP_PER_FILE = 8
 
-    def __init__(self, path: Optional[Path] = None) -> None:
+CURRENT, STALE, UNKNOWN = "current", "stale", "unknown"
+
+
+def store_key(result: ModelBenchResult) -> str:
+    """Where a result lives in the file: its full key, or (results from before #160) its weights file name."""
+    return result.key.store_key if result.key is not None else result.filename
+
+
+class BenchStore:
+    """Benchmark results of this machine. Each result is stored under the key it was measured on (roles
+    built on one GGUF share it); results written before keys existed stay under their file name."""
+
+    def __init__(self, path: Optional[Path] = None, *, keys: Optional[BenchKeys] = None) -> None:
         self.path = path or default_bench_path()
+        self.keys = keys
         self._lock = threading.Lock()
 
     def all(self) -> dict[str, ModelBenchResult]:
         try:
-            stamp = self.path.stat().st_mtime_ns
+            st = self.path.stat()
         except OSError:
             return {}
+        stamp = (st.st_mtime_ns, st.st_size)
         cached = getattr(self, "_cache", None)
         if cached is not None and cached[0] == stamp:
             return dict(cached[1])  # model selection asks on every request: do not re-read an unchanged file
@@ -240,17 +262,126 @@ class BenchStore:
         self._cache = (stamp, out)
         return dict(out)
 
+    # -- keys ----------------------------------------------------------------------------------------------
+    def key_for(self, model: ModelSpec, *, compute: bool = False,
+                cancel: Optional[threading.Event] = None) -> Optional[BenchKey]:
+        """The model's key as installed now (None without a key provider). compute=False never hashes."""
+        return self.keys.key_for(model, compute=compute, cancel=cancel) if self.keys is not None else None
+
+    def status(self, result: ModelBenchResult, current: Optional[BenchKey]) -> tuple[str, list[str]]:
+        """current | stale | unknown, and for a stale result what changed (weights, engine, test, node)."""
+        if result.key is None:
+            return UNKNOWN, []
+        if current is None or not current.complete() or not result.key.complete():
+            return STALE, (result.key.differences(current) if current is not None else [])
+        diff = result.key.differences(current)
+        if diff:
+            return STALE, diff
+        return CURRENT, []
+
+    def results_for(self, model: ModelSpec) -> list[ModelBenchResult]:
+        """Every stored result of the model's weights file, newest first."""
+        found = [r for r in self.all().values() if r.filename == model.filename]
+        return sorted(found, key=lambda r: r.timestamp_utc, reverse=True)
+
     def get(self, model: ModelSpec) -> Optional[ModelBenchResult]:
-        return self.all().get(model.filename)
+        """The result measured on exactly this model, engine, test version and node; None otherwise.
+        This is what model selection uses: a result of another key is never reused."""
+        current = self.key_for(model)
+        if current is None or not current.complete():
+            return None
+        res = self.all().get(current.store_key)
+        if res is None or res.error or self.status(res, current)[0] != CURRENT:
+            return None
+        return res
+
+    def shown(self, model: ModelSpec) -> tuple[Optional[ModelBenchResult], str, list[str]]:
+        """The result to show next to a model: the current one, else the newest older one (flagged)."""
+        current = self.key_for(model)
+        candidates = [r for r in self.results_for(model) if not r.error]
+        best: Optional[tuple[ModelBenchResult, str, list[str]]] = None
+        for r in candidates:
+            st, diff = self.status(r, current)
+            if st == CURRENT:
+                return r, st, diff
+            if best is None:
+                best = (r, st, diff)
+        return best if best is not None else (None, "", [])
+
+    def summary(self, model: ModelSpec) -> Optional[dict]:
+        """The compact form the model cards show (`bench` in /api/system and /api/custom-models)."""
+        res, st, diff = self.shown(model)
+        if res is None:
+            return None
+        return {
+            "tasks_passed": res.tasks_passed, "tasks_total": res.tasks_total, "write_tok_s": res.write_tok_s,
+            "ttft_ms": res.ttft_ms, "read_tok_s": res.read_tok_s, "needle_ok": res.needle_ok,
+            "timestamp_utc": res.timestamp_utc, "source": res.source, **key_fields(res, st, diff),
+        }
+
+    def payload(self, registry: Optional[ModelRegistry] = None) -> dict:
+        """GET /api/bench: per weights file the result shown (as before, plus its key), and every stored result."""
+        items = self.all()
+        current_by_file: dict[str, Optional[BenchKey]] = {}
+        if registry is not None:
+            for m in registry.models:
+                if m.filename not in current_by_file:
+                    current_by_file[m.filename] = self.key_for(m)
+        rows = []
+        for sk, r in items.items():
+            st, diff = self.status(r, current_by_file.get(r.filename))
+            rows.append({**r.model_dump(), **key_fields(r, st, diff), "store_key": sk})
+        rows.sort(key=lambda d: d["timestamp_utc"], reverse=True)
+        shown: dict[str, dict] = {}
+
+        def rank(row: dict) -> tuple[bool, bool]:
+            return bool(row["error"]), row["key_status"] != CURRENT
+
+        for row in rows:  # newest first: the newest current one, else the newest that did not fail
+            prev = shown.get(row["filename"])
+            if prev is None or rank(row) < rank(prev):
+                shown[row["filename"]] = row
+        return {"test_version": TEST_VERSION, "results": shown, "history": rows}
 
     def save(self, result: ModelBenchResult) -> None:
         with self._lock:
-            results = {k: v.model_dump() for k, v in self.all().items()}
-            results[result.filename] = result.model_dump()
+            items = self.all()
+            items[store_key(result)] = result
+            # bound the history of each file: newest keyed results stay, results without a key always stay
+            keyed = sorted((k for k, r in items.items() if r.key is not None and r.filename == result.filename),
+                           key=lambda k: items[k].timestamp_utc, reverse=True)
+            for old in keyed[KEEP_PER_FILE:]:
+                items.pop(old, None)
+            results = {k: v.model_dump() for k, v in items.items()}
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"version": 1, "results": results}, indent=1), encoding="utf-8")
+            tmp.write_text(json.dumps({"version": 2, "results": results}, indent=1), encoding="utf-8")
             tmp.replace(self.path)
+            # the file's clock can be coarse (two saves in one tick keep one mtime on Windows): cache what was
+            # written, or the next save would read the previous contents back and drop this result
+            try:
+                st = self.path.stat()
+                self._cache = ((st.st_mtime_ns, st.st_size), dict(items))
+            except OSError:
+                self._cache = None
+
+
+def key_fields(result: ModelBenchResult, status: str, diff: list[str]) -> dict:
+    """The key of a result as the API shows it: every part in full, plus a status for the UI."""
+    k = result.key
+    return {
+        "key_status": status,  # current | stale | unknown
+        "key_changed": diff,  # for stale: weights, engine, test, node
+        "used_for_selection": status == CURRENT,
+        "weights_id": k.weights_id if k else "",
+        "weights_hashed": bool(k and k.weights_id and not k.weights_id.startswith(UNHASHED_PREFIX)),
+        "engine_id": k.engine_id if k else "",
+        "engine_build": k.engine_build if k else "",
+        "engine_backend": k.engine_backend if k else "",
+        "engine_server": k.engine_server if k else "",
+        "test_version": k.test_version if k else None,
+        "node": k.node if k else "",
+    }
 
 
 BENCH_ROLES = ("coder", "reasoner", "writer")

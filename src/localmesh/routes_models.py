@@ -43,7 +43,6 @@ def register(app: Any, ctx: Any) -> None:
     def _custom_payload() -> dict:
         from localmesh.runtime.local_import import model_files_present
 
-        results = ctx.bench_store.all()
         cur = ctx.state["profile"]
         items = []
         for m in ctx.registry.models:
@@ -56,7 +55,7 @@ def register(app: Any, ctx: Any) -> None:
                     "est_memory_gb": m.estimated_memory_gb(cur.use_gpu),
                     "fits": m.estimated_memory_gb(cur.use_gpu) <= cur.safe_memory_budget_gb,
                     "downloaded": (not ctx.mock) and model_files_present(ctx.resolved_models_dir, m),
-                    "bench": ctx._bench_summary(results.get(m.filename)),
+                    "bench": ctx.bench_store.summary(m),
                 }
             )
         return {"models": items, "roles": list(custom_mod.CUSTOM_ROLES)}
