@@ -43,13 +43,22 @@ owner goes under "For the owner" below, and work moves to the next issue.
 | #143 | Fold opened and desktop-with-Canvas layouts, accessibility pass | done (PR #173) |
 | #144 | Site and installer refresh; Settings switch to revoke browser dictation | done (PR #171) |
 
-## Next: 0.8.0 (milestone 3), long jobs that survive restarts
+## Released: 0.8.0 (milestone 3), long jobs that survive restarts
 
 | Issue | Change | Status |
 |---|---|---|
-| #145 | Persistent job log reconciled after restart, Interrupted - Retry | next |
-| #146 | Idempotent resubmit and Stop requested/confirmed/failed | next |
-| #147 | Job phases timed separately, estimates only when measured | next |
+| #145 | Persistent job log reconciled after restart, Interrupted - Retry | done (PR #176) |
+| #146 | Idempotent resubmit and Stop requested/confirmed/failed | done (PR #177) |
+| #147 | Job phases timed separately, estimates only when measured | done (PR #175) |
+
+## Next: 0.9.0 (milestone 4), one mesh
+
+| Issue | Change | Status |
+|---|---|---|
+| #148 | Node capability catalogue (functions, limits, readiness, protocol version) | in review |
+| #149 | Per-chat model preference separate from the node default; Auto always available | in review |
+| #150 | Route preview before sending; offline forced node handled | in review |
+| #151 | Forward media jobs to an allowed GPU node, result findable from the entry node | next |
 
 ## For the owner
 
@@ -57,6 +66,9 @@ Things only the owner can do; work does not wait for them.
 
 - Try 0.7.0 on the real phone (Fold closed and opened): chat list, search, ⋯ menu, library, composer.
 - Judge voice and music quality after any change to those engines.
+- 0.8.0 on real media: start a video or a song, restart the GPU node mid-render, check "Interrupted · Retry" and
+  that Retry renders once; press Stop on a running video and check it ends as "stopped" (the restart path was
+  verified on the GPU node with a 3D part job).
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
 
@@ -64,7 +76,6 @@ Things only the owner can do; work does not wait for them.
 
 | Milestone | Issues |
 |---|---|
-| 0.9.0 | #148-#151 |
 | 0.10.0 | #152-#154 |
 | 0.11.0 | #155-#157 |
 | 1.0.0 | #158-#160 |
@@ -82,3 +93,7 @@ Things only the owner can do; work does not wait for them.
   backups before the sessions.db migration (`~/.localmesh/backups/pre-0.7.0a-*`).
 - 2026-12-13: 0.7.0 released (versions, README highlights, site); the setup wizard no longer claims that
   nothing is sent to the cloud (models are downloaded once).
+- 2026-12-13: 0.8.0 landed (#175-#177): job log, idempotent resubmit, Stop states, timed phases. Independent
+  reviews (no blockers) found a governor stall on a locked jobs.db, liveness fooled by clock steps, Retry
+  duplicating chat messages, keys poisoned by failures and stale Stop timers; all fixed before merge. Verified on
+  the GPU node: a part job cut by a restart came back as interrupted and Retry ran once.

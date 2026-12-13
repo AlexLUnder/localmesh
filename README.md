@@ -14,6 +14,22 @@ in Settings), and downloads of models and the engine.
 
 ---
 
+## Highlights (v0.8.0)
+
+Long jobs you can trust ([1.0 plan](docs/PLAN_1.0.md), milestone 3).
+
+- **Jobs survive a restart.** Every image, video, song, part and answer is written to a job log
+  (`~/.localmesh/jobs.db`). After a restart or a crash, work that was cut off shows as **Interrupted · Retry** in
+  Activity and in its chat; Retry goes through the normal route and the GPU governor. LocalMesh never kills,
+  adopts or unlocks a process it did not start.
+- **No double jobs.** Each submit carries an idempotency key: a double tap, a reconnect or Retry pressed twice
+  returns the same job. A different request with the same key is refused.
+- **Stop tells the truth.** Stop is *requested* until the worker confirms it; then *stopped*, or *stop failed*
+  with the reason (worker refused, unreachable, no confirmation, finished anyway).
+- **Where the time goes.** Each job records its phases: writing the prompt, queue (and what it waits for), GPU
+  switch, model load, generation, transfer, save. An estimate appears only after three measured runs of the
+  same kind and size, and says what it leaves out.
+
 ## Highlights (v0.7.0)
 
 The interface release of the [1.0 plan](docs/PLAN_1.0.md), designed for the Fold closed (~411 px), the Fold
