@@ -492,7 +492,7 @@ def test_linking_by_path_needs_the_owner(tmp_path) -> None:
     client, ctx, _p = _app(tmp_path, auth_token="owner-secret", devices_path=tmp_path / "devices.json")
     owner = {"Authorization": "Bearer owner-secret"}
     pid = client.post("/api/projects", json={"name": "P"}, headers=owner).json()["project"]["project_id"]
-    docs = tmp_path / "docs"
+    docs = tmp_path.parent / f"{tmp_path.name}-docs"  # outside the LocalMesh home (devices.json is in tmp_path)
     docs.mkdir()
     (docs / "x.txt").write_text("Bozza.", encoding="utf-8")
     _link_path(client, pid, docs, status=403, headers={"Authorization": f"Bearer {phone}"})
@@ -515,3 +515,43 @@ def test_the_localmesh_data_folder_and_its_parents_are_never_indexed(tmp_path) -
     other.mkdir()
     (other / "a.txt").write_text("Uno.", encoding="utf-8")
     assert kb.index_folder(other)["files_indexed"] == 1
+
+
+def test_a_folder_inside_the_data_folder_and_links_into_it_are_never_read(tmp_path) -> None:
+    import os
+
+    from localmesh.storage.knowledge import KnowledgeBase
+
+    data = tmp_path / "home" / ".localmesh"
+    (data / "uploads").mkdir(parents=True)
+    (data / "uploads" / "attachment.txt").write_text("Allegato privato di un'altra chat.", encoding="utf-8")
+    secret = data / "mesh_state.json"
+    secret.write_text('{"peers": "segreto"}', encoding="utf-8")
+    kb = KnowledgeBase(db_path=data / "knowledge.db")
+    with pytest.raises(ValueError, match="LocalMesh data folder"):
+        kb.index_folder(data / "uploads")
+    docs = tmp_path / "home" / "Documenti"
+    docs.mkdir()
+    (docs / "ok.txt").write_text("Nota normale.", encoding="utf-8")
+    try:
+        os.symlink(secret, docs / "leak.json")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks not available here")
+    assert kb.index_folder(docs)["files_indexed"] == 1
+    assert "segreto" not in kb.format_context("segreto peers")
+
+
+def test_linking_a_folder_that_is_already_gone_is_missing_not_ready(tmp_path) -> None:
+    client, ctx, prompts = _app(tmp_path)
+    c, e = _project(client, "C"), _project(client, "E")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "n.txt").write_text("Il quokka vive sull'isola di Rottnest.", encoding="utf-8")
+    rc = _link_path(client, c, shared)["sources"][0]
+    root_id = [f for f in client.get(f"/api/projects/{c}/sources").json()["folders"] if f["name"] == "shared"][0]["root_id"]
+    shared.rename(tmp_path / "moved")
+    client.post(f"/api/projects/{c}/sources/{rc['source_ref']}/rescan")
+    re_ = client.post(f"/api/projects/{e}/sources", json={"folder_root_id": root_id}).json()["sources"][0]
+    assert re_["state"] == "missing"
+    _turn(client, "dove vive il quokka?", "ce", project_id=e)
+    assert "Rottnest" not in prompts[-1]

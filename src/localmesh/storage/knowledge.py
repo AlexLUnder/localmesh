@@ -44,6 +44,24 @@ _MEANING_FLOOR = 0.5
 EmbedFn = Callable[..., list[list[float]]]
 
 
+
+
+#: files only a real LocalMesh data folder has (a KB database alone does not make one)
+_DATA_MARKERS = ("token", "devices.json", "sessions.db", "mesh_state.json")
+
+
+def _holds_secrets(folder: Path) -> bool:
+    """Whether `folder` is a real LocalMesh data folder (tokens, devices, chats)."""
+    return any((folder / name).exists() for name in _DATA_MARKERS)
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    """Whether `path`, links followed, is `folder` or inside it."""
+    try:
+        return path.resolve().is_relative_to(folder)
+    except OSError:
+        return True  # cannot tell: treat as inside, never read
+
 class KnowledgeHit(BaseModel):
     #: human name shown in the UI and in citations (e.g. "docs/file.txt"); not unique across folders
     source: str
@@ -340,11 +358,12 @@ class KnowledgeBase:
                 f"Refusing to index '{root}' as a whole: pick a project or documents folder instead."
             )
         for data in self._data_dirs():
-            if root == data or data.is_relative_to(root):
+            if root == data or data.is_relative_to(root) or (root.is_relative_to(data) and _holds_secrets(data)):
                 raise ValueError(
-                    f"Refusing to index '{root}': it holds the LocalMesh data folder (tokens, chats, uploads)."
+                    f"Refusing to index '{root}': it is, holds or sits inside the LocalMesh data folder (tokens, chats, uploads)."
                 )
 
+        data_dirs = [d for d in self._data_dirs() if _holds_secrets(d)]
         root_id = root_identity(root)
         files_indexed = 0
         chunks_indexed = 0
@@ -372,6 +391,8 @@ class KnowledgeBase:
                 p = Path(dirpath) / name
                 if p.suffix.lower() not in wanted:
                     continue
+                if p.is_symlink() and any(_inside(p, d) for d in data_dirs):
+                    continue  # a link into the LocalMesh data folder is never read
                 rel = p.relative_to(root).as_posix()
                 key = folder_source_id(root_id, rel)
                 # present on disk: whatever happens below, reconciliation must not treat it as removed

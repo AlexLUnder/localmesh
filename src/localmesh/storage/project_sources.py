@@ -286,7 +286,9 @@ class ProjectSources:
         folder was indexed (`stats`), every project that links it gets the new state."""
         if stats is None:
             files = [r for r in self.kb.roots() if r["root_id"] == root_id]
-            if not files:
+            where = self.kb.root_path(root_id)
+            if not files or (where is not None and not where.is_dir()):
+                # not indexed, or the folder is gone (its old chunks are still in the node's KB): not searched
                 self._set_state(ref, "missing", {"reason": "folder_gone", "_path": str(folder)})
                 return
             self._set_state(ref, "ready", {"files": files[0]["files"], "chunks": files[0]["chunks"],
