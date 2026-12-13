@@ -57,7 +57,7 @@ const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([t
 /** The focusable, visible elements inside root, in DOM order. */
 export function focusables(root) {
   return [...root.querySelectorAll(FOCUSABLE)].filter((el) => {
-    if (el.closest("[hidden], [inert]")) return false;
+    if (el.closest("[hidden], [inert]") || el.hasAttribute("data-trap-sentinel")) return false;
     const r = el.getClientRects();
     return r.length > 0 && getComputedStyle(el).visibility !== "hidden";
   });
@@ -79,15 +79,22 @@ function onTrapKey(e) {
 }
 document.addEventListener("keydown", onTrapKey, true);
 
+// when the opener is gone or hidden on release (a breakpoint was crossed meanwhile), the focus goes to the
+// first visible of these: the menu button, then the message box
+const FALLBACK_IDS = ["sidebarToggleBtn", "promptInput"];
+const visible = (el) => el && el.isConnected && typeof el.focus === "function" && el.getClientRects().length > 0
+  && !el.closest("[hidden], [inert]");
+
 /**
  * Keep Tab inside container until the returned release() is called; the focus moves to `initial` (or the
  * first control) now and back to `returnTo` (default: the element focused before) on release.
+ * `moveFocus: false` keeps the focus where it is now (Tab still enters the layer).
  */
-export function trapFocus(container, { initial = null, returnTo = null } = {}) {
+export function trapFocus(container, { initial = null, returnTo = null, moveFocus = true } = {}) {
   const opener = returnTo || document.activeElement;
   const entry = { container };
   traps.push(entry);
-  setTimeout(() => {
+  if (moveFocus) setTimeout(() => {
     if (!traps.includes(entry) || container.contains(document.activeElement)) return;
     const target = (typeof initial === "function" ? initial() : initial) || focusables(container)[0];
     if (target) target.focus({ preventScroll: true });
@@ -101,9 +108,10 @@ export function trapFocus(container, { initial = null, returnTo = null } = {}) {
     // give the focus back only when it is still in the closed layer (or lost to <body>)
     const active = document.activeElement;
     const lost = !active || active === document.body || container.contains(active);
-    if (restore && lost && opener && opener.isConnected && typeof opener.focus === "function" && opener.getClientRects().length) {
-      opener.focus({ preventScroll: true });
-    }
+    if (!restore || !lost) return;
+    const target = [opener, ...FALLBACK_IDS.map((id) => document.getElementById(id))]
+      .find((el) => visible(el) && !container.contains(el));
+    if (target) target.focus({ preventScroll: true });
   };
 }
 
@@ -132,27 +140,33 @@ export function initSplit({ shell, handle, prefGet, prefSet }) {
   const saved = Number(prefGet(SPLIT_KEY, ""));
   let pct = Number.isFinite(saved) && saved > 0 ? saved : SPLIT_DEFAULT;
 
+  // pct is the user's choice; only what is shown is clamped to the window, so narrowing the window and widening
+  // it again gives the same split back. Below 1024 px there is no split: nothing is clamped or changed.
   const apply = (save = false) => {
-    pct = clamp(pct);
-    shell.style.setProperty("--chat-w", `${pct.toFixed(1)}%`);
+    if (!isDesktop()) return;
+    const shown = clamp(pct);
+    shell.style.setProperty("--chat-w", `${shown.toFixed(1)}%`);
     const [lo, hi] = bounds();
     handle.setAttribute("aria-valuemin", String(Math.round(lo)));
     handle.setAttribute("aria-valuemax", String(Math.round(hi)));
-    handle.setAttribute("aria-valuenow", String(Math.round(pct)));
+    handle.setAttribute("aria-valuenow", String(Math.round(shown)));
     if (save) prefSet(SPLIT_KEY, pct.toFixed(1));
   };
+  // a move by the user starts from what is shown and is kept within the window
+  const setPct = (v) => { pct = clamp(v); };
 
   handle.addEventListener("keydown", (e) => {
     const [lo, hi] = bounds();
     let next = null;
-    if (e.key === "ArrowLeft") next = pct - SPLIT_STEP;
-    else if (e.key === "ArrowRight") next = pct + SPLIT_STEP;
+    const cur = clamp(pct);
+    if (e.key === "ArrowLeft") next = cur - SPLIT_STEP;
+    else if (e.key === "ArrowRight") next = cur + SPLIT_STEP;
     else if (e.key === "Home") next = lo;
     else if (e.key === "End") next = hi;
     else if (e.key === "Enter") next = SPLIT_DEFAULT;
     if (next === null) return;
     e.preventDefault();
-    pct = next;
+    setPct(next);
     apply(true);
   });
   handle.addEventListener("dblclick", () => {
@@ -166,7 +180,7 @@ export function initSplit({ shell, handle, prefGet, prefSet }) {
     shell.classList.add("resizing");
     const rect = shell.getBoundingClientRect();
     const move = (ev) => {
-      pct = ((ev.clientX - rect.left - RAIL - HANDLE / 2) / rect.width) * 100;
+      setPct(((ev.clientX - rect.left - RAIL - HANDLE / 2) / rect.width) * 100);
       apply(false);
     };
     const up = () => {
@@ -181,6 +195,7 @@ export function initSplit({ shell, handle, prefGet, prefSet }) {
     handle.addEventListener("pointercancel", up);
   });
   window.addEventListener("resize", () => apply(false));
+  onLayoutChange(() => apply(false));
   apply(false);
   return { apply, value: () => pct };
 }

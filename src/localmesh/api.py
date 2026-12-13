@@ -1696,7 +1696,7 @@ def create_app(
 
         import platform
 
-        # node_name: the top bar shows it on Home ("minisforum · 6 models ready")
+        # node_name: the top bar shows it on Home ("home-pc · 6 models ready")
         return {**_build_system_payload(), "build": build_info(), "variant": _variant_payload(),
                 "node_name": (platform.node() or "").split(".")[0][:40]}
 

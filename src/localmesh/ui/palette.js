@@ -120,7 +120,10 @@ export function initPalette({ extraCommands = null } = {}) {
     if (e.key === "ArrowDown") { e.preventDefault(); active = (active + 1) % Math.max(1, shown.length); render(); }
     else if (e.key === "ArrowUp") { e.preventDefault(); active = (active - 1 + shown.length) % Math.max(1, shown.length); render(); }
     else if (e.key === "Enter") { e.preventDefault(); runActive(); }
-    else if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  // Esc closes from anywhere inside, also once Tab has moved the focus onto a result
+  $(".palette", back).addEventListener("keydown", (e) => {
+    if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
   });
   list.addEventListener("click", (e) => {
     const item = e.target.closest(".palette-item");

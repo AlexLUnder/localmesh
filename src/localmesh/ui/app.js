@@ -18,7 +18,7 @@ import { initSessionList } from "/assets/sessions.js";
 import { initVoice } from "/assets/voice.js";
 import { state } from "/assets/state.js";
 import { bindMenu, createDrafts } from "/assets/composer.js";
-import { announce, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce } from "/assets/layout.js";
+import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce } from "/assets/layout.js";
 import { createModes, initHome } from "/assets/home.js";
 
 // object URLs of the restored chat's media: revoked when another chat opens (releaseChatMedia)
@@ -381,7 +381,6 @@ async function loadCadStatus() {
       cadModeToggle.checked = false;
       renderActiveModeChips();
     }
-    media.cad = usable; // the tile stays (disabled, with the hint); Home lists the same modes
     applyCreateModes();
   } catch (_) { /* keep the tile: the job explains what is missing */ }
 }
@@ -677,8 +676,8 @@ document.getElementById("railSettingsBtn")?.addEventListener("click", () => stat
 // They are opened and closed from many places (class changes on the shell), so one observer handles them.
 const sidebarEl = document.querySelector(".sidebar");
 const canvasPaneEl = document.getElementById("canvasPane");
-const layers = { drawer: null, sheet: null };
-function syncLayers() {
+const layers = { drawer: null, sheet: null, canvasWasOpen: false };
+function syncLayers(crossing = false) {
   const drawerOpen = appShell.classList.contains("mobile-drawer-open");
   sidebarToggleBtn.setAttribute("aria-expanded", String(drawerOpen || (!sidebarIsDrawer() && !appShell.classList.contains("sidebar-collapsed"))));
   if (drawerOpen && !layers.drawer) {
@@ -691,17 +690,36 @@ function syncLayers() {
   canvasPaneEl.setAttribute("role", sheet ? "dialog" : "region");
   if (sheet) canvasPaneEl.setAttribute("aria-modal", "true");
   else canvasPaneEl.removeAttribute("aria-modal");
+  canvasSentinel.tabIndex = sheet ? 0 : -1;
   if (sheet && !layers.sheet) {
-    layers.sheet = trapFocus(canvasPaneEl, { initial: () => document.getElementById("canvasCloseBtn") });
+    // the window crossed below 1024 px with the Canvas open: someone typing in the message box keeps the
+    // focus (Tab still goes into the sheet)
+    layers.sheet = trapFocus(canvasPaneEl, {
+      initial: () => document.getElementById("canvasCloseBtn"),
+      moveFocus: !(crossing && document.activeElement === promptInput),
+    });
   } else if (!sheet && layers.sheet) {
     layers.sheet();
     layers.sheet = null;
   }
+  // desktop: a closed Canvas gives the focus to its button (or the message box when the button is hidden)
+  const canvasOpen = appShell.classList.contains("canvas-open");
+  if (layers.canvasWasOpen && !canvasOpen && isDesktop()) {
+    const active = document.activeElement;
+    if (!active || active === document.body || canvasPaneEl.contains(active)) {
+      const btn = document.getElementById("toggleCanvasBtn");
+      (btn && !btn.hidden && btn.getClientRects().length ? btn : promptInput).focus({ preventScroll: true });
+    }
+  }
+  layers.canvasWasOpen = canvasOpen;
 }
-new MutationObserver(syncLayers).observe(appShell, { attributes: true, attributeFilter: ["class"] });
+// Tab out of a mini-app's iframe lands on the sentinel after it: back to the sheet's first control
+const canvasSentinel = document.getElementById("canvasSentinel");
+canvasSentinel.addEventListener("focus", () => focusables(canvasPaneEl)[0]?.focus());
+new MutationObserver(() => syncLayers()).observe(appShell, { attributes: true, attributeFilter: ["class"] });
 onLayoutChange(() => {
   appShell.classList.remove("mobile-drawer-open");
-  syncLayers();
+  syncLayers(true);
 });
 // swipe the sheet down by its grab bar or header to close it
 (() => {
@@ -3336,7 +3354,7 @@ const drafts = createDrafts(promptInput, state.sessionId, {
 });
 // Esc closes the topmost overlay (modal, then the chat drawer, then the Canvas sheet)
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
+  if (e.key !== "Escape" || e.defaultPrevented) return; // a layer above (hub, menu, palette) already took it
   if (systemModal.classList.contains("open")) {
     closeModal();
   } else if (appShell.classList.contains("mobile-drawer-open")) {
@@ -3499,7 +3517,8 @@ const hub = initHub({
   },
   showToast,
   onOpenChange: (open) => {
-    if (open) { closeModal(); appShell.classList.remove("mobile-drawer-open"); setMobileNavActive(null); }
+    // below 1024 px the Canvas is a modal sheet: it closes, or its focus trap would sit behind the hub
+    if (open) { closeModal(); appShell.classList.remove("mobile-drawer-open"); if (canvasIsSheet()) canvas.close(); setMobileNavActive(null); }
     if (!open) setMobileNavActive(mNavChat);
   },
 });

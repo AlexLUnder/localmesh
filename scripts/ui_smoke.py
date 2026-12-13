@@ -39,7 +39,9 @@ with sync_playwright() as p:
     page = browser.new_page(viewport={"width": 1280, "height": 860})
     errors: list[str] = []
     page.on("pageerror", lambda e: errors.append(f"pageerror: {e}"))
-    page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None)
+    # the URL goes with the text, so an expected 404 can be told apart from any other
+    page.on("console", lambda m: errors.append(f"console.{m.type}: {m.text} @ {(m.location or {}).get('url', '')}")
+            if m.type == "error" else None)
     dialogs: list[str] = []
 
     def on_dialog(d):
@@ -94,6 +96,13 @@ with sync_playwright() as p:
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
     check(page.evaluate("document.activeElement.id") == "paletteBtn", "closing the palette gives the focus back")
+    page.keyboard.press("Control+k")
+    page.wait_for_timeout(200)
+    page.keyboard.press("Tab")  # onto a result
+    on_item = page.evaluate("document.activeElement.classList.contains('palette-item')")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(on_item and page.locator("#paletteBackdrop.open").count() == 0, "Esc closes the palette with the focus on a result")
 
     # Send a prompt that produces an HTML mini-app
     page.fill("#promptInput", "Crea un gioco snake in HTML")
@@ -129,6 +138,28 @@ with sync_playwright() as p:
     page.dblclick("#splitHandle")
     page.wait_for_timeout(100)
     check(page.evaluate("localStorage.getItem('lm_split')") == "45.0", "double click resets the split")
+    # a narrower window clamps only what is shown: the saved split and the split shown afterwards stay the user's
+    page.focus("#splitHandle")
+    page.keyboard.press("End")
+    page.wait_for_timeout(100)
+    wide = (page.get_attribute("#splitHandle", "aria-valuenow"), page.evaluate("localStorage.getItem('lm_split')"))
+    page.set_viewport_size({"width": 1100, "height": 860})
+    page.wait_for_timeout(200)
+    narrow_now = page.get_attribute("#splitHandle", "aria-valuenow")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.wait_for_timeout(200)
+    back = (page.get_attribute("#splitHandle", "aria-valuenow"), page.evaluate("localStorage.getItem('lm_split')"))
+    check(back == wide and narrow_now != wide[0], f"narrowing the window keeps the saved split ({wide} -> {narrow_now} -> {back})")
+    # crossing below 1024 px with the Canvas open: the sheet, but the message box keeps the focus
+    page.focus("#promptInput")
+    page.set_viewport_size({"width": 820, "height": 860})
+    page.wait_for_timeout(300)
+    check(page.locator(".app-shell.canvas-open").count() == 1 and page.evaluate("document.activeElement.id") == "promptInput",
+          "crossing below 1024 px keeps the Canvas and the focus in the message box")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.wait_for_timeout(300)
+    page.dblclick("#splitHandle")
+    page.wait_for_timeout(100)
     page.click("#railChatsBtn")
     page.wait_for_timeout(300)
     check(page.locator("#sessionList").is_visible(), "the rail's Chats opens the full list over the rail")
@@ -158,6 +189,7 @@ with sync_playwright() as p:
     if page.locator(".app-shell.canvas-open").count():  # the full chat list is a rail while the Canvas is open
         page.click("#canvasCloseBtn")
         page.wait_for_timeout(300)
+        check(page.evaluate("document.activeElement.id") == "toggleCanvasBtn", "desktop: closing the Canvas focuses its button")
 
     # Chat list: server-side search with a snippet, the ⋯ menu (keyboard, Esc, focus return), pin, rename
     page.wait_for_selector("#sessionList .session-item .session-more", timeout=10000)
@@ -374,6 +406,7 @@ with sync_playwright() as p:
 
     page.locator("#newChatBtn").click()
     page.wait_for_timeout(300)
+    offline_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
     page.route("**/api/run/stream", lambda route: route.abort())
     page.fill("#promptInput", "saved while offline")
     page.keyboard.press("Enter")
@@ -422,6 +455,7 @@ with sync_playwright() as p:
     check(page.evaluate(f"localStorage.getItem('lm_draft:{open_sid}')") is None and page.input_value("#promptInput") == "",
           "deleting the open chat drops its draft and empties the box")
     page.locator("#newChatBtn").click()
+    new_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
     page.fill("#promptInput", "typed in a brand-new chat")
     page.wait_for_timeout(700)
     page.reload(wait_until="networkidle")
@@ -555,6 +589,24 @@ with sync_playwright() as p:
     opened.keyboard.press("Escape")
     opened.wait_for_timeout(300)
     check(opened.locator(".app-shell.canvas-open").count() == 0, "opened: Esc closes the sheet")
+    opened.locator("#toggleCanvasBtn").click()
+    opened.wait_for_timeout(400)
+    # Tab out of the mini-app's iframe reaches the sentinel after it, which sends the focus to the first control
+    opened.evaluate("document.getElementById('canvasSentinel').focus()")
+    opened.wait_for_timeout(100)
+    check(opened.get_attribute("#canvasSentinel", "tabindex") == "0"
+          and opened.evaluate("document.activeElement.id !== 'canvasSentinel' && !!document.activeElement.closest('#canvasPane')"),
+          "opened: Tab past the iframe comes back to the sheet's first control")
+    # Library over the sheet: the sheet closes (no trap left behind it), one Esc closes the Library only
+    # (the sheet covers the navigation: the hub is opened the way the palette or a link does it)
+    opened.locator(".mobile-nav-btn[data-hub=library]").evaluate("b => b.click()")
+    opened.wait_for_timeout(500)
+    check(opened.locator(".app-shell.canvas-open").count() == 0 and opened.locator("#hubPanel.open").count() == 1
+          and opened.evaluate("!document.activeElement.closest('#canvasPane')"), "opened: the Library closes the Canvas sheet")
+    opened.focus("#hubCloseBtn")
+    opened.keyboard.press("Escape")
+    opened.wait_for_timeout(300)
+    check(opened.locator("#hubPanel.open").count() == 0, "opened: Esc closes the Library")
     opened.screenshot(path=f"{SHOTS}/opened.png")
     opened.close()
 
@@ -572,10 +624,13 @@ with sync_playwright() as p:
 
     # 401s before the token is entered are expected network logs, not script errors
     # the 409 / 422 / aborted stream are the Resend checks' own simulated failures; the 404 is a brand-new chat
-    # (only a draft, not on the server yet) being looked up after a reload
+    # (only a draft, not on the server yet) being looked up after a reload: only that chat's URL may 404,
     expected = ("favicon", "cdn.jsdelivr", "401 (Unauthorized)", "409 (Conflict)", "422 (Unprocessable Entity)",
-                "net::ERR_FAILED", "404 (Not Found)")
-    real_errors = [e for e in errors if not any(x in e for x in expected)]
+                "net::ERR_FAILED")
+    # the same for the brand-new chat whose first send was dropped (looked up to see if the server saved it)
+    ok_404 = tuple(f"/api/sessions/{sid} " for sid in (new_sid, offline_sid))
+    real_errors = [e for e in errors if not any(x in e for x in expected)
+                   and not ("404 (Not Found)" in e and (e + " ").endswith(ok_404))]
     check(not real_errors, "no JS errors" + ("" if not real_errors else ": " + " | ".join(real_errors[:6])))
     browser.close()
 

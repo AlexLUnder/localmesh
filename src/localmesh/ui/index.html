@@ -249,7 +249,7 @@
 
     <!-- desktop: drag or arrow keys resize chat and Canvas -->
     <div id="splitHandle" class="split-handle" role="separator" aria-orientation="vertical" aria-controls="canvasPane" tabindex="0"
-      aria-label="Resize chat and Canvas" title="Drag or use the arrow keys · double click to reset" aria-valuemin="25" aria-valuemax="75" aria-valuenow="45"></div>
+      aria-label="Resize chat and Canvas" title="Drag or use the arrow keys · double click to reset" aria-valuemin="20" aria-valuemax="80" aria-valuenow="45"></div>
 
     <!-- Right-Side Artifacts & Live Canvas -->
     <section id="canvasPane" class="canvas-pane" aria-label="Artifacts Canvas">
@@ -276,6 +276,8 @@
         <span class="hint" id="canvasMeta"></span>
       </div>
       <div id="canvasBody" class="canvas-body"></div>
+      <!-- Tab leaves a mini-app's iframe for the page here; as a sheet this sends it back to the first control -->
+      <span id="canvasSentinel" class="sr-only" tabindex="-1" data-trap-sentinel></span>
     </section>
   </div>
 

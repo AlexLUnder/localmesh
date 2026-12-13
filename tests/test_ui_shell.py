@@ -58,3 +58,19 @@ def test_breakpoints_moved_to_600_and_1024() -> None:
     queries = re.findall(r"@media[^{]*\{", css)
     assert not any(q for q in queries if re.search(r"\((?:max|min)-width: (?:900|901|420|1180|1000|720|1199)px\)", q)), queries
     assert "(max-width: 1023px)" in css and "(min-width: 1024px)" in css and "(max-width: 599px)" in css
+
+
+def test_layers_trap_focus_and_handle_esc() -> None:
+    """The voice dialog traps the focus; the hub takes its Esc (so one Esc closes one layer); the palette closes
+    on Esc from any of its results; the Canvas sheet has a focus sentinel after the mini-app iframe."""
+    ui = UI
+    voice = (ui / "voice.js").read_text(encoding="utf-8")
+    assert "trapFocus(panel" in voice and "releaseFocus()" in voice
+    hub = (ui / "hub.js").read_text(encoding="utf-8")
+    assert 'e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); close(); }' in hub
+    palette = (ui / "palette.js").read_text(encoding="utf-8")
+    assert '$(".palette", back).addEventListener("keydown"' in palette
+    html = (ui / "index.html").read_text(encoding="utf-8")
+    body = html.index('id="canvasBody"')
+    assert html.index('id="canvasSentinel"', body) < html.index("</section>", body)
+    assert 'aria-valuemin="20" aria-valuemax="80" aria-valuenow="45"' in html  # initSplit's limits and default
