@@ -64,7 +64,7 @@ owner goes under "For the owner" below, and work moves to the next issue.
 
 | Issue | Change | Status |
 |---|---|---|
-| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design done (PR #183) |
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results | steps 1-3 done (PRs #184-#186) |
 | #153 | Cited sources with openable excerpts; Context used panel | design done (PR #183) |
 | #154 | Export archive with manifest and hashes; restore tested on a second install | design done (PR #183) |
 
@@ -82,6 +82,10 @@ Things only the owner can do; work does not wait for them.
 - 0.9.0 media forwarding with real renders: image, video and song from the entry node to the GPU node. Verified
   end to end with a 3D part (made on the GPU node, copied into the entry library); the image test could not run
   because the GPU node's image worker (a service of another project) was not running, and it was left alone.
+- The GPU node lost one character chat (50 messages, last used 2026-12-10) between 09:07 and 10:30 on
+  2026-12-13, before the 0.10.0 deploy; the only delete path is the chat's Delete with confirmation (or a direct
+  API call with a token). If it was not deleted on purpose it is in the GPU node's backup
+  `backups/pre-0.9.0c-*/sessions.db`; nothing was restored automatically.
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
 
@@ -116,3 +120,9 @@ Things only the owner can do; work does not wait for them.
   was too wide; all fixed before merge. Verified on both nodes: a chat on the alternate model answered and the
   GPU went back to the main model; a part forwarded from the entry node to the GPU node came back into the entry
   library (test items deleted, forwarding left off). Verified backups `pre-0.9.0a/b/c-*` on both nodes.
+
+- 2026-12-13: 0.10.0 design (D9, PR #183) and the first three steps of #152 landed: schema v2 and the project
+  store (#184), the projects UI (#186), project instructions in the prompt with a `message_context` row (#185).
+  Reviews found a move/delete race, and a silent double `project_id` between #185 and #186 that would have lost
+  every first turn of a project chat; fixed before merge. Verified on the entry node: a project's instructions
+  reached the model and were recorded with the answer (test project deleted). Backups `pre-0.10.0a/b-*`.
