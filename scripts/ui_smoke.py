@@ -327,14 +327,24 @@ with sync_playwright() as p:
         check(False, f"Resend after a dropped connection ({exc})")
 
     # drafts of deleted chats go (open or not); a draft in a brand-new chat survives a reload
-    other = page.locator("#sessionList .session-item").nth(1)
-    other_sid = other.get_attribute("data-sid")
+    # two chats of its own (CI starts from an empty database): one left behind, one open
+    def new_chat_with_turn(prompt):
+        page.locator("#newChatBtn").click()
+        page.wait_for_timeout(300)
+        page.fill("#promptInput", prompt)
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+        sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+        page.wait_for_selector(f'#sessionList .session-item[data-sid="{sid}"]', timeout=10000)
+        return sid
+
+    other_sid = new_chat_with_turn("chat left behind")
+    open_sid = new_chat_with_turn("chat kept open")
     page.evaluate("(sid) => localStorage.setItem('lm_draft:' + sid, JSON.stringify({ text: 'orphan', at: Date.now() }))", other_sid)
-    other.locator(".session-more").click()
+    page.locator(f'#sessionList .session-item[data-sid="{other_sid}"] .session-more').click()
     page.locator(".session-menu-item", has_text="Delete").click()
     page.wait_for_selector(f'#sessionList .session-item[data-sid="{other_sid}"]', state="detached", timeout=8000)
     check(page.evaluate(f"localStorage.getItem('lm_draft:{other_sid}')") is None, "deleting a chat that is not open drops its draft")
-    open_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
     page.fill("#promptInput", "draft of a chat about to go")
     page.wait_for_timeout(600)
     page.locator(f'#sessionList .session-item[data-sid="{open_sid}"] .session-more').click()
