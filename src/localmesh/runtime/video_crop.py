@@ -66,7 +66,8 @@ def quality_params(quality: Optional[str]) -> tuple[int, tuple[int, int], Option
     """(steps, native size, the quality name stored with the clip or None) for an asked quality."""
     q = (quality or "").strip().lower()
     if q in QUALITIES:
-        return int(QUALITIES[q]["steps"]), tuple(QUALITIES[q]["native"]), q  # type: ignore[return-value]
+        short, long_ = QUALITIES[q]["native"]
+        return int(QUALITIES[q]["steps"]), (int(short), int(long_)), q
     if q in LEGACY_STEPS:
         return LEGACY_STEPS[q], (704, 1280), q
     if q:
@@ -137,14 +138,14 @@ def validate_crop(crop: Any, src_w: int, src_h: int, ratio: float) -> tuple[dict
 
 
 # -- the photo -----------------------------------------------------------------------------------------------
-def open_photo(data: bytes):
+def open_photo(data: bytes) -> Any:
     """The photo as an RGB Pillow image, upright (EXIF orientation applied: the phone's preview shows it upright)."""
     try:
         from PIL import Image, ImageOps
     except ImportError as exc:  # pragma: no cover - Pillow is a dependency
         raise CropError("This node cannot read photos (Pillow is missing).") from exc
     try:
-        img = Image.open(io.BytesIO(data))
+        img: Any = Image.open(io.BytesIO(data))
         if img.width * img.height > MAX_SOURCE_PIXELS:
             raise CropError("The photo is too large.")
         img = ImageOps.exif_transpose(img)
