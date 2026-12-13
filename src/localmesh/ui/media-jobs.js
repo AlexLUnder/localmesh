@@ -297,18 +297,48 @@ export async function sendVideoPrompt(text, fields = {}) {
   }
 }
 
+/** What a music job is doing, for its status line. */
+export function musicStatus(job, secs) {
+  return (job.phase === "queue" ? queueNote(job)
+    : job.status === "writing" ? t("Writing the lyrics…")
+    : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
+    : t("Composing the music…")) + ` · ${secs} s` + nodeNote(job);
+}
+
+/** Poll a music job until it ends; `onTick(job)` after each answer. */
+export async function pollMusic(job, onTick) {
+  while (["queued", "writing", "in_progress"].includes(job.status)) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const r = await apiFetch(`/api/music/${job.id}`);
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    job = await r.json();
+    onTick?.(job);
+  }
+  return job;
+}
+
+/** A playable URL of a finished song (fetched with the token when there is one). */
+export async function songUrl(job) {
+  const blob = await (await apiFetch(`/api/music/${job.id}/content`)).blob();
+  return URL.createObjectURL(blob);
+}
+
 /** A song or an instrumental from the server's music worker (ACE-Step): the chat model writes the lyrics, the GPU
- * composes it in about a minute (plus the switch of the GPU). The lyrics come with it. */
-export async function sendMusicPrompt(text) {
+ * composes it in about a minute (plus the switch of the GPU). The lyrics come with it. `opts.start` sends another
+ * request than the prompt (the lyrics editor, Same settings again, another style); `opts.showUser` false when the
+ * request is already in the feed. */
+export async function sendMusicPrompt(text, opts = {}) {
   app.setEmptyState("none");
-  const userEl = document.createElement("div");
-  userEl.className = "msg user";
-  userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div class="user-text">${icon("music", 13)} ${escapeHtml(text)}</div>`;
-  feedInner.appendChild(userEl);
+  if (opts.showUser !== false) {
+    const userEl = document.createElement("div");
+    userEl.className = "msg user";
+    userEl.innerHTML = `<div class="msg-label"><span>You</span></div><div class="user-text">${icon("music", 13)} ${escapeHtml(text)}</div>`;
+    feedInner.appendChild(userEl);
+  }
   const botEl = document.createElement("div");
   botEl.className = "msg";
   botEl.innerHTML = `<div class="msg-label"><span>LocalMesh</span></div>
-    <div class="status-ribbon"><div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">${escapeHtml(t("Writing the lyrics…"))}</span></div><div class="shimmer-bar"></div></div>
+    <div class="status-ribbon"><div class="ribbon-row"><span class="spinner"></span><span class="ribbon-text">${escapeHtml(opts.label || t("Writing the lyrics…"))}</span></div><div class="shimmer-bar"></div></div>
     <div class="answer"></div>`;
   feedInner.appendChild(botEl);
   app.scrollFeedToBottom(true);
@@ -320,25 +350,17 @@ export async function sendMusicPrompt(text) {
   const stopBtn = stopButton("music", () => job?.id);
   botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
-    const res = await submitJob("/api/music", app.chatJobBody({ prompt: text }));
+    const res = await (opts.start ? opts.start() : submitJob("/api/music", app.chatJobBody({ prompt: text })));
     if (!res.ok) throw new Error(await errorMessage(res));
     job = await res.json();
     const musicNotice = job.localmesh_route_notice;
-    while (["queued", "writing", "in_progress"].includes(job.status)) {
-      await new Promise((r) => setTimeout(r, 2000));
-      const r = await apiFetch(`/api/music/${job.id}`);
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      job = await r.json();
-      const secs = Math.round((performance.now() - t0) / 1000);
-      ribbonText.textContent = (job.phase === "queue" ? queueNote(job)
-        : job.status === "writing" ? t("Writing the lyrics…")
-        : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
-        : t("Composing the music…")) + ` · ${secs} s` + nodeNote(job) + stopNote(job, stopBtn);
-    }
+    job = await pollMusic(job, (j) => {
+      job = j;
+      ribbonText.textContent = musicStatus(j, Math.round((performance.now() - t0) / 1000)) + stopNote(j, stopBtn);
+    });
     if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
-    const blob = await (await apiFetch(`/api/music/${job.id}/content`)).blob();
-    const url = URL.createObjectURL(blob);
+    const url = await songUrl(job);
     const secs = Math.round((performance.now() - t0) / 1000);
     const ext = (job.file || "song.mp3").split(".").pop();
     const fname = ((job.title || "localmesh-song").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "song") + "." + ext;
@@ -356,6 +378,7 @@ export async function sendMusicPrompt(text) {
       answer.prepend(note);
     }
     if (!instrumental) answer.querySelector(".song-lyrics pre").textContent = job.lyrics;
+    app.decorateSong?.(answer, job, { context: "chat" });
     routeNotice(answer, { localmesh_route_notice: musicNotice });
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Music not created:"))} ${escapeHtml(err.message || String(err))}</div>`;

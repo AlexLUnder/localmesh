@@ -74,7 +74,8 @@ SUBMIT_PATH = {"image": "/v1/images/generations", "video": "/v1/videos", "music"
 BODY_FIELDS = {
     "image": ("prompt", "n", "size", "quality", "seed", "steps", "guidance_scale", "reference_images_base64"),
     "video": ("prompt", "seconds", "size", "quality", "seed", "negative_prompt", "input_reference_base64"),
-    "music": ("prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm", "seed"),
+    "music": ("prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm", "seed", "steps", "title",
+              "group_id", "variant"),
     "part": ("prompt", "code", "check_size", "max_rounds"),
 }
 #: the files a result may have, by kind, and their content types (the library's own)
@@ -94,7 +95,10 @@ MAX_IMAGE_ANSWER_BYTES = MAX_FILES * (MAX_FILE_BYTES["image"] * 4 // 3 + 1024)
 STALE_TMP_S = 3600.0
 #: what the peer's result metadata may carry into the entry library
 EXTRA_KEYS = {"image": ("width", "height", "steps"), "video": ("seconds", "size"),
-              "music": ("title", "caption", "lyrics", "language", "duration", "notice"), "part": ("report", "summary")}
+              # music: what a song was made with travels with it (#156), so "Same settings again" works on the copy
+              "music": ("title", "caption", "lyrics", "language", "duration", "notice", "instrumental", "bpm", "seed",
+                        "steps", "model", "model_version", "lm", "group_id", "variant"),
+              "part": ("report", "summary")}
 
 _REMOTE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _LIB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -511,6 +515,8 @@ class MediaForwarder:
                            body=body, limited=d.limited)
         if kind == "video":
             job.extra.update(seconds=str(body.get("seconds") or 5), size=body.get("size") or "")
+        if kind == "music":  # an A/B take is one of its pair from the start (#156)
+            job.extra.update({k: body[k] for k in ("group_id", "variant") if body.get(k)})
         sync_submit = not (kind == "image" and d.limited)  # a limited peer answers an image only once it is drawn
         if sync_submit:
             job.phases.log = None  # nothing is recorded before the peer took it

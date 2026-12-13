@@ -13,7 +13,8 @@ Measured on omen (RTX 4090, 2026-12-08): XL turbo + 1.7B LM load in ~50 s and ho
 
 API (127.0.0.1 only):
     GET  /health    {ok, loaded, busy, progress, error}
-    POST /generate  {caption, lyrics, language, duration, bpm?, instrumental, seed?} -> audio/mpeg or audio/flac
+    POST /generate  {caption, lyrics, language, duration, bpm?, instrumental, seed?, steps?} -> audio/mpeg or
+                    audio/flac, with X-Seed, X-Steps, X-Model and X-Model-Version (what the song was made with)
     POST /unload    exits the process (the VRAM is freed when it is gone)
 """
 
@@ -113,6 +114,54 @@ def load(ace_dir: str, model: str, lm: str) -> None:
     STATE.update(dit=dit, llm=llm, loaded=True)
 
 
+def engine_version() -> str:
+    """ACE-Step's version as installed (its package metadata, else the module's own), "" when it does not say."""
+    try:
+        from importlib import metadata
+
+        for name in ("ace-step", "acestep"):
+            try:
+                return metadata.version(name)
+            except metadata.PackageNotFoundError:
+                continue
+    except Exception:
+        pass
+    try:
+        import acestep
+
+        return str(getattr(acestep, "__version__", "") or "")
+    except Exception:
+        return ""
+
+
+def seed_everything(seed: int) -> None:
+    """The same seed gives the same song: the planner LM samples too, so every generator is seeded, not only the
+    diffusion's."""
+    import random
+
+    random.seed(seed)
+    try:
+        import numpy as np
+
+        np.random.seed(seed % 2**32)
+    except Exception:
+        pass
+    try:
+        import torch
+
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except Exception:
+        pass
+
+
+def _params_kwargs(cls, steps) -> dict:
+    """inference_steps only when the installed GenerationParams has it (it does in ACE-Step 1.5)."""
+    fields = getattr(cls, "__dataclass_fields__", None) or {}
+    return {"inference_steps": steps} if steps is not None and "inference_steps" in fields else {}
+
+
 def _encode(flac_path: Path) -> tuple[bytes, str]:
     """MP3 when libsndfile can write it (a tenth of the FLAC, plays everywhere), else the FLAC itself."""
     try:
@@ -149,7 +198,8 @@ def main() -> None:
         duration: float = Field(default=60.0, ge=10, le=600)
         bpm: int | None = Field(default=None, ge=30, le=300)
         instrumental: bool = False
-        seed: int | None = None
+        seed: int | None = Field(default=None, ge=0, le=2**31 - 1)
+        steps: int | None = Field(default=None, ge=1, le=200)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -182,9 +232,12 @@ def main() -> None:
             STATE.update(busy=True, progress=0.0, cancel=False)
             lyrics = "[Instrumental]" if req.instrumental or not req.lyrics.strip() else req.lyrics
             params = GenerationParams(caption=req.caption, lyrics=lyrics, vocal_language=req.language or "unknown",
-                                      duration=req.duration, bpm=req.bpm, instrumental=lyrics == "[Instrumental]")
+                                      duration=req.duration, bpm=req.bpm, instrumental=lyrics == "[Instrumental]",
+                                      **_params_kwargs(GenerationParams, req.steps))
             seed = req.seed if req.seed is not None else secrets.randbelow(2**31)
             config = GenerationConfig(batch_size=1, audio_format="flac", use_random_seed=False, seeds=[seed])
+            seed_everything(seed)
+            steps = getattr(params, "inference_steps", None)
             with tempfile.TemporaryDirectory() as tmp:
                 result = generate_music(STATE["dit"], STATE["llm"], params, config, save_dir=tmp)
                 if STATE["cancel"]:
@@ -198,7 +251,10 @@ def main() -> None:
                         raise HTTPException(status_code=500, detail="the song was composed but not saved")
                     path = found[0]
                 data, media_type = _encode(path)
-            return Response(content=data, media_type=media_type, headers={"X-Seed": str(seed)})
+            made = {"X-Seed": str(seed), "X-Model": args.model, "X-Model-Version": engine_version()}
+            if isinstance(steps, int):
+                made["X-Steps"] = str(steps)
+            return Response(content=data, media_type=media_type, headers={k: v for k, v in made.items() if v})
         except Exception as exc:
             if type(exc).__name__ == "OutOfMemoryError":
                 STATE["restart"] = True  # memory left allocated after an OOM: LocalMesh starts a fresh worker

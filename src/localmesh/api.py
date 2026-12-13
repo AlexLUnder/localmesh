@@ -524,6 +524,7 @@ _ALLOWED_UI_ASSETS = {
     "hub.js": "application/javascript; charset=utf-8",
     "gpu-lend.js": "application/javascript; charset=utf-8",
     "clip-sheet.js": "application/javascript; charset=utf-8",
+    "music-studio.js": "application/javascript; charset=utf-8",
     "settings-panels.js": "application/javascript; charset=utf-8",
     "media-jobs.js": "application/javascript; charset=utf-8",
     "dictation.js": "application/javascript; charset=utf-8",

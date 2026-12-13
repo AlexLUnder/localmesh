@@ -1546,6 +1546,23 @@ class VideoTenant:
         return float(self._health().get("progress") or 0.0)
 
 
+def song_info(headers: Any) -> dict[str, Any]:
+    """What the music worker says a song was made with (X-Seed, X-Steps, X-Model, X-Model-Version)."""
+    out: dict[str, Any] = {}
+    for key, header in (("seed", "x-seed"), ("steps", "x-steps")):
+        try:
+            value = headers.get(header)
+            if value not in (None, ""):
+                out[key] = int(value)
+        except (TypeError, ValueError):
+            pass
+    for key, header in (("model", "x-model"), ("model_version", "x-model-version")):
+        value = headers.get(header)
+        if value:
+            out[key] = str(value)[:80]
+    return out
+
+
 class MusicTenant(VideoTenant):
     """LocalMesh's music worker (runtime/music_worker.py, run by ACE-Step 1.5's own Python environment): songs
     with sung lyrics or instrumentals. Same life as the video worker: up in its GPU turn, gone after it."""
@@ -1570,9 +1587,11 @@ class MusicTenant(VideoTenant):
         return Path(self.model_dir).parent / "music-worker.log"
 
     def generate_song(self, body: dict, timeout_s: float = 1800.0,
-                      on_phase: Optional[Callable[[str, str], None]] = None) -> tuple[bytes, str]:
-        """One song: (audio bytes, media type). `on_phase` hears "queue" while another song renders, "generate"
-        once this one has the worker, "transfer" when the worker starts sending it."""
+                      on_phase: Optional[Callable[[str, str], None]] = None) -> tuple[bytes, str, dict]:
+        """One song: (audio bytes, media type, what it was made with). `on_phase` hears "queue" while another song
+        renders, "generate" once this one has the worker, "transfer" when the worker starts sending it. The third
+        item holds what the worker reports in its headers: seed, steps, model, model_version (absent when an older
+        worker does not say)."""
         with _turn(self._render_turn, on_phase, "song"):
             if self.proc is not None and self.proc.poll() is not None:
                 self.proc = None
@@ -1588,4 +1607,4 @@ class MusicTenant(VideoTenant):
                 except ValueError:
                     detail = r.text[:300]
                 raise RuntimeError(f"music worker HTTP {r.status_code}: {detail}")
-            return r.content, r.headers.get("content-type", "audio/flac").split(";")[0]
+            return r.content, r.headers.get("content-type", "audio/flac").split(";")[0], song_info(r.headers)

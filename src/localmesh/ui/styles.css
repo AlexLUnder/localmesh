@@ -3667,3 +3667,68 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
 /* the film button on an attached photo: 32 px drawn, 44 px to touch */
 .chip-clip { position: relative; color: var(--accent); }
 .chip-clip::after { content: ""; position: absolute; inset: -6px; }
+/* ---- Music studio (#156): lyrics before composing, two takes, a song's parameters ---- */
+.ms-editor { display: flex; flex-direction: column; gap: 12px; max-width: 680px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
+.ms-head p { margin: 4px 0 0; }
+.ms-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ms-label { font-size: var(--fs-md); font-weight: 600; color: var(--text); }
+.ms-hint { margin: 0; font-size: var(--fs-xs); color: var(--muted); line-height: 1.4; }
+.ms-editor .ms-input, .ms-restyle .ms-input {
+  flex: none; width: 100%; min-height: 44px; max-height: none; padding: 10px 12px; box-sizing: border-box;
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--bg-elev); color: var(--text);
+  font: inherit; font-size: var(--fs-base); line-height: 1.45;
+}
+.ms-editor .ms-input:focus-visible, .ms-restyle .ms-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.ms-editor .ms-input[aria-invalid="true"] { border-color: var(--err); }
+.ms-editor .ms-input:disabled { opacity: 0.6; }
+.ms-editor .ms-style, .ms-restyle .ms-style { resize: vertical; }
+/* tall enough to read a verse and a chorus, short enough to leave the counter and Compose in view with the
+   on-screen keyboard open (the page resizes with it: interactive-widget=resizes-content) */
+.ms-editor .ms-lyrics { resize: vertical; min-height: 9rem; height: min(22rem, 38dvh); font-family: inherit; }
+.ms-tags { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: thin; }
+.ms-tag { flex: none; min-height: 44px; min-width: 44px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--r-pill); background: var(--surface-2); color: var(--text); font: inherit; font-size: var(--fs-sm); cursor: pointer; }
+.ms-tag:disabled { opacity: 0.5; cursor: default; }
+.ms-meter { font-size: var(--fs-xs); color: var(--muted); font-variant-numeric: tabular-nums; }
+.ms-meter.over { color: var(--err); font-weight: 600; }
+.ms-issues { margin: 0; padding-left: 18px; font-size: var(--fs-xs); line-height: 1.4; }
+.ms-issues:empty { display: none; }
+.ms-error { color: var(--err); }
+.ms-warn { color: var(--warn); }
+.ms-check { display: flex; align-items: center; gap: 10px; min-height: 44px; font-size: var(--fs-md); cursor: pointer; }
+.ms-check input { width: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
+.ms-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.ms-more summary { min-height: 44px; display: flex; align-items: center; cursor: pointer; color: var(--muted); font-size: var(--fs-md); }
+.ms-more[open] summary { margin-bottom: 6px; }
+.ms-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+/* Compose stays reachable while the lyrics are edited (sticky inside the chat that scrolls) */
+.ms-editor .ms-actions { position: sticky; bottom: 0; z-index: 1; margin: 0 -12px -12px; padding: 10px 12px; background: var(--surface-solid); border-top: 1px solid var(--border); border-radius: 0 0 var(--r-lg) var(--r-lg); }
+.ms-btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; padding: 0 14px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2); color: var(--text); font: inherit; font-size: var(--fs-md); font-weight: 600; cursor: pointer; }
+.ms-btn.primary { border-color: transparent; background: linear-gradient(135deg, var(--accent), var(--accent-2)); color: var(--on-accent); }
+.ms-btn:disabled { opacity: 0.5; cursor: default; }
+.ms-btn:hover:not(:disabled) { border-color: var(--border-bright); }
+/* the on-screen keyboard is open (a short page) while typing: Compose stops floating over the words being typed */
+@media (max-height: 560px) {
+  .ms-editor .ms-lyrics { height: min(22rem, 30dvh); }
+  .ms-editor:focus-within .ms-actions { position: static; margin: 0; padding: 0; border: none; background: none; }
+}
+@media (max-width: 599px) {
+  .ms-row { grid-template-columns: 1fr; }
+  .ms-editor .ms-actions .ms-btn { flex: 1 1 100%; }
+}
+.ms-ab { display: grid; grid-template-columns: 1fr; gap: 12px; margin-top: 8px; }
+@media (min-width: 700px) { .ms-ab { grid-template-columns: 1fr 1fr; } }
+.ms-take { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); display: flex; flex-direction: column; gap: 8px; }
+.ms-take.kept { border-color: var(--accent); }
+.ms-take.gone { opacity: 0.7; }
+.ms-take-title { margin: 0; font-size: var(--fs-base); }
+.ms-take .gen-audio { max-width: 100%; }
+.ms-song-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; white-space: normal; }
+.ms-kept { display: inline-flex; align-items: center; min-height: 44px; padding: 0 10px; color: var(--accent); font-weight: 600; font-size: var(--fs-md); }
+.ms-params { margin-top: 8px; white-space: normal; }
+.ms-params dl { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; margin: 0; font-size: var(--fs-sm); }
+.ms-params dt { color: var(--muted); }
+.ms-params dd { margin: 0; overflow-wrap: anywhere; }
+.ms-restyle { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; white-space: normal; }
+.ms-restyle[hidden], .ms-params[hidden] { display: none; }
+.hub-lightbox-text:has(.ms-song-actions) { max-height: calc(100dvh - 120px); overflow: auto; }
+.hub-lightbox-text:has(.ms-song-actions) pre { max-height: 36vh; }

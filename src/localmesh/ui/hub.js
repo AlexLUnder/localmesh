@@ -10,6 +10,7 @@ import { icon } from "/assets/icons.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { createGpuLend } from "/assets/gpu-lend.js";
+import { decorateSong } from "/assets/music-studio.js";
 import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat", export: "download", restore: "upload" };
@@ -381,7 +382,7 @@ export function initHub({ openChat, showToast, onOpenChange, openDialog, clip = 
       document.removeEventListener("keydown", onKey, true);
       if (opener && opener.isConnected) opener.focus();
     };
-    const focusables = () => [...box.querySelectorAll("button, [href], audio, video, [tabindex]:not([tabindex='-1'])")]
+    const focusables = () => [...box.querySelectorAll("button, [href], audio, video, input, textarea, summary, [tabindex]:not([tabindex='-1'])")]
       .filter((el) => !el.disabled && el.offsetParent !== null);
     function onKey(e) {
       if (!box.isConnected) return;
@@ -447,6 +448,11 @@ export function initHub({ openChat, showToast, onOpenChange, openDialog, clip = 
       const text = document.createElement("pre");
       text.textContent = `${ex.title || item.prompt || ""}\n\n${ex.notice ? `${t(ex.notice)}\n\n` : ""}${ex.lyrics && ex.lyrics !== "[Instrumental]" ? ex.lyrics : t("Instrumental")}`;
       wrap.append(onDemandMedia("audio", item, item.files.find((f) => f.startsWith("song.")), viewPool, { autoplay: true }), text);
+      // its parameters, Same settings again, another style, and Keep this take for one of two takes (#156)
+      decorateSong(wrap, { ...ex, id: item.id }, {
+        context: "library",
+        onKept: (_kept, deleted) => deleted.forEach((id) => body.querySelector(`.hub-card[data-id="${CSS.escape(id)}"]`)?.remove()),
+      });
       stage.appendChild(wrap);
     } else {
       const p = document.createElement("div");
