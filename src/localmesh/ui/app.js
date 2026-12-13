@@ -23,6 +23,7 @@ import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, 
 import { createModes, initHome } from "/assets/home.js";
 import { initProjects, openDialog } from "/assets/projects.js";
 import { openExportDialog } from "/assets/export-dialog.js";
+import { loadMemoryPanel, showMemoryProposal } from "/assets/memory.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -805,6 +806,7 @@ function switchModalTab(tabName) {
   });
   if (tabName === "kb") loadKnowledgeBase();
   if (tabName === "agent") initAgentPanel();
+  if (tabName === "memory") loadMemoryPanel();
 }
 
 statusPillBtn.addEventListener("click", () => openModal("models"));
@@ -3435,6 +3437,7 @@ async function sendChatPrompt(text, regenerate, previous) {
             <span class="nerd-only">VRAM: <strong>${payload.peak_memory_gb.toFixed(2)} / ${payload.memory_budget_gb.toFixed(2)} GB</strong></span>
           `;
           renderModelNotice(botEl, timeline, payload.model);
+          if (payload.memory_proposal) showMemoryProposal(answerEl, payload.memory_proposal); // #152: saved only on a tap
           if (payload.saved && "model_pref" in body) settlePendingModel(body.session_id, body.model_pref);
           if (payload.saved && body.project_id) projects.settled(body.session_id, payload.project_id || null, body.project_id);
           // the model the chat really has now (another device may have changed it): the chip follows it

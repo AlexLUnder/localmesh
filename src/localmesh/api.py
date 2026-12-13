@@ -523,6 +523,7 @@ _ALLOWED_UI_ASSETS = {
     "projects.js": "application/javascript; charset=utf-8",
     "project-sources.js": "application/javascript; charset=utf-8",
     "export-dialog.js": "application/javascript; charset=utf-8",
+    "memory.js": "application/javascript; charset=utf-8",
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",

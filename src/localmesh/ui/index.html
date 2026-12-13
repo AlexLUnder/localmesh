@@ -306,6 +306,7 @@
         <button class="seg-btn modal-tab-btn" data-tab="diag" type="button" role="tab" aria-selected="false"><span data-ico="chart" data-ico-size="14"></span> This computer</button>
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button" role="tab" aria-selected="false"><span data-ico="network" data-ico-size="14"></span> Network and devices</button>
         <button class="seg-btn modal-tab-btn" data-tab="settings" type="button" role="tab" aria-selected="false"><span data-ico="sliders" data-ico-size="14"></span> Appearance and preferences</button>
+        <button class="seg-btn modal-tab-btn" data-tab="memory" type="button" role="tab" aria-selected="false"><span data-ico="bookmark" data-ico-size="14"></span> Memory</button>
         <span class="modal-tab-group">Tools</span>
         <button class="seg-btn modal-tab-btn" data-tab="agent" type="button" role="tab" aria-selected="false"><span data-ico="terminal" data-ico-size="14"></span> Code agent</button>
         <button class="seg-btn modal-tab-btn" data-tab="kb" type="button" role="tab" aria-selected="false"><span data-ico="book" data-ico-size="14"></span> Knowledge Base</button>
@@ -544,6 +545,11 @@
               </div>
             </div>
           </div>
+        </div>
+
+        <div class="modal-tab-panel" data-panel="memory" style="display:none;">
+          <!-- Personal memory (#152): filled by memory.js when the tab opens -->
+          <div id="memoryPanel" class="mem-panel"></div>
         </div>
 
         <div class="modal-tab-panel" data-panel="kb" style="display:none;">
