@@ -2,14 +2,33 @@
 //
 // bindMenu: a button with aria-expanded opens a role="menu" popover; arrow keys / Home / End move between the
 // visible menu items, Esc (or Tab, or a click outside) closes it and Esc gives the focus back to the button.
+// While open, the menu is kept inside the free space above its button (below the top bar, above the on-screen
+// keyboard: fitMenu) and scrolls inside itself, with its checked radio item in view (and focused, with focusChecked,
+// when it is opened from the keyboard).
 // Drafts: the text typed in a chat is kept in localStorage["lm_draft:<sessionId>"] (debounced) and comes back when
 // that chat is opened again; sending clears it. localStorage can be full or blocked (private mode): every access is
 // guarded and a failure only means the draft is not kept.
 
 const ITEM_SELECTOR = '[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"]';
 
+/**
+ * Keep an open popover that grows upwards from its anchor inside the visible area: its height is capped at the
+ * space between the top bar (or the top of the visual viewport, when the keyboard pushed the page) and its own
+ * bottom edge. Sets --menu-fit on the menu (CSS: max-height: min(..., var(--menu-fit))).
+ */
+export function fitMenu(menu) {
+  const vv = window.visualViewport;
+  const bar = document.querySelector(".topbar");
+  const barBottom = bar && bar.getClientRects().length ? bar.getBoundingClientRect().bottom : 0;
+  const top = Math.max(barBottom, vv ? vv.offsetTop : 0) + 8;
+  // from the layout box, not getBoundingClientRect(): the opening animation moves the menu with a transform
+  const host = menu.offsetParent;
+  const bottom = host ? host.getBoundingClientRect().top + menu.offsetTop + menu.offsetHeight : menu.getBoundingClientRect().bottom;
+  menu.style.setProperty("--menu-fit", `${Math.max(120, Math.floor(bottom - top))}px`);
+}
+
 /** Wire a menu button to its popover. Returns { open, close, isOpen }. */
-export function bindMenu(btn, menu, { onOpen, onClose } = {}) {
+export function bindMenu(btn, menu, { onOpen, onClose, focusChecked = false } = {}) {
   const items = () => [...menu.querySelectorAll(ITEM_SELECTOR)].filter((el) => el.offsetParent !== null && !el.disabled);
   const isOpen = () => menu.classList.contains("open");
   const focusAt = (i) => {
@@ -17,6 +36,7 @@ export function bindMenu(btn, menu, { onOpen, onClose } = {}) {
     if (!list.length) return;
     list[(i + list.length) % list.length].focus();
   };
+  const refit = () => { if (isOpen()) fitMenu(menu); };
   function open(focusFirst = true) {
     if (isOpen()) return;
     onOpen?.();
@@ -24,10 +44,24 @@ export function bindMenu(btn, menu, { onOpen, onClose } = {}) {
     btn.setAttribute("aria-expanded", "true");
     btn.classList.add("active");
     items().forEach((el) => { el.tabIndex = -1; });
-    if (focusFirst) focusAt(0);
+    fitMenu(menu);
+    window.visualViewport?.addEventListener("resize", refit);
+    window.addEventListener("resize", refit);
+    // the chosen option is in view (a long model list), and gets the focus when the menu is opened from the keyboard
+    const checked = menu.querySelector('[role="menuitemradio"][aria-checked="true"]');
+    menu.scrollTop = 0;
+    if (checked && checked.offsetTop + checked.offsetHeight > menu.clientHeight) {
+      menu.scrollTop = checked.offsetTop - menu.clientHeight / 2 + checked.offsetHeight / 2;
+    }
+    if (focusFirst) {
+      if (focusChecked && checked && checked.offsetParent !== null) checked.focus({ preventScroll: true });
+      else focusAt(0);
+    }
   }
   function close(returnFocus = false) {
     if (!isOpen()) return;
+    window.visualViewport?.removeEventListener("resize", refit);
+    window.removeEventListener("resize", refit);
     menu.classList.remove("open");
     btn.setAttribute("aria-expanded", "false");
     btn.classList.remove("active");

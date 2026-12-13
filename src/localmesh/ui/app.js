@@ -19,7 +19,7 @@ import { initSessionList } from "/assets/sessions.js";
 import { initVoice } from "/assets/voice.js";
 import { state } from "/assets/state.js";
 import { bindMenu, createDrafts } from "/assets/composer.js";
-import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce } from "/assets/layout.js";
+import { announce, focusables, initSplit, isDesktop, onLayoutChange, trapFocus, watchAnnounce, watchKeyboard } from "/assets/layout.js";
 import { createModes, initHome } from "/assets/home.js";
 import { initProjects } from "/assets/projects.js";
 
@@ -2064,19 +2064,8 @@ function buildWorkModeMenu() {
     workModeMenuEl.appendChild(g);
     return g;
   };
-  const modes = group("workModeGroupMode", "Mode");
-  WORK_MODES.forEach(([value, , full]) => {
-    if (![...profileSelect.options].some((o) => o.value === value)) return;
-    const item = workModeItem("menuitemradio", t(full), "", profileSelect.value === value);
-    item.dataset.profile = value;
-    item.addEventListener("click", () => {
-      profileSelect.value = value;
-      profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
-      workModeMenu.close(true);
-    });
-    modes.appendChild(item);
-  });
-  // Model: Auto first (always there: the node default), then every chat model of the node with its node
+  // Model first (the choice made most often, next to the thumb on a phone): Auto (always there: the node
+  // default), then every chat model of the node with its node; Mode after it
   const models = group("workModeGroupModel", "Model");
   const list = state.chatModels || [];
   const def = list.find((m) => m.default);
@@ -2102,6 +2091,18 @@ function buildWorkModeMenu() {
     gone.dataset.modelPref = state.chatModelPref;
     models.appendChild(gone);
   }
+  const modes = group("workModeGroupMode", "Mode");
+  WORK_MODES.forEach(([value, , full]) => {
+    if (![...profileSelect.options].some((o) => o.value === value)) return;
+    const item = workModeItem("menuitemradio", t(full), "", profileSelect.value === value);
+    item.dataset.profile = value;
+    item.addEventListener("click", () => {
+      profileSelect.value = value;
+      profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      workModeMenu.close(true);
+    });
+    modes.appendChild(item);
+  });
   const more = workModeItem("menuitem", t("More options…"), "", false);
   more.classList.add("work-mode-more");
   more.addEventListener("click", () => {
@@ -2111,7 +2112,7 @@ function buildWorkModeMenu() {
   workModeMenuEl.appendChild(more);
 }
 const workModeMenu = workModeBtn && workModeMenuEl
-  ? bindMenu(workModeBtn, workModeMenuEl, { onOpen: () => { toolsMenu?.close(false); buildWorkModeMenu(); } })
+  ? bindMenu(workModeBtn, workModeMenuEl, { focusChecked: true, onOpen: () => { toolsMenu?.close(false); buildWorkModeMenu(); } })
   : { open() {}, close() {}, isOpen: () => false };
 profileSelect.addEventListener("change", renderWorkModeChip);
 renderWorkModeChip();
@@ -3948,6 +3949,8 @@ window.addEventListener("localmesh:run-blender", async (e) => {
   window.addEventListener("resize", render);
   window.visualViewport && window.visualViewport.addEventListener("resize", render);
 })();
+
+watchKeyboard();
 
 // Home: greeting + actions from what the node can do (home.js); refreshed when the chat list or media change
 home_ = initHome({
