@@ -37,3 +37,45 @@ wrote if it fails halfway. Rules out mirroring the whole workspace back.
 
 `GET` endpoints never change state: reading a chat from another device does not rebuild, clear or reorder the live
 session. State changes go through `POST`/`PATCH`/`DELETE`.
+
+## D7 · 2026-12-13 · The 0.7.0 interface (decided by Claude, delegated by the owner)
+
+The owner delegated the 0.7.0 design. Principles: mobile-first, content before chrome, one primary action per
+screen, progressive disclosure for technical detail, WCAG 2.2 AA. The Obsidian + Emerald identity and the design
+tokens stay; the change is organisation, not a new look. Mockups: [design/0.7.0.md](design/0.7.0.md).
+
+**Breakpoints.** Cover (< 600 px, Fold closed ~411): one column, bottom navigation. Opened (600-1023 px, Fold
+opened ~750-884, tablets): one column up to 760 px of reading width, bottom navigation, the Canvas opens as a full
+sheet over the chat. Desktop (>= 1024 px): sidebar + chat; with the Canvas open the sidebar collapses to a 56 px
+rail and the chat/Canvas split is resizable (kept per device).
+
+**Top bar.** Menu · chat title with the node status dot (tap: node and model details) · search. The Canvas button
+appears only when the chat has a result (with a count). The Casual/Pro switch moves to Settings (per-message
+details stay one tap away). The model picker moves to the composer as a chip ("Auto ▾"), where the choice is made.
+
+**Home.** No marketing copy. A greeting and up to four actions built from what the node can do: Resume (last
+chat), Ask your files (knowledge base), Create (image / video / music, only those available), Talk (voice mode),
+plus the recent chats on phones. The demo notice is one line.
+
+**Composer.** The + menu is grouped: Attach (file, photo), Search (web · external, knowledge base), Create (image,
+video, music, 3D part), Tools (deep thinking, on this device). The active mode shows as a removable chip above the
+input; attachments are chips with an ×; the draft is kept per chat.
+
+**Chats.** Full-text search over titles and messages (SQLite FTS5) with snippets, opening at the matching message;
+rename, pin and archive from a ⋯ menu on each chat; the list is paginated.
+
+**Library.** Paginated grid with thumbnails generated once, media loaded on demand, keyboard-reachable tiles, a
+viewer with a visible close and focus return, protect-from-rotation, and the space used.
+
+**Accessibility (WCAG 2.2 AA).** Visible focus on every control (2.4.7, 2.4.11), targets of at least 24×24 CSS px
+(2.5.8; 44 px for primary touch targets), text contrast 4.5:1 in both themes, `prefers-reduced-motion` honoured,
+status changes announced through one polite live region, dialogs trap focus and give it back.
+
+**Adjustments after the mockups.** The composer chip is the work mode (`#profileSelect`: Auto, Data Analyst,
+Developer, Writer); its menu also holds the model (`#variantSelect` and its node); the pipeline stays in Settings.
+On desktop the top-bar search opens the Ctrl+K palette and the sidebar field filters chats. Between 600 and
+1023 px the bottom navigation is centred at most 580 px wide. Below 600 px the mode and attachment chips sit on
+one line that scrolls sideways; one Create mode at a time, Search and Tools toggles combine. Home and composer
+build the same Create list from the node's capabilities (3D part included).
+
+Rules out: a new visual identity, a component framework, separate phone and desktop apps.
