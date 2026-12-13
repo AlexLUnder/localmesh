@@ -50,4 +50,4 @@ cited files, retrieval diagnosis per case, totals). Exit code 0 means both thres
 
 | Date | Node and model | Answerable | Unanswerable | Notes |
 |---|---|---|---|---|
-| - | not run on a real node yet | - | - | mock plumbing check passes |
+| 2026-12-13 | GPU node, Qwen4 35B-A3B (llama.cpp) | 29/30 | 10/10 | ~5 s per answer. a29 (two documents, the CSV of suppliers) missed: the CSV excerpt was not retrieved, and the model said the documents do not name the supplier. u08 first scored as a miss because the runner did not know the phrasing "non è stato approvato alcun ... nei documenti disponibili"; the patterns now include it and the same answers rescore 10/10. |

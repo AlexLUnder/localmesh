@@ -196,6 +196,9 @@ def test_thinking_is_not_scored() -> None:
     "Il listino non contiene la Lanterna Gufo.",
     "Nessuna informazione sul fatturato del 2025.",
     "The documents do not mention it.",
+    # seen on the real node (qwen4): declines that name what the documents do hold
+    "Non è stato approvato alcun bilancio preventivo per il 2026 nei documenti disponibili.",
+    "Non esiste un verbale di assemblea che riporti il bilancio del 2026.",
 ])
 def test_declining_answers_pass_the_unanswerable_cases(answer: str) -> None:
     assert md.score_case(BY_ID["u03"], answer, []).passed

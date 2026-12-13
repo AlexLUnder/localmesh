@@ -64,6 +64,10 @@ DECLINE_PATTERNS = [
     r"(informazione|dato) non (e )?(disponibile|presente)",
     r"\bnot (in|mentioned in|found in|stated in|included in) the (documents|sources|files)",
     r"\b(the )?(documents|sources) do not (say|mention|contain|state|include)",
+    # "Non è stato approvato alcun bilancio ... nei documenti disponibili", "Non esiste un verbale che ..."
+    r"\bnon (e stat[oa]|sono stat[ie]) \w+ (alcun|nessun)",
+    r"\bnon esiste (un|una|alcun)",
+    r"\bnon\b[^.]{0,120}\bnei documenti (disponibili|forniti|caricati)",
 ]
 _DECLINE_RE = re.compile("|".join(f"(?:{p})" for p in DECLINE_PATTERNS))
 _CITE_RE = re.compile(r"\[(\d{1,2}(?:\s*[,;]\s*\d{1,2})*)\]")
