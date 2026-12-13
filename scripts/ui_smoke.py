@@ -761,6 +761,107 @@ with sync_playwright() as p:
     check(page.locator("#topbarCrumb").is_visible() and "Smoke project" in page.locator("#topbarCrumb").inner_text(),
           "the top bar shows the project breadcrumb")
 
+    # Citations (#153, step 7): numbers only for given excerpts, source chips (uncited ones too), the excerpt sheet or
+    # panel with the keyboard, the faithfulness line after the file changed, after a reload, and at 411 px. The demo
+    # backend cites [1] and [2] of the excerpts it is given, plus a stray [7] that must stay text.
+    upload_src = """async ([pid, name, text]) => {
+        const fd = new FormData(); fd.append('file', new Blob([text]), name);
+        const r = await fetch('/api/projects/' + pid + '/sources', {method: 'POST', body: fd,
+            headers: {Authorization: 'Bearer ' + (localStorage.getItem('localmesh_token') || '')}});
+        return r.ok ? (await r.json()).sources[0] : {status: r.status};
+    }"""
+    prev_src = page.evaluate(upload_src, [pid, "preventivo.txt", "Piano in quarzo bianco, sviluppo 4,20 m, posa inclusa: 2.340 euro."])
+    page.evaluate(upload_src, [pid, "smaltimento.txt", "Lo smaltimento del vecchio piano in quarzo non e compreso: 180 euro."])
+    page.fill("#promptInput", "quanto costa il piano in quarzo?")
+    page.keyboard.press("Enter")
+    page.wait_for_function("document.querySelectorAll('.msg .ribbon-row.done').length >= 2", timeout=30000)
+    page.wait_for_timeout(500)
+    last = page.locator("#feedInner .msg").last  # the earlier answer of this chat may cite a source too
+    nums = last.locator(".answer .cite-num").all_inner_texts()
+    answer_text = last.locator(".answer").inner_text()
+    check(nums == ["1", "2"] and "[7]" in answer_text and last.locator('.answer .cite-num[data-n="7"]').count() == 0,
+          f"citations: [1] and [2] are buttons, [7] with 3 excerpts stays text ({nums})")
+    chip_ns = last.locator(".cite-chips .cite-chip").evaluate_all("(bs) => bs.map((b) => b.dataset.n)")
+    check(chip_ns == ["1", "2", "3"] and last.locator('.answer .cite-num[data-n="3"]').count() == 0,
+          f"citations: the chips list every excerpt, the uncited one too ({chip_ns})")
+    if scanned:
+        check(last.locator(".kb-notice-unreadable").count() == 1 and "planimetria.pdf" in last.locator(".kb-notice-unreadable").inner_text(),
+              "citations: an unreadable source is a notice of its own, with the real citations")
+    cite = last.locator('.answer .cite-num[data-n="1"]')
+    box = cite.bounding_box() or {"width": 0, "height": 0}
+    check(box["width"] >= 24 and box["height"] >= 24 and (cite.get_attribute("aria-label") or "").startswith("Source 1: "),
+          f"citations: a number is a 24x24 button named after its source ({box['width']}x{box['height']})")
+    # keyboard: Tab from the last number reaches the first chip, Enter opens the excerpt, Esc gives the focus back
+    last.locator('.answer .cite-num[data-n="2"]').focus()
+    page.keyboard.press("Tab")
+    on_chip = last.locator('.cite-chip[data-n="1"]').evaluate("(e) => e === document.activeElement")
+    page.keyboard.press("Enter")
+    try:
+        page.wait_for_selector("#citePane:not([hidden]) .cite-excerpt mark", timeout=5000)
+        opened = True
+    except Exception:  # noqa: BLE001
+        opened = False
+    check(on_chip and opened and page.evaluate("document.activeElement.classList.contains('cite-close')")
+          and "Source 1 of 3" in page.inner_text("#citePane"),
+          "citations: Tab to a chip, Enter opens the excerpt with the focus on ×")
+    check(page.locator(".cite-faith-unchanged").count() == 1, "citations: an unchanged file says so")
+    check(page.evaluate("document.querySelector('.app-shell').classList.contains('cite-open')")
+          and page.locator("#canvasPane").evaluate("(e) => getComputedStyle(e).display") == "none",
+          "citations: on desktop the excerpt is a side panel in the Canvas slot")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator("#citePane").is_hidden() and last.locator('.cite-chip[data-n="1"]').evaluate("(e) => e === document.activeElement"),
+          "citations: Esc closes the excerpt and the focus goes back to the chip")
+    last.locator(".ctx-btn").click()
+    page.wait_for_selector("#citePane:not([hidden]) .ctx-privacy", timeout=5000)
+    ctx_text = page.inner_text("#citePane")
+    check("Project sources" in ctx_text and "No data left your nodes" in ctx_text
+          and page.locator("#citePane .ctx-excerpt").count() == 3,
+          "Context used: the project's sources with the same numbers, and the privacy line")
+    page.keyboard.press("Escape")
+    # the file changes (Replace: a newer version with the same name): after a reload the chips come back from the
+    # history, and the excerpt says the file changed while still showing the version the answer read
+    page.evaluate(upload_src, [pid, "preventivo.txt", "Piano in quarzo bianco, sviluppo 4,20 m, posa inclusa: 2.900 euro."])
+    page.evaluate("""async ([pid, ref]) => fetch('/api/projects/' + pid + '/sources/' + ref, {method: 'DELETE',
+        headers: {Authorization: 'Bearer ' + (localStorage.getItem('localmesh_token') || '')}})""", [pid, prev_src.get("source_ref", "")])
+    page.reload(wait_until="networkidle")
+    page.evaluate("document.getElementById('appShell').classList.remove('sidebar-collapsed')")
+    try:
+        page.wait_for_function("document.querySelectorAll('#feedInner .cite-chips').length >= 2", timeout=8000)
+        last = page.locator("#feedInner .msg").last
+        check(last.locator(".answer .cite-num").all_inner_texts() == ["1", "2"]
+              and last.locator(".cite-chips .cite-chip").count() == 3, "citations: numbers and chips come back after a reload")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"citations: numbers and chips come back after a reload ({exc})")
+    last.locator(".cite-chip", has_text="preventivo.txt").click()
+    try:
+        page.wait_for_selector("#citePane .cite-faith-changed", timeout=5000)
+        check("changed after this answer" in page.inner_text("#citePane") and "2.340" in page.inner_text("#citePane .cite-excerpt"),
+              "citations: a changed file says so and shows the excerpt the answer read")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"citations: a changed file says so ({exc})")
+    # 411 px (Galaxy Z Fold cover): the excerpt is a bottom sheet, no horizontal overflow, 44 px chips
+    page.set_viewport_size({"width": 411, "height": 880})
+    page.wait_for_timeout(400)
+    check(page.locator("#citePane").is_hidden(), "citations: crossing 1024 px closes the side panel")
+    last.locator(".cite-chip").first.click()
+    page.wait_for_selector("#citePane:not([hidden]) .cite-excerpt", timeout=5000)
+    page.wait_for_timeout(400)  # the sheet slides up
+    sheet = page.evaluate("""(() => { const p = document.getElementById('citePane'); const r = p.getBoundingClientRect();
+        return {role: p.getAttribute('role'), modal: p.getAttribute('aria-modal'), bottom: Math.round(r.bottom), top: r.top}; })()""")
+    over = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+    small = page.evaluate("""[...document.querySelectorAll('.cite-chip, #citePane button')].filter((b) => b.getClientRects().length)
+        .map((b) => b.getBoundingClientRect()).filter((r) => r.height < 44).length""")
+    check(sheet["role"] == "dialog" and sheet["modal"] == "true" and sheet["bottom"] == 880 and sheet["top"] >= 44
+          and not over and small == 0, f"citations at 411 px: a bottom sheet, no overflow, 44 px targets ({sheet}, {over}, {small})")
+    page.screenshot(path=f"{SHOTS}/citations-411.png")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator("#citePane").is_hidden() and page.evaluate("document.activeElement.classList.contains('cite-chip')"),
+          "citations at 411 px: Esc closes the sheet and the focus goes back")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.wait_for_timeout(300)
+
     # removing the chip starts a chat with no project
     page.locator(f'#sessionList .proj-row[data-pid="{pid}"] .proj-open').click()
     page.wait_for_selector("#projectChip .proj-chip", timeout=5000)
