@@ -179,7 +179,7 @@ def test_every_peer_state(peers) -> None:
     assert states["busy-pc"]["state"] == "busy"
     assert states["idle-pc"]["state"] == "reachable"
     assert states["locked-pc"]["state"] == "unauthorized"
-    assert states["forbidden-pc"]["state"] == "unauthorized"
+    assert states["forbidden-pc"]["state"] == "reachable"  # 403 everywhere is a scope, not a refused token
     assert states["new-pc"]["state"] == "incompatible"
     assert states["gone-pc"]["state"] == "offline"
     assert all(e["state"] in PEER_STATES for e in states.values())
@@ -376,3 +376,156 @@ def test_preview_without_mesh_is_local(tmp_path: Path) -> None:
     r = c.post("/api/route/preview", json={"prompt": "Write a python script"}).json()
     assert r["mesh"] is False and r["where"] == "local" and r["model"]
     assert all(st["where"] == "local" for st in r["steps"])
+
+
+# -- review findings ----------------------------------------------------------------------------------------
+def test_api_scope_token_peer_is_limited_and_still_used(peers) -> None:
+    """A peer reached with an `api`-scope token (README: `--scope api` for other machines) answers 403 to the
+    catalogue and /api/system, 200 to the model APIs: it keeps working, with limited info."""
+    p = peers({"/api/node/capabilities": (403, {}), "/api/system": (403, {}),
+               "/health": (200, {"status": "ok", "tier_level": 3}), "/v1/models": (200, {"data": [{"id": "big"}]})})
+    coord, cat = _catalogue(MeshPeer(name="home-pc", url=p.url, tier=3, api_key="api-scope"))
+    entry = cat.refresh_now()[0]
+    assert entry["state"] == "limited"
+    assert entry["functions"]["chat"]["models"][0]["id"] == "big"
+    assert coord.select_remote_peer(SpecialistRole.CODER, 0).name == "home-pc"  # Auto still sends there
+    coord.set_preferred_node("home-pc")
+    assert coord.select_remote_peer(SpecialistRole.CODER, 0).name == "home-pc"  # and pinned too
+
+
+def test_only_401_is_unauthorized_after_a_403(peers) -> None:
+    p = peers({"/api/node/capabilities": (403, {}), "/api/system": (401, {}), "/v1/models": (401, {})})
+    _coord, cat = _catalogue(MeshPeer(name="home-pc", url=p.url))
+    assert cat.refresh_now()[0]["state"] == "unauthorized"
+
+
+def test_voice_turn_pinned_to_an_unusable_peer_says_why(tmp_path: Path) -> None:
+    mesh = MeshCoordinator(peers=[MeshPeer(name="home-pc", url=_closed_port_url(), tier=3)], preferred_node="home-pc",
+                           health_timeout_s=0.5)
+    c = TestClient(_app(tmp_path, mesh=mesh))
+    r = c.post("/api/voice/turn", json={"text": "hello there", "lang": "en"})
+    events = [json.loads(line) for line in r.text.splitlines() if line.strip()]
+    errors = [e for e in events if e.get("type") == "error"]
+    assert errors and "home-pc" in errors[0]["detail"] and "Nothing was sent" in errors[0]["detail"]
+
+
+def test_one_malformed_peer_does_not_freeze_the_others(peers, monkeypatch) -> None:
+    good = peers({"/api/node/capabilities": (200, _caps())})
+    bad_caps = _caps()
+    bad_caps["functions"]["chat"]["models"] = 5
+    bad_caps["functions"]["chat"]["roles"] = "x"
+    bad_caps["limits"] = {"k" * 500: 1, **{f"k{i}": i for i in range(100)}, "flag": True}
+    bad = peers({"/api/node/capabilities": (200, bad_caps)})
+    worse = peers({"/api/node/capabilities": (200, ["not", "a", "dict"])})
+    _coord, cat = _catalogue(MeshPeer(name="good", url=good.url), MeshPeer(name="bad", url=bad.url),
+                             MeshPeer(name="worse", url=worse.url))
+    states = {e["name"]: e for e in cat.refresh_now()}
+    assert states["good"]["state"] == "ready"
+    assert states["bad"]["state"] == "ready" and states["bad"]["functions"]["chat"]["models"] == []
+    limits = states["bad"]["limits"]
+    assert len(limits) <= 24 and all(len(k) <= 40 for k in limits) and "flag" not in limits
+    assert states["worse"]["state"] == "reachable"
+    # whatever breaks while reading one peer marks that peer reachable, and the others still update
+    import localmesh.mesh.catalogue as catmod
+
+    def boom(_raw):
+        raise TypeError("unexpected shape")
+
+    monkeypatch.setattr(catmod, "_clean_functions", boom)
+    cat.forget()
+    states = {e["name"]: e for e in cat.refresh_now()}
+    assert states["good"]["state"] == "reachable" and "unreadable" in states["good"]["error"]
+
+
+def _drip_server(body_size: int, step_s: float) -> str:
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+
+            def handle(conn=conn) -> None:
+                try:
+                    conn.recv(4096)
+                    conn.sendall(f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {body_size}"
+                                 "\r\n\r\n".encode())
+                    sent = 0
+                    while sent < body_size:
+                        piece = b" " * min(65536, body_size - sent) if step_s == 0 else b" "
+                        conn.sendall(piece)
+                        sent += len(piece)
+                        if step_s:
+                            time.sleep(step_s)
+                except OSError:
+                    pass
+                finally:
+                    conn.close()
+
+            threading.Thread(target=handle, daemon=True).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+    return f"http://127.0.0.1:{port}"
+
+
+def test_slow_drip_peer_cannot_hold_refreshes() -> None:
+    drip = _drip_server(100000, 0.2)
+    _coord, cat = _catalogue(MeshPeer(name="drip", url=drip))
+    cat.timeout_s = 0.5
+    t0 = time.time()
+    cat.refresh_in_background()
+    for _ in range(60):
+        if not cat._refreshing:
+            break
+        time.sleep(0.1)
+    assert not cat._refreshing and time.time() - t0 < 3.0  # within twice the timeout, not 100000 drips
+    entry = cat.snapshot(refresh=False)[0]
+    assert entry["state"] == "reachable" and "slow" in entry["error"]
+
+
+def test_oversized_peer_answer_is_cut() -> None:
+    big = _drip_server(2 * 1024 * 1024, 0)
+    _coord, cat = _catalogue(MeshPeer(name="big", url=big))
+    entry = cat.refresh_now()[0]
+    assert entry["state"] == "reachable" and "KB" in entry["error"]
+
+
+def test_refreshing_flag_resets_even_when_the_refresh_fails(monkeypatch) -> None:
+    _coord, cat = _catalogue(MeshPeer(name="home-pc", url=_closed_port_url()))
+    monkeypatch.setattr(cat, "refresh_now", lambda **k: (_ for _ in ()).throw(RuntimeError("boom")))
+    cat.refresh_in_background()
+    for _ in range(50):
+        if not cat._refreshing:
+            break
+        time.sleep(0.02)
+    assert not cat._refreshing
+
+
+def test_removed_and_repaired_peers_are_not_kept(peers) -> None:
+    locked = peers({"/api/node/capabilities": (401, {})})
+    coord, cat = _catalogue(MeshPeer(name="home-pc", url=locked.url, api_key="old"),
+                            MeshPeer(name="laptop", url=locked.url + "/x"))
+    cat.refresh_now()
+    assert cat.state_of("home-pc") == "unauthorized"
+    # re-paired: a new token; the old "unauthorized" no longer applies, before any fetch
+    coord.add_peer(MeshPeer(name="home-pc", url=locked.url, api_key="new"))
+    snap = {e["name"]: e["state"] for e in cat.snapshot(refresh=False)}
+    assert snap["home-pc"] == "configured" and cat.state_of("home-pc") is None
+    coord.remove_peer("laptop")
+    cat.refresh_now()
+    assert "laptop" not in cat._entries
+
+
+def test_create_mode_preview_names_a_remote_image_worker(tmp_path: Path) -> None:
+    c = TestClient(_app(tmp_path, image_worker="http://gpu-box.invalid:8100"))
+    r = c.post("/api/route/preview", json={"mode": "image"}).json()
+    assert r["where"] == "worker" and r["node"] == "gpu-box.invalid" and r["reason"] == "media_worker"
+    c2 = TestClient(_app(tmp_path / "b", image_worker="http://127.0.0.1:9"))
+    r2 = c2.post("/api/route/preview", json={"mode": "image"}).json()
+    assert r2["where"] == "local" and r2["reason"] == "media_local"
+

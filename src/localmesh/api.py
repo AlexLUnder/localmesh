@@ -2333,6 +2333,7 @@ def create_app(
         "single_node": "No other node is configured.",
         "forced_failed": "The pinned node failed this step.",
         "media_local": "Images, video, music and parts are made on this node.",
+        "media_worker": "Images are made by the image worker on {peer}.",
         "on_device": "Runs in this browser, on your device.",
     }
 
@@ -2350,8 +2351,19 @@ def create_app(
     def _media_route(kind: str) -> dict[str, Any]:
         caps = app.state.ctx.node_capabilities()  # routes_mesh sets it (GET /api/node/capabilities, cached)
         fn = (caps.get("functions") or {}).get({"image": "images", "part": "parts"}.get(kind, kind)) or {}
-        return {"where": "local", "node": _node_name(), "model": fn.get("model"), "reason": "media_local",
-                "function_state": fn.get("state", "off"), "missing": fn.get("missing")}
+        out = {"where": "local", "node": _node_name(), "model": fn.get("model"), "reason": "media_local",
+               "function_state": fn.get("state", "off"), "missing": fn.get("missing")}
+        worker = app.state.ctx.images
+        if kind == "image" and worker is not None:
+            # the image worker may be another computer (serve --image-worker http://gpu-box:8100): name it
+            from urllib.parse import urlparse
+
+            from localmesh.mesh.coordinator import is_same_machine
+
+            if not is_same_machine(worker.url):
+                out.update(where="worker", node=(urlparse(worker.url).hostname or "image worker")[:60],
+                           reason="media_worker")
+        return out
 
     def _route_preview(req: "RoutePreviewRequest") -> dict[str, Any]:
         """Where a send with these inputs would run (the scheduler's own decision, see CollaborationPipeline.

@@ -1502,6 +1502,7 @@ function updateActiveTargetPill(meshData = null, catalogue = null) {
   renderTopbar();
 }
 
+let meshRecheck = 0;
 async function loadMeshInfo() {
   const box = document.getElementById("meshList");
   const topoEl = document.getElementById("meshTopology");
@@ -1514,6 +1515,11 @@ async function loadMeshInfo() {
     updateActiveTargetPill(data, catalogue);
     renderSelfCaps(document.getElementById("selfCaps"), catalogue?.self || null);
     routeLineApi?.refreshNow();
+    // peers not fetched yet ("configured"): look again once the background fetch has had time to finish
+    if ((catalogue?.peers || []).some((p) => p.state === "configured") && meshRecheck < 3) {
+      meshRecheck += 1;
+      setTimeout(loadMeshInfo, 3000);
+    } else if (!(catalogue?.peers || []).some((p) => p.state === "configured")) meshRecheck = 0;
     if (topoEl) {
       const hw = state.lastSystemData?.hardware;
       const localLabel = hw?.gpus?.length
@@ -3761,7 +3767,7 @@ setInterval(() => {
         profile: profileSelect.value,
         roles: preset === "auto" ? null : preset.split(","),
         use_router_model: Boolean(useRouterModel && useRouterModel.checked),
-        prompt: promptInput.value.slice(0, 4000),
+        prompt: promptInput.value.slice(0, 20000), // the server's limit for a preview
         session_id: state.sessionId || null,
         attachments: files.some(isImage) ? "images" : files.length ? "files" : "none",
       };

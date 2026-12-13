@@ -75,6 +75,23 @@ def is_self_url(url: str, local_port: int, *, addresses: Optional[set[str]] = No
     return port == local_port or (parsed.scheme == "https" and port == 443)
 
 
+def is_same_machine(url: str, *, addresses: Optional[set[str]] = None) -> bool:
+    """True if `url` points at this machine (any port): a worker next to this node, not another computer."""
+    import socket
+    from urllib.parse import urlparse
+
+    host = (urlparse(url if "://" in url else f"http://{url}").hostname or "").lower()
+    if not host:
+        return False
+    mine = addresses if addresses is not None else local_addresses()
+    if host in mine:
+        return True
+    try:
+        return bool({str(info[4][0]).lower() for info in socket.getaddrinfo(host, None)} & mine)
+    except OSError:
+        return False
+
+
 class ForcedPeerUnavailable(RuntimeError):
     """The user pinned execution to a specific peer, but it is missing or offline."""
 

@@ -137,6 +137,8 @@ def register(app, ctx) -> None:
         )
         coord: MeshCoordinator = ctx.state["mesh"]
         coord.add_peer(peer_obj)
+        ctx.peer_catalogue.forget(peer_obj.name)  # a re-paired peer is not "unauthorized" until fetched again
+        ctx.peer_catalogue.refresh_in_background()
         try:
             coord.save_state(ctx.mesh_state_path)
         except Exception:
@@ -190,6 +192,7 @@ def register(app, ctx) -> None:
         ctx._require_owner(request)
         coord: MeshCoordinator = ctx.state["mesh"]
         removed = coord.remove_peer(peer_name)
+        ctx.peer_catalogue.forget(peer_name)
         if removed:
             try:
                 coord.save_state(ctx.mesh_state_path)
@@ -241,6 +244,8 @@ def register(app, ctx) -> None:
         )
         coord: MeshCoordinator = ctx.state["mesh"]
         coord.add_peer(peer_obj)
+        ctx.peer_catalogue.forget(peer_obj.name)  # a re-paired peer is not "unauthorized" until fetched again
+        ctx.peer_catalogue.refresh_in_background()
         try:
             coord.save_state(ctx.mesh_state_path)
         except Exception:

@@ -6,6 +6,7 @@
 import { apiFetch } from "/assets/api.js";
 import { t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
+import { announce } from "/assets/layout.js";
 
 const REFUSAL_TEXT = {
   forced_offline: (n) => t(`${n} is offline: nothing will be sent`),
@@ -25,12 +26,17 @@ export function createRouteLine(el, getInputs) {
     el.hidden = true;
     el.textContent = "";
     el.removeAttribute("title");
+    el.removeAttribute("data-announce");
     delete el.dataset.state;
   }
 
   function show(state, ico, parts, title) {
     el.hidden = false;
     el.dataset.state = state;
+    // only a refusal is read out (through the one live region); the ordinary route is quiet
+    const wasRefused = el.hasAttribute("data-announce") ? el.textContent : null;
+    if (state === "refused") el.setAttribute("data-announce", "");
+    else el.removeAttribute("data-announce");
     el.innerHTML = icon(ico, 13);
     parts.forEach((p, i) => {
       if (i) el.appendChild(document.createTextNode(" · "));
@@ -42,6 +48,8 @@ export function createRouteLine(el, getInputs) {
     });
     if (title) el.title = title;
     else el.removeAttribute("title");
+    // the attribute is set here, after watchAnnounce() ran at start: announce a new refusal directly
+    if (state === "refused" && el.textContent !== wasRefused) announce(el.textContent.trim());
   }
 
   function render(r, inputs) {
@@ -59,9 +67,12 @@ export function createRouteLine(el, getInputs) {
     if (!r.mesh) return hide(); // one node: where else could it run
     const parts = [{ text: `${t("On")} ${r.node || ""}`.trim(), cls: "route-node", noI18n: true }];
     if (r.model) parts.push({ text: r.model, cls: "route-model", noI18n: true });
+    // the router model picks the specialists at send time: the model shown is the keyword router's guess
+    if (r.estimated_plan) parts.push({ text: t("estimate"), cls: "route-estimate" });
     if (r.node_state === "busy" || r.function_state === "busy") parts.push({ text: t("busy, it will wait") });
     if (r.function_state === "missing" || r.function_state === "off") parts.push({ text: t("not available") });
-    show(r.where === "peer" ? "peer" : "local", r.where === "peer" ? "network" : "cpu", parts, r.message || "");
+    const remote = r.where === "peer" || r.where === "worker";
+    show(remote ? "peer" : "local", remote ? "network" : "cpu", parts, r.message || "");
   }
 
   async function refresh() {

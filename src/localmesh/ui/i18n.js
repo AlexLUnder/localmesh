@@ -45,6 +45,7 @@ const IT = {
   "not ready": "non pronto",
   "busy": "occupato",
   "missing": "mancante",
+  "estimate": "stima",
   // ---- 2026-12-13: timed job phases and measured estimates (#147)
   "Writing the prompt": "Scrittura del prompt",
   "Waiting for the GPU": "In attesa della GPU",
