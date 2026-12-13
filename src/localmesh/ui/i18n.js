@@ -15,6 +15,15 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-13: job log, interrupted jobs and Retry (#145)
+  "Interrupted": "Interrotto",
+  "Retried": "Riprovato",
+  "Sent again": "Inviato di nuovo",
+  "Could not retry the job:": "Impossibile riprovare il lavoro:",
+  "LocalMesh stopped while this job was running (a restart or a crash).": "LocalMesh si è fermato mentre questo lavoro era in corso (un riavvio o un arresto anomalo).",
+  "The first image is not kept: start it again from the chat.": "L'immagine iniziale non viene conservata: riavvialo dalla chat.",
+  "The reference images are not kept: start it again from the chat.": "Le immagini di riferimento non vengono conservate: riavvialo dalla chat.",
+  "Answers are sent again from their chat.": "Le risposte si inviano di nuovo dalla loro chat.",
   // ---- 2026-12-13: composer, grouped + menu, removable chips, drafts, resend (#141)
   "Attach": "Allega",
   "File": "File",

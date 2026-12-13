@@ -174,6 +174,7 @@ def register(app, ctx) -> None:
                     raise _gg.GpuBusy("cancelled")
                 job["status"] = "in_progress"
                 job["_t_render"] = time.perf_counter()
+                ctx.job_log.set_worker(job["id"], getattr(getattr(mt, "proc", None), "pid", None))  # LocalMesh started it
                 data, media_type = mt.generate_song(body)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
@@ -230,6 +231,11 @@ def register(app, ctx) -> None:
                "created_at": int(time.time()), "prompt": req.prompt.strip(), "error": None,
                "session_id": req.session_id or (req.model_extra or {}).get("session_id"),
                "_cancel": threading.Event()}
+        # what Retry sends again after a restart: the request's own fields (all of them are shown in the UI)
+        stored = req.model_dump(include={"prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm",
+                                         "seed"}, exclude_none=True)
+        stored["session_id"] = job["session_id"]
+        job = ctx._track_job("music", job, stored)
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
         media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "")
         with jobs_lock:
@@ -237,6 +243,8 @@ def register(app, ctx) -> None:
             evict_finished(jobs, 100)
         threading.Thread(target=_run_in_chat, args=(job, req), daemon=True, name="music-job").start()
         return _snapshot(job)
+
+    ctx.job_submitters["music"] = lambda stored: create_music(MusicRequest(**stored))
 
     @app.get("/api/music")
     def list_music() -> dict:
@@ -247,7 +255,7 @@ def register(app, ctx) -> None:
         job = jobs.get(music_id)
         if job is not None:
             return _snapshot(job)
-        old = _from_library(music_id)
+        old = _from_library(music_id) or ctx._job_from_log(music_id, "music")
         if old is None:
             raise HTTPException(status_code=404, detail=f"Song '{music_id}' not found.")
         return old

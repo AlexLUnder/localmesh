@@ -147,6 +147,19 @@ def register(app, ctx) -> None:
             media_chat.failed(ctx.store, job.get("session_id"), "video", (job.get("error") or {}).get("message"),
                               cancelled=job["status"] == "cancelled")
 
+    def _from_job_log(job_id: str, kind: str) -> Optional[dict]:
+        """A job of an earlier run that is not in memory (interrupted, failed, stopped): its last known state."""
+        row = ctx.job_log.get(job_id)
+        if row is None or row["kind"] != kind:
+            return None
+        lib = (row.get("result") or {}).get("library_ids") or []
+        return {"id": job_id, "object": kind, "status": row["state"], "created_at": int(row["created_at"]),
+                "prompt": (row.get("request") or {}).get("prompt") or row.get("title"),
+                "session_id": row.get("session_id"), "library_id": lib[0] if lib else None,
+                "error": {"message": row["error"]} if row.get("error") else None}
+
+    ctx._job_from_log = _from_job_log
+
     @app.post("/v1/videos")
     def create_video(req: VideoRequest) -> Any:
         """A clip from a prompt (and optionally a first image), rendered when LocalMesh gives video the GPU.
@@ -184,6 +197,14 @@ def register(app, ctx) -> None:
         job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
                "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
                "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}
+        # what Retry sends again after a restart: the request as asked (a first image is not kept: no Retry then)
+        stored = {"prompt": req.prompt, "seconds": secs, "size": req.size, "quality": req.quality, "seed": req.seed,
+                  "session_id": job["session_id"]}
+        if isinstance(negative, str) and negative.strip():
+            stored["negative_prompt"] = negative.strip()[:2000]
+        job = ctx._track_job("video", job, stored, retryable=not req.input_reference_base64,
+                             not_retryable_reason="The first image is not kept: start it again from the chat."
+                             if req.input_reference_base64 else "")
         media_chat.start(ctx.store, job["session_id"], "video", req.prompt)  # a new chat is created here
         with ctx._video_lock:
             ctx.video_jobs[job["id"]] = job
@@ -199,7 +220,7 @@ def register(app, ctx) -> None:
     def get_video(video_id: str) -> Any:
         job = ctx.video_jobs.get(video_id)
         if job is None:
-            old = ctx._video_from_library(video_id)
+            old = ctx._video_from_library(video_id) or _from_job_log(video_id, "video")
             if old is not None:
                 return old
             return JSONResponse(status_code=404, content=openai_error(f"Video '{video_id}' not found.", status=404))
@@ -245,9 +266,8 @@ def register(app, ctx) -> None:
         else:
             media_chat.failed(ctx.store, job.get("session_id"), "image", error, cancelled=job["status"] == "cancelled")
 
-    @app.post("/v1/images/generations")
-    def images_generations(req: ImagesRequest) -> Any:
-        """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min)."""
+    def _start_images(req: ImagesRequest) -> Any:
+        """Validate and register an image job: (job, width, height, steps), or the error response."""
         if ctx.images is None:
             return JSONResponse(status_code=404, content=openai_error(
                 "No image worker is configured on this node (serve --image-worker URL).", status=404))
@@ -256,15 +276,26 @@ def register(app, ctx) -> None:
         except MediaError as exc:
             return ctx._media_error(exc)
         steps = req.steps or {"low": 10, "high": 28, "hd": 28}.get((req.quality or "").lower(), 18)
-        data = []
         session_id = (req.model_extra or {}).get("session_id")
-        job = {"id": f"img_{uuid.uuid4().hex[:16]}", "kind": "image", "status": "running", "prompt": req.prompt,
+        job: dict[str, Any] = {"id": f"img_{uuid.uuid4().hex[:16]}", "kind": "image", "status": "running", "prompt": req.prompt,
                "created_at": int(time.time()), "n": req.n, "done": 0, "session_id": session_id,
-               "_cancel": threading.Event()}
+               "library_ids": [], "_cancel": threading.Event()}
+        # what Retry sends again after a restart (reference images are not kept: no Retry for those)
+        stored = {"prompt": req.prompt, "n": req.n, "size": req.size, "quality": req.quality, "seed": req.seed,
+                  "steps": req.steps, "guidance_scale": req.guidance_scale, "session_id": session_id}
+        job = ctx._track_job("image", job, stored, retryable=not req.reference_images_base64,
+                             not_retryable_reason="The reference images are not kept: start it again from the chat."
+                             if req.reference_images_base64 else "")
         ctx.image_jobs[job["id"]] = job
         media_chat.start(ctx.store, session_id, "image", req.prompt)  # a first request in a new chat creates it
-        lib_ids: list[str] = []
         evict_finished(ctx.image_jobs, 50)
+        return job, width, height, steps
+
+    def _render_images(job: dict, req: ImagesRequest, width: int, height: int, steps: int) -> Any:
+        """The images of a registered job, one GPU turn each; the answer of /v1/images/generations."""
+        data = []
+        session_id = job.get("session_id")
+        lib_ids: list[str] = job["library_ids"]
         for i in range(req.n):
             t0 = time.perf_counter()
             if job["_cancel"].is_set():  # Stop in Activity: the images already made stay
@@ -313,6 +344,31 @@ def register(app, ctx) -> None:
         if job["status"] == "cancelled" and not data:
             return JSONResponse(status_code=499, content=openai_error("The image was cancelled.", status=499))
         return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
+
+    @app.post("/v1/images/generations")
+    def images_generations(req: ImagesRequest) -> Any:
+        """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min)."""
+        started = _start_images(req)
+        if not isinstance(started, tuple):
+            return started
+        job, width, height, steps = started
+        return _render_images(job, req, width, height, steps)
+
+    def _submit_images(stored: dict) -> Any:
+        """Retry: the same request through the same steps, rendered in the background (nobody waits on HTTP)."""
+        req = ImagesRequest(**stored)
+        started = _start_images(req)
+        if not isinstance(started, tuple):
+            return started
+        job, width, height, steps = started
+        threading.Thread(target=_render_images, args=(job, req, width, height, steps), daemon=True,
+                         name="image-retry").start()
+        return {k: v for k, v in job.items() if not k.startswith("_")}
+
+    def _submit_video(stored: dict) -> Any:
+        return create_video(VideoRequest(**stored))
+
+    ctx.job_submitters.update(image=_submit_images, video=_submit_video)
 
     @app.post("/v1/audio/transcriptions")
     async def audio_transcriptions(request: Request) -> Any:
