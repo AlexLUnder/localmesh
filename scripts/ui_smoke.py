@@ -1310,6 +1310,44 @@ with sync_playwright() as p:
     mobile.wait_for_timeout(400)
     mobile.close()
 
+    # ?debug=voice (#157): the voice measurements sit in the flow of the voice controls, on the Fold cover (411 px)
+    # and opened, never over the talk button, the hands-free switch or Close, and with no sideways scroll
+    for vw, vh in ((411, 900), (820, 900)):
+        vpage = browser.new_page(viewport={"width": vw, "height": vh}, is_mobile=True, has_touch=True)
+        vpage.on("pageerror", lambda e: errors.append(f"voice debug pageerror: {e}"))
+        vpage.on("dialog", on_dialog)
+        vpage.goto(BASE + "/?debug=voice", wait_until="networkidle")
+        vpage.wait_for_timeout(800)
+        vpage.evaluate("document.getElementById('voiceModeBtn').click()")
+        vpage.wait_for_timeout(500)
+        opened_voice = vpage.locator("#voicePanel.open").count() == 1
+        check(opened_voice, f"{vw}px: the voice panel opens with ?debug=voice")
+        if opened_voice:
+            check(vpage.locator("#voiceDebug").is_visible(), f"{vw}px: ?debug=voice shows the voice measurements")
+            overlaps = vpage.evaluate("""() => {
+                const d = document.getElementById('voiceDebug').getBoundingClientRect();
+                const hit = (r) => !(r.right <= d.left || r.left >= d.right || r.bottom <= d.top || r.top >= d.bottom);
+                return ['voiceTalkBtn', 'voiceCloseBtn', 'voiceStatus'].concat(['.voice-handsfree'])
+                  .map((s) => [s, document.getElementById(s) || document.querySelector(s)])
+                  .filter(([, el]) => el && hit(el.getBoundingClientRect())).map(([s]) => s); }""")
+            check(overlaps == [], f"{vw}px: the measurements cover no voice control ({overlaps})")
+            talk = vpage.eval_on_selector("#voiceTalkBtn", "el => { const r = el.getBoundingClientRect(); return r.bottom <= innerHeight && r.top >= 0; }")
+            check(talk, f"{vw}px: the talk button stays on screen with the measurements shown")
+            wide = vpage.evaluate("document.getElementById('voicePanel').scrollWidth > innerWidth")
+            check(not wide, f"{vw}px: no sideways scroll in the voice panel")
+            vpage.screenshot(path=f"{SHOTS}/voice-debug-{vw}.png")
+            vpage.keyboard.press("Escape")
+        vpage.close()
+    plain = browser.new_page(viewport={"width": 411, "height": 900}, is_mobile=True, has_touch=True)
+    plain.on("dialog", on_dialog)
+    plain.goto(BASE + "/", wait_until="networkidle")
+    plain.wait_for_timeout(600)
+    plain.evaluate("document.getElementById('voiceModeBtn').click()")
+    plain.wait_for_timeout(400)
+    check(plain.locator("#voiceDebug").is_hidden(), "without ?debug=voice the measurements stay hidden")
+    plain.keyboard.press("Escape")
+    plain.close()
+
     # Fold opened (820 px): bottom navigation centred, the drawer and the Canvas sheet trap the focus
     opened = browser.new_page(viewport={"width": 820, "height": 900}, is_mobile=True, has_touch=True)
     opened.on("pageerror", lambda e: errors.append(f"opened pageerror: {e}"))
