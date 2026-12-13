@@ -66,6 +66,8 @@ ESTIMATE_WINDOW = 20
 #: ran before (a warm run has neither)
 ESTIMATE_LEFT_OUT = ("queue", "gpu_switch", "load")
 
+#: a copy from another node that an earlier run of LocalMesh did not finish (#151): Retry copy starts it again
+STALE_COPY = "LocalMesh stopped while copying the result."
 INTERRUPTED_ERROR = "LocalMesh stopped while this job was running (a restart or a crash)."
 
 #: rows kept: the newest finished jobs, never one that is still active
@@ -387,6 +389,9 @@ class JobLog:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
                 if "forward" not in cols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN forward TEXT NOT NULL DEFAULT ''")
+                # who asked for it when it was not the owner: "peer:<device id>" for a node forwarding it here
+                if "origin" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
             if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -409,18 +414,19 @@ class JobLog:
     # -- writing -------------------------------------------------------------------------------
     def create(self, job_id: str, kind: str, *, state: str = "queued", phase: str = "", title: str = "",
                session_id: Optional[str] = None, request: Optional[dict] = None, retryable: bool = False,
-               not_retryable_reason: str = "", created_at: Optional[float] = None, bucket: str = "") -> None:
-        """A new job of this instance."""
+               not_retryable_reason: str = "", created_at: Optional[float] = None, bucket: str = "",
+               origin: Optional[str] = None) -> None:
+        """A new job of this instance. `origin`: who asked when it was not the owner ("peer:<device id>")."""
         if self.closed:
             return
         now = self.clock()
         self._write(
             """INSERT OR REPLACE INTO jobs (id, kind, state, phase, node, title, session_id, request, retryable,
-               not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance, bucket)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance, bucket, origin)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (job_id, kind, state, phase, self.node, (title or "")[:200], session_id,
              json.dumps(request or {}, ensure_ascii=False, default=str), int(bool(retryable)), not_retryable_reason,
-             float(created_at or now), now, self.pid, self.started, self.instance, bucket))
+             float(created_at or now), now, self.pid, self.started, self.instance, bucket, origin or ""))
 
     def update(self, job_id: str, **fields: Any) -> None:
         """Changed fields of a job (state, phase, title, error, result, worker_pid, ...)."""
@@ -870,6 +876,7 @@ class LoggedJob(StopMixin, dict):
         self._kind = kind
         self._phases = PhaseClock(log, str(data.get("id") or ""))
         self._bucket = ""  # the parameters bucket estimates compare (set by the route)
+        self._origin: Optional[str] = None  # the node that started it when it was not the owner (#151)
 
     def set_bucket(self, bucket: str) -> None:
         self._bucket = bucket
@@ -940,8 +947,12 @@ def snapshot_from_row(row: dict[str, Any]) -> dict[str, Any]:
     stop = {"state": row["stop_state"], "reason": row.get("stop_reason") or None} if row.get("stop_state") else None
     fwd = row.get("forward") or {}
     status = stop_status(row["state"], stop)
-    if fwd and row["state"] == "completed" and fwd.get("copy") == "failed":
-        status = "not_copied"  # made on the other node, the copy here failed: never shown as done (#151)
+    if fwd and row["state"] == "completed" and fwd.get("copy") in ("failed", "copying"):
+        # made on the other node, the copy here failed (or an earlier run stopped while copying): never shown as
+        # done (#151); Retry copy is offered
+        status = "not_copied"
+        if fwd.get("copy") == "copying":
+            fwd = {**fwd, "copy": "failed", "copy_error": STALE_COPY}
     return {"id": row["id"], "kind": row["kind"], "status": status, "stop": stop,
             "title": row.get("title") or "",
             "created_at": int(row.get("created_at") or 0), "progress": None, "session_id": row.get("session_id"),

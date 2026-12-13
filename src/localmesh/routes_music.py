@@ -196,7 +196,7 @@ def register(app, ctx) -> None:
                 phase("save", "")
             name = "song.mp3" if media_type == "audio/mpeg" else "song.flac"
             stored = ctx._library_add("music", job["prompt"] or song["title"], {name: data}, item_id=job["id"],
-                                      session_id=job.get("session_id"),
+                                      session_id=job.get("session_id"), origin=getattr(job, "_origin", None),
                                       extra={k: song[k] for k in ("title", "caption", "lyrics", "language", "duration",
                                                                   "notice") if k in song})
             job["_audio"] = None if stored else (data, media_type)  # kept in memory only when the library failed
@@ -245,6 +245,7 @@ def register(app, ctx) -> None:
     @app.post("/api/music")
     def create_music(req: MusicRequest, request: Request) -> Any:
         """A song. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
+        ctx._drop_session(req, request)
         hop = fwd_mod.is_hop(request)
         return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup,
                                lambda: _create_music(req, hop=hop), ctx._body_hash(req))

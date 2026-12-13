@@ -53,8 +53,8 @@ import httpx
 
 from localmesh import media_chat
 from localmesh.mesh.coordinator import HOP_HEADER, MEDIA_FORWARD_KINDS, MEDIA_FORWARD_MODES
-from localmesh.storage.jobs import (ACTIVE_STATES, FINISHED_STATES, STOP_REQUESTED, PhaseClock, StopMixin,
-                                    forward_view, stop_confirm_s)
+from localmesh.storage.jobs import (ACTIVE_STATES, FINISHED_STATES, STALE_COPY, STOP_REQUESTED, PhaseClock,
+                                    StopMixin, forward_view, stop_confirm_s)
 
 if TYPE_CHECKING:
     from localmesh.mesh.catalogue import PeerCatalogue
@@ -87,6 +87,11 @@ FILE_TYPES = {
 MAX_FILE_BYTES = {"image": 50 * 1024**2, "video": 1024**3, "music": 200 * 1024**2, "part": 100 * 1024**2}
 MAX_JOB_BYTES = 2 * 1024**3
 MAX_FILES = 8
+#: a peer's JSON answer (a job id, a status) is small; a limited peer's image answer carries the images in base64
+MAX_ANSWER_BYTES = 1024**2
+MAX_IMAGE_ANSWER_BYTES = MAX_FILES * (MAX_FILE_BYTES["image"] * 4 // 3 + 1024)
+#: a copy's temporary folder in the library root older than this is a crash's leftover (removed at start)
+STALE_TMP_S = 3600.0
 #: what the peer's result metadata may carry into the entry library
 EXTRA_KEYS = {"image": ("width", "height", "steps"), "video": ("seconds", "size"),
               "music": ("title", "caption", "lyrics", "language", "duration", "notice"), "part": ("report", "summary")}
@@ -160,6 +165,11 @@ def fallback_notice(peer: str, reason: str) -> str:
 
 class _Unreachable(Exception):
     """The peer did not answer (connection refused, timeout)."""
+
+
+class _Ambiguous(_Unreachable):
+    """The request may have reached the peer but its answer was lost (a read timeout, a dropped connection): a
+    submit is sent again with the same key, never treated as "nothing was sent"."""
 
 
 class _PeerAnswer(Exception):
@@ -408,7 +418,7 @@ class MediaForwarder:
                     "part": "/api/cad/jobs"}[kind]
             try:
                 r = self._request(peer, "GET", path, timeout=5.0)
-            except _Unreachable:
+            except (_Unreachable, _PeerAnswer):
                 return None
             ok = r.status_code in (200, 405)
             cache[key] = (ok, time.time())
@@ -458,16 +468,31 @@ class MediaForwarder:
         return peer
 
     def _request(self, peer: "MeshPeer", method: str, path: str, *, timeout: float, job: Optional[ForwardedJob] = None,
-                 json_body: Optional[dict] = None, extra_headers: Optional[dict] = None) -> httpx.Response:
+                 json_body: Optional[dict] = None, extra_headers: Optional[dict] = None,
+                 max_bytes: int = MAX_ANSWER_BYTES) -> httpx.Response:
+        """One request to the peer; its answer is read up to `max_bytes` (more is a bad answer, never kept).
+        _Unreachable when nothing reached the peer (no connection); _Ambiguous when it may have."""
         headers = {**self._headers(peer, job), **(extra_headers or {})}
         try:
             client = self.client_factory(peer, httpx.Timeout(timeout, connect=min(10.0, timeout)))
-            try:
-                return client.request(method, path, json=json_body, headers=headers)
-            finally:
-                client.close()
         except (httpx.TransportError, OSError) as exc:
             raise _Unreachable(_short(f"{type(exc).__name__}: {exc}", 160)) from exc
+        try:
+            with client.stream(method, path, json=json_body, headers=headers) as r:
+                buf = bytearray()
+                for chunk in r.iter_bytes():
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        raise _PeerAnswer(502, f"the answer is larger than {max_bytes // 1024} KB")
+                kept = {k: v for k, v in r.headers.items() if k.lower() not in ("content-encoding", "content-length",
+                                                                               "transfer-encoding")}
+                return httpx.Response(r.status_code, headers=kept, content=bytes(buf), request=r.request)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol) as exc:
+            raise _Unreachable(_short(f"{type(exc).__name__}: {exc}", 160)) from exc
+        except (httpx.TransportError, OSError) as exc:
+            raise _Ambiguous(_short(f"{type(exc).__name__}: {exc}", 160)) from exc
+        finally:
+            client.close()
 
     # -- starting a job -------------------------------------------------------------------------------
     @staticmethod
@@ -492,6 +517,10 @@ class MediaForwarder:
             job.phases.start("forward", f"to {d.peer.name}")
             try:
                 self._submit(job)
+            except _Ambiguous:
+                # the peer may have it: recorded here and sent again with the same key in the background (the
+                # peer answers with the job it already has), never "nothing was sent" nor made twice
+                job.phases.start("forward", f"{d.peer.name} did not answer: asking again")
             except _Unreachable as exc:
                 self.catalogue.mark(d.peer.name, "offline", str(exc))
                 return None, self._after_failed_submit(kind, d, "forward_offline")
@@ -543,7 +572,8 @@ class MediaForwarder:
         peer = self._peer(job.peer)
         if job.kind == "image" and job.limited:
             r = self._request(peer, "POST", SUBMIT_PATH["image"], timeout=self.image_timeout_s, job=job,
-                              json_body={**job.body, "response_format": "b64_json"})
+                              json_body={**job.body, "response_format": "b64_json"},
+                              max_bytes=MAX_IMAGE_ANSWER_BYTES)
             if r.status_code >= 400:
                 raise _PeerAnswer(r.status_code, _peer_message(r))
             data = r.json() if r.content else {}
@@ -590,7 +620,7 @@ class MediaForwarder:
                 if not self._poll(job, resumed=resumed):
                     return
             if not self.closed.is_set():
-                self._copy(job)
+                self._copy(job, final="cancelled" if job.remote_state == "cancelled" else "completed")
         except Exception as exc:  # never leave a forwarded job "running" with nobody watching it
             _log.exception("forwarded job %s failed", job.id)
             if job.status in ACTIVE_STATES:
@@ -718,6 +748,10 @@ class MediaForwarder:
                 job.files = snap["files"]
                 return True
             if state == "cancelled":
+                if snap["files"] and not job.limited:  # stopped after some images were made: they are kept here too
+                    job.remote_state = "cancelled"
+                    job.files = snap["files"]
+                    return True
                 job.set_status("cancelled", error="")
                 media_chat.failed(self._store(), job.session_id, job.kind, None, cancelled=True)
                 return False
@@ -815,8 +849,9 @@ class MediaForwarder:
         finally:
             client.close()
 
-    def _copy(self, job: ForwardedJob) -> None:
-        """Download the result into this node's library under the job's id; never a success without the files."""
+    def _copy(self, job: ForwardedJob, final: str = "completed") -> None:
+        """Download the result into this node's library under the job's id; never a success without the files.
+        `final` "cancelled": the job was stopped on the peer after some files were made (kept, still cancelled)."""
         job.copy = "copying"
         job.phases.start("transfer", f"from {job.peer}")
         job.persist()
@@ -840,6 +875,10 @@ class MediaForwarder:
                 job.files = list(meta.get("files") or [])
         except (_CopyError, _PeerAnswer, _Unreachable, ValueError, OSError) as exc:
             reason = _short(getattr(exc, "message", None) or str(exc), 240)
+            if final == "cancelled":
+                job.set_status("cancelled", copy="failed", copy_error=reason, error="")
+                media_chat.failed(self._store(), job.session_id, job.kind, None, cancelled=True)
+                return
             job.set_status("completed", copy="failed", copy_error=reason,
                            error=f"Done on {job.peer}, not copied here: {reason}. Use Retry copy in Activity.")
             media_chat.not_copied(self._store(), job.session_id, job.kind, job.peer, reason)
@@ -848,7 +887,7 @@ class MediaForwarder:
             if tmpdir is not None:
                 shutil.rmtree(tmpdir, ignore_errors=True)
         job.inline = []
-        job.set_status("completed", copy="copied", copy_error="", error="", library_ids=ids)
+        job.set_status(final, copy="copied", copy_error="", error="", library_ids=ids)
         media_chat.done(self._store(), job.session_id, job.kind, job.title(), ids, notice=job.extra.get("notice"))
 
     def _fetch_files(self, job: ForwardedJob, tmpdir: Path) -> list[dict[str, Path]]:
@@ -946,6 +985,10 @@ class MediaForwarder:
         job.copy = str(fwd.get("copy") or "")
         job.copy_error = str(fwd.get("copy_error") or "")
         job.error = row.get("error") or ""
+        if job.status == "completed" and job.copy == "copying" and job_id not in self.jobs:
+            # an earlier run stopped mid-copy (nobody copies it now): not copied, Retry copy offered
+            job.copy, job.copy_error = "failed", STALE_COPY
+            job.error = f"Done on {job.peer}, not copied here: {STALE_COPY} Use Retry copy in Activity."
         job.library_ids = list((row.get("result") or {}).get("library_ids") or [])
         if row.get("stop_state"):
             job.stop = {"state": row["stop_state"], "reason": row.get("stop_reason") or None}
@@ -958,6 +1001,7 @@ class MediaForwarder:
 
     def resume(self, job_ids: list[str]) -> list[str]:
         """Forwarded jobs a stopped entry node left running: polled again (the peer did not restart)."""
+        self.sweep_temp()
         resumed = []
         for jid in job_ids:
             job = self._from_row(jid)
@@ -974,6 +1018,29 @@ class MediaForwarder:
         if resumed:
             _log.info("forwarded jobs resumed after a restart: %s", ", ".join(resumed))
         return resumed
+
+    def sweep_temp(self, older_than_s: float = STALE_TMP_S) -> list[str]:
+        """Copy folders (`.forward-*` in the library root) a crash left behind: removed once they are old (a copy
+        running now in another instance on the same library is younger)."""
+        root = getattr(self.library, "root", None)
+        removed: list[str] = []
+        if root is None:
+            return removed
+        try:
+            entries = list(Path(root).glob(".forward-*"))
+        except OSError:
+            return removed
+        now = time.time()
+        for p in entries:
+            try:
+                if p.is_dir() and not p.is_symlink() and now - p.stat().st_mtime > older_than_s:
+                    shutil.rmtree(p, ignore_errors=True)
+                    removed.append(p.name)
+            except OSError:
+                continue
+        if removed:
+            _log.info("removed %d unfinished copy folder(s) from the library", len(removed))
+        return removed
 
     def close(self) -> None:
         """This app stops: the polling threads end (their jobs stay running in the log for the next start)."""
@@ -1001,6 +1068,11 @@ class MediaForwarder:
                 entry.update(view)
             else:
                 entry["phases"] = view["phases"]
+            if job.status == "interrupted":  # the peer forgot it: Retry sends the stored request again
+                row = self.job_log.get(job.id) or {}
+                entry.update(retryable=bool(row.get("retryable")) and not row.get("retried_by"),
+                             not_retryable_reason=row.get("not_retryable_reason") or None,
+                             retried_by=row.get("retried_by"))
             out.append(entry)
         return out
 

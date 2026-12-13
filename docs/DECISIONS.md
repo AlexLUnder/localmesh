@@ -93,5 +93,6 @@ to the peer's own media route with the peer's token (never its own or another pe
 derived from that id, polls the peer, mirrors phases and Stop, and copies the files into its own library (size
 caps, timeout, content type, sanitized names). A failed copy is "done on gpu-node, not copied" with Retry copy,
 never a success. After a restart it resumes polling instead of marking the job interrupted. A peer without job
-status (an older version) is "limited": only its existing media routes, labelled. Rules out automatic offloading
-and results that live only on the GPU node.
+status (an older version) is "limited": only its existing media routes, labelled. On the GPU node a peer-scope
+token sees, stops and downloads only the jobs and library items it started (they record it as their origin), and
+a chat id it sends is ignored. Rules out automatic offloading and results that live only on the GPU node.

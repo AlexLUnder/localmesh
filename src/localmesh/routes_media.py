@@ -181,6 +181,7 @@ def register(app, ctx) -> None:
         """A clip from a prompt (and optionally a first image), rendered when LocalMesh gives video the GPU.
         Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content.
         An Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
+        ctx._drop_session(req, request)
         key = ctx._idem_key(request, req.model_extra)
         hop = fwd_mod.is_hop(request)
         return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req, hop=hop),
@@ -259,12 +260,33 @@ def register(app, ctx) -> None:
         threading.Thread(target=_run_video_in_chat, args=(job, body), daemon=True).start()
         return ctx._video_snapshot(job)
 
+    def _video_hidden(video_id: str) -> bool:
+        """Another node (a peer-scope token) sees only the videos it started here (#151)."""
+        if not ctx.request_origin():
+            return False
+        job = ctx.video_jobs.get(video_id)
+        if job is not None:
+            return ctx.origin_denied(getattr(job, "_origin", None))
+        if ctx.forwarder.get(video_id) is not None:
+            return True
+        try:
+            meta = ctx.library.get(video_id)
+        except ctx.LibraryError:
+            meta = None
+        if meta is not None:
+            return ctx.origin_denied(meta.get("origin"))
+        row = ctx.job_log.get(video_id)
+        return row is None or ctx.origin_denied(row.get("origin"))
+
     @app.get("/v1/videos")
     def list_videos() -> dict:
-        return {"object": "list", "data": [ctx._video_snapshot(j) for j in reversed(list(ctx.video_jobs.values()))]}
+        return {"object": "list", "data": [ctx._video_snapshot(j) for j in reversed(list(ctx.video_jobs.values()))
+                                           if not _video_hidden(str(j.get("id")))]}
 
     @app.get("/v1/videos/{video_id}")
     def get_video(video_id: str) -> Any:
+        if _video_hidden(video_id):
+            return JSONResponse(status_code=404, content=openai_error(f"Video '{video_id}' not found.", status=404))
         fj = ctx.forwarder.get(video_id, "video")
         if fj is not None:
             return ctx.forwarder.kind_snapshot(fj)
@@ -278,6 +300,8 @@ def register(app, ctx) -> None:
 
     @app.get("/v1/videos/{video_id}/content")
     def video_content(video_id: str) -> Any:
+        if _video_hidden(video_id):
+            return JSONResponse(status_code=404, content=openai_error("The video is not ready.", status=404))
         job = ctx.video_jobs.get(video_id) or ctx._video_from_library(video_id)
         path = ctx.video_dir / f"{video_id}.mp4"
         if job is not None and job.get("library_id"):
@@ -387,7 +411,7 @@ def register(app, ctx) -> None:
             if phase is not None:
                 phase("save", "")
             stored = ctx._library_add("image", req.prompt, {"image.png": out["png"]}, session_id=session_id,
-                                  extra={"width": width, "height": height, "steps": steps})
+                                  origin=getattr(job, "_origin", None), extra={"width": width, "height": height, "steps": steps})
             if stored is not None:
                 item["localmesh_library_id"] = stored["id"]  # kept: the client can show it again after a reload
                 lib_ids.append(stored["id"])
@@ -409,14 +433,17 @@ def register(app, ctx) -> None:
         if not key:
             return None, _start_images(req)
         body_hash = ctx._body_hash(req)
-        with ctx.idem_lock:
-            prev = ctx._key_conflict("image", key, body_hash)
-            if prev is not None:
-                return prev, None
+        prev = ctx._idem_reserve("image", key, body_hash)
+        if prev is not None:
+            return prev, None
+        job_id: Optional[str] = None
+        try:
             started = _start_images(req)
             if isinstance(started, tuple):
-                ctx.job_log.claim_key("image", key, started[0]["id"], body_hash)
+                job_id = started[0]["id"]
             return None, started
+        finally:
+            ctx._idem_settle("image", key, job_id, body_hash)
 
     def _image_replay(job_id: str, req: ImagesRequest) -> Any:
         """A second submit with the same key: the first job's images (waiting for it while it still runs)."""
@@ -474,9 +501,11 @@ def register(app, ctx) -> None:
                   "steps": req.steps, "guidance_scale": req.guidance_scale, "session_id": session_id}
         body_hash = ctx._body_hash(req)
         replay = False
-        with ctx.idem_lock:
-            prev = ctx._key_conflict("image", key, body_hash) if key else None
-            if prev is None:
+        # the key is reserved under the lock; the peer is asked outside it (a slow node never holds other submits)
+        prev = ctx._idem_reserve("image", key, body_hash) if key else None
+        if prev is None:
+            started_id: Optional[str] = None
+            try:
                 fj, resp = ctx.forwarder.start(
                     "image", d, req.model_dump(), session_id=session_id, prompt=req.prompt, stored=stored,
                     retryable=not req.reference_images_base64,
@@ -486,11 +515,13 @@ def register(app, ctx) -> None:
                     return None, resp.notice
                 if resp is not None:
                     return resp, None
+                assert fj is not None
+                job_id = started_id = fj.id
+            finally:
                 if key:
-                    ctx.job_log.claim_key("image", key, fj.id, body_hash)
-                job_id = fj.id
-            else:
-                job_id, replay = prev, True
+                    ctx._idem_settle("image", key, started_id, body_hash)
+        else:
+            job_id, replay = prev, True
         if not wait:
             return {"id": job_id, "idempotent_replay": replay, "forwarded": True}, None
         fj = ctx.forwarder.get(job_id, "image")
@@ -522,6 +553,7 @@ def register(app, ctx) -> None:
         """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min). The same
         Idempotency-Key sent again (a reconnect) answers with the first request's images, never a second render.
         With an allowed GPU node for images (#151) they are made there and copied here."""
+        ctx._drop_session(req, request)
         key = ctx._idem_key(request, req.model_extra)
         if request.headers.get("x-localmesh-async") == "1":
             return _images_in_background(req, key)

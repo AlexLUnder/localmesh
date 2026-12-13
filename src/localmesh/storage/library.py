@@ -71,8 +71,9 @@ class MediaLibrary:
 
     # -- API -----------------------------------------------------------------------------------
     def add(self, kind: str, prompt: str, files: dict[str, Any], *, session_id: Optional[str] = None,
-            item_id: Optional[str] = None, extra: Optional[dict] = None) -> dict:
-        """Store a result. `files` maps a file name to bytes or to an existing Path (copied)."""
+            item_id: Optional[str] = None, extra: Optional[dict] = None, origin: Optional[str] = None) -> dict:
+        """Store a result. `files` maps a file name to bytes or to an existing Path (copied). `origin`: the node
+        that asked for it when it was not the owner ("peer:<device id>", #151)."""
         if kind not in KINDS:
             raise LibraryError(f"Unknown kind '{kind}'.")
         item_id = item_id or f"{kind}_{uuid.uuid4().hex[:16]}"
@@ -104,6 +105,8 @@ class MediaLibrary:
         try:
             meta = {"id": item_id, "kind": kind, "prompt": (prompt or "")[:2000], "created": created,
                     "session_id": session_id, "files": names, "bytes": size, "extra": extra or {}}
+            if origin:
+                meta["origin"] = origin
             with self._lock:
                 old = self._read_meta(d)
                 if old and old.get("protected"):

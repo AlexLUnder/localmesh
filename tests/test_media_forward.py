@@ -118,6 +118,8 @@ class Wire:
         self.down: set[str] = set()
         self.sent: list[httpx.Request] = []
         self.fail_paths: dict[str, int] = {}  # path prefix -> HTTP status answered instead (once each)
+        self.lose_answer: set[str] = set()  # path prefixes: the peer gets the request, its answer is lost (once)
+        self.hold: dict[str, threading.Event] = {}  # path prefix -> the request waits for the event (a slow peer)
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         self.sent.append(req)
@@ -128,9 +130,16 @@ class Wire:
             if req.url.path.startswith(prefix):
                 self.fail_paths.pop(prefix)
                 return httpx.Response(status, json={"detail": "boom"})
+        for prefix, ev in list(self.hold.items()):
+            if req.url.path.startswith(prefix) and req.method == "POST":
+                ev.wait(10)
         tc = TestClient(self.apps[host], base_url=f"http://{host}", raise_server_exceptions=False)
         r = tc.request(req.method, str(req.url), headers={k: v for k, v in req.headers.items() if k != "host"},
                        content=req.content)
+        for prefix in list(self.lose_answer):
+            if req.url.path.startswith(prefix):
+                self.lose_answer.discard(prefix)
+                raise httpx.ReadTimeout("the answer was lost", request=req)
         headers = {k: v for k, v in r.headers.items() if k.lower() not in ("content-encoding", "content-length",
                                                                           "transfer-encoding")}
         return httpx.Response(r.status_code, headers=headers, content=r.content)
@@ -637,3 +646,201 @@ def test_unsafe_names_and_ids_never_become_paths(nodes, wire, monkeypatch, tmp_p
     root = entry.state.ctx.library.root
     assert not list(root.parent.glob("evil*")) and not list(root.glob("evil*"))
     assert not [p for p in root.iterdir() if p.name.startswith(".forward-")]  # the temporary folder is gone
+
+
+# -- review fixes ------------------------------------------------------------------------------------------------
+def test_a_restart_during_retry_copy_is_not_copied_with_retry(tmp_path, wire) -> None:
+    peer, token = _gpu_node(tmp_path)
+    wire.apps["gpu-node"] = peer
+    entry = _home_pc(tmp_path, token)
+    c = _owner(entry)
+    _allow(c, "music")
+    wire.fail_paths["/api/library/"] = 500
+    jid = c.post("/api/music", json={"prompt": "a sea song", "session_id": "chat-rc"}).json()["id"]
+    assert _until(lambda: _activity(c, jid)["status"] == "not_copied")
+    # Retry copy was pressed and the copy had started (persisted "copying") when the entry node stopped
+    job = entry.state.ctx.forwarder.get(jid)
+    job.copy = "copying"
+    job.persist()
+    time.sleep(0.2)
+    entry.state.ctx.forwarder.close()
+    entry.state.ctx.job_log.close()
+    entry2 = _home_pc(tmp_path, token)
+    c2 = _owner(entry2)
+    act = _activity(c2, jid)
+    assert act["status"] == "not_copied" and act["forwarded"]["copy"] == "failed"
+    assert "stopped while copying" in act["forwarded"]["copy_error"]
+    r = c2.post(f"/api/jobs/music/{jid}/copy")
+    assert r.status_code == 200, r.text
+    assert _until(lambda: _activity(c2, jid)["status"] == "completed")
+    assert c2.get(f"/api/music/{jid}/content").content == MP3
+    assert len(peer.state.ctx.music_jobs) == 1
+
+
+def test_a_job_the_peer_forgets_while_the_entry_runs_can_be_retried(nodes, wire) -> None:
+    entry, peer, _token = nodes
+    c = _owner(entry)
+    _allow(c, "music")
+    music = peer.state.ctx.gov.tenants["music"]
+    music.gate = threading.Event()
+    jid = c.post("/api/music", json={"prompt": "a sea song", "session_id": "chat-fg"}).json()["id"]
+    assert music.rendering.wait(5)
+    rid = entry.state.ctx.forwarder.get(jid).remote_id
+    wire.fail_paths[f"/api/jobs/music/{rid}"] = 404  # the GPU node answers it no longer knows the job
+    assert _until(lambda: _activity(c, jid)["status"] == "interrupted")
+    act = _activity(c, jid)
+    assert act["retryable"] is True and act["retried_by"] is None and "use Retry" in act["error"]
+    music.gate.set()
+    r = c.post(f"/api/jobs/music/{jid}/retry")
+    assert r.status_code == 200, r.text
+    new_id = r.json()["id"]
+    assert new_id != jid and r.json()["job"]["forwarded"]["peer"] == "gpu-node"
+    assert _until(lambda: c.get(f"/api/music/{new_id}").json()["status"] == "completed")
+    act = _activity(c, jid)
+    assert act["retryable"] is False and act["retried_by"] == new_id
+
+
+def test_a_slow_peer_submit_does_not_hold_other_submits(nodes, wire) -> None:
+    entry, peer, _token = nodes
+    c = _owner(entry)
+    _allow(c, "music")
+    gate = threading.Event()
+    wire.hold["/api/music"] = gate  # the GPU node takes its time to answer the submit
+    out: dict[str, Any] = {}
+
+    def first() -> None:
+        out["a"] = c.post("/api/music", json={"prompt": "piano"}, headers={"Idempotency-Key": "slow-1"}).json()
+
+    def same_key() -> None:
+        out["b"] = c.post("/api/music", json={"prompt": "piano"}, headers={"Idempotency-Key": "slow-1"}).json()
+
+    t1 = threading.Thread(target=first)
+    t1.start()
+    assert _until(lambda: [q for q in wire.sent if q.url.path == "/api/music"], 5)
+    t2 = threading.Thread(target=same_key)
+    t2.start()
+    # another keyed submit (a video, made here: refused at once without a video worker) is not held behind it
+    t0 = time.monotonic()
+    r = c.post("/v1/videos", json={"prompt": "waves"}, headers={"Idempotency-Key": "other-1"})
+    assert time.monotonic() - t0 < 3.0 and r.status_code in (404, 503), r.text
+    assert t1.is_alive() and t2.is_alive()  # the same key waits for the first submit to settle
+    gate.set()
+    t1.join(10)
+    t2.join(10)
+    assert out["a"]["id"] == out["b"]["id"] and out["b"]["idempotent_replay"] is True
+    assert len([q for q in wire.sent if q.url.path == "/api/music"]) == 1
+    assert _until(lambda: c.get(f"/api/music/{out['a']['id']}").json()["status"] == "completed")
+
+
+def test_a_peer_token_sees_only_the_jobs_it_started(nodes, wire) -> None:
+    entry, peer, token = nodes
+    c = _owner(entry)
+    _allow(c, "music")
+    jid = c.post("/api/music", json={"prompt": "a sea song", "session_id": "chat-own"}).json()["id"]
+    assert _until(lambda: c.get(f"/api/music/{jid}").json()["status"] == "completed")
+    rid = entry.state.ctx.forwarder.get(jid).remote_id
+    # the GPU node's owner makes a song of their own there
+    owner = TestClient(peer, headers={"Authorization": f"Bearer {PEER_MAIN_TOKEN}"})
+    music = peer.state.ctx.gov.tenants["music"]
+    music.gate = threading.Event()
+    mine = owner.post("/api/music", json={"prompt": "the owner's song", "session_id": "owner-chat"}).json()["id"]
+    assert music.rendering.wait(5)
+    p = TestClient(peer, headers={"Authorization": f"Bearer {token}", "X-LocalMesh-Hop": "1"})
+    assert p.get(f"/api/jobs/music/{mine}").status_code == 404  # not its job: not found
+    assert p.post(f"/api/jobs/music/{mine}/cancel").status_code == 404  # nor its Stop
+    assert peer.state.ctx.music_jobs[mine].get("stop") is None
+    assert p.get(f"/api/music/{mine}").status_code == 403
+    assert p.get(f"/api/music/{mine}/content").status_code == 403
+    music.gate.set()
+    assert _until(lambda: owner.get(f"/api/music/{mine}").json()["status"] == "completed")
+    assert p.get(f"/api/library/{mine}").status_code == 404
+    assert p.get(f"/api/library/{mine}/files/song.mp3").status_code == 404
+    assert owner.get(f"/api/library/{mine}/files/song.mp3").content == MP3
+    assert p.get("/api/library/usage").status_code == 403
+    # the model API routes (open to every token) hide the owner's videos from it too
+    vid = owner.post("/v1/videos", json={"prompt": "the owner's clip"}).json()["id"]
+    assert _until(lambda: owner.get(f"/v1/videos/{vid}").json()["status"] == "completed")
+    assert p.get(f"/v1/videos/{vid}").status_code == 404 and p.get(f"/v1/videos/{vid}/content").status_code == 404
+    assert vid not in [v["id"] for v in p.get("/v1/videos").json()["data"]]
+    assert owner.get(f"/v1/videos/{vid}/content").content == MP4
+    assert p.get("/api/library").status_code == 403
+    # its own job and its file: allowed
+    st = p.get(f"/api/jobs/music/{rid}")
+    assert st.status_code == 200 and st.json()["state"] == "completed"
+    lib = st.json()["files"][0]
+    assert p.get(f"/api/library/{lib['library_id']}/files/{lib['name']}").content == MP3
+    # a chat id sent by another node is ignored: it never lands in one of this node's chats
+    own = p.post("/api/music", json={"prompt": "hello", "session_id": "owner-chat"}).json()
+    assert _until(lambda: p.get(f"/api/jobs/music/{own['id']}").json()["state"] == "completed")
+    assert peer.state.ctx.music_jobs[own["id"]].get("session_id") is None
+    msgs = peer.state.ctx.store.get_session("owner-chat")["messages"]
+    assert all("hello" != m.get("content") for m in msgs)
+
+
+def test_a_lost_submit_answer_is_sent_again_with_the_same_key(nodes, wire) -> None:
+    entry, peer, _token = nodes
+    c = _owner(entry)
+    _allow(c, "music")
+    wire.lose_answer.add("/api/music")  # the GPU node took it, its answer never arrived
+    r = c.post("/api/music", json={"prompt": "a sea song", "session_id": "chat-lost"})
+    assert r.status_code == 200, r.text  # recorded here, never "nothing was sent"
+    jid = r.json()["id"]
+    assert _until(lambda: c.get(f"/api/music/{jid}").json()["status"] == "completed")
+    sent = [q for q in wire.sent if q.url.path == "/api/music"]
+    assert len(sent) == 2 and {q.headers["idempotency-key"] for q in sent} == {f"forward:{jid}"}
+    assert len(peer.state.ctx.music_jobs) == 1 and len(peer.state.ctx.gov.tenants["music"].bodies) == 1
+
+
+def test_stopped_images_keep_the_ones_already_made(nodes, wire) -> None:
+    entry, peer, _token = nodes
+    c = _owner(entry)
+    _allow(c, "images")
+    imgs = peer.state.ctx.images
+    gate, second = threading.Event(), threading.Event()
+    real = imgs.generate
+
+    def slow(prompt, **kw):
+        if imgs.prompts:
+            second.set()
+            gate.wait(10)
+        return real(prompt, **kw)
+
+    imgs.generate = slow
+    out: dict[str, Any] = {}
+    t = threading.Thread(target=lambda: out.setdefault("r", c.post(
+        "/v1/images/generations", json={"prompt": "a fox", "n": 3, "size": "512x512"})))
+    t.start()
+    assert second.wait(5)
+    fw: MediaForwarder = entry.state.ctx.forwarder
+    jid = next(iter(fw.jobs))
+    assert c.post(f"/api/jobs/image/{jid}/cancel").status_code == 200
+    gate.set()
+    t.join(15)
+    assert _until(lambda: _activity(c, jid)["status"] == "stopped")
+    job = fw.get(jid)
+    assert job.copy == "copied" and job.library_ids
+    assert entry.state.ctx.library.get(job.library_ids[0])["kind"] == "image"
+    assert len(peer.state.ctx.images.prompts) < 3
+
+
+def test_unfinished_copy_folders_are_removed_at_start(nodes) -> None:
+    entry, _peer, _token = nodes
+    fw: MediaForwarder = entry.state.ctx.forwarder
+    root = entry.state.ctx.library.root
+    root.mkdir(parents=True, exist_ok=True)
+    old, fresh = root / ".forward-old123", root / ".forward-new456"
+    for d in (old, fresh):
+        d.mkdir()
+        (d / "song.mp3").write_bytes(MP3)
+    import os
+
+    os.utime(old, (time.time() - 7200, time.time() - 7200))
+    assert fw.sweep_temp() == [".forward-old123"]
+    assert not old.exists() and fresh.exists()
+
+
+def test_unique_ids_for_peer_names_that_differ_only_in_dropped_characters() -> None:
+    import re
+
+    js = (Path(__file__).resolve().parents[1] / "src" / "localmesh" / "ui" / "settings-panels.js").read_text()
+    assert re.search(r"fwd-\$\{kind\}-\$\{peerName\.replace\([^)]*\)\}-\$\{nameHash\(peerName\)\}", js)

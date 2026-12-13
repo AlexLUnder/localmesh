@@ -403,6 +403,13 @@ export function peerCatalogueHtml(entry) {
 const FORWARD_KINDS = [["images", () => t("Images")], ["video", () => t("Video")], ["music", () => t("Music")],
   ["parts", () => t("3D part")]];
 
+/** A short stable hash of a name: ids stay unique when two names differ only in characters an id drops. */
+function nameHash(name) {
+  let h = 5381;
+  for (let i = 0; i < name.length; i++) h = ((h * 33) ^ name.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
 /** The allow controls of one LocalMesh peer: one select per media kind (off / there / there, else here). */
 export function forwardControlsHtml(peerName, forward) {
   if (!forward) return "";
@@ -412,7 +419,7 @@ export function forwardControlsHtml(peerName, forward) {
     const rule = rules[kind];
     const mine = rule && rule.peer === peerName ? rule.mode : "off";
     const elsewhere = rule && rule.peer !== peerName ? rule.peer : "";
-    const id = `fwd-${kind}-${peerName.replace(/[^A-Za-z0-9_-]/g, "_")}`;
+    const id = `fwd-${kind}-${peerName.replace(/[^A-Za-z0-9_-]/g, "_")}-${nameHash(peerName)}`;
     return `<div class="fwd-row">
         <label for="${escapeHtml(id)}">${escapeHtml(label())}</label>
         <select id="${escapeHtml(id)}" class="fwd-select" data-peer="${escapeHtml(peerName)}" data-kind="${kind}"${disabled}>
