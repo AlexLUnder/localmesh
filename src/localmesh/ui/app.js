@@ -37,6 +37,12 @@ import {
 } from "/assets/chat-history.js";
 import { uploadFileObj } from "/assets/attachments.js";
 import { buildWorkModeMenu, renderWorkModeChip, setOpenChatModel } from "/assets/chat-model.js";
+import {
+  deleteDiskFile, loadDiagnostics, loadDiskModels, renderGpuBusy, renderGpuStatus,
+} from "/assets/diagnostics.js";
+import {
+  applySystemData, loadSystemInfo, pullModelInUI, renderVariant, resumeRunningDownloads,
+} from "/assets/system-state.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -67,11 +73,11 @@ export let projects = null; // projects.js (#152), set up beside the chat list
 export const feedInner = document.getElementById("feedInner");
 const feedEl = document.getElementById("feed");
 const emptyState = document.getElementById("emptyState");
-const onboardingBanner = document.getElementById("onboardingBanner");
-const onboardingText = document.getElementById("onboardingText");
-const onboardingBtn = document.getElementById("onboardingBtn");
-const onboardingTitle = document.getElementById("onboardingTitle");
-const onboardingHelp = document.getElementById("onboardingHelp");
+export const onboardingBanner = document.getElementById("onboardingBanner");
+export const onboardingText = document.getElementById("onboardingText");
+export const onboardingBtn = document.getElementById("onboardingBtn");
+export const onboardingTitle = document.getElementById("onboardingTitle");
+export const onboardingHelp = document.getElementById("onboardingHelp");
 
 export const promptInput = document.getElementById("promptInput");
 export const sendBtn = document.getElementById("sendBtn");
@@ -107,7 +113,7 @@ const chatReady = () => !state.lastSystemData || state.lastSystemData.mode !== "
  * Home and the composer's + menu offer the same Create list (home.js createModes): a tile whose mode is not
  * available is hidden and its mode switched off, not left on with the tile gone.
  */
-function applyCreateModes() {
+export function applyCreateModes() {
   const ok = new Set(createModes(media, { chatReady: chatReady() }).map((m) => m.toggle));
   document.querySelectorAll('#toolsGroupCreateWrap [data-toggle]').forEach((tile) => {
     const on = ok.has(tile.dataset.toggle);
@@ -189,21 +195,21 @@ const sidebarToggleBtn = document.getElementById("sidebarToggleBtn");
 const mobileBackdrop = document.getElementById("mobileBackdrop");
 
 const statusPillBtn = document.getElementById("statusPillBtn");
-const statusPillTitle = document.getElementById("statusPillTitle");
-const statusPillSub = document.getElementById("statusPillSub");
+export const statusPillTitle = document.getElementById("statusPillTitle");
+export const statusPillSub = document.getElementById("statusPillSub");
 
 const systemModal = document.getElementById("systemModal");
 const modalCloseBtn = document.getElementById("modalCloseBtn");
-const tierSelect = document.getElementById("tierSelect");
-const contextPresetSelect = document.getElementById("contextPresetSelect");
-const contextBudgetInfo = document.getElementById("contextBudgetInfo");
+export const tierSelect = document.getElementById("tierSelect");
+export const contextPresetSelect = document.getElementById("contextPresetSelect");
+export const contextBudgetInfo = document.getElementById("contextBudgetInfo");
 const nerdToggle = document.getElementById("nerdToggle");
 const themeToggleBtn = document.getElementById("themeToggleBtn");
 const unloadVramBtn = document.getElementById("unloadVramBtn");
 const updateEngineBtn = document.getElementById("updateEngineBtn");
 const toastWrap = document.getElementById("toastWrap");
 const importLocalBtn = document.getElementById("importLocalBtn");
-const downloadAllBtn = document.getElementById("downloadAllBtn");
+export const downloadAllBtn = document.getElementById("downloadAllBtn");
 const mNavChat = document.getElementById("mNavChat");
 const mNavCanvas = document.getElementById("mNavCanvas");
 const mNavMesh = document.getElementById("mNavMesh");
@@ -524,7 +530,7 @@ if (onboardingDismissBtn) {
     } catch (_) {}
   });
 }
-function bannerDismissed() {
+export function bannerDismissed() {
   try {
     return localStorage.getItem(bannerKey()) === "1";
   } catch (_) {
@@ -533,7 +539,7 @@ function bannerDismissed() {
 }
 
 // Coerce untrusted (peer-supplied) telemetry values to numbers before interpolating into HTML.
-function num(v, fallback = "?") {
+export function num(v, fallback = "?") {
   const n = Number(v);
   return Number.isFinite(n) ? String(Math.round(n * 10) / 10) : fallback;
 }
@@ -843,163 +849,6 @@ document.querySelectorAll(".modal-tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchModalTab(btn.dataset.tab));
 });
 
-// Who holds the GPU now (the LLM service LocalMesh uses, or a neighbour such as the image worker).
-function renderGpuStatus(info) {
-  const box = document.getElementById("gpuStatusNote");
-  if (!box) return;
-  if (!info) {
-    box.hidden = true;
-    box.innerHTML = "";
-    return;
-  }
-  const mins = info.since_s ? Math.floor(info.since_s / 60) : 0;
-  let head;
-  if (info.holder_kind === "llm") head = `GPU in use by ${info.holder} (ready for chat)`;
-  else if (info.holder_kind === "neighbor") head = mins ? `GPU in use by ${info.holder} for ${mins} min: chat waits for it` : `GPU in use by ${info.holder}: chat waits for it`;
-  else if (info.holder_kind === "other") head = "GPU in use by another job: chat waits for it";
-  else head = "GPU free: the model service is not running";
-  const STATE = { idle: "idle", preparing: "taking the GPU", active: "using the GPU", restoring: "giving the GPU back", unknown: "not reachable" };
-  const subs = (info.neighbors || []).map((n) => `${n.name}: ${STATE[n.reachable ? n.state : "unknown"] || n.state}`);
-  box.innerHTML =
-    `<div><strong>${escapeHtml(t(head))}</strong></div>` +
-    subs.map((line) => `<div class="gpu-status-sub">${escapeHtml(t(line))}</div>`).join("");
-  box.hidden = false;
-}
-
-function renderGpuBusy(info) {
-  const box = document.getElementById("gpuBusyNote");
-  if (!box) return;
-  if (!info) {
-    box.hidden = true;
-    box.innerHTML = "";
-    return;
-  }
-  const names = (info.processes || []).map((p) => p.name).filter(Boolean);
-  const who = names.length ? ` (${escapeHtml([...new Set(names)].join(", "))})` : "";
-  box.innerHTML = `
-    <div><strong>GPU busy with other apps</strong></div>
-    <div class="gpu-busy-text">Other apps were using ${info.used_by_others_gb} GB of ${info.total_gb} GB${who} when LocalMesh measured the GPU, so it is using smaller models (budget ${info.budget_gb} GB). Free the GPU, then detect it again.</div>
-    <button type="button" class="btn-ghost" id="gpuRedetectBtn">Detect GPU again</button>`;
-  box.hidden = false;
-  box.querySelector("#gpuRedetectBtn").addEventListener("click", async (ev) => {
-    const btn = ev.currentTarget;
-    btn.disabled = true;
-    try {
-      const res = await apiFetch("/api/tier", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tier: null }),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      applySystemData(data);
-      showToast(data.gpu_busy ? "The GPU is still busy" : `GPU free: budget ${data.hardware.safe_memory_budget_gb} GB`);
-    } catch (err) {
-      showToast("Could not detect the GPU again: " + err);
-      btn.disabled = false;
-    }
-  });
-}
-
-function applySystemData(data) {
-  state.lastSystemData = data;
-  const hw = data.hardware;
-  state.budgetGb = hw.safe_memory_budget_gb;
-  tierSelect.value = String(hw.tier);
-  if (data.context_preset) contextPresetSelect.value = data.context_preset;
-  if (data.context_budget) {
-    const cb = data.context_budget;
-    contextBudgetInfo.textContent = `Handoff: ${cb.handoff_token_budget} tok · History: ${cb.max_history_chars} chars (${cb.max_turns} turns) · Files: ${cb.max_doc_chars} chars · Output: ${cb.max_output_tokens} tok`;
-  }
-
-  renderVariant(data.variant);
-  if (Array.isArray(data.chat_models)) {
-    state.chatModels = data.chat_models;
-    renderWorkModeChip();
-  }
-
-  const gpuShort = hw.gpus.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : `CPU (${hw.ram_total_gb} GB)`;
-  const readyCount = data.specialists.filter((s) => s.downloaded).length;
-  statusPillTitle.textContent = `${gpuShort} · Tier ${hw.tier}`;
-  statusPillSub.textContent = `${readyCount}/${data.specialists.length} models ready · ${state.budgetGb} GB${data.gpu_busy ? " · GPU busy" : ""}`;
-
-  // First run and demo: one line on Home with one link; the link says what to do next
-  renderBanner(data, readyCount);
-  state.readyModels = readyCount;
-  renderTopbar();
-  applyCreateModes(); // re-renders Home too (the 3D part follows whether a chat model is ready)
-
-  document.getElementById("hwGrid").innerHTML = `
-    <div class="hw-stat"><div class="hw-stat-k">CPU</div><div class="hw-stat-v">${hw.cpu_cores_physical}C / ${hw.cpu_cores_logical}T</div></div>
-    <div class="hw-stat"><div class="hw-stat-k">RAM</div><div class="hw-stat-v">${hw.ram_total_gb} GB</div></div>
-    <div class="hw-stat"><div class="hw-stat-k">Mode</div><div class="hw-stat-v">${data.mode === "real" ? "Real (GGUF)" : "Simulated"}</div></div>
-    <div class="hw-stat"><div class="hw-stat-k">Budget</div><div class="hw-stat-v">${state.budgetGb} GB</div></div>
-  `;
-
-  renderGpuStatus(data.gpu_status);
-  renderGpuBusy(data.gpu_busy);
-  initBenchButton();
-  initCustomModels();
-  initDevices();
-  initMetricsDashboard();
-
-  const list = document.getElementById("specialistList");
-  list.innerHTML = "";
-  const fileRoles = {};
-  data.specialists.forEach((s) => {
-    if (!s.filename) return;
-    fileRoles[s.filename] = fileRoles[s.filename] || [];
-    fileRoles[s.filename].push(s.role);
-  });
-
-  data.specialists.forEach((s) => {
-    const item = document.createElement("div");
-    item.className = "spec-item";
-    item.dataset.role = s.role;
-    const sharedWith = (fileRoles[s.filename] || []).filter((r) => r !== s.role);
-    const sharedBadge = sharedWith.length
-      ? `<div style="font-size:var(--fs-2xs);color:var(--accent-2);margin-top:2px;">Shared GGUF with ${escapeHtml(sharedWith.join(", "))}${s.has_mmproj ? " + Vision projector" : ""}</div>`
-      : "";
-    const action = s.served_by
-      ? `<span class="badge-ok">● Ready</span>`
-      : s.downloaded
-      ? `<span style="display:inline-flex;align-items:center;gap:6px;"><span class="badge-ok">● Ready</span><button class="btn-ghost btn-del-model" type="button" style="padding:2px 6px;" title="Delete GGUF to free disk space" data-filename="${escapeHtml(s.filename || "")}" data-model-name="${escapeHtml(s.name)}">${icon("trash", 12)}</button></span>`
-      : `<button class="btn-pull" type="button" data-model-id="${s.model_id}" data-filename="${escapeHtml(s.filename || "")}" data-has-mmproj="${s.has_mmproj ? "1" : "0"}">${icon("download", 13)} Download</button>`;
-    const outdatedBadge =
-      s.downloaded && s.version_status === "outdated"
-        ? `<div class="spec-outdated">Older upload than the tested version: delete it and download again.</div>`
-        : "";
-    item.innerHTML = `
-      <div class="spec-top"><span class="spec-role-wrap">${s.role}</span>${action}</div>
-      <div class="spec-name">${escapeHtml(s.name)}</div>
-      <div class="spec-meta"><span>${s.params_b}B · ${s.quantization}</span><span>~${s.est_memory_gb} GB</span></div>
-      ${sharedBadge}
-      ${outdatedBadge}
-      ${s.served_by ? `<div class="spec-external">Served by the external llama-server at ${escapeHtml(s.served_by)}</div>` : ""}
-      ${s.in_use_reason ? `<div class="spec-bench">In use now: ${escapeHtml(s.in_use_name)} (${escapeHtml(s.in_use_reason)})</div>` : ""}
-      ${s.bench ? `<div class="spec-bench">Measured here: ${s.bench.tasks_passed}/${s.bench.tasks_total} code tasks · ${Math.round(s.bench.write_tok_s)} tok/s</div>` : ""}
-      <div class="dl-bar-wrap">
-        <div class="spec-meta"><span class="dl-pct">0%</span><span class="dl-mb">Starting...</span></div>
-        <div class="meter"><div class="meter-fill dl-fill"></div></div>
-      </div>
-    `;
-    list.appendChild(item);
-    const btn = item.querySelector(".btn-pull");
-    if (btn) btn.addEventListener("click", () => pullModelInUI(s.model_id, btn, item));
-    const delBtn = item.querySelector(".btn-del-model");
-    if (delBtn && delBtn.dataset.filename) {
-      delBtn.addEventListener("click", () => deleteDiskFile(delBtn.dataset.filename, delBtn.dataset.modelName));
-    }
-  });
-
-  if (downloadAllBtn) {
-    const uniqueMissing = new Set(data.specialists.filter((s) => !s.downloaded).map((s) => s.filename || s.model_id));
-    const count = uniqueMissing.size;
-    downloadAllBtn.style.display = count > 0 ? "inline-flex" : "none";
-    downloadAllBtn.innerHTML = count > 0 ? `${icon("download", 14)} Setup All (${count})` : `${icon("check", 14)} All Ready`;
-  }
-}
-
 if (importLocalBtn) {
   importLocalBtn.addEventListener("click", async () => {
     importLocalBtn.disabled = true;
@@ -1077,363 +926,6 @@ onboardingBtn.addEventListener("click", () => {
   }
   onboarding.open();
 });
-const BANNERS = {
-  demo: { title: "Demo mode", text: ": simulated answers.", link: "Use the real models",
-    help: "Restart with `localmesh serve --real` (or open the `localmesh app`) to answer with the models on this computer." },
-  engine: { title: "First run", text: ": the engine and the models are not installed yet.", link: "Set up" },
-  models: { title: "No models yet", text: ": download them to start chatting.", link: "Set up" },
-};
-function renderBanner(data, readyCount) {
-  let key = "";
-  if (data.mode !== "real") key = "demo";
-  else if (!data.engine_installed) key = "engine";
-  else if (readyCount === 0) key = "models";
-  onboardingBanner.dataset.state = key;
-  if (!key) {
-    onboardingBanner.classList.remove("show");
-    return;
-  }
-  const b = BANNERS[key];
-  onboardingTitle.textContent = t(b.title);
-  onboardingText.textContent = t(b.text);
-  onboardingBtn.textContent = t(b.link);
-  onboardingHelp.textContent = b.help ? t(b.help) : "";
-  if (!b.help) onboardingHelp.hidden = true;
-  // the demo link shows the help line below it; the setup link opens the guided setup
-  if (b.help) onboardingBtn.setAttribute("aria-expanded", String(!onboardingHelp.hidden));
-  else onboardingBtn.removeAttribute("aria-expanded");
-  onboardingBanner.classList.toggle("show", !bannerDismissed());
-}
-
-async function pullModelInUI(modelId, btn, cardEl) {
-  const filename = btn.dataset.filename || "";
-  const siblingBtns = filename
-    ? Array.from(document.querySelectorAll(`#specialistList .btn-pull[data-filename="${CSS.escape(filename)}"]`)).filter((b) => b !== btn)
-    : [];
-  btn.disabled = true;
-  btn.textContent = "Downloading...";
-  siblingBtns.forEach((b) => {
-    b.disabled = true;
-    b.textContent = "Shared download...";
-  });
-  const barWrap = cardEl.querySelector(".dl-bar-wrap");
-  const pctEl = cardEl.querySelector(".dl-pct");
-  const mbEl = cardEl.querySelector(".dl-mb");
-  const fillEl = cardEl.querySelector(".dl-fill");
-  barWrap.classList.add("show");
-  showToast(`Download started: ${modelId}`);
-
-  // Cancel button (download resumes from where it stopped on the next click)
-  let cancelBtn = cardEl.querySelector(".dl-cancel-btn");
-  if (!cancelBtn) {
-    cancelBtn = document.createElement("button");
-    cancelBtn.type = "button";
-    cancelBtn.className = "btn-ghost dl-cancel-btn";
-    cancelBtn.style.cssText = "padding:2px 8px;font-size:0.72rem;margin-top:4px;";
-    cancelBtn.textContent = "Cancel";
-    barWrap.appendChild(cancelBtn);
-  }
-  cancelBtn.style.display = "";
-  cancelBtn.onclick = async () => {
-    cancelBtn.disabled = true;
-    await apiFetch(`/api/models/downloads/${encodeURIComponent(modelId)}/cancel`, { method: "POST" });
-  };
-  const resetButtons = (label) => {
-    btn.disabled = false;
-    btn.textContent = label;
-    cancelBtn.style.display = "none";
-    cancelBtn.disabled = false;
-    siblingBtns.forEach((b) => {
-      b.disabled = false;
-      b.innerHTML = `${icon("download", 13)} Download`;
-    });
-  };
-  let succeeded = false;
-
-  try {
-    const resp = await apiFetch("/api/models/pull", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model_id: modelId }),
-    });
-    if (!resp.ok || !resp.body) {
-      showToast(`Download error: ${await errorMessage(resp)}`);
-      resetButtons("Retry");
-      return false;
-    }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const events = buffer.split("\n\n");
-      buffer = events.pop() || "";
-      for (const raw of events) {
-        const lines = raw.split("\n");
-        let ev = "message", dataStr = "";
-        for (const l of lines) {
-          if (l.startsWith("event:")) ev = l.slice(6).trim();
-          if (l.startsWith("data:")) dataStr += l.slice(5).trim();
-        }
-        if (!dataStr) continue;
-        const p = JSON.parse(dataStr);
-        if (ev === "progress") {
-          pctEl.textContent = `${p.percent}%`;
-          const speed = p.speed_mbps ? ` · ${p.speed_mbps} MB/s` : "";
-          const eta = p.eta_s != null ? ` · ${formatEta(p.eta_s)} left` : "";
-          mbEl.textContent = `${p.mb_done} / ${p.mb_total} MB${speed}${eta}`;
-          fillEl.style.width = `${p.percent}%`;
-        } else if (ev === "done") {
-          succeeded = true;
-          cancelBtn.style.display = "none";
-          showToast(`Model ready: ${modelId} (${p.size_mb} MB)`);
-          await loadSystemInfo();
-        } else if (ev === "error") {
-          showToast(p.cancelled ? `Download paused: ${modelId} (click Resume to continue)` : `Download error: ${p.message}`);
-          resetButtons(p.cancelled ? "Resume" : "Retry");
-        }
-      }
-    }
-  } catch (err) {
-    // The download keeps running on the server: re-attach shows its progress again.
-    showToast(`Connection lost: ${err}. The download continues on the server.`);
-    resetButtons("Show progress");
-  }
-  return succeeded;
-}
-
-function formatEta(seconds) {
-  const s = Math.max(0, Math.round(seconds));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-}
-
-// After a reload (or on another device), re-attach to downloads still running on the server.
-async function resumeRunningDownloads() {
-  try {
-    const res = await apiFetch("/api/models/downloads");
-    if (!res.ok) return;
-    const { downloads = [] } = await res.json();
-    for (const d of downloads.filter((x) => x.status === "running")) {
-      const liveBtn = document.querySelector(`#specialistList .btn-pull[data-model-id="${CSS.escape(d.model_id)}"]`);
-      const liveCard = liveBtn ? liveBtn.closest(".spec-item") : null;
-      if (liveBtn && liveCard && !liveBtn.disabled) pullModelInUI(d.model_id, liveBtn, liveCard);
-    }
-  } catch (_) {}
-}
-
-async function loadSystemInfo() {
-  try {
-    const res = await apiFetch("/api/system");
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    state.nodeOffline = false;
-    applySystemData(await res.json());
-  } catch (_) {
-    state.nodeOffline = true;
-    renderTopbar();
-  }
-  loadDiskModels();
-}
-
-async function deleteDiskFile(filename, label = null, skipConfirm = false) {
-  if (!skipConfirm && !window.confirm(t(`Delete ${label || filename} from disk to free space?`))) return false;
-  try {
-    const res = await apiFetch(`/api/models/disk/${encodeURIComponent(filename)}`, { method: "DELETE" });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      showToast(err.detail || `Could not delete ${filename}`);
-      return false;
-    }
-    const d = await res.json();
-    showToast(`Deleted ${filename} (${d.freed_gb} GB freed)`);
-    await loadSystemInfo();
-    await loadDiagnostics();
-    return true;
-  } catch (err) {
-    showToast(`Delete error: ${err}`);
-    return false;
-  }
-}
-
-async function loadDiskModels() {
-  const listEl = document.getElementById("diskFilesList");
-  const totalEl = document.getElementById("diskTotalBadge");
-  const cleanBtn = document.getElementById("cleanUnusedBtn");
-  if (!listEl || !totalEl) return;
-  try {
-    const res = await apiFetch("/api/models/disk");
-    const data = await res.json();
-    const files = data.files || [];
-    totalEl.textContent = `${data.total_gb ?? 0} GB used · ${files.length} files`;
-
-    const unused = files.filter((f) => !f.in_catalog);
-    if (cleanBtn) {
-      cleanBtn.style.display = unused.length ? "inline-flex" : "none";
-      const unusedGb = unused.reduce((acc, f) => acc + (f.size_gb || 0), 0).toFixed(2);
-      cleanBtn.innerHTML = `${icon("trash", 13)} Clean Unused (${unusedGb} GB)`;
-      cleanBtn.onclick = async () => {
-        if (!window.confirm(t(`Delete ${unused.length} unused/legacy GGUF files (${unusedGb} GB)?`))) return;
-        for (const f of unused) {
-          await deleteDiskFile(f.filename, f.filename, true);
-        }
-      };
-    }
-
-    if (!files.length) {
-      listEl.innerHTML = `<div class="hint">No GGUF models downloaded on disk yet.</div>`;
-      return;
-    }
-
-    listEl.innerHTML = files
-      .map((f) => {
-        const badge = f.in_catalog
-          ? `<span style="font-size:var(--fs-2xs);color:var(--ok);margin-left:6px;">Active</span>`
-          : `<span style="font-size:var(--fs-2xs);color:var(--warn);margin-left:6px;">Unused / Legacy</span>`;
-        const sizeLabel = f.size_gb >= 0.1 ? `${f.size_gb} GB` : `${f.size_mb} MB`;
-        return `
-          <div class="mesh-row">
-            <div style="min-width:0;overflow:hidden;">
-              <div style="font-size:var(--fs-sm);font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(f.filename)}">${escapeHtml(f.filename)}${badge}</div>
-              <div style="font-size:var(--fs-2xs);color:var(--muted);">${sizeLabel}${f.model_ids && f.model_ids.length ? " · " + escapeHtml(f.model_ids.join(", ")) : ""}</div>
-            </div>
-            <button class="btn-ghost disk-del-btn" type="button" style="color:var(--err);padding:4px 8px;" data-filename="${escapeHtml(f.filename)}">${icon("trash", 13)} Delete</button>
-          </div>
-        `;
-      })
-      .join("");
-
-    listEl.querySelectorAll(".disk-del-btn").forEach((btn) => {
-      btn.addEventListener("click", () => deleteDiskFile(btn.dataset.filename));
-    });
-  } catch (_) {}
-}
-
-export function renderThroughputSpark() {
-  const sparkEl = document.getElementById("diagSpark");
-  if (sparkEl) sparkEl.innerHTML = renderSparkline(state.tpsHistory);
-}
-
-export async function loadDiagnostics() {
-  if (!appUpdateState) checkAppUpdateStatus(false);
-  const box = document.getElementById("diagLive");
-  const gaugesEl = document.getElementById("diagGauges");
-  try {
-    const res = await apiFetch("/api/diagnostics");
-    const d = await res.json();
-    const n = d.node;
-    const ramPct = n.ram_total_gb ? (n.ram_used_gb / n.ram_total_gb) * 100 : 0;
-
-    if (gaugesEl) {
-      const gauges = [
-        renderRadialGauge({
-          label: "CPU Load",
-          pct: n.cpu_pct,
-          valueText: `${n.cpu_pct}%`,
-          subText: `${n.disk_free_gb} GB free disk`,
-          color: "var(--accent-2)",
-        }),
-        renderRadialGauge({
-          label: "System RAM",
-          pct: ramPct,
-          valueText: `${n.ram_used_gb}/${n.ram_total_gb} GB`,
-          subText: "Unified / Host",
-          color: "var(--accent)",
-        }),
-      ];
-      if (n.gpus && n.gpus.length) {
-        const g = n.gpus[0];
-        const vramPct = g.vram_total_gb ? (g.vram_used_gb / g.vram_total_gb) * 100 : 0;
-        gauges.push(
-          renderRadialGauge({
-            label: "GPU VRAM",
-            pct: vramPct,
-            valueText: `${g.vram_used_gb}/${g.vram_total_gb} GB`,
-            subText: g.temp_c != null ? `${g.temp_c}°C` : "Active GPU",
-            color: vramPct > 88 ? "var(--warn)" : "var(--accent)",
-          })
-        );
-        if (g.util_pct != null) {
-          gauges.push(
-            renderRadialGauge({
-              label: "GPU Compute",
-              pct: g.util_pct,
-              valueText: `${g.util_pct}%`,
-              subText: g.temp_c != null ? `Temp ${g.temp_c}°C` : "",
-              color: "#38bdf8",
-            })
-          );
-        }
-      }
-      gaugesEl.innerHTML = gauges.join("");
-    }
-    renderThroughputSpark();
-
-    let html = "";
-    if (d.loaded_models && d.loaded_models.length) {
-      html += `<div class="hint" style="margin-top:6px;">Loaded in local VRAM: <strong>${escapeHtml(d.loaded_models.join(", "))}</strong></div>`;
-    } else {
-      html += `<div class="hint" style="margin-top:6px;">No models currently pinned in local VRAM (lazy-loads on first prompt).</div>`;
-    }
-    box.innerHTML = html;
-
-    const meshDiagEl = document.getElementById("meshDiagSection");
-    if (meshDiagEl && Array.isArray(d.mesh_nodes) && d.mesh_nodes.length) {
-      const sum = d.mesh_summary || {};
-      const summaryHtml = `
-        <div class="box" style="margin-bottom:8px;">
-          <div class="row-between" style="margin-bottom:6px;">
-            <strong class="text-md">Entire Mesh Hardware Telemetry</strong>
-            <span style="font-size:var(--fs-xs);color:var(--accent);font-weight:700;">${num(sum.online_nodes, "1")}/${num(sum.total_nodes, "1")} online · Target: ${escapeHtml(sum.preferred_node || "auto")}</span>
-          </div>
-          <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:var(--fs-xs);color:var(--muted);">
-            <span>Combined VRAM: <strong>${num(sum.used_vram_gb, "0")} / ${num(sum.total_vram_gb, "0")} GB</strong></span>
-            <span>Combined RAM: <strong>${num(sum.total_ram_gb, "0")} GB</strong></span>
-          </div>
-        </div>
-      `;
-      const cardsHtml = d.mesh_nodes
-        .map((node) => {
-          const gpuStr =
-            node.gpus && node.gpus.length
-              ? node.gpus
-                  .map(
-                    (g) =>
-                      `${escapeHtml(g.name)} (${num(g.vram_used_gb)}/${num(g.vram_total_gb)} GB${g.temp_c != null ? ` · ${num(g.temp_c)}°C` : ""}${g.util_pct != null ? ` · ${num(g.util_pct)}%` : ""})`
-                  )
-                  .join(", ")
-              : "CPU / Unified Memory";
-          const ramStr =
-            node.ram_total_gb != null ? `${num(node.ram_used_gb)}/${num(node.ram_total_gb)} GB RAM` : "RAM n/a";
-          const cpuStr = node.cpu_pct != null ? `CPU ${num(node.cpu_pct)}%` : "";
-          const modelsStr =
-            node.loaded_models && node.loaded_models.length
-              ? `Loaded: ${escapeHtml(node.loaded_models.join(", "))}`
-              : "Idle (0 loaded)";
-          return `
-            <div class="mesh-row" style="align-items:flex-start;margin-bottom:6px;">
-              <div style="min-width:0;flex:1;">
-                <div class="row">
-                  <strong>${escapeHtml(node.name)}</strong>
-                  <span style="font-size:var(--fs-2xs);color:var(--muted);">${node.is_local ? "[local]" : `[${escapeHtml(node.url)}]`}</span>
-                </div>
-                <div style="font-size:var(--fs-xs);color:var(--text);margin-top:2px;">${gpuStr}</div>
-                <div style="font-size:var(--fs-2xs);color:var(--muted);margin-top:2px;">${[cpuStr, ramStr, modelsStr].filter(Boolean).join(" · ")}</div>
-              </div>
-              <span style="color:${node.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.74rem;white-space:nowrap;">
-                ${node.online ? (node.is_local ? "● Local" : `● ${num(node.latency_ms)} ms`) : "○ Offline"}
-              </span>
-            </div>
-          `;
-        })
-        .join("");
-      meshDiagEl.innerHTML = summaryHtml + cardsHtml;
-    }
-  } catch (_) {}
-}
 
 const activeTargetPill = document.getElementById("activeTargetPill");
 if (activeTargetPill) {
@@ -1454,7 +946,7 @@ function nodeStatus() {
   if (state.targetNote) return { level: "warn", text: state.targetNote, short: models };
   return { level: "ok", text: models, short: models };
 }
-function renderTopbar() {
+export function renderTopbar() {
   const pill = document.getElementById("activeTargetPill");
   const topbarTitleEl = document.getElementById("topbarTitle");
   const topbarSubEl = document.getElementById("topbarSub");
@@ -1862,15 +1354,7 @@ tierSelect.addEventListener("change", async () => {
 
 // The node default (Settings · Models): which chat model answers when a chat is on Auto, and for IDEs and the API
 // (/v1). The composer never changes it: each chat has its own model (#149), chosen in the work-mode chip.
-const variantSelect = document.getElementById("variantSelect");
-function renderVariant(v) {
-  const row = document.getElementById("variantRow");
-  if (!row || !variantSelect) return;
-  row.hidden = !(v && v.available);
-  if (!v || !v.available) return;
-  variantSelect.options[1].textContent = `${t("Alternate model")} (${v.alt_model})`;
-  variantSelect.value = v.default === "alt" ? "alt" : "main";
-}
+export const variantSelect = document.getElementById("variantSelect");
 variantSelect?.addEventListener("change", async () => {
   const want = variantSelect.value;
   try {
@@ -1924,9 +1408,9 @@ unloadVramBtn.addEventListener("click", async () => {
 });
 
 const updateAppBtn = document.getElementById("updateAppBtn");
-let appUpdateState = null;
+export let appUpdateState = null;
 
-async function checkAppUpdateStatus(notifyIfUpToDate = false) {
+export async function checkAppUpdateStatus(notifyIfUpToDate = false) {
   if (!updateAppBtn) return null;
   try {
     const res = await apiFetch("/api/app/update");
