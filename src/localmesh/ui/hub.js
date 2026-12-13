@@ -60,7 +60,7 @@ function ago(ts) {
   return fmt.format(-Math.round(s / 86400), "day");
 }
 
-export function initHub({ openChat, showToast, onOpenChange, openDialog }) {
+export function initHub({ openChat, showToast, onOpenChange, openDialog, clip = null }) {
   const panel = document.getElementById("hubPanel");
   // lend the GPU to another app (#197): above the list, outside what the 3 s refresh rewrites (focus stays)
   const lendSlot = document.getElementById("hubLend");
@@ -430,6 +430,7 @@ export function initHub({ openChat, showToast, onOpenChange, openDialog }) {
     });
 
     wireAddToProject(box, item);
+    wireClip(box, item, opener, closeBox);
 
     if (item.kind === "image") {
       const img = new Image();
@@ -456,6 +457,38 @@ export function initHub({ openChat, showToast, onOpenChange, openDialog }) {
     }
     document.body.appendChild(box);
     box.querySelector(".hub-lb-close").focus();
+  }
+
+  // Photo to clip (#155): "Make a clip" on an image opens the sheet (format, crop, duration, quality, seed); "Same
+  // settings again" on a clip made by it sends its stored effective parameters back. The job goes to Activity.
+  function wireClip(box, item, opener, closeBox) {
+    if (!clip || !clip.available()) return;
+    const settings = item.kind === "video" && item.extra && item.extra.settings;
+    if (!(item.kind === "image" && item.files.includes("image.png")) && !settings) return;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "hub-lb-btn hub-lb-clip";
+    b.innerHTML = `${icon(settings ? "refresh" : "film", 16)}<span></span>`;
+    b.querySelector("span").textContent = settings ? t("Same settings again") : t("Make a clip");
+    box.querySelector(".hub-lb-close").before(b);
+    b.addEventListener("click", async () => {
+      if (settings) {
+        b.disabled = true;
+        try {
+          await clip.again(settings);
+          closeBox();
+          show("activity");
+        } catch (err) {
+          b.disabled = false;
+          showToast(t("Clip not started:") + " " + (err.message || err));
+        }
+        return;
+      }
+      // the viewer closes first: one dialog at a time, and the focus goes back to the tile afterwards
+      const back = opener && opener.isConnected ? opener : null;
+      closeBox();
+      clip.open(item, back, () => show("activity"));
+    });
   }
 
   // "Add to project" (#152 step 4): file a library item in a project. An item made in a project chat is already in

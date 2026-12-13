@@ -27,6 +27,7 @@ import { loadMemoryPanel, showMemoryProposal } from "/assets/memory.js";
 import { initCitations } from "/assets/citations.js";
 import { openRestoreDialog } from "/assets/restore-dialog.js";
 import { createGpuLend, lentWaitText } from "/assets/gpu-lend.js";
+import { openClipSheet, sameSettingsBody, startClip } from "/assets/clip-sheet.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -2603,11 +2604,30 @@ function renderAttachments() {
     chip.querySelector(".att-name").title = f.name;
     chip.querySelector(".att-size").textContent = fmtSize(f.size);
     const x = chip.querySelector(".chip-x");
+    if (f.file && media.video) x.before(clipChipButton(f));
     x.setAttribute("aria-label", `${t("Remove")}: ${f.name}`);
     x.addEventListener("click", () => removeAttachment(f, i));
     attachmentsEl.appendChild(chip);
   });
   if (hadFocus && !attachmentsEl.contains(document.activeElement)) promptInput.focus();
+}
+// Photo to clip (#155): an attached photo becomes the first frame of a clip made in this chat
+function clipChipButton(f) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "chip-x chip-clip";
+  b.innerHTML = icon("film", 14);
+  b.setAttribute("aria-label", `${t("Make a clip")}: ${f.name}`);
+  b.title = t("Make a clip");
+  b.addEventListener("click", () => openClipSheet({
+    source: { kind: "file", file: f.file, name: f.name }, openDialog, returnTo: b,
+    preset: { prompt: promptInput.value.trim() },
+    submit: async (body) => {
+      // the clip is a turn of this chat, with its progress, Stop and result in the feed (and in Activity)
+      mediaTurn((text) => sendVideoPrompt(text, body), body.prompt);
+    },
+  }));
+  return b;
 }
 async function removeAttachment(file, index) {
   try {
@@ -2706,7 +2726,8 @@ async function uploadFileObj(file) {
     const upData = await res.json();
     const stored = upData.stored_name || uploadName;
     state.attachedFiles = state.attachedFiles.filter((f) => f.name !== uploadName && f.name !== stored && f.stored !== stored);
-    state.attachedFiles.push({ name: uploadName, size: file.size, stored });
+    // a photo keeps its File in this tab: "Make a clip" (#155) starts from it
+    state.attachedFiles.push({ name: uploadName, size: file.size, stored, ...(isImage ? { file } : {}) });
     renderAttachments();
     if (upData.ui_artifact) canvas.register([upData.ui_artifact], true);
     showToast(`Attached locally: ${uploadName}`);
@@ -3825,6 +3846,23 @@ document.getElementById("paletteBtn")?.addEventListener("click", () => {
 // Activity (jobs) and Library (everything made), in a panel over the chat
 const hub = initHub({
   openDialog,
+  // photo to clip (#155): from a Library image; the job goes to Activity and its clip to the Library
+  clip: {
+    available: () => Boolean(media.video),
+    open: (item, returnTo, after) => openClipSheet({
+      source: { kind: "library", item }, openDialog, returnTo,
+      preset: { prompt: "" },
+      submit: async (body) => {
+        await startClip(body);
+        showToast(t("Clip started: follow it in Activity"));
+        after();
+      },
+    }),
+    again: async (settings) => {
+      await startClip(sameSettingsBody(settings));
+      showToast(t("Clip started: follow it in Activity"));
+    },
+  },
   openChat: async (sid) => {
     if ((await restoreSession(sid)) === "missing") showToast(t("The chat of this item no longer exists"));
   },
