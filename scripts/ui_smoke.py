@@ -6,7 +6,8 @@ Run against a live demo server:
     python scripts/ui_smoke.py http://127.0.0.1:8765 [TOKEN] [SCREENSHOT_DIR]
 
 Checks: no JS errors, token prompt, streaming answer + canvas, copy feedback, Control Center tabs,
-Esc, OpenAI/PIN peer fields, mobile input size and horizontal overflow. Exit code 1 on any failure.
+Esc, OpenAI/PIN peer fields, mobile input size and horizontal overflow, the composer (grouped + menu, mode and
+attachment chips, work-mode chip, per-chat drafts, Resend). Exit code 1 on any failure.
 """
 
 import glob
@@ -172,6 +173,110 @@ with sync_playwright() as p:
     page.wait_for_timeout(400)
     page.screenshot(path=f"{SHOTS}/chat-list.png")
 
+    # Composer (#141): grouped + menu (keyboard), mode chips, attachment chips with ×, work-mode chip, drafts, resend
+    page.locator("#newChatBtn").click()
+    page.wait_for_timeout(300)
+    page.locator("#toolsMenuBtn").focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    check(page.get_attribute("#toolsMenuBtn", "aria-expanded") == "true", "+ menu opens from the keyboard (aria-expanded)")
+    groups = [g.strip().lower() for g in page.locator("#toolsPopover .tools-group:visible .tools-group-title").all_inner_texts()]
+    check(all(g in groups for g in ("attach", "search", "tools")) and groups[0] == "attach",
+          f"+ menu grouped Attach / Search / (Create) / Tools ({groups})")
+    first = page.evaluate("document.activeElement.id")
+    page.keyboard.press("ArrowDown")
+    second = page.evaluate("document.activeElement.id")
+    check(first == "attachBtn" and second == "photoBtn", f"arrow keys move through the + menu ({first!r} → {second!r})")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(150)
+    check(page.get_attribute("#toolsMenuBtn", "aria-expanded") == "false"
+          and page.evaluate("document.activeElement.id") == "toolsMenuBtn", "Esc closes the + menu and focus returns to +")
+    page.locator("#toolsMenuBtn").click()
+    page.locator('[data-toggle="deepThinkToggle"]').click()
+    check(page.get_attribute('[data-toggle="deepThinkToggle"]', "aria-checked") == "true", "a Tools toggle reports aria-checked")
+    page.locator('[data-toggle="useKbToggle"]').click()
+    check(page.locator("#activeModeChips .mode-chip").count() == 2, "Search and Tools toggles combine as two chips")
+    create = page.locator("#toolsPopover .tool-tile[data-toggle]:visible")
+    if create.count():
+        create_id = create.first.get_attribute("data-toggle")
+        create.first.click()  # a Create mode closes the menu and comes back as a chip
+        check(page.locator("#toolsPopover.open").count() == 0 and page.locator("#activeModeChips .mode-chip").count() == 3,
+              "choosing a Create mode closes the menu and adds its chip")
+        page.locator(f'#activeModeChips .mode-chip[data-mode="{create_id}"] .chip-x').click()
+    else:
+        page.keyboard.press("Escape")
+    page.locator('#activeModeChips .mode-chip[data-mode="deepThinkToggle"] .chip-x').click()
+    page.locator('#activeModeChips .mode-chip[data-mode="useKbToggle"] .chip-x').click()
+    check(page.locator("#activeModeChips .mode-chip").count() == 0
+          and not page.evaluate("document.getElementById('deepThinkToggle').checked"), "a mode chip's × turns the mode off")
+
+    page.set_input_files("#fileInput", files=[{"name": "smoke-notes.txt", "mimeType": "text/plain", "buffer": b"appunti di prova"}])
+    try:
+        page.wait_for_selector("#attachments .att-chip", timeout=5000)
+        page.evaluate("document.getElementById('appShell').classList.remove('canvas-open')")
+        x = page.locator("#attachments .att-chip .chip-x")
+        check("smoke-notes.txt" in (x.get_attribute("aria-label") or ""), "attachment chip has a labelled ×")
+        x.click()
+        page.wait_for_selector("#attachments .att-chip", state="detached", timeout=5000)
+        sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+        left = page.evaluate("""async (sid) => { const { apiFetch } = await import('/assets/api.js');
+            const r = await apiFetch('/api/upload/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ session_id: sid, filename: 'smoke-notes.txt' }) });
+            return (await r.json()).removed; }""", sid)
+        check(left is False, "× removes the attachment on the server before sending")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"attachment chip with × ({exc})")
+
+    page.locator("#workModeBtn").click()
+    page.wait_for_selector("#workModeMenu.open", timeout=2000)
+    check(page.locator("#workModeMenu [data-profile]").count() == 4 and page.locator("#workModeMenu [data-variant]").count() >= 1,
+          "work-mode chip menu: Mode (4) and Model sections")
+    page.locator('#workModeMenu [data-profile="developer"]').click()
+    check(page.evaluate("document.getElementById('profileSelect').value") == "developer"
+          and page.locator("#workModeLabel").inner_text().strip() == "Developer", "work-mode chip sets #profileSelect")
+    page.locator("#workModeBtn").click()
+    page.locator('#workModeMenu [data-profile="general"]').click()
+
+    # drafts: a second chat with one message, a draft in it, away and back
+    page.fill("#promptInput", "second chat for drafts")
+    page.keyboard.press("Enter")
+    page.wait_for_selector(".msg .ribbon-row.done", timeout=30000)
+    page.wait_for_timeout(600)
+    draft_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+    page.fill("#promptInput", "half-written draft")
+    page.wait_for_timeout(600)  # debounce
+    page.locator("#newChatBtn").click()
+    page.wait_for_timeout(300)
+    check(page.input_value("#promptInput") == "", "a new chat starts with an empty composer")
+    page.locator(f'#sessionList .session-item[data-sid="{draft_sid}"] .session-open, #sessionList [data-sid="{draft_sid}"]').first.click()
+    try:
+        page.wait_for_function("document.getElementById('promptInput').value === 'half-written draft'", timeout=5000)
+        check(True, "the draft comes back when its chat is opened again")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"the draft comes back when its chat is opened again ({exc})")
+
+    # resend: the stream fails (409), the prompt is kept, Resend sends it once
+    page.fill("#promptInput", "")
+    page.route("**/api/run/stream", lambda route: route.fulfill(status=409, content_type="application/json",
+                                                               body='{"detail": "An answer is already being generated."}'))
+    page.fill("#promptInput", "resend this please")
+    page.keyboard.press("Enter")
+    try:
+        page.wait_for_selector("#composerResend:not([hidden])", timeout=5000)
+        check(page.input_value("#promptInput") == "resend this please", "a failed send keeps the prompt")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"a failed send offers Resend ({exc})")
+    page.unroute("**/api/run/stream")
+    page.fill("#promptInput", "")
+    page.locator("#resendBtn").dblclick()  # a double click must not send twice
+    page.wait_for_timeout(300)
+    page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
+    sent = page.locator(".msg.user .user-text", has_text="resend this please").count()
+    check(sent == 1 and page.locator("#composerResend[hidden]").count() == 1, f"Resend sends the prompt once ({sent})")
+    has_draft = page.evaluate(f"localStorage.getItem('lm_draft:{draft_sid}')")
+    check(has_draft is None, "sending clears the chat's draft")
+    page.screenshot(path=f"{SHOTS}/composer.png")
+
     # Switching chats while idle works; modal + KB tab + Esc
     page.locator("#statusPillBtn").click()
     page.wait_for_timeout(300)
@@ -206,6 +311,17 @@ with sync_playwright() as p:
     mobile.wait_for_timeout(1200)
     fs = mobile.eval_on_selector("#promptInput", "el => getComputedStyle(el).fontSize")
     check(fs == "16px", f"mobile input font-size 16px (no iOS zoom): {fs}")
+    mobile.locator("#toolsMenuBtn").click()
+    for tid in ("webSearchToggle", "useKbToggle", "deepThinkToggle"):
+        mobile.locator(f'[data-toggle="{tid}"]').click()
+    tile_h = mobile.eval_on_selector('[data-toggle="deepThinkToggle"]', "el => el.getBoundingClientRect().height")
+    check(tile_h >= 44, f"+ menu items are 44px on touch ({tile_h})")
+    mobile.locator("#toolsMenuBtn").click()
+    tops = mobile.eval_on_selector_all("#composerChips .mode-chip", "els => [...new Set(els.map((e) => Math.round(e.getBoundingClientRect().top)))]")
+    ox = mobile.eval_on_selector("#composerChips", "el => getComputedStyle(el).overflowX")
+    check(len(tops) == 1 and ox == "auto", f"phone: mode chips on one line that scrolls sideways ({tops}, {ox})")
+    for tid in ("webSearchToggle", "useKbToggle", "deepThinkToggle"):
+        mobile.locator(f'#activeModeChips [data-mode="{tid}"] .chip-x').click()
     overflow = mobile.evaluate("document.documentElement.scrollWidth > window.innerWidth")
     check(not overflow, "no horizontal overflow on phone width")
     mobile.screenshot(path=f"{SHOTS}/mobile.png")
@@ -223,7 +339,9 @@ with sync_playwright() as p:
     it_ctx.close()
 
     # 401s before the token is entered are expected network logs, not script errors
-    real_errors = [e for e in errors if "favicon" not in e and "cdn.jsdelivr" not in e and "401 (Unauthorized)" not in e]
+    # (the 409 is the Resend check's own simulated failure)
+    real_errors = [e for e in errors if "favicon" not in e and "cdn.jsdelivr" not in e and "401 (Unauthorized)" not in e
+                   and "409 (Conflict)" not in e]
     check(not real_errors, "no JS errors" + ("" if not real_errors else ": " + " | ".join(real_errors[:6])))
     browser.close()
 

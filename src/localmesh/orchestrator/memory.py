@@ -156,6 +156,10 @@ class ConversationMemory:
         state = self.get_or_create(session_id)
         state.images[name] = data_url
 
+    def remove_image(self, session_id: str, name: str) -> bool:
+        state = self._sessions.get(session_id)
+        return bool(state and state.images.pop(name, None) is not None)
+
     def get_images(self, session_id: Optional[str]) -> list[str]:
         if not session_id or session_id not in self._sessions:
             return []
@@ -237,7 +241,9 @@ class ConversationMemory:
         return "\n".join(lines)
 
     def remove_document(self, session_id: str, name: str) -> bool:
-        state = self.get_or_create(session_id)
+        state = self._sessions.get(session_id)
+        if state is None:
+            return False
         before = len(state.documents)
         state.documents = [d for d in state.documents if d.name != name]
         return len(state.documents) < before

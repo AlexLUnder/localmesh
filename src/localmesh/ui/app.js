@@ -17,6 +17,7 @@ import { initPalette } from "/assets/palette.js";
 import { initSessionList } from "/assets/sessions.js";
 import { initVoice } from "/assets/voice.js";
 import { state } from "/assets/state.js";
+import { bindMenu, createDrafts } from "/assets/composer.js";
 
 // object URLs of the restored chat's media: revoked when another chat opens (releaseChatMedia)
 const chatMediaPool = createUrlPool();
@@ -48,7 +49,22 @@ const onboardingBtn = document.getElementById("onboardingBtn");
 
 const promptInput = document.getElementById("promptInput");
 const sendBtn = document.getElementById("sendBtn");
-const profileSelect = document.getElementById("profileSelect");
+// the work mode (Auto / Data Analyst / Developer / Writer): the chip in the composer shows and changes it (#141). The
+// select stays the source of truth (sent with every message, set when a chat opens), kept hidden in the composer.
+const profileSelect = (() => {
+  let sel = document.getElementById("profileSelect");
+  if (!sel) {
+    sel = document.createElement("select");
+    sel.id = "profileSelect";
+    [["general", "Auto"], ["analyst", "Data Analyst (Charts)"], ["developer", "Developer"], ["writer", "Writer"]].forEach(([v, l]) => {
+      sel.add(new Option(l, v));
+    });
+  }
+  sel.hidden = true;
+  sel.tabIndex = -1;
+  document.querySelector("#composer .composer-state")?.appendChild(sel);
+  return sel;
+})();
 const presetSelect = document.getElementById("presetSelect");
 const useRouterModel = document.getElementById("useRouterModel");
 const webSearchToggle = document.getElementById("webSearchToggle");
@@ -98,7 +114,8 @@ function renderContextMeter() {
   ctxMeterEl.setAttribute("aria-valuenow", String(pct));
   ctxMeterEl.dataset.level = pct >= 90 ? "full" : pct >= 70 ? "high" : "ok";
   document.getElementById("ctxMeterFill").style.width = `${pct}%`;
-  document.getElementById("ctxMeterText").textContent = `Context: ${fmtTokens(used)} / ${fmtTokens(max)} tokens · ${pct}%`;
+  document.getElementById("ctxMeterText").textContent = `${pct}%`;
+  ctxMeterEl.title = `Context: ${fmtTokens(used)} / ${fmtTokens(max)} tokens · ${pct}%`;
   ctxPctEl.textContent = `${pct}%`;
 }
 function updateContextMeter(info) {
@@ -193,54 +210,75 @@ if (scrollBottomBtn) {
   scrollBottomBtn.addEventListener("click", () => scrollFeedToBottom(true));
 }
 
+// ---- The + menu (#141): Attach / Search / Create / Tools ----
+// Each menu item flips its hidden checkbox (the state the rest of the page reads) and fires "change", so the chips,
+// the remembered preferences and the one-Create-mode rule all follow from the same event.
+const toolsMenu = toolsMenuBtn && toolsPopover ? bindMenu(toolsMenuBtn, toolsPopover, {
+  onOpen: () => { workModeMenu?.close(); syncToolsMenu(); },
+}) : null;
 function setToolsPopoverOpen(open) {
-  if (!toolsPopover || !toolsMenuBtn) return;
-  toolsPopover.classList.toggle("open", open);
-  toolsMenuBtn.classList.toggle("active", open);
-  toolsMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  if (!toolsMenu) return;
+  if (open) toolsMenu.open(false);
+  else toolsMenu.close(false);
 }
-if (toolsMenuBtn && toolsPopover) {
-  toolsMenuBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    setToolsPopoverOpen(!toolsPopover.classList.contains("open"));
+const TOOL_TOGGLES = [webSearchToggle, useKbToggle, imageModeToggle, videoModeToggle, musicModeToggle, cadModeToggle, deepThinkToggle, onDeviceToggle].filter(Boolean);
+function syncToolsMenu() {
+  toolsPopover?.querySelectorAll("[data-toggle]").forEach((item) => {
+    const input = document.getElementById(item.dataset.toggle);
+    item.setAttribute("aria-checked", input && input.checked ? "true" : "false");
   });
-  document.addEventListener("click", (e) => {
-    if (!toolsPopover.classList.contains("open")) return;
-    if (!toolsPopover.contains(e.target) && e.target !== toolsMenuBtn && !toolsMenuBtn.contains(e.target)) {
-      setToolsPopoverOpen(false);
+  // the Create group disappears when the node can make nothing
+  const createWrap = document.getElementById("toolsGroupCreateWrap");
+  if (createWrap) createWrap.hidden = ![...createWrap.querySelectorAll(".tool-tile")].some((b) => b.style.display !== "none");
+}
+toolsPopover?.querySelectorAll("[data-toggle]").forEach((item) => {
+  item.addEventListener("click", () => {
+    const input = document.getElementById(item.dataset.toggle);
+    if (!input) return;
+    input.checked = !input.checked;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    // choosing what to create is the last step: close and go back to writing; toggles stay open to combine
+    if (item.getAttribute("role") === "menuitemradio" && input.checked) {
+      toolsMenu?.close(false);
+      promptInput.focus();
     }
   });
-}
+});
 
+const MODE_CHIPS = [
+  { el: webSearchToggle, label: "Web search", ico: "globe", ext: true },
+  { el: useKbToggle, label: "Knowledge base", ico: "book" },
+  { el: imageModeToggle, label: "Image", ico: "image" },
+  { el: videoModeToggle, label: "Video", ico: "film" },
+  { el: musicModeToggle, label: "Music", ico: "music" },
+  { el: cadModeToggle, label: "3D part", ico: "cube" },
+  { el: deepThinkToggle, label: "Deep thinking", ico: "brain" },
+  { el: onDeviceToggle, label: "On this device", ico: "smartphone" },
+];
 function renderActiveModeChips() {
+  syncToolsMenu();
   if (!activeModeChips) return;
-  const defs = [
-    { el: webSearchToggle, label: "Web · DuckDuckGo" },
-    { el: onDeviceToggle, label: "On-Device" },
-    { el: deepThinkToggle, label: "Deep" },
-    { el: useKbToggle, label: "KB" },
-    { el: imageModeToggle, label: "Image" },
-    { el: cadModeToggle, label: "3D print" },
-    { el: videoModeToggle, label: "Video" },
-    { el: musicModeToggle, label: "Music" },
-  ];
+  const hadFocus = activeModeChips.contains(document.activeElement);
   activeModeChips.innerHTML = "";
-  defs.forEach(({ el, label }) => {
+  MODE_CHIPS.forEach(({ el, label, ico, ext }) => {
     if (!el || !el.checked) return;
-    const chip = document.createElement("button");
-    chip.type = "button";
-    chip.className = "mode-chip";
-    chip.innerHTML = `<span>${escapeHtml(label)}</span><span>×</span>`;
-    chip.addEventListener("click", () => {
+    const chip = document.createElement("span");
+    chip.className = ext ? "mode-chip ext" : "mode-chip";
+    chip.dataset.mode = el.id;
+    chip.innerHTML = `${icon(ico, 14)}<span></span><button class="chip-x" type="button">${icon("x", 14)}</button>`;
+    chip.querySelector("span").textContent = t(label);
+    const x = chip.querySelector(".chip-x");
+    x.setAttribute("aria-label", `${t("Remove")}: ${t(label)}`);
+    x.addEventListener("click", () => {
       el.checked = false;
-      renderActiveModeChips();
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      promptInput.focus();
     });
     activeModeChips.appendChild(chip);
   });
+  if (hadFocus && !activeModeChips.contains(document.activeElement)) promptInput.focus();
 }
-[webSearchToggle, onDeviceToggle, deepThinkToggle, useKbToggle, imageModeToggle, cadModeToggle, videoModeToggle, musicModeToggle].forEach((el) => {
-  if (el) el.addEventListener("change", renderActiveModeChips);
-});
+TOOL_TOGGLES.forEach((el) => el.addEventListener("change", renderActiveModeChips));
 // image / printable part / video / music are one choice at a time, and only for the next message: a later ordinary question
 // must not silently become another image or part job
 const ONE_SHOT_MODES = [imageModeToggle, cadModeToggle, videoModeToggle, musicModeToggle].filter(Boolean);
@@ -281,6 +319,11 @@ async function loadMediaStatus() {
     media.music = Boolean(data.music);
     if (musicModeLabel) musicModeLabel.style.display = media.music ? "" : "none";
     if (micBtn) micBtn.title = t(media.speech ? "Voice dictation (on the server)" : "Voice dictation");
+    // a Create mode whose model went away is switched off, not left on with its tile hidden
+    [[imageModeToggle, media.images], [videoModeToggle, media.video], [musicModeToggle, media.music]].forEach(([el, ok]) => {
+      if (el && el.checked && !ok) el.checked = false;
+    });
+    renderActiveModeChips();
   } catch (_) {
     // asked once at start: a failed answer (network waking up, the server restarting) hid voice and images
     // until a reload, so it is asked again a few times
@@ -288,6 +331,22 @@ async function loadMediaStatus() {
   }
 }
 loadMediaStatus();
+// 3D parts need Node.js on the node (OpenSCAD itself installs on first use): without it the tile is hidden
+async function loadCadStatus() {
+  try {
+    const res = await apiFetch("/api/cad/status");
+    if (!res.ok) return;
+    const st = await res.json();
+    const label = document.getElementById("cadModeLabel");
+    if (label) label.style.display = st.available || st.node ? "" : "none";
+    if (!(st.available || st.node) && cadModeToggle?.checked) {
+      cadModeToggle.checked = false;
+      renderActiveModeChips();
+    }
+    syncToolsMenu();
+  } catch (_) { /* keep the tile: the job explains what is missing */ }
+}
+loadCadStatus();
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible" && !media.voice) { mediaRetry = 0; loadMediaStatus(); }
 });
@@ -520,6 +579,7 @@ if (useRouterModel) {
   el.checked = prefGet(`lm_tool_${el.id}`, "0") === "1";
   el.addEventListener("change", () => prefSet(`lm_tool_${el.id}`, el.checked ? "1" : "0"));
 });
+renderActiveModeChips();
 const openSettingsBtn = document.getElementById("openSettingsBtn");
 if (openSettingsBtn) {
   openSettingsBtn.addEventListener("click", () => {
@@ -1575,6 +1635,109 @@ variantSelect?.addEventListener("change", async () => {
   }
 });
 
+// ---- The work-mode chip in the composer (#141): Mode (#profileSelect) and Model (#variantSelect and its node) ----
+const workModeBtn = document.getElementById("workModeBtn");
+const workModeMenuEl = document.getElementById("workModeMenu");
+const workModeLabel = document.getElementById("workModeLabel");
+// English names by value (the options' own text may already be translated in the page)
+const WORK_MODES = [
+  ["general", "Auto", "Auto"],
+  ["analyst", "Data Analyst", "Data Analyst (Charts)"],
+  ["developer", "Developer", "Developer"],
+  ["writer", "Writer", "Writer"],
+];
+function renderWorkModeChip() {
+  if (!workModeLabel) return;
+  const mode = WORK_MODES.find(([v]) => v === profileSelect.value);
+  workModeLabel.textContent = t(mode ? mode[1] : profileSelect.selectedOptions[0]?.textContent || "Auto");
+  workModeBtn.setAttribute("aria-label", `${t("Mode and model")}: ${workModeLabel.textContent}`);
+}
+/** The node that runs the chat model: this one, or the mesh peer the requests go to. */
+function chatNodeLabel() {
+  const hw = state.lastSystemData?.hardware;
+  const gpu = hw?.gpus?.length ? hw.gpus[0].name.replace("NVIDIA GeForce ", "") : hw ? `CPU · T${hw.tier}` : "";
+  const coder = (state.lastSystemData?.specialists || []).find((sp) => sp.role === "coder");
+  // the top bar's target ("Local · GPU · model", "Mesh → peer"): the model is already the item's own label
+  let pill = document.getElementById("activeTargetPill")?.textContent.replace(/^●\s*/, "").trim() || "";
+  if (coder?.name && pill.endsWith(` · ${coder.name}`)) pill = pill.slice(0, -` · ${coder.name}`.length);
+  return pill || (gpu ? `${t("This node")} · ${gpu}` : t("This node"));
+}
+function workModeItem(role, label, sub, checked) {
+  const b = document.createElement("button");
+  b.type = "button";
+  b.className = "tool-row work-mode-item";
+  b.setAttribute("role", role);
+  if (role !== "menuitem") b.setAttribute("aria-checked", checked ? "true" : "false");
+  b.innerHTML = `<span class="tool-row-left"><span><span class="wm-label"></span><span class="wm-sub" data-no-i18n></span></span></span>`
+    + (role === "menuitem" ? "" : `<span class="wm-check">${icon("check", 15)}</span>`);
+  b.querySelector(".wm-label").textContent = label;
+  const subEl = b.querySelector(".wm-sub");
+  if (sub) subEl.textContent = sub;
+  else subEl.remove();
+  return b;
+}
+function buildWorkModeMenu() {
+  workModeMenuEl.innerHTML = "";
+  const group = (id, title) => {
+    const g = document.createElement("div");
+    g.className = "tools-group";
+    g.setAttribute("role", "group");
+    g.setAttribute("aria-labelledby", id);
+    g.innerHTML = `<div id="${id}" class="tools-group-title"></div>`;
+    g.firstChild.textContent = t(title);
+    workModeMenuEl.appendChild(g);
+    return g;
+  };
+  const modes = group("workModeGroupMode", "Mode");
+  WORK_MODES.forEach(([value, , full]) => {
+    if (![...profileSelect.options].some((o) => o.value === value)) return;
+    const item = workModeItem("menuitemradio", t(full), "", profileSelect.value === value);
+    item.dataset.profile = value;
+    item.addEventListener("click", () => {
+      profileSelect.value = value;
+      profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      workModeMenu.close(true);
+    });
+    modes.appendChild(item);
+  });
+  const models = group("workModeGroupModel", "Model");
+  const node = chatNodeLabel();
+  const variantRow = document.getElementById("variantRow");
+  if (variantSelect && variantRow && !variantRow.hidden) {
+    [...variantSelect.options].forEach((o) => {
+      const label = o.value === "alt" ? o.textContent : t("Main model");
+      const item = workModeItem("menuitemradio", label, node, variantSelect.value === o.value);
+      item.dataset.variant = o.value;
+      item.addEventListener("click", () => {
+        workModeMenu.close(true);
+        if (variantSelect.value === o.value) return;
+        variantSelect.value = o.value;
+        variantSelect.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      models.appendChild(item);
+    });
+  } else {
+    // one chat model on this node: shown, nothing to choose
+    const coder = (state.lastSystemData?.specialists || []).find((sp) => sp.role === "coder");
+    const item = workModeItem("menuitemradio", coder?.name || t("Main model"), node, true);
+    item.setAttribute("aria-disabled", "true");
+    item.dataset.variant = "only";
+    models.appendChild(item);
+  }
+  const more = workModeItem("menuitem", t("More options…"), "", false);
+  more.classList.add("work-mode-more");
+  more.addEventListener("click", () => {
+    workModeMenu.close(false);
+    openModal("models");
+  });
+  workModeMenuEl.appendChild(more);
+}
+const workModeMenu = workModeBtn && workModeMenuEl
+  ? bindMenu(workModeBtn, workModeMenuEl, { onOpen: () => { toolsMenu?.close(false); buildWorkModeMenu(); } })
+  : { open() {}, close() {}, isOpen: () => false };
+profileSelect.addEventListener("change", renderWorkModeChip);
+renderWorkModeChip();
+
 contextPresetSelect.addEventListener("change", async () => {
   const preset = contextPresetSelect.value;
   const res = await apiFetch("/api/context", {
@@ -1734,7 +1897,10 @@ const sessionList = initSessionList({
     if (s.session_id === state.sessionId && guardRunActive()) return;
     if (!window.confirm(t(`Delete the chat "${s.title}"? This cannot be undone.`))) return;
     await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
-    if (s.session_id === state.sessionId) startNewChat(false);
+    if (s.session_id === state.sessionId) {
+      drafts.clear(); // the deleted chat's draft goes with it
+      startNewChat(false);
+    }
     await loadSessions();
     showToast("Chat deleted");
   },
@@ -1766,8 +1932,11 @@ async function restoreSession(sid) {
   if (!res.ok) return res.status === 404 ? "missing" : undefined;
   const data = await res.json();
   state.sessionId = data.session_id;
+  if (drafts.sessionId !== state.sessionId) hideResend();
+  drafts.switchTo(state.sessionId);
   updateContextMeter(data.compaction || { used_chars: 0 });
   profileSelect.value = data.profile || "general";
+  renderWorkModeChip();
   state.attachedFiles = data.attached_files || [];
   renderAttachments();
   canvas.clear();
@@ -1917,6 +2086,7 @@ function createUserMessage(text) {
   userEl.innerHTML = `<div class="msg-label"><span>You</span><span class="msg-actions"><button class="msg-act-btn edit-msg-btn" type="button" title="Edit and resend" aria-label="Edit and resend">${icon("edit", 12)}<span class="lbl"> Edit</span></button></span></div><div class="user-text">${escapeHtml(text)}</div>`;
   userEl.querySelector(".edit-msg-btn").addEventListener("click", () => {
     promptInput.value = text;
+    promptInput.dispatchEvent(new Event("input"));
     promptInput.focus();
   });
   return userEl;
@@ -1925,6 +2095,8 @@ function createUserMessage(text) {
 async function startNewChat(notify = true) {
   if (notify && guardRunActive()) return;
   state.sessionId = "sess-" + Math.random().toString(36).slice(2, 10);
+  hideResend();
+  drafts.switchTo(state.sessionId);
   state.attachedFiles = [];
   state.chatTranscript = [];
   renderAttachments();
@@ -1940,15 +2112,49 @@ async function startNewChat(notify = true) {
 }
 newChatBtn.addEventListener("click", () => startNewChat(true));
 
-// Attachments
+// Attachments: chips with name, size and an × that takes the file out of the chat before the next message
+const fmtSize = (bytes) => {
+  const lang = document.documentElement.lang || undefined;
+  const n = Number(bytes) || 0;
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toLocaleString(lang, { maximumFractionDigits: 1 })} MB`;
+  return `${Math.max(1, Math.round(n / 1024)).toLocaleString(lang)} KB`;
+};
 function renderAttachments() {
+  const hadFocus = attachmentsEl.contains(document.activeElement);
   attachmentsEl.innerHTML = "";
-  state.attachedFiles.forEach((f) => {
+  state.attachedFiles.forEach((f, i) => {
     const chip = document.createElement("span");
     chip.className = "att-chip";
-    chip.innerHTML = `${icon("file", 13)} <span>${escapeHtml(f.name)} (${(f.size / 1024).toFixed(1)} KB)</span>`;
+    chip.innerHTML = `${icon(/\.(png|jpe?g|webp|gif)$/i.test(f.name) ? "image" : "file", 14)}<span class="att-name" data-no-i18n></span>`
+      + `<span class="att-size" data-no-i18n></span><button class="chip-x" type="button">${icon("x", 14)}</button>`;
+    chip.querySelector(".att-name").textContent = f.name;
+    chip.querySelector(".att-name").title = f.name;
+    chip.querySelector(".att-size").textContent = fmtSize(f.size);
+    const x = chip.querySelector(".chip-x");
+    x.setAttribute("aria-label", `${t("Remove")}: ${f.name}`);
+    x.addEventListener("click", () => removeAttachment(f, i));
     attachmentsEl.appendChild(chip);
   });
+  if (hadFocus && !attachmentsEl.contains(document.activeElement)) promptInput.focus();
+}
+async function removeAttachment(file, index) {
+  try {
+    const res = await apiFetch("/api/upload/remove", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: state.sessionId, filename: file.stored || file.name }),
+    });
+    if (!res.ok) throw new Error(await errorMessage(res));
+  } catch (err) {
+    showToast(t("Could not remove the attachment:") + " " + (err.message || err));
+    return;
+  }
+  state.attachedFiles = state.attachedFiles.filter((f) => f !== file);
+  renderAttachments();
+  // the focus goes to the next chip's ×, or back to the text
+  const xs = attachmentsEl.querySelectorAll(".chip-x");
+  (xs[Math.min(index, xs.length - 1)] || promptInput).focus();
+  showToast(`${t("Removed")}: ${file.name}`);
 }
 
 async function resizeImageToBase64(file, maxDim = 1024) {
@@ -2026,8 +2232,9 @@ async function uploadFileObj(file) {
       return;
     }
     const upData = await res.json();
-    state.attachedFiles = state.attachedFiles.filter((f) => f.name !== uploadName);
-    state.attachedFiles.push({ name: uploadName, size: file.size });
+    const stored = upData.stored_name || uploadName;
+    state.attachedFiles = state.attachedFiles.filter((f) => f.name !== uploadName && f.name !== stored);
+    state.attachedFiles.push({ name: uploadName, size: file.size, stored });
     renderAttachments();
     if (upData.ui_artifact) canvas.register([upData.ui_artifact], true);
     showToast(`Attached locally: ${uploadName}`);
@@ -2044,6 +2251,16 @@ fileInput.addEventListener("change", async () => {
   await uploadFileObj(fileInput.files[0]);
   fileInput.value = "";
 });
+// Photo: the camera on a phone (capture), the file picker limited to images elsewhere
+const photoInput = document.getElementById("photoInput");
+document.getElementById("photoBtn")?.addEventListener("click", () => {
+  setToolsPopoverOpen(false);
+  photoInput?.click();
+});
+photoInput?.addEventListener("change", async () => {
+  await uploadFileObj(photoInput.files[0]);
+  photoInput.value = "";
+});
 composer.addEventListener("dragover", (e) => {
   e.preventDefault();
   composer.classList.add("dragover");
@@ -2055,6 +2272,9 @@ composer.addEventListener("drop", async (e) => {
   if (e.dataTransfer.files.length) await uploadFileObj(e.dataTransfer.files[0]);
 });
 
+ctxMeterEl?.addEventListener("click", () => {
+  if (document.body.dataset.ux === "pro") compactBtn.click();
+});
 compactBtn.addEventListener("click", async () => {
   setToolsPopoverOpen(false);
   const res = await apiFetch("/api/session/compact", {
@@ -2432,6 +2652,7 @@ async function sendPrompt(text, opts = {}) {
 }
 
 async function sendChatPrompt(text, regenerate, previous) {
+  hideResend(); // a new send replaces the offer to resend the failed one
   setEmptyState("none");
   // Regenerate: the old exchange is hidden, not removed, until the new answer is saved
   let previousSettled = !regenerate;
@@ -2587,11 +2808,11 @@ async function sendChatPrompt(text, regenerate, previous) {
         showToast(msg);
         return;
       }
-      if (response.status === 409 && !promptInput.value.trim()) promptInput.value = text;  // not lost
       localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Request failed</span>`;
       answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(msg)}</div>`;
+      offerResend(text, msg, [userEl, botEl]); // 409 (another turn running), 5xx...: the prompt is not lost
       return;
     }
 
@@ -2780,6 +3001,7 @@ async function sendChatPrompt(text, regenerate, previous) {
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
           settlePrevious(false);
+          if (!regenerate) offerResend(text, payload.message, [userEl, botEl]);
         }
         scrollFeedToBottom();
       }
@@ -2802,6 +3024,7 @@ async function sendChatPrompt(text, regenerate, previous) {
         localStorage.removeItem("lm_active_run_sid");
         shimmerBar.style.display = "none";
         answerEl.innerHTML = `<div class="err-box">Connection interrupted: ${escapeHtml(String(err))}. Reopen the chat from History to check if it finished.</div>`;
+        if (!regenerate) offerResend(text, String(err.message || err), [userEl, botEl]);
       }
     }
   } finally {
@@ -2818,14 +3041,55 @@ composer.addEventListener("submit", (e) => {
   e.preventDefault();
   if (sendBtn.classList.contains("stop-mode")) return;
   const val = promptInput.value;
+  if (!val.trim()) return;
   promptInput.value = "";
   promptInput.style.height = "auto";
+  drafts.clear();
   sendPrompt(val);
 });
-promptInput.addEventListener("input", () => {
+function autosizePrompt() {
   promptInput.style.height = "auto";
   promptInput.style.height = Math.min(promptInput.scrollHeight, 140) + "px";
+}
+promptInput.addEventListener("input", autosizePrompt);
+
+// ---- Resend (#141): a send that failed keeps its prompt and offers to send it again, once ----
+const resendBar = document.getElementById("composerResend");
+const resendText = document.getElementById("composerResendText");
+let pendingResend = null;
+function hideResend() {
+  pendingResend = null;
+  if (resendBar) resendBar.hidden = true;
+}
+function offerResend(text, reason, els) {
+  if (!text.trim()) return;
+  if (!promptInput.value.trim()) {
+    promptInput.value = text; // not lost: back in the box (and in the chat's draft)
+    promptInput.dispatchEvent(new Event("input"));
+  }
+  pendingResend = { text, els, sid: state.sessionId };
+  if (resendText) resendText.textContent = `${t("Not sent:")} ${reason || t("connection error")}`;
+  if (resendBar) resendBar.hidden = false;
+}
+document.getElementById("resendBtn")?.addEventListener("click", () => {
+  const p = pendingResend;
+  if (!p || isRunActive()) return;
+  hideResend(); // one click, one send
+  if (p.sid !== state.sessionId) return;
+  // the failed exchange goes away: the resent one takes its place
+  p.els.forEach((el) => el.remove());
+  const last = state.chatTranscript[state.chatTranscript.length - 1];
+  if (last && last.role === "user" && last.content === p.text) state.chatTranscript.pop();
+  if (promptInput.value === p.text) {
+    promptInput.value = "";
+    autosizePrompt();
+    drafts.clear();
+  }
+  sendChatPrompt(p.text, false, []);
 });
+
+// per-chat drafts: what is typed in a chat comes back when that chat is opened again
+const drafts = createDrafts(promptInput, state.sessionId, { onRestore: autosizePrompt });
 // Esc closes the topmost overlay (modal, then mobile drawer)
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
