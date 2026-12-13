@@ -76,9 +76,9 @@ Things only the owner can do; work does not wait for them.
 
 | Issue | Change | Status |
 |---|---|---|
-| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design done (PR #NNN) |
-| #153 | Cited sources with openable excerpts; Context used panel | design done (PR #NNN) |
-| #154 | Export archive with manifest and hashes; restore tested on a second install | design done (PR #NNN) |
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design done (PR #183) |
+| #153 | Cited sources with openable excerpts; Context used panel | design done (PR #183) |
+| #154 | Export archive with manifest and hashes; restore tested on a second install | design done (PR #183) |
 
 ## Later releases
 
