@@ -84,6 +84,20 @@ def clean_project_name(name: str) -> str:
     return " ".join(_ZERO_WIDTH_RE.sub("", name).split())
 
 
+#: the most a variant copies of its original's attachments (#152): above it the variant is refused (413)
+VARIANT_MAX_BYTES = 200 * 1024 * 1024
+
+
+class VariantTooLarge(ValueError):
+    """The attachments a variant would copy are over VARIANT_MAX_BYTES."""
+
+    def __init__(self, total: int, limit: int) -> None:
+        super().__init__(f"The chat's attached files are too large to copy ({total // (1024 * 1024)} MB, "
+                         f"the limit is {limit // (1024 * 1024)} MB).")
+        self.total = total
+        self.limit = limit
+
+
 class ProjectNotFound(LookupError):
     """A project id that does not exist."""
 
@@ -1031,11 +1045,96 @@ class SessionStore:
     # ---- variants and project items (#152, step 4) ----
 
     def create_variant(self, session_id: str, *, up_to_message_id: Optional[int] = None,
-                       title: Optional[str] = None) -> Optional[dict]:
+                       title: Optional[str] = None, max_bytes: Optional[int] = None) -> Optional[dict]:
         """Copy a chat (up to and including `up_to_message_id`, or all of it) into a new chat in the same project,
         with `variant_of` set to the original. Messages keep their text, telemetry and Canvas artifacts; their saved
-        context is copied with them. One transaction. None if the chat does not exist; ValueError when the
-        message is not one of this chat's. The caller copies the attachments (copy_session_files)."""
+        context is copied with them; so are the attachments (only those attached up to the cut, when cut).
+
+        All or nothing: the attachments are copied into a temporary folder first, then the rows are written in one
+        transaction, then the folder is renamed into place; any failure leaves no rows and no files behind. None if
+        the chat does not exist; ValueError when the message is not one of this chat's; VariantTooLarge when the
+        attachments are over `max_bytes` (nothing is copied)."""
+        with self._connect() as conn:
+            if conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone() is None:
+                return None
+            cut_at: Optional[str] = None
+            if up_to_message_id is not None:
+                m = conn.execute("SELECT created_at FROM messages WHERE id = ? AND session_id = ?",
+                                 (up_to_message_id, session_id)).fetchone()
+                if m is None:
+                    raise ValueError("That message is not in this chat.")
+                cut_at = m[0]
+        files = self._variant_files(session_id, cut_at)
+        total = sum(size for _, size in files)
+        if max_bytes is None:
+            max_bytes = VARIANT_MAX_BYTES
+        if total > max_bytes:
+            raise VariantTooLarge(total, max_bytes)
+        tmp: Optional[Path] = None
+        if files:
+            self._sweep_variant_tmp()
+            tmp = self.uploads_dir / f".variant-tmp-{secrets.token_hex(8)}"
+            try:
+                tmp.mkdir(parents=True)
+                for f, _ in files:
+                    shutil.copy2(f, tmp / f.name)  # copy2: the times stay, so a variant of a variant cuts right
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                raise
+        try:
+            out = self._insert_variant(session_id, up_to_message_id, title)
+        except BaseException:
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        if out is None:  # the chat went away meanwhile
+            if tmp is not None:
+                shutil.rmtree(tmp, ignore_errors=True)
+            return None
+        if tmp is not None:
+            try:
+                tmp.replace(self.uploads_dir / self._safe_session_key(out["session_id"]))
+            except BaseException:
+                shutil.rmtree(tmp, ignore_errors=True)
+                self.delete_session(out["session_id"])
+                raise
+        return out
+
+    def _variant_files(self, session_id: str, cut_at: Optional[str]) -> list[tuple[Path, int]]:
+        """The attachments a variant copies: all of them, or, for a cut chat, those attached up to the cut message
+        (its time, to the second; attachments come before the turn that saves the message)."""
+        src = self.uploads_dir / self._safe_session_key(session_id)
+        if not src.is_dir():
+            return []
+        limit: Optional[float] = None
+        if cut_at:
+            try:
+                limit = datetime.strptime(cut_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp() + 1
+            except ValueError:
+                limit = None
+        out = []
+        for f in sorted(src.iterdir()):
+            if not f.is_file():
+                continue
+            st = f.stat()
+            if limit is not None and st.st_mtime >= limit:
+                continue
+            out.append((f, st.st_size))
+        return out
+
+    def _sweep_variant_tmp(self) -> None:
+        """Temporary folders of variants a crash interrupted (older than an hour)."""
+        now = datetime.now(timezone.utc).timestamp()
+        try:
+            for d in self.uploads_dir.glob(".variant-tmp-*"):
+                if d.is_dir() and now - d.stat().st_mtime > 3600:
+                    shutil.rmtree(d, ignore_errors=True)
+        except OSError:
+            pass
+
+    def _insert_variant(self, session_id: str, up_to_message_id: Optional[int],
+                        title: Optional[str]) -> Optional[dict]:
+        """The rows of a variant, in one transaction (see create_variant)."""
         now = self._now()
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -1056,9 +1155,11 @@ class SessionStore:
                 if conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (new_id,)).fetchone() is None:
                     break
             new_title = clean_title(title or "")[:64] or f"{src['title']} (variant)"[:64]
-            # the project only if it is still there (a dangling link stays behind: the variant has no project)
+            # the project only if it is still there and live (same rule as _SET_LIVE_PROJECT): a variant made from
+            # a chat of an archived project, or with a dangling link, has no project
             pid = src["project_id"]
-            if pid and conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (pid,)).fetchone() is None:
+            if pid and conn.execute("SELECT 1 FROM projects WHERE project_id = ? AND archived = 0",
+                                    (pid,)).fetchone() is None:
                 pid = None
             conn.execute(
                 "INSERT INTO sessions (session_id, title, profile, compacted_turns, compacted_summary, created_at,"
@@ -1084,20 +1185,6 @@ class SessionStore:
         out = dict(row)
         out["message_count"] = len(msgs)
         return out
-
-    def copy_session_files(self, src_session: str, dst_session: str) -> int:
-        """Copy a chat's attachments to another chat (a variant keeps what its original was given)."""
-        src = self.uploads_dir / self._safe_session_key(src_session)
-        if not src.is_dir():
-            return 0
-        dst = self.uploads_dir / self._safe_session_key(dst_session)
-        dst.mkdir(parents=True, exist_ok=True)
-        n = 0
-        for f in src.iterdir():
-            if f.is_file():
-                shutil.copyfile(f, dst / f.name)
-                n += 1
-        return n
 
     def project_session_ids(self, project_id: str) -> list[str]:
         """The chats of a project (archived ones included: their media still belong to it)."""
@@ -1233,6 +1320,20 @@ class SessionStore:
         """Unfile (kind, ref) from every project: its library item or run is gone."""
         with self._connect() as conn:
             return conn.execute("DELETE FROM project_items WHERE kind = ? AND ref = ?", (kind, ref)).rowcount
+
+    def unfile_missing(self, kind: str, existing: Iterable[str], *, before: str) -> int:
+        """Unfile every (kind, ref) filed before `before` whose ref is not in `existing` (a startup sweep for rows
+        left behind by library rotation before it unfiled what it removed). Rows filed from `before` on are kept:
+        an item added and filed while the sweep runs is not in `existing` yet."""
+        keep = set(existing)
+        with self._connect() as conn:
+            rows = conn.execute("SELECT item_ref, ref FROM project_items WHERE kind = ? AND created_at < ?",
+                                (kind, before)).fetchall()
+            gone = [r[0] for r in rows if r[1] not in keep]
+            for i in range(0, len(gone), 500):
+                chunk = gone[i:i + 500]
+                conn.execute(f"DELETE FROM project_items WHERE item_ref IN ({','.join('?' * len(chunk))})", chunk)
+        return len(gone)
 
     def projects_for_refs(self, kind: str, refs: Iterable[str]) -> dict[str, list[str]]:
         """ref -> the live projects it is filed in explicitly."""

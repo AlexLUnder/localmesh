@@ -63,6 +63,7 @@ from localmesh.storage.db import (
     UNSET,
     ProjectNotFound,
     SessionStore,
+    VariantTooLarge,
     clean_project_name,
     clean_title,
 )
@@ -2490,11 +2491,14 @@ def create_app(
         st = _project_store()
         try:
             row = st.create_variant(session_id, up_to_message_id=req.up_to_message_id, title=req.title)
+        except VariantTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        except OSError as exc:  # a full disk while copying: nothing was kept (create_variant is all or nothing)
+            raise HTTPException(status_code=507, detail=f"Could not copy the chat's attached files: {exc.strerror or exc}") from None
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
-        st.copy_session_files(session_id, row["session_id"])
         return {"status": "ok", "session": row}
 
     @app.get("/api/sessions/{session_id}")
@@ -3928,6 +3932,12 @@ def create_app(
     from localmesh.storage.library import LibraryError, MediaLibrary, media_type as _lib_media_type, sweep_old_dirs  # noqa: F401 (routes_tools)
 
     library = MediaLibrary((db_path.parent / "library") if db_path is not None else (default_localmesh_dir() / "library"))
+    if store is not None:  # rotation unfiles what it removes from every project (#152)
+        def _unfile_rotated(ids: list[str]) -> None:
+            for item_id in ids:
+                store.delete_items_for_ref("media", item_id)
+
+        library.on_removed = _unfile_rotated
     image_jobs: dict[str, dict] = {}  # images being generated now (synchronous requests), for /api/jobs
 
     # -- the job log (~/.localmesh/jobs.db): long jobs survive a restart as "interrupted", with Retry --------
@@ -4134,7 +4144,10 @@ def create_app(
             n = sweep_old_dirs(workspaces_dir or default_workspaces_dir(), max_age_s=7 * 86400)
             n += sweep_old_dirs((db_path.parent / "cad") if db_path is not None else (default_localmesh_dir() / "cad"),
                                 max_age_s=86400)
-            n += library.prune()
+            n += len(library.prune())
+            if store is not None:  # filings left behind by rotation before it unfiled them
+                t0 = store._now()  # before listing: anything filed from now on is kept
+                n += store.unfile_missing("media", library.all_ids(), before=t0)
             if n:
                 _log.info("startup sweep removed %d old folders/items", n)
         except Exception:

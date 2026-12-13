@@ -513,6 +513,8 @@ const IT = {
   "variant": "variante",
   "Variant created:": "Variante creata:",
   "Could not make the variant:": "Impossibile creare la variante:",
+  "The chat's attached files are over 200 MB: too large to copy.": "I file allegati alla chat superano 200 MB: troppo grandi da copiare.",
+  "Not enough space to copy the chat's attached files.": "Spazio insufficiente per copiare i file allegati alla chat.",
   "Add to project": "Aggiungi al progetto",
   "In": "In",
   "No projects yet. Create one from the Projects section.": "Nessun progetto ancora. Creane uno dalla sezione Progetti.",

@@ -42,6 +42,9 @@ def register(app, ctx) -> None:
 
     agent_runs: dict[str, AgentRun] = {}
     agent_lock = threading.Lock()
+    #: held for a whole filing (check, diff, insert) and for a whole Apply / Discard: one waits for the other, so
+    #: the workspace is never applied or discarded while a filed result is still being built from it (#152)
+    agent_file_lock = threading.RLock()
 
     def _agent_chat_local(run: "AgentRun"):
         def chat(messages: list[dict], tools: list[dict]) -> dict:
@@ -510,7 +513,8 @@ def register(app, ctx) -> None:
                                     "file it before then).")
             if run.status in {"pending", "running"}:
                 raise HTTPException(status_code=409, detail="The run is still going: it is filed once it stops.")
-            data = _agent_result(run)
+            with agent_file_lock:  # not while an Apply / Discard is emptying the workspace
+                data = _agent_result(run)
             title = run.task[:200]
         else:
             raise HTTPException(status_code=422, detail="kind must be media, canvas or agent.")
@@ -824,19 +828,20 @@ def register(app, ctx) -> None:
         while the diff is still there); a project deleted meanwhile just gets nothing."""
         if ctx.store is None or not run.project_id:
             return
-        with agent_lock:
+        with agent_file_lock:
             if run.filed:
                 return
             run.filed = True
-        try:
-            ctx.store.add_project_item(run.project_id, "agent", run.id, title=run.task[:200], data=_agent_result(run))
-        except ProjectNotFound:
-            pass
-        except Exception:  # never let the filing break the run's own state
-            import logging
+            try:
+                ctx.store.add_project_item(run.project_id, "agent", run.id, title=run.task[:200],
+                                           data=_agent_result(run))
+            except ProjectNotFound:
+                pass
+            except Exception:  # never let the filing break the run's own state
+                import logging
 
-            logging.getLogger("localmesh.agent").exception("could not file agent run %s in project %s", run.id,
-                                                           run.project_id)
+                logging.getLogger("localmesh.agent").exception("could not file agent run %s in project %s", run.id,
+                                                               run.project_id)
 
     def _refile(run: "AgentRun") -> None:
         """Apply / discard after the filing: the kept result says so."""
@@ -923,17 +928,20 @@ def register(app, ctx) -> None:
         run = _agent_get(run_id)
         if run.status not in {"done", "failed", "cancelled"}:
             raise HTTPException(status_code=409, detail=f"The run is {run.status}: apply it once it has stopped.")
-        _file_agent_run(run)  # before the workspace goes: the filed result keeps its diff
-        try:
-            applied = run.workspace.apply()
-        except ApplyConflict as exc:
-            # structured so the UI can list the files; nothing was written, the run stays reviewable
-            raise HTTPException(status_code=409, detail={"message": str(exc), "conflicts": exc.paths}) from exc
-        except (WorkspaceError, OSError) as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        run.status = "applied"
-        run.workspace.discard()
-        _refile(run)
+        with agent_file_lock:  # waits for a filing in progress (the run's own, when it stopped)
+            if run.status not in {"done", "failed", "cancelled"}:  # applied / discarded meanwhile
+                raise HTTPException(status_code=409, detail=f"The run is {run.status}: apply it once it has stopped.")
+            _file_agent_run(run)  # before the workspace goes: the filed result keeps its diff
+            try:
+                applied = run.workspace.apply()
+            except ApplyConflict as exc:
+                # structured so the UI can list the files; nothing was written, the run stays reviewable
+                raise HTTPException(status_code=409, detail={"message": str(exc), "conflicts": exc.paths}) from exc
+            except (WorkspaceError, OSError) as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+            run.status = "applied"
+            run.workspace.discard()
+            _refile(run)
         return {**run.snapshot(), "applied": applied}
 
     @app.post("/api/agent/runs/{run_id}/discard")
@@ -942,10 +950,11 @@ def register(app, ctx) -> None:
         run = _agent_get(run_id)
         if run.status == "running":
             raise HTTPException(status_code=409, detail="Cancel the run first.")
-        _file_agent_run(run)
-        run.workspace.discard()
-        run.status = "discarded"
-        _refile(run)
+        with agent_file_lock:  # waits for a filing in progress
+            _file_agent_run(run)
+            run.workspace.discard()
+            run.status = "discarded"
+            _refile(run)
         return run.snapshot()
 
     @app.exception_handler(RequestValidationError)

@@ -3001,7 +3001,7 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
 .ph-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .ph-card h2 { display: flex; align-items: center; gap: 8px; margin: 0; font-size: var(--fs-base); font-weight: 700; }
 .ph-card-all {
-  min-height: 32px;
+  min-height: 44px;
   padding: 0 8px;
   border: none;
   border-radius: var(--r-sm);

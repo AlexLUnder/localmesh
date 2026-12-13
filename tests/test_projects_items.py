@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import threading
 import time
+from datetime import timezone
 from pathlib import Path
 
 import pytest
@@ -237,10 +238,10 @@ def test_a_variant_links_to_its_original_and_outlives_it(tmp_path: Path) -> None
     client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
     store = client.app.state.ctx.store
     pid = client.post("/api/projects", json={"name": "Cucina"}).json()["project"]["project_id"]
+    store.save_session_file("orig", "note.txt", "misure")
     store.save_turn("orig", "prima", "uno", title="Piano", project_id=pid,
                     context=[{"kind": "instructions", "excerpt": "Sii breve."}])
     store.save_turn("orig", "seconda", "due", title="Piano")
-    store.save_session_file("orig", "note.txt", "misure")
     msgs = client.get("/api/sessions/orig").json()["messages"]
     assert all(isinstance(m["id"], int) for m in msgs)
     # up to the first answer
@@ -343,3 +344,180 @@ def test_an_empty_project_lists_nothing(tmp_path: Path, kind: str) -> None:
     pid = client.post("/api/projects", json={"name": "Vuoto"}).json()["project"]["project_id"]
     body = client.get(f"/api/projects/{pid}/items", params={"kind": kind}).json()
     assert body == {"items": [], "total": 0, "next_offset": None}
+
+
+# -- review of #189 ------------------------------------------------------------------------------------------
+def _variant_rows(store: SessionStore, original: str) -> list[str]:
+    with store._connect() as conn:
+        return [r[0] for r in conn.execute("SELECT session_id FROM sessions WHERE variant_of = ?", (original,))]
+
+
+def _upload_dirs(store: SessionStore) -> set[str]:
+    return {d.name for d in store.uploads_dir.iterdir()} if store.uploads_dir.is_dir() else set()
+
+
+def test_a_variant_whose_copy_fails_leaves_nothing_and_a_retry_makes_one(tmp_path: Path, monkeypatch) -> None:
+    import errno
+    import shutil
+
+    import localmesh.storage.db as db_mod
+
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    store = client.app.state.ctx.store
+    store.save_session_file("s1", "a.txt", "x")
+    store.save_session_file("s1", "b.txt", "y")
+    store.save_turn("s1", "hi", "hello", title="T")
+    before = _upload_dirs(store)
+    calls = {"n": 0}
+    real_copy = shutil.copy2
+
+    def full_disk(src, dst, *a, **kw):  # the first file goes, the second finds the disk full
+        calls["n"] += 1
+        if calls["n"] > 1:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst, *a, **kw)
+
+    monkeypatch.setattr(db_mod.shutil, "copy2", full_disk)
+    r = client.post("/api/sessions/s1/variant", json={})
+    assert r.status_code == 507, r.text
+    assert _variant_rows(store, "s1") == [] and _upload_dirs(store) == before
+    # the rows failing after the copy: the copied files go too
+    monkeypatch.setattr(db_mod.shutil, "copy2", real_copy)
+
+    def broken_insert(*a, **kw):
+        raise OSError(errno.EIO, "disk I/O error")
+
+    monkeypatch.setattr(store, "_insert_variant", broken_insert)
+    assert client.post("/api/sessions/s1/variant", json={}).status_code == 507
+    assert _variant_rows(store, "s1") == [] and _upload_dirs(store) == before
+    monkeypatch.undo()
+    # the rename failing after the rows: the rows go too
+    real_replace = Path.replace
+
+    def broken_replace(self, target):
+        if self.name.startswith(".variant-tmp-"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", broken_replace)
+    assert client.post("/api/sessions/s1/variant", json={}).status_code == 507
+    assert _variant_rows(store, "s1") == [] and _upload_dirs(store) == before
+    monkeypatch.undo()
+    # a retry makes exactly one variant, with every file
+    r = client.post("/api/sessions/s1/variant", json={})
+    assert r.status_code == 200, r.text
+    vid = r.json()["session"]["session_id"]
+    assert _variant_rows(store, "s1") == [vid]
+    assert store.load_session_files(vid) == {"a.txt": "x", "b.txt": "y"}
+    assert not [d for d in _upload_dirs(store) if d.startswith(".variant-tmp-")]
+
+
+def test_a_variant_refuses_attachments_over_the_limit(tmp_path: Path, monkeypatch) -> None:
+    import localmesh.storage.db as db_mod
+
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    store = client.app.state.ctx.store
+    store.save_session_file("s1", "big.txt", "x" * 2000)
+    store.save_turn("s1", "hi", "hello", title="T")
+    before = _upload_dirs(store)
+    assert db_mod.VARIANT_MAX_BYTES == 200 * 1024 * 1024
+    monkeypatch.setattr(db_mod, "VARIANT_MAX_BYTES", 1000)
+    r = client.post("/api/sessions/s1/variant", json={})
+    assert r.status_code == 413 and "too large" in r.json()["detail"]
+    assert _variant_rows(store, "s1") == [] and _upload_dirs(store) == before
+    monkeypatch.setattr(db_mod, "VARIANT_MAX_BYTES", 5000)
+    assert client.post("/api/sessions/s1/variant", json={}).status_code == 200
+
+
+def test_a_cut_variant_copies_only_what_was_attached_up_to_the_cut(tmp_path: Path) -> None:
+    import os
+    from datetime import datetime
+
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    store = client.app.state.ctx.store
+    store.save_turn("s1", "prima", "uno", title="T")
+    store.save_turn("s1", "seconda", "due", title="T")
+    msgs = client.get("/api/sessions/s1").json()["messages"]
+    cut = datetime.strptime(msgs[1]["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    early = store.save_session_file("s1", "early.txt", "a")
+    late = store.save_session_file("s1", "late.txt", "b")
+    os.utime(early, (cut - 30, cut - 30))
+    os.utime(late, (cut + 30, cut + 30))
+    v = client.post("/api/sessions/s1/variant", json={"up_to_message_id": msgs[1]["id"]}).json()["session"]
+    assert store.load_session_files(v["session_id"]) == {"early.txt": "a"}
+    whole = client.post("/api/sessions/s1/variant", json={}).json()["session"]
+    assert set(store.load_session_files(whole["session_id"])) == {"early.txt", "late.txt"}
+
+
+def test_a_variant_of_a_chat_in_an_archived_project_gets_no_project(tmp_path: Path) -> None:
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    store = client.app.state.ctx.store
+    pid = client.post("/api/projects", json={"name": "P"}).json()["project"]["project_id"]
+    store.save_turn("s1", "hi", "hello", title="T", project_id=pid)
+    assert client.get("/api/sessions/s1").json()["project_id"] == pid
+    assert client.patch(f"/api/projects/{pid}", json={"archived": True}).status_code == 200
+    v = client.post("/api/sessions/s1/variant", json={}).json()["session"]
+    assert v["project_id"] is None
+    client.patch(f"/api/projects/{pid}", json={"archived": False})
+    assert client.post("/api/sessions/s1/variant", json={}).json()["session"]["project_id"] == pid
+
+
+def test_library_rotation_unfiles_what_it_removes(tmp_path: Path) -> None:
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite"))
+    ctx = client.app.state.ctx
+    pid = client.post("/api/projects", json={"name": "P"}).json()["project"]["project_id"]
+    ctx.library.max_items = 1
+    m1 = ctx.library.add("image", "one", {"a.png": b"\x89PNG"})
+    assert client.post(f"/api/projects/{pid}/items", json={"kind": "media", "ref": m1["id"]}).status_code == 200
+    m2 = ctx.library.add("image", "two", {"b.png": b"\x89PNG"})
+    assert ctx.library.get(m1["id"]) is None and ctx.library.get(m2["id"]) is not None
+    assert ctx.store.list_project_items(pid) == []
+
+
+def test_the_startup_sweep_unfiles_rows_rotation_left_behind(tmp_path: Path) -> None:
+    db = tmp_path / "db.sqlite"
+    store = SessionStore(db)
+    pid = store.create_project("P")["project_id"]
+    store.add_project_item(pid, "media", "image_gone00000000")
+    store.add_project_item(pid, "media", "image_kept00000000")
+    with store._connect() as conn:  # filed earlier (the sweep keeps what is filed while it runs)
+        conn.execute("UPDATE project_items SET created_at = '2026-01-01T00:00:00Z'")
+    (tmp_path / "library" / "image_kept00000000").mkdir(parents=True)
+    client = TestClient(create_app(mock=True, db_path=db))
+    st = client.app.state.ctx.store
+    assert _until(lambda: [i["ref"] for i in st.list_project_items(pid)] == ["image_kept00000000"])
+    # rows filed from the sweep's start on are kept even when their item is not listed yet
+    st.add_project_item(pid, "media", "image_new000000000")
+    assert st.unfile_missing("media", set(), before="2026-01-01T00:00:00Z") == 0
+
+
+def test_apply_waits_for_a_filing_in_progress(tmp_path: Path, monkeypatch) -> None:
+    from localmesh.agent.runner import AgentRun
+
+    folder = _project_folder(tmp_path)
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", workspaces_dir=tmp_path / "ws",
+                                   agent_chat=_agent_chat()))
+    pid = client.post("/api/projects", json={"name": "Script"}).json()["project"]["project_id"]
+    in_filing, release = threading.Event(), threading.Event()
+    real_snapshot = AgentRun.snapshot
+
+    def slow_snapshot(self, *, with_diff: bool = False):
+        if with_diff and threading.current_thread().name.startswith("agent-") and not in_filing.is_set():
+            in_filing.set()  # the run's own filing, building its diff
+            release.wait(10)
+        return real_snapshot(self, with_diff=with_diff)
+
+    monkeypatch.setattr(AgentRun, "snapshot", slow_snapshot)
+    run_id = client.post("/api/agent/runs", json={"folder": str(folder), "task": "change a",
+                                                  "project_id": pid}).json()["id"]
+    assert in_filing.wait(10)
+    applied: dict = {}
+    t = threading.Thread(target=lambda: applied.update(r=client.post(f"/api/agent/runs/{run_id}/apply")))
+    t.start()
+    time.sleep(0.3)
+    assert "r" not in applied  # Apply waits: the workspace stays while the filed result is built from it
+    release.set()
+    t.join(10)
+    assert applied["r"].status_code == 200, applied["r"].text
+    kept = client.get(f"/api/projects/{pid}/items", params={"kind": "agent"}).json()["items"]
+    assert len(kept) == 1 and "a = agent" in kept[0]["data"]["diff"] and kept[0]["data"]["status"] == "applied"

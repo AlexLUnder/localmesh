@@ -1064,6 +1064,8 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ title: `${s.title} (${t("variant")})`.slice(0, 64) }),
       });
+      if (res.status === 413) throw new Error(t("The chat's attached files are over 200 MB: too large to copy."));
+      if (res.status === 507) throw new Error(t("Not enough space to copy the chat's attached files."));
       if (!res.ok) throw new Error(await errorMessage(res));
       const v = (await res.json()).session;
       await openSession(v.session_id);
