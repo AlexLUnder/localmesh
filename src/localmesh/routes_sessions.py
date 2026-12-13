@@ -23,7 +23,7 @@ from localmesh.api_models import (
 from localmesh.orchestrator.artifacts import UIArtifact
 from localmesh.orchestrator.doc_parser import parse_binary_document
 from localmesh.orchestrator.profiles import WORK_PROFILES
-from localmesh.storage.db import UNSET, ProjectNotFound, VariantTooLarge, clean_title
+from localmesh.storage.db import UNSET, ProjectNotFound, VariantTooLarge, clean_title, is_interrupted
 from localmesh.storage.knowledge import PROJECT_SOURCE_PREFIX
 
 
@@ -171,13 +171,20 @@ def register(app: Any, ctx: Any) -> None:
         # filled from the store only when it does not hold this chat yet (after a restart), and nothing in it
         # (images, documents, turns) is cleared.
         with ctx.active_runs_lock:
-            running = ctx.active_runs.get(session_id, {}).get("status") == "running"
+            run = ctx.active_runs.get(session_id, {})
+            running = run.get("status") == "running"
+            run_id = str(run.get("request_id") or "") if running else ""
+        msgs = data["messages"]
+        for m in msgs:
+            # the mark of the answer being written now (not an interrupted one): the page follows the live run
+            m["in_progress"] = bool(run_id) and is_interrupted(m.get("telemetry")) and \
+                m["telemetry"].get("run_id") == run_id
         if not running and not ctx.memory.has_history(session_id):
-            msgs = data["messages"]
             # each question with the answer right after it: a lone message (a media request whose result
-            # never came, a turn of another device in between) must not shift every later pair
+            # never came, a turn of another device in between) must not shift every later pair. An answer that
+            # did not complete is not context: the model never answered that question.
             for prev, cur in zip(msgs, msgs[1:]):
-                if prev["role"] == "user" and cur["role"] == "assistant":
+                if prev["role"] == "user" and cur["role"] == "assistant" and not is_interrupted(cur.get("telemetry")):
                     ctx.memory.record_turn(session_id, prev["content"], cur["content"])
         known = {name for name, _ in ctx.memory.document_names(session_id)}
         for fname, raw_content in ctx.store.load_session_files(session_id).items():
@@ -310,7 +317,16 @@ def register(app: Any, ctx: Any) -> None:
             running = ctx.active_runs.get(req.session_id, {}).get("status") == "running"
         if running:
             raise HTTPException(status_code=409, detail="A response is still being generated for this chat.")
-        ctx.memory.drop_last_turn(req.session_id)
+        # an interrupted last exchange was never model context (restoreSession, chat_stream): removing it from the
+        # chat must not drop the complete turn before it from the model's memory
+        interrupted = False
+        if ctx.store is not None:
+            try:
+                interrupted = ctx.store.last_answer_interrupted(req.session_id)
+            except Exception:
+                interrupted = False
+        if not interrupted:
+            ctx.memory.drop_last_turn(req.session_id)
         removed = 0
         if ctx.store is not None:
             try:

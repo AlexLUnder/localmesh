@@ -926,6 +926,12 @@ def create_app(
         try:
             yield
         finally:
+            # answers still being written: their chat keeps the text so far, marked as interrupted by the stop
+            with active_runs_lock:
+                cut = [r.get("interrupt_turn") for r in active_runs.values() if r.get("status") == "running"]
+            for interrupt in cut:
+                if callable(interrupt):
+                    interrupt("restart")
             if lan_responder is not None:
                 lan_responder.stop()
             state["pool"].close()

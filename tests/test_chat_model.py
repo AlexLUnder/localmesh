@@ -591,3 +591,17 @@ def test_the_run_lease_ends_after_the_last_generation(tmp_path) -> None:
     ev = _turn(client, "a", prompt="Crea un gioco snake in HTML", model_pref="qwen4-abliterated", roles=["coder"])
     assert "done" in ev and set(used) == {"qwen4-abliterated"}
     assert seen and seen[0]["llm-alt"] == 0, seen
+
+
+def test_a_new_chats_model_choice_stays_when_its_first_answer_does_not_complete(tmp_path) -> None:
+    client, ctx, _log, _used = _gov_app(tmp_path)
+
+    def broken(*a, **k):
+        raise RuntimeError("model server went away")
+
+    real_run, ctx.state["pipeline"].run = ctx.state["pipeline"].run, broken
+    assert "error" in _turn(client, "n1", model_pref="qwen4-cyber")
+    ctx.state["pipeline"].run = real_run
+    assert client.get("/api/sessions/n1").json()["model_pref"] == "qwen4-cyber"  # the chip shows it after a reload
+    assert "done" in _turn(client, "n1")  # Retry: the chat's model is used and kept
+    assert client.get("/api/sessions/n1").json()["model_pref"] == "qwen4-cyber"

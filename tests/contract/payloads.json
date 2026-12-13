@@ -432,6 +432,7 @@
      "created_at": "str",
      "has_context": "bool",
      "id": "number",
+     "in_progress": "bool",
      "role": "str",
      "telemetry": {}
     }

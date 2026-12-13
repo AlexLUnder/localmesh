@@ -106,6 +106,68 @@ async function releaseWakeLock() {
     }
   } catch (_) {}
 }
+/** An answer that did not complete (#zero lost turns): the server kept the question and marked its answer as
+ * interrupted. The card keeps what was written so far, says why it stopped, and offers Retry: the same question
+ * sent again takes this exchange's place on the server and here (never a second copy of the question). */
+export function markInterrupted(card, { prompt, userEl = null, reason = "restart", error = "", retry = true }) {
+  const { botEl, answerEl } = card;
+  botEl.dataset.interrupted = "1";
+  botEl._lmPrompt = prompt || "";
+  botEl._lmUserEl = userEl;
+  botEl.querySelector(".regen-msg-btn")?.remove(); // Retry says it better (and keeps no empty "previous answer")
+  botEl.querySelector(".interrupted-note")?.remove();
+  const note = document.createElement("div");
+  note.className = "interrupted-note";
+  const why = document.createElement("span");
+  if (reason === "cancelled") why.textContent = t("Answer stopped before it was complete.");
+  else if (reason === "error") why.textContent = `${t("Answer not completed:")} ${error || ""}`.trim();
+  else why.textContent = t("Answer interrupted: LocalMesh stopped before it was complete.");
+  note.appendChild(why);
+  if (retry && prompt) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "msg-act-btn interrupted-retry";
+    btn.innerHTML = `${icon("refresh", 12)}<span class="lbl-keep"></span>`;
+    btn.querySelector(".lbl-keep").textContent = t("Retry");
+    btn.addEventListener("click", () => {
+      if (sendBtn.classList.contains("stop-mode")) return;
+      hideResend();
+      sendChatPrompt(prompt, false, []); // replaces this exchange when it is still the chat's last one
+    });
+    note.appendChild(btn);
+  }
+  answerEl.after(note);
+}
+
+/** The same question sent again right after an interrupted answer replaces that exchange on the server (begin_turn):
+ * the page drops it too. Returns whether it did. */
+function dropInterruptedExchange(text) {
+  const msgs = feedInner.querySelectorAll(".msg");
+  const last = msgs[msgs.length - 1];
+  if (!last || last.dataset.interrupted !== "1" || last._lmPrompt !== text) return false;
+  const userEl = last._lmUserEl;
+  last.remove();
+  if (userEl) userEl.remove();
+  const tr = state.chatTranscript;
+  if (tr.length && tr[tr.length - 1].role === "assistant") tr.pop();
+  if (tr.length && tr[tr.length - 1].role === "user" && tr[tr.length - 1].content === text) tr.pop();
+  return true;
+}
+
+/** The transcript as model context: an answer that did not complete (and its question) is left out, as the server
+ * leaves it out of the chat's memory: the model never answered that question. */
+export function contextTurns(transcript) {
+  const out = [];
+  for (const m of transcript) {
+    if (m.interrupted) {
+      if (out.length && out[out.length - 1].role === "user") out.pop();
+      continue;
+    }
+    out.push(m);
+  }
+  return out;
+}
+
 export function createBotMessageCard(promptText) {
   const botEl = document.createElement("div");
   botEl.className = "msg";
@@ -296,6 +358,21 @@ async function attachToLiveRun(sid, existingEls = null) {
                   return true;
                 }
                 const last = assistants[assistants.length - 1];
+                const cut = last.telemetry && last.telemetry.interrupted;
+                if (cut) {
+                  // the run ended without an answer (a restart): the question is kept, Retry sends it again
+                  state.lastAttachStatus = "interrupted";
+                  els.shimmerBar.style.display = "none";
+                  els.ribbonRow.innerHTML = `${icon("stop", 13)}<span>${escapeHtml(t("Not completed"))}</span>`;
+                  els.answerEl.style.color = "var(--text)";
+                  els.answerEl.replaceChildren(renderMarkdown(last.content || "", showToast));
+                  const userEl = els.botEl.previousElementSibling;
+                  const all = sData.messages || [];
+                  const asked = all[all.indexOf(last) - 1];
+                  markInterrupted(els, { prompt: asked && asked.role === "user" ? asked.content : "",
+                    userEl: userEl && userEl.classList.contains("user") ? userEl : null, reason: cut.reason, error: cut.error });
+                  return true;
+                }
                 els.shimmerBar.style.display = "none";
                 els.ribbonRow.classList.add("done");
                 els.ribbonRow.innerHTML = `<span>✓</span><span>Recovered from server</span>`;
@@ -369,6 +446,8 @@ export async function stopCurrentRun() {
 
 export async function sendChatPrompt(text, regenerate, previous) {
   hideResend(); // a new send replaces the offer to resend the failed one
+  const useOnDeviceNow = Boolean((onDeviceToggle && onDeviceToggle.checked) || (!navigator.onLine && onDevice.isReady()));
+  if (!regenerate && !useOnDeviceNow) dropInterruptedExchange(text); // the server replaces it the same way
   setEmptyState("none");
   // Regenerate: the old exchange is hidden, not removed, until the new answer is saved
   let previousSettled = !regenerate;
@@ -417,7 +496,6 @@ export async function sendChatPrompt(text, regenerate, previous) {
   acquireWakeLock();
   localStorage.setItem("lm_active_run_sid", state.sessionId);
 
-  const useOnDeviceNow = Boolean((onDeviceToggle && onDeviceToggle.checked) || (!navigator.onLine && onDevice.isReady()));
   if (useOnDeviceNow) {
     try {
       if (!onDevice.isReady()) {
@@ -438,7 +516,7 @@ export async function sendChatPrompt(text, regenerate, previous) {
 
       const historyMsgs = [
         { role: "system", content: "You are LocalMesh running 100% on-device via WebGPU. Be concise, accurate, and reply in the user's language." },
-        ...state.chatTranscript.slice(-8).map((m) => ({ role: m.role, content: m.content })),
+        ...contextTurns(state.chatTranscript).slice(-8).map((m) => ({ role: m.role, content: m.content })),
       ];
       let localText = "";
       const res = await onDevice.generateStream(historyMsgs, {
@@ -738,6 +816,10 @@ export async function sendChatPrompt(text, regenerate, previous) {
           shimmerBar.style.display = "none";
           ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
           settlePrevious(false);
+          if (!regenerate) { // kept as it is on the server
+            markInterrupted(botEls, { prompt: text, userEl, reason: "cancelled" });
+            state.chatTranscript.push({ role: "assistant", content: streamedText || "", interrupted: true });
+          }
         } else if (eventType === "error") {
           streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
@@ -758,6 +840,10 @@ export async function sendChatPrompt(text, regenerate, previous) {
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
       settlePrevious(false);
+      if (!regenerate) {
+        markInterrupted(botEls, { prompt: text, userEl, reason: "cancelled" });
+        state.chatTranscript.push({ role: "assistant", content: streamedText || "", interrupted: true });
+      }
     } else {
       // Mobile sleep / network switch / app-switch drops SSE stream while server finishes & saves
       state.currentRunAbort = null;

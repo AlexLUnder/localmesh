@@ -467,6 +467,9 @@ with sync_playwright() as p:
     page.focus("#promptInput")
     page.keyboard.press("Enter")  # the kept prompt, sent again with Enter
     page.wait_for_timeout(300)
+    # the chat already has finished replies: wait for this run to end (the send button leaves stop mode), or the
+    # next step's New chat is refused while it is still running
+    page.wait_for_selector("#sendBtn:not(.stop-mode)", timeout=30000)
     page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
     sent = page.locator(".msg.user .user-text", has_text="enter again please").count()
     check(sent == 1, f"Enter after a failure replaces the failed exchange ({sent})")
@@ -494,6 +497,58 @@ with sync_playwright() as p:
     except Exception as exc:  # noqa: BLE001
         page.unroute("**/api/run/stream")
         check(False, f"Resend after a dropped connection ({exc})")
+
+    # zero lost turns: an answer that did not complete keeps its question, says why and offers Retry; Retry (or the
+    # same question sent again) replaces the interrupted exchange, never a second copy of the question
+    try:
+        page.locator("#newChatBtn").click()
+        page.wait_for_timeout(300)
+        cut_sse = ('event: token\ndata: {"index": 0, "total": 1, "role": "writer", "text": "Half an answer"}\n\n'
+                   'event: cancelled\ndata: {"message": "Generation cancelled by user."}\n\n')
+        page.route("**/api/run/stream", lambda route: route.fulfill(status=200, content_type="text/event-stream",
+                                                                   body=cut_sse))
+        page.fill("#promptInput", "question cut short")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg[data-interrupted='1'] .interrupted-note .interrupted-retry", timeout=8000)
+        page.unroute("**/api/run/stream")
+        cut = page.locator(".msg[data-interrupted='1']").last
+        check("Half an answer" in cut.locator(".answer").inner_text() and cut.locator(".regen-msg-btn").count() == 0,
+              "a stopped answer keeps its text, says it did not complete and offers Retry (not Regenerate)")
+        cut.locator(".interrupted-retry").click()
+        page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
+        page.wait_for_timeout(300)
+        n = page.locator(".msg.user .user-text", has_text="question cut short").count()
+        check(n == 1 and page.locator(".msg[data-interrupted='1']").count() == 0,
+              f"Retry replaces the interrupted exchange ({n} question)")
+        # reopened after a restart: the saved mark is shown with Retry on the last exchange
+        cut_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+
+        def as_interrupted(route):
+            data = route.fetch().json()
+            last = data["messages"][-1]
+            last.update(content="Half", in_progress=False,
+                        telemetry={"interrupted": {"reason": "restart"}, "run_id": "smoke"})
+            route.fulfill(json=data)
+
+        page.route(f"**/api/sessions/{cut_sid}", as_interrupted)
+        page.evaluate("""async (sid) => { const { restoreSession } = await import('/assets/chat-history.js');
+            await restoreSession(sid); }""", cut_sid)
+        page.unroute(f"**/api/sessions/{cut_sid}")
+        note = page.locator(".msg[data-interrupted='1'] .interrupted-note")
+        check(note.count() == 1 and note.locator(".interrupted-retry").count() == 1
+              and page.locator(".msg.user .user-text", has_text="question cut short").count() == 1,
+              "a reopened chat shows the kept question once and its interrupted answer with Retry")
+        for w in (411, 820):  # the note and Retry fit the Fold's cover and opened screens
+            page.set_viewport_size({"width": w, "height": 860})
+            page.wait_for_timeout(150)
+            box = note.bounding_box()
+            check(box is not None and box["x"] >= 0 and box["x"] + box["width"] <= w + 1
+                  and page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"),
+                  f"the interrupted note fits at {w}px")
+        page.set_viewport_size({"width": 1280, "height": 860})
+    except Exception as exc:  # noqa: BLE001
+        page.unroute("**/api/run/stream")
+        check(False, f"an interrupted answer keeps its question ({exc})")
 
     # drafts of deleted chats go (open or not); a draft in a brand-new chat survives a reload
     # two chats of its own (CI starts from an empty database): one left behind, one open
