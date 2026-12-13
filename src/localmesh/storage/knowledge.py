@@ -9,11 +9,12 @@ in the same database; the scan is brute force, fine for the few thousand chunks 
 from __future__ import annotations
 
 import array
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from pydantic import BaseModel
 
@@ -44,10 +45,13 @@ EmbedFn = Callable[..., list[list[float]]]
 
 
 class KnowledgeHit(BaseModel):
+    #: human name shown in the UI and in citations (e.g. "docs/file.txt"); not unique across folders
     source: str
     chunk_index: int
     content: str
     score: float
+    #: the source's stable identity (root identity + relative path); empty for hits built by hand
+    source_id: str = ""
 
 
 def default_kb_path() -> Path:
@@ -56,8 +60,32 @@ def default_kb_path() -> Path:
     return base / "knowledge.db"
 
 
+#: schema version stored in PRAGMA user_version. 0/1: sources keyed by display name or absolute path.
+#: 2: sources keyed by a stable identity, display name and root kept in their own columns.
+_SCHEMA_VERSION = 2
+#: how many removed / failed names a folder scan lists in its result (the counts are always complete)
+_MAX_LISTED = 50
+_MAX_FILE_BYTES = 4 * 1024 * 1024
+
+
+def root_identity(root: Path) -> str:
+    """Stable identity of an indexed folder: a hash of its resolved absolute path. Two folders that are
+    both called `docs` get different identities; no home path ends up in a source id."""
+    return hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:16]
+
+
+def folder_source_id(root_id: str, rel: str) -> str:
+    return f"{root_id}:{rel}"
+
+
 class KnowledgeBase:
-    """Zero-VRAM local document store with SQLite FTS5 BM25 retrieval across folders."""
+    """Zero-VRAM local document store with SQLite FTS5 BM25 retrieval across folders.
+
+    Every source has a stable identity (`source` column, the key of chunks and vectors): for a file found
+    by a folder scan it is `<root identity>:<relative path>`, for a file indexed on its own its resolved
+    absolute path (or the `source_id` the caller passes). The name shown to people (`display_name`, e.g.
+    `docs/file.txt`) is kept apart and never used as a key, so two folders with the same name no longer
+    collapse into one source."""
 
     def __init__(self, db_path: Optional[Path] = None, *, embed: Optional[EmbedFn] = None,
                  embed_ready: Optional[Callable[[], bool]] = None) -> None:
@@ -100,6 +128,38 @@ class KnowledgeBase:
                 );
                 """
             )
+            self._migrate(conn)
+
+    @staticmethod
+    def _migrate(conn: sqlite3.Connection) -> None:
+        """Additive migration to schema 2: new nullable columns on kb_sources, nothing dropped or rewritten.
+
+        Rows written before it keep their key, chunks and vectors, so they stay searchable. A key that is an
+        absolute path was a single-file identity and still is. Any other old key was a `<folder>/<path>`
+        display name: which folder it came from is ambiguous, so the row is kept, flagged `needs_reindex`,
+        and dropped only when a rescan proves it redundant (same name, identical text, see index_folder)."""
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(kb_sources)")}
+        for name, decl in (
+            ("display_name", "TEXT"),
+            ("root_id", "TEXT"),
+            ("root_path", "TEXT"),
+            ("rel_path", "TEXT"),
+            ("needs_reindex", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in cols:
+                conn.execute(f"ALTER TABLE kb_sources ADD COLUMN {name} {decl}")
+        conn.execute("CREATE INDEX IF NOT EXISTS kb_sources_root ON kb_sources(root_id)")
+        version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        if version < _SCHEMA_VERSION:
+            legacy = conn.execute("SELECT source FROM kb_sources WHERE display_name IS NULL").fetchall()
+            for r in legacy:
+                key = str(r["source"])
+                ambiguous = not Path(key).is_absolute()
+                conn.execute(
+                    "UPDATE kb_sources SET display_name = ?, needs_reindex = ? WHERE source = ?",
+                    (key, 1 if ambiguous else 0, key),
+                )
+            conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
     @staticmethod
     def _now() -> str:
@@ -124,47 +184,103 @@ class KnowledgeBase:
             start += step
         return chunks
 
-    def index_file(self, file_path: Path, *, display_name: Optional[str] = None) -> int:
-        """Read, chunk, and index a single text/PDF/Excel file. Returns chunk count."""
+    @staticmethod
+    def _read_text(file_path: Path) -> Optional[str]:
         ext = file_path.suffix.lower()
         if ext in _TEXT_EXTS:
-            text = file_path.read_text(encoding="utf-8", errors="replace")
-        elif ext in _BINARY_EXTS:
+            return file_path.read_text(encoding="utf-8", errors="replace")
+        if ext in _BINARY_EXTS:
             text, _ = parse_binary_document(file_path.name, file_path.read_bytes())
-        else:
-            return 0
+            return text
+        return None
 
+    @staticmethod
+    def _delete_source(conn: sqlite3.Connection, key: str) -> None:
+        conn.execute("DELETE FROM kb_chunks_fts WHERE source = ?", (key,))
+        conn.execute("DELETE FROM kb_vectors WHERE source = ?", (key,))
+        conn.execute("DELETE FROM kb_sources WHERE source = ?", (key,))
+
+    def remove_source(self, source_id: str) -> bool:
+        """Drop one source with its chunks and vectors. Returns whether it existed."""
+        with self._connect() as conn:
+            found = conn.execute("SELECT 1 FROM kb_sources WHERE source = ?", (source_id,)).fetchone()
+            self._delete_source(conn, source_id)
+        return found is not None
+
+    def index_file(self, file_path: Path, *, display_name: Optional[str] = None,
+                   source_id: Optional[str] = None, _root: Optional[tuple[str, str, str]] = None) -> int:
+        """Read, chunk, and index a single text/PDF/Excel file. Returns chunk count.
+
+        The source is keyed by `source_id`, by default the file's resolved absolute path; `display_name` is
+        only what people see. A file that is now empty loses its old chunks and vectors."""
+        text = self._read_text(file_path)
+        if text is None:
+            return 0
+        resolved = str(file_path.resolve())
+        key = source_id or resolved
         chunks = self._chunk_text(text)
         if not chunks:
+            with self._connect() as conn:
+                self._delete_source(conn, key)
             return 0
 
-        source_key = display_name or str(file_path.resolve())
+        shown = display_name or resolved
+        root_id, root_path, rel_path = _root or (None, None, None)
         now = self._now()
         vectors = self._embed_chunks(chunks)
         with self._connect() as conn:
-            conn.execute("DELETE FROM kb_chunks_fts WHERE source = ?", (source_key,))
-            conn.execute("DELETE FROM kb_vectors WHERE source = ?", (source_key,))
+            conn.execute("DELETE FROM kb_chunks_fts WHERE source = ?", (key,))
+            conn.execute("DELETE FROM kb_vectors WHERE source = ?", (key,))
             if vectors:
                 conn.executemany(
                     "INSERT INTO kb_vectors (source, chunk_index, vec) VALUES (?, ?, ?)",
-                    [(source_key, idx, array.array("f", v).tobytes()) for idx, v in enumerate(vectors)],
+                    [(key, idx, array.array("f", v).tobytes()) for idx, v in enumerate(vectors)],
                 )
             conn.executemany(
                 "INSERT INTO kb_chunks_fts (source, chunk_index, content) VALUES (?, ?, ?)",
-                [(source_key, idx, c) for idx, c in enumerate(chunks)],
+                [(key, idx, c) for idx, c in enumerate(chunks)],
             )
             conn.execute(
                 """
-                INSERT INTO kb_sources (source, chunk_count, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(source) DO UPDATE SET chunk_count = excluded.chunk_count, updated_at = excluded.updated_at
+                INSERT INTO kb_sources (source, chunk_count, updated_at, display_name, root_id, root_path,
+                                        rel_path, needs_reindex)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                ON CONFLICT(source) DO UPDATE SET chunk_count = excluded.chunk_count,
+                    updated_at = excluded.updated_at, display_name = excluded.display_name,
+                    root_id = excluded.root_id, root_path = excluded.root_path, rel_path = excluded.rel_path,
+                    needs_reindex = 0
                 """,
-                (source_key, len(chunks), now),
+                (key, len(chunks), now, shown, root_id, root_path, rel_path),
             )
+            if display_name and display_name != key:
+                self._drop_redundant_legacy(conn, display_name, chunks)
         return len(chunks)
 
-    def index_folder(self, folder: Path, *, max_files: int = 500) -> dict[str, int]:
-        """Recursively index supported documents inside `folder`."""
+    @classmethod
+    def _drop_redundant_legacy(cls, conn: sqlite3.Connection, name: str, chunks: list[str]) -> None:
+        """A pre-migration row keyed by this display name whose text is identical to what was just indexed
+        under the new identity holds nothing that is not searchable anyway: drop it. Different text (it may
+        come from another folder with the same name) is kept."""
+        row = conn.execute(
+            "SELECT 1 FROM kb_sources WHERE source = ? AND needs_reindex = 1 AND root_id IS NULL", (name,)
+        ).fetchone()
+        if row is None:
+            return
+        old = [
+            str(r["content"])
+            for r in conn.execute(
+                "SELECT content FROM kb_chunks_fts WHERE source = ? ORDER BY CAST(chunk_index AS INTEGER)", (name,)
+            )
+        ]
+        if old == chunks:
+            cls._delete_source(conn, name)
+
+    def index_folder(self, folder: Path, *, max_files: int = 500) -> dict[str, Any]:
+        """Recursively index supported documents inside `folder`, then reconcile.
+
+        Each file gets an outcome (indexed, emptied, skipped, failed). Only when the scan was complete (no
+        unreadable directory, no file or entry limit hit) are sources of this folder that are no longer on
+        disk dropped, chunks and vectors included. A partial scan deletes nothing and says so."""
         import os
 
         root = folder.expanduser().resolve()
@@ -175,13 +291,23 @@ class KnowledgeBase:
                 f"Refusing to index '{root}' as a whole: pick a project or documents folder instead."
             )
 
+        root_id = root_identity(root)
         files_indexed = 0
         chunks_indexed = 0
+        files_emptied = 0
+        files_skipped = 0
+        failed: list[str] = []
+        walk_errors: list[str] = []
+        seen: set[str] = set()
         scanned = 0
         truncated = False
         wanted = _TEXT_EXTS | _BINARY_EXTS
+
+        def on_walk_error(err: OSError) -> None:
+            walk_errors.append(str(getattr(err, "filename", "") or err))
+
         # os.walk with pruning: ignored/hidden directories are never descended into.
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in os.walk(root, onerror=on_walk_error):
             dirnames[:] = sorted(d for d in dirnames if d not in _IGNORE_DIRS and not d.startswith("."))
             for name in sorted(filenames):
                 scanned += 1
@@ -191,34 +317,71 @@ class KnowledgeBase:
                 p = Path(dirpath) / name
                 if p.suffix.lower() not in wanted:
                     continue
+                rel = p.relative_to(root).as_posix()
+                key = folder_source_id(root_id, rel)
+                # present on disk: whatever happens below, reconciliation must not treat it as removed
+                seen.add(key)
+                # "<folder>/<relative path>" is only the name people see: no absolute home path ends up
+                # in prompts sent to mesh peers, and it is not the key.
+                shown = f"{root.name}/{rel}"
                 try:
-                    if p.stat().st_size > 4 * 1024 * 1024:
+                    if p.stat().st_size > _MAX_FILE_BYTES:
+                        files_skipped += 1  # too big to index now; an older index of it is kept
                         continue
-                    # "<folder>/<relative path>": two indexed folders with a README.md no longer overwrite
-                    # each other, and no absolute home path ends up in prompts sent to mesh peers.
-                    rel = p.relative_to(root).as_posix()
-                    n = self.index_file(p, display_name=f"{root.name}/{rel}")
-                    if n > 0:
-                        files_indexed += 1
-                        chunks_indexed += n
+                    n = self.index_file(p, display_name=shown, source_id=key, _root=(root_id, str(root), rel))
                 except Exception:
+                    failed.append(shown)  # unreadable this time: its previous chunks are kept
                     continue
+                if n > 0:
+                    files_indexed += 1
+                    chunks_indexed += n
+                else:
+                    files_emptied += 1
             if truncated:
                 break
 
-        return {"files_indexed": files_indexed, "chunks_indexed": chunks_indexed, "truncated": int(truncated)}
+        complete = not truncated and not walk_errors
+        removed: list[str] = []
+        if complete:
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT source, display_name FROM kb_sources WHERE root_id = ?", (root_id,)
+                ).fetchall()
+                for r in rows:
+                    if str(r["source"]) not in seen:
+                        self._delete_source(conn, str(r["source"]))
+                        removed.append(str(r["display_name"] or r["source"]))
+
+        return {
+            "files_indexed": files_indexed,
+            "chunks_indexed": chunks_indexed,
+            "truncated": int(truncated),
+            "complete": complete,
+            "partial": not complete,
+            "files_removed": len(removed),
+            "files_emptied": files_emptied,
+            "files_skipped": files_skipped,
+            "files_failed": len(failed),
+            "removed": removed[:_MAX_LISTED],
+            "failed": failed[:_MAX_LISTED],
+            "unreadable_dirs": walk_errors[:_MAX_LISTED],
+        }
 
     def _embed_chunks(self, chunks: list[str]) -> Optional[list[list[float]]]:
         if not self._semantic():
             return None
+        embed = self.embed
+        if embed is None:
+            return None
         try:
-            return self.embed(chunks)
+            return embed(chunks)
         except Exception:
             return None  # keyword search still works; `embed_missing` can fill the vectors in later
 
     def embed_missing(self, *, limit: int = 5000) -> int:
         """Give a vector to chunks indexed before the embedder was available. Returns how many were added."""
-        if not self._semantic():
+        embed = self.embed
+        if embed is None or not self._semantic():
             return 0
         with self._connect() as conn:
             rows = conn.execute(
@@ -230,7 +393,7 @@ class KnowledgeBase:
         done = 0
         for i in range(0, len(rows), 64):
             part = rows[i:i + 64]
-            vecs = self.embed([str(r["content"]) for r in part])
+            vecs = embed([str(r["content"]) for r in part])
             with self._connect() as conn:
                 conn.executemany(
                     "INSERT OR REPLACE INTO kb_vectors (source, chunk_index, vec) VALUES (?, ?, ?)",
@@ -240,6 +403,8 @@ class KnowledgeBase:
         return done
 
     def _semantic_ranking(self, query: str, limit: int) -> list[tuple[str, int, float]]:
+        if self.embed is None:
+            return []
         try:
             qvec = self.embed([query], query=True)[0]
         except Exception:
@@ -268,13 +433,14 @@ class KnowledgeBase:
             return keyword[:top_k]
         fused: dict[tuple[str, int], float] = {}
         for rank, h in enumerate(keyword):
-            fused[(h.source, h.chunk_index)] = fused.get((h.source, h.chunk_index), 0.0) + _KEYWORD_WEIGHT / (_RRF_K + rank + 1)
+            fused[(h.source_id, h.chunk_index)] = fused.get((h.source_id, h.chunk_index), 0.0) + _KEYWORD_WEIGHT / (_RRF_K + rank + 1)
         for rank, (src, idx, _score) in enumerate(meaning):
             fused[(src, idx)] = fused.get((src, idx), 0.0) + 1.0 / (_RRF_K + rank + 1)
         best = sorted(fused.items(), key=lambda kv: kv[1], reverse=True)[:top_k]
-        known = {(h.source, h.chunk_index): h.content for h in keyword}
+        known = {(h.source_id, h.chunk_index): h.content for h in keyword}
         hits: list[KnowledgeHit] = []
         with self._connect() as conn:
+            names = self._display_names(conn, [src for (src, _idx), _s in best])
             for (src, idx), score in best:
                 content = known.get((src, idx))
                 if content is None:
@@ -284,7 +450,8 @@ class KnowledgeBase:
                     if row is None:
                         continue
                     content = str(row["content"])
-                hits.append(KnowledgeHit(source=src, chunk_index=idx, content=content, score=round(score * 1000, 3)))
+                hits.append(KnowledgeHit(source=names.get(src, src), source_id=src, chunk_index=idx,
+                                         content=content, score=round(score * 1000, 3)))
         return hits
 
     def _keyword_search(self, query: str, *, top_k: int = 5) -> list[KnowledgeHit]:
@@ -305,9 +472,11 @@ class KnowledgeBase:
                 """,
                 (fts_query, top_k),
             ).fetchall()
+            names = self._display_names(conn, [str(r["source"]) for r in rows])
         return [
             KnowledgeHit(
-                source=str(r["source"]),
+                source=names.get(str(r["source"]), str(r["source"])),
+                source_id=str(r["source"]),
                 chunk_index=int(r["chunk_index"]),
                 content=str(r["content"]),
                 score=round(-float(r["rank"]), 4),
@@ -315,19 +484,49 @@ class KnowledgeBase:
             for r in rows
         ]
 
+    @staticmethod
+    def _display_names(conn: sqlite3.Connection, keys: list[str]) -> dict[str, str]:
+        unique = list(dict.fromkeys(keys))
+        if not unique:
+            return {}
+        marks = ",".join("?" * len(unique))
+        return {
+            str(r["source"]): str(r["display_name"])
+            for r in conn.execute(
+                f"SELECT source, display_name FROM kb_sources WHERE source IN ({marks}) AND display_name IS NOT NULL",
+                unique,
+            )
+        }
+
     def status(self) -> dict:
         with self._connect() as conn:
             totals = conn.execute("SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks FROM kb_sources").fetchone()
             rows = conn.execute(
-                "SELECT source, chunk_count, updated_at FROM kb_sources ORDER BY updated_at DESC LIMIT 50"
+                """SELECT source, display_name, chunk_count, updated_at, root_id, rel_path, needs_reindex
+                   FROM kb_sources ORDER BY updated_at DESC LIMIT 50"""
             ).fetchall()
             vectors = int(conn.execute("SELECT COUNT(*) FROM kb_vectors").fetchone()[0])
+            stale = int(conn.execute("SELECT COUNT(*) FROM kb_sources WHERE needs_reindex = 1").fetchone()[0])
+        sources = [
+            {
+                # `source` stays the name people see (as before); `source_id` is the stable identity
+                "source": str(r["display_name"] or r["source"]),
+                "source_id": str(r["source"]),
+                "chunk_count": int(r["chunk_count"]),
+                "updated_at": r["updated_at"],
+                "root_id": r["root_id"],
+                "rel_path": r["rel_path"],
+                "needs_reindex": bool(r["needs_reindex"]),
+            }
+            for r in rows
+        ]
         return {
             "files": int(totals["files"]),
             "chunks": int(totals["chunks"]),
             "vectors": vectors,
             "semantic": self._semantic(),
-            "sources": [dict(r) for r in rows],
+            "needs_reindex": stale,
+            "sources": sources,
         }
 
     def clear(self) -> None:

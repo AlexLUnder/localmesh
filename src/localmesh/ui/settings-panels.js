@@ -182,7 +182,7 @@ if (kbIndexForm) {
         showToast(`Indexing failed: ${await errorMessage(res)}`);
       } else {
         const d = await res.json();
-        showToast(`Indexed ${d.files_indexed} files (${d.chunks_indexed} chunks)${d.truncated ? " — limit reached, pick a smaller folder for the rest" : ""}`);
+        showToast(`Indexed ${d.files_indexed} files (${d.chunks_indexed} chunks)${d.files_removed ? `, removed ${d.files_removed} no longer on disk` : ""}${d.truncated ? " — limit reached, pick a smaller folder for the rest" : d.partial ? " — some folders were unreadable, nothing was removed" : ""}`);
         input.value = "";
         if (useKbToggle && !useKbToggle.checked) {
           useKbToggle.checked = true;
