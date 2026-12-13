@@ -75,6 +75,20 @@ share a folder), which restore now works around, and a root fix needs a migratio
 `[[remember: ...]]` marker is visible while the answer streams; a no-hit question on a tiny source can still
 report "ok" because common words match.
 
+## Released: 0.11.0 (milestone 6), media and voice
+
+| Issue | Change | Status |
+|---|---|---|
+| #155 | Photo to clip with aspect and crop, draft and final, stored settings | done (PR #201) |
+| #156 | Lyrics before composing, A/B takes, Keep, Again, Another style | done (PR #203) |
+| #157 | Live voice: numbered chunks, retries, timings, phone test guide | done (PR #202) |
+| #197 | Lend the GPU to other apps from the UI | done (PR #200) |
+
+Verified on the GPU node with real engines: two ACE-Step takes in one group with different seeds, Keep removed
+only the other take; a 9:16 draft clip from a photo (544x960); all test items deleted. Follow-ups, not blocking:
+POST `/api/voice/stats` accepts any signed-in user (admin-only would be stricter); a retried chunk can be counted
+twice in the stats; a forwarded clip does not yet carry the crop to the peer's library item.
+
 ## For the owner
 
 Things only the owner can do; work does not wait for them.
@@ -104,12 +118,13 @@ Things only the owner can do; work does not wait for them.
   menu, Fold closed and opened.
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
+- 0.11.0 on the phone, Fold closed and opened: the voice test in `docs/VOICE_TEST.md`; the music studio (lyrics,
+  A/B, Keep) and a judgement of the two takes; the photo-to-clip sheet and crop; Settings → GPU → Lend and Resume.
 
 ## Later releases
 
 | Milestone | Issues |
 |---|---|
-| 0.11.0 | #155-#157, #197 (lend the GPU to other apps from the UI) |
 | 1.0.0 | #158-#160 |
 
 ## Log
@@ -162,3 +177,4 @@ Things only the owner can do; work does not wait for them.
   matched; on the entry node a project with a source and a memory item was exported and restored on a fresh
   second install (project, source indexed, memory equal; a second restore adds nothing; no token or home path in
   the archive; test data deleted). Backups `pre-0.10.0c/d/e-*`.
+- 2026-12-13: 0.11.0 released (#155-#157, #197); deployed on both nodes after backups; real A/B music and photo-to-clip check on the GPU node.
