@@ -427,6 +427,12 @@ export function initVoice(helpers) {
     u.live.end().then((r) => {
       if (!r.id) return; // it never started on the node: already said
       meter.sent(u.mt, r);
+      // retries can hold the end for seconds: if the person has started a new sentence meanwhile, this one is not
+      // answered (it would play over them and be saved after the new question)
+      if (hf.utter && hf.utter !== u) {
+        meter.finish(u.mt, "cancelled");
+        return;
+      }
       if (tooShort) { // not sent as a turn; a barge-in that was only a noise still counts as a false one
         meter.finish(u.mt, "too_short");
         if (u.mt.bargeIn) reportTurn(u.mt);
