@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from localmesh import api as api_mod
+from localmesh import chat_context
 from localmesh.api import create_app, project_instructions_context
 from localmesh.orchestrator.profiles import get_work_profile
 from localmesh.storage.db import SessionStore
@@ -193,7 +193,7 @@ def test_rows_are_deleted_with_the_chat_with_the_project_and_on_rewind(tmp_path:
 
 
 def test_the_length_cap_cuts_on_a_word_and_says_truncated(monkeypatch) -> None:
-    monkeypatch.setattr(api_mod, "PROJECT_INSTRUCTIONS_PROMPT_MAX", 50)
+    monkeypatch.setattr(chat_context, "PROJECT_INSTRUCTIONS_PROMPT_MAX", 50)
     text = "parola " * 20
     block, row = project_instructions_context({"project_id": "p_1", "name": "X", "instructions": text})
     assert row is not None and row["status"] == "truncated"
