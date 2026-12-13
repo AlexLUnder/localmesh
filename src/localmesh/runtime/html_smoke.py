@@ -96,7 +96,7 @@ def smoke_test_html(content: str, *, settle_ms: int = 2500, play_ms: int = 2500,
         f'srcdoc="{html_mod.escape(_with_shim(content), quote=True)}"></iframe></body></html>'
     )
     # Loaded from a temp file, not page.set_content(): Edge/Chrome 158 on Windows close the page when a
-    # sandboxed srcdoc iframe is written into about:blank (seen on omen); a file:// host works everywhere.
+    # sandboxed srcdoc iframe is written into about:blank (seen on gpu-node); a file:// host works everywhere.
     tmpdir = tempfile.mkdtemp(prefix="localmesh_smoke_")
     host_file = Path(tmpdir) / "host.html"
     host_file.write_text(host, encoding="utf-8")

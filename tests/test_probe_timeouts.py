@@ -1,5 +1,5 @@
 """Probes of services on this machine give up on the connection quickly (Windows retries a refused localhost
-connection for ~2 s, which made /health take ~3 s on omen whenever a local service was off)."""
+connection for ~2 s, which made /health take ~3 s on gpu-node whenever a local service was off)."""
 
 from __future__ import annotations
 
@@ -60,7 +60,7 @@ def test_an_online_peer_is_refreshed_in_the_background(monkeypatch) -> None:
 
     from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerHealth
 
-    peer = MeshPeer(name="omen", url="http://100.96.72.125:8000", engine="localmesh", tier=3)
+    peer = MeshPeer(name="gpu-node", url="http://100.96.72.125:8000", engine="localmesh", tier=3)
     mesh = MeshCoordinator(peers=[peer])
     probed = threading.Event()
     slow = threading.Event()
@@ -72,7 +72,7 @@ def test_an_online_peer_is_refreshed_in_the_background(monkeypatch) -> None:
 
     monkeypatch.setattr(mesh, "probe_peer", probe)
     mesh._health_cache = {f"{peer.name}|{peer.base_url}": PeerHealth(
-        name="omen", url=peer.base_url, online=True, active_jobs=1, checked_at=_time.time() - 20)}
+        name="gpu-node", url=peer.base_url, online=True, active_jobs=1, checked_at=_time.time() - 20)}
     t0 = _time.perf_counter()
     h = mesh.cached_health(peer)
     assert h.active_jobs == 1 and _time.perf_counter() - t0 < 0.5  # last seen, no waiting

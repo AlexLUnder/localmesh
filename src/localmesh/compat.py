@@ -146,7 +146,7 @@ def _user_parts_to_content(parts: list[dict[str, Any]]) -> Any:
 
 #: Claude Code puts "x-anthropic-billing-header: cc_version=2.1.332.<random>; ..." as the FIRST system block of
 #: every request. It changes each time, so the prompt prefix changed at its very start and llama.cpp re-read the
-#: whole conversation every turn (22K tokens: ~4.5 s per turn on omen instead of a fraction of a second).
+#: whole conversation every turn (22K tokens: ~4.5 s per turn on gpu-node instead of a fraction of a second).
 _BILLING_HEADER = "x-anthropic-billing-header:"
 
 

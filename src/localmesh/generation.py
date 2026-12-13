@@ -100,7 +100,7 @@ def register(app: Any, ctx: Any) -> None:
                 return _UpstreamError(503, f"The GPU is in use by the alternate model, so {label} is paused. Retry in about 30 s.",
                                       err_type="gpu_turn", extra={"holder": holder, "model": label, "retry_after_s": 30})
             if holder != "llm" and holder is not None and ctx.gov.holder_busy():
-                # another job is working on the card: say so at once (the phone shows "Omen busy")
+                # another job is working on the card: say so at once (the phone shows "GPU node busy")
                 retry = 300 if holder == "video" else 90 if holder == "music" else 60
                 label = next(iter(ctx.external_map.values())).label
                 return _UpstreamError(503, f"The GPU is in use by {holder}, so {label} is paused. Retry in about {retry} s.",
@@ -495,7 +495,7 @@ def register(app: Any, ctx: Any) -> None:
 
     def _effective_budget():
         """This node's budget, raised to the one of the stronger mesh peer that will write the answers (a small
-        node in front of omen remembered only ~1.6K tokens of chat). Applied to the conversation memory."""
+        node in front of gpu-node remembered only ~1.6K tokens of chat). Applied to the conversation memory."""
         budget = _local_budget()
         pref = ctx.mesh_coord.preferred_node.lower()
         if pref != "local":

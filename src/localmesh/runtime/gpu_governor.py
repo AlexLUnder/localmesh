@@ -1141,7 +1141,7 @@ class OllamaJanitor:
 
 def split_command(cmd: str, *, windows: Optional[bool] = None) -> list[str]:
     """A command line as argv. On Windows backslashes are path separators (non-POSIX split), and the quotes
-    that group a task name like "\\LivingTable\\LT turn stop" must not reach the program."""
+    that group a task name like "\\MyApps\\LLM stop" must not reach the program."""
     win = sys.platform.startswith("win") if windows is None else windows
     argv = shlex.split(cmd, posix=not win)
     if win:

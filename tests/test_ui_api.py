@@ -579,7 +579,7 @@ def test_a_small_node_adopts_the_memory_of_the_stronger_peer_that_answers(tmp_pa
 
     from localmesh.mesh.coordinator import MeshCoordinator, MeshPeer, PeerHealth
 
-    peer = MeshPeer(name="omen", url="http://100.96.72.125:8000", engine="localmesh", tier=3)
+    peer = MeshPeer(name="gpu-node", url="http://100.96.72.125:8000", engine="localmesh", tier=3)
     mesh = MeshCoordinator(peers=[peer])
     big = {"max_history_chars": 61440, "max_doc_chars": 46080, "max_turns": 24, "handoff_token_budget": 8192,
            "max_output_tokens": 32768}

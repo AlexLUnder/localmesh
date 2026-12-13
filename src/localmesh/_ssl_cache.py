@@ -2,7 +2,7 @@
 
 httpx builds a new SSL context (and reads certifi's CA bundle) for every `httpx.Client`, and every module-level
 `httpx.get/post/stream` call creates a client. On Windows reading the bundle takes about 0.3 s (4 ms on Linux),
-so each status probe, each request to the chat model and each mesh call paid it: on omen LocalMesh added about
+so each status probe, each request to the chat model and each mesh call paid it: on gpu-node LocalMesh added about
 0.3-0.6 s to every chat and its /health took 1-3 s. The default context (verify=True, no client certificate,
 no SSL_CERT_FILE/SSL_CERT_DIR override) is built once and shared; anything else goes to httpx unchanged.
 An SSLContext is safe to share between threads once configured.

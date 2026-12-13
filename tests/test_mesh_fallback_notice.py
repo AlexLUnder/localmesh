@@ -1,4 +1,4 @@
-"""A step meant for a mesh peer that runs locally instead must say so (the Mac -> omen 401 case)."""
+"""A step meant for a mesh peer that runs locally instead must say so (the Mac -> gpu-node 401 case)."""
 
 from __future__ import annotations
 

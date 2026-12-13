@@ -6,7 +6,7 @@ would not fit next to it on a 24 GB card, so LocalMesh sends those roles to the 
 While the endpoint answers /health, the catalog models built on that GGUF cost no local memory and are
 never started or stopped by LocalMesh; when it is down, LocalMesh falls back to its own llama-server.
 
-Pauses: another job may stop the service on purpose for a while (on omen, FLUX image turns stop Qwen4 and
+Pauses: another job may stop the service on purpose for a while (on gpu-node, FLUX image turns stop Qwen4 and
 leave a marker file). With --external-pause FILE, while that file exists (or the server answers 503 because
 it is still loading) the server counts as *paused*: LocalMesh waits for it instead of falling back to the
 small models that fit next to the GPU job.
@@ -240,7 +240,7 @@ def local_reservation_gb(servers: dict[str, ExternalServer], registry: ModelRegi
     """GPU memory to leave to external servers that run on THIS machine and are up or paused.
 
     A snapshot of the free VRAM is not enough: a llama-server with lazy/mmap loading holds little right after
-    a restart and grows to its full size as it is used. Seen on omen: after a restart of the external Qwen4,
+    a restart and grows to its full size as it is used. Seen on gpu-node: after a restart of the external Qwen4,
     LocalMesh measured 22 GB "free", then loaded a 26B model beside it and both slowed down."""
     total = 0.0
     seen: set[int] = set()

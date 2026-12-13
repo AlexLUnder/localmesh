@@ -347,7 +347,7 @@ def test_mesh_state_with_peer_tokens_is_owner_only(tmp_path):
     import os
     import stat
 
-    coord = MeshCoordinator(peers=[MeshPeer(name="omen", url="http://100.96.72.125:8000", api_key="secret-token")])
+    coord = MeshCoordinator(peers=[MeshPeer(name="gpu-node", url="http://100.96.72.125:8000", api_key="secret-token")])
     path = tmp_path / "mesh_state.json"
     coord.save_state(path)
     if os.name == "posix":

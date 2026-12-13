@@ -105,7 +105,7 @@ def _busy_4090(cls=None, override_tier=None):
 
 
 def test_api_reports_gpu_status_and_drops_the_misleading_busy_warning(tmp_path: Path, monkeypatch, worker) -> None:
-    """omen: the 'other app' holding the card is the Qwen4 service LocalMesh itself uses -> no 'smaller models' warning."""
+    """gpu-node: the 'other app' holding the card is the Qwen4 service LocalMesh itself uses -> no 'smaller models' warning."""
     from fastapi.testclient import TestClient
 
     from localmesh import api as api_mod
