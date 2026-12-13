@@ -10,10 +10,11 @@ import { lazyImage, libFileUrl, needsAuth, onDemandMedia } from "/assets/library
 import { decorateSong } from "/assets/music-studio.js";
 import { state } from "/assets/state.js";
 import { renderAttachments } from "/assets/attachments.js";
+import { pendingModelPrefs, setOpenChatModel, settlePendingModel } from "/assets/chat-model.js";
 import {
   appShell, canvas, chatMediaPool, citations, drafts, feedInner, guardRunActive, hideResend, home_,
-  pendingModelPrefs, profileSelect, projects, promptInput, releaseChatMedia, scrollFeedToBottom, sessionList,
-  setEmptyState, setOpenChatModel, settlePendingModel, showToast, updateContextMeter,
+  profileSelect, projects, promptInput, releaseChatMedia, scrollFeedToBottom, sessionList, setEmptyState,
+  showToast, updateContextMeter,
 } from "/assets/app.js";
 
 function renderSessions() {

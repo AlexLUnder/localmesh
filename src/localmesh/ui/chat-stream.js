@@ -13,12 +13,12 @@ import { state } from "/assets/state.js";
 import {
   createUserMessage, loadSessions, rememberSession, renderModelNotice, restoreSession,
 } from "/assets/chat-history.js";
+import { pendingModelPrefs, renderWorkModeChip, settlePendingModel } from "/assets/chat-model.js";
 import {
   bumpContextMeter, canvas, citations, deepThinkToggle, feedInner, hideResend, loadDiagnostics,
-  loadOnDeviceModel, media, offerResend, onDevice, onDeviceToggle, pendingModelPrefs, presetSelect,
-  profileSelect, projects, renderThroughputSpark, renderWorkModeChip, ROLE_FRIENDLY, scrollFeedToBottom, sendBtn,
-  sendPrompt, setChatTitle, setEmptyState, settlePendingModel, showToast, updateContextMeter, useKbToggle,
-  useRouterModel, webSearchToggle,
+  loadOnDeviceModel, media, offerResend, onDevice, onDeviceToggle, presetSelect, profileSelect, projects,
+  renderThroughputSpark, ROLE_FRIENDLY, scrollFeedToBottom, sendBtn, sendPrompt, setChatTitle, setEmptyState,
+  showToast, updateContextMeter, useKbToggle, useRouterModel, webSearchToggle,
 } from "/assets/app.js";
 
 // Throttled live Markdown rendering: re-render at most every ~90 ms instead of rebuilding the
