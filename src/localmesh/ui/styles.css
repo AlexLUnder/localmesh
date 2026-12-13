@@ -1461,6 +1461,9 @@ textarea:focus { outline: none; }
   animation: breathe 0.85s infinite;
 }
 .err-box { color: var(--err); font-size: var(--fs-base); }
+/* an answer that did not complete: why, and Retry (the question was kept) */
+.interrupted-note { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; color: var(--warn); font-size: var(--fs-sm); }
+.interrupted-note .interrupted-retry { color: var(--text); }
 
 /* Right-Side Artifacts Canvas */
 .canvas-pane {

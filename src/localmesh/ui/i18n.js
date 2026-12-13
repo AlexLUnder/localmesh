@@ -1338,6 +1338,11 @@ const IT = {
   // ---- Toasts & dialogs
   "Response copied": "Risposta copiata",
   "Regeneration did not finish: the previous answer is kept": "Rigenerazione non completata: la risposta precedente resta",
+  // an answer that did not complete: the question is kept (zero lost turns)
+  "Answer stopped before it was complete.": "Risposta fermata prima di essere completa.",
+  "Answer not completed:": "Risposta non completata:",
+  "Answer interrupted: LocalMesh stopped before it was complete.": "Risposta interrotta: LocalMesh si è fermato prima che fosse completa.",
+  "Not completed": "Non completata",
   "Answer ready, but it could not be saved in the chat. Copy it if you need it.": "Risposta pronta, ma non è stato possibile salvarla nella chat. Copiala se ti serve.",
   "Code copied to clipboard": "Codice copiato",
   "Copy failed: clipboard unavailable": "Copia non riuscita: appunti non disponibili",

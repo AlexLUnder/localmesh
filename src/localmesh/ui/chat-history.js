@@ -2,7 +2,7 @@
 // restored into the feed, the last open chat remembered across reloads, and a new chat started (in a project or not).
 import { apiFetch } from "/assets/api.js";
 import { escapeHtml, renderMarkdown } from "/assets/canvas.js";
-import { appendArtifactCards, createBotMessageCard } from "/assets/chat-stream.js";
+import { appendArtifactCards, createBotMessageCard, markInterrupted } from "/assets/chat-stream.js";
 import { t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
 import { announce } from "/assets/layout.js";
@@ -77,11 +77,13 @@ export async function restoreSession(sid, { keepTyped = false } = {}) {
 
   releaseChatMedia();
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
-  state.chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
+  // the answer being written now is not part of the chat yet: the live run's card takes its place (attachToLiveRun)
+  state.chatTranscript = (data.messages || []).filter((m) => !m.in_progress).map((m) => ({ role: m.role, content: m.content }));
   setEmptyState(data.messages.length ? "none" : "block");
 
   // restored turns get the same message cards (and actions) as live ones
   let lastPrompt = "";
+  let lastUserEl = null;
   const stamp = (el, m) => { const ts = Date.parse(m.created_at || ""); if (!Number.isNaN(ts)) el.dataset.ts = String(ts / 1000); return el; };
   // data-msg-index: the message's position in the chat, where a search result opens it
   data.messages.forEach((m, msgIndex) => {
@@ -90,8 +92,10 @@ export async function restoreSession(sid, { keepTyped = false } = {}) {
       const userEl = stamp(createUserMessage(m.content), m);
       userEl.dataset.msgIndex = String(msgIndex);
       feedInner.appendChild(userEl);
+      lastUserEl = userEl;
       return;
     }
+    if (m.in_progress) return; // still being written: shown by the live run, not as an interrupted answer
     const card = createBotMessageCard(lastPrompt);
     card.botEl.querySelector(".status-ribbon")?.remove();
     card.timeline.remove();
@@ -110,6 +114,12 @@ export async function restoreSession(sid, { keepTyped = false } = {}) {
       appendArtifactCards(card.answerEl, m.artifacts);
     }
     if (m.telemetry && m.telemetry.model) renderModelNotice(card.botEl, card.answerEl, m.telemetry.model, true);
+    const cut = m.telemetry && m.telemetry.interrupted;
+    if (cut) {
+      // the question was kept, its answer did not complete: why, and Retry (the server replaces this exchange)
+      markInterrupted(card, { prompt: lastPrompt, userEl: lastUserEl, reason: cut.reason, error: cut.error,
+        retry: msgIndex === data.messages.length - 1 });
+    }
     card.botEl.dataset.msgIndex = String(msgIndex);
     feedInner.appendChild(stamp(card.botEl, m));
     if (!media) citations.decorate(card, { sid: data.session_id, messageId: m.id, context: m.context, hasContext: m.has_context });

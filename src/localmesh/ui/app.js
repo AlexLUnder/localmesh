@@ -1599,7 +1599,9 @@ async function failedTurnOnServer(p) {
     if (!res.ok) return "";
     const msgs = (await res.json()).messages || [];
     const n = msgs.length;
-    return n >= 2 && msgs[n - 2].role === "user" && msgs[n - 2].content === p.text && msgs[n - 1].role === "assistant" ? "saved" : "";
+    // an answer marked as interrupted is the question kept without its answer: sending it again replaces it
+    const answered = n >= 2 && msgs[n - 1].role === "assistant" && !(msgs[n - 1].telemetry || {}).interrupted;
+    return answered && msgs[n - 2].role === "user" && msgs[n - 2].content === p.text ? "saved" : "";
   } catch (_) {
     return "";
   }
