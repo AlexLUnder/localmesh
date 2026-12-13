@@ -3978,6 +3978,65 @@
     "summary": "Jobs Overview"
    }
   },
+  "/api/jobs/estimates": {
+   "get": {
+    "description": "The newest finished media jobs that were shown an estimate (D12): the interval shown, what each really\ntook in its terms, and whether that fell inside. What scripts/measure_gpu_queue.py scores.",
+    "operationId": "job_estimates_api_jobs_estimates_get",
+    "parameters": [
+     {
+      "in": "query",
+      "name": "limit",
+      "required": false,
+      "schema": {
+       "default": 10,
+       "title": "Limit",
+       "type": "integer"
+      }
+     },
+     {
+      "in": "query",
+      "name": "kind",
+      "required": false,
+      "schema": {
+       "anyOf": [
+        {
+         "type": "string"
+        },
+        {
+         "type": "null"
+        }
+       ],
+       "title": "Kind"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "additionalProperties": true,
+         "title": "Response Job Estimates Api Jobs Estimates Get",
+         "type": "object"
+        }
+       }
+      },
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Job Estimates"
+   }
+  },
   "/api/jobs/{kind}/{job_id}": {
    "get": {
     "description": "One job in one shape, for a node that forwarded it here (#151): state (job log words), the current phase,\nprogress, Stop, error, and its files in the library (id, name, size) once it is over. Peer scope: only the\njobs that node started.",
