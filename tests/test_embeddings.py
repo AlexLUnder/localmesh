@@ -97,3 +97,26 @@ def test_embedder_sends_query_instruction_and_cuts_vectors(tmp_path: Path, monke
     full, _ = emb.embed(["doc"], dims=0)
     assert math.isclose(sum(x * x for x in full[0]), 1.0) and len(full[0]) == 3
     assert seen[1] == ["doc"]
+
+
+class _DownEmbedder:
+    """An embedder whose server cannot start: every call raises EmbedderUnavailable."""
+
+    def available(self) -> bool:
+        return True
+
+    def model(self):
+        return None
+
+    def embed(self, *a, **k):
+        from localmesh.runtime.embedder import EmbedderUnavailable
+
+        raise EmbedderUnavailable("The embedding server did not start in 90 s.")
+
+
+def test_an_unavailable_embedder_is_a_503_not_a_500(tmp_path: Path) -> None:
+    app = create_app(mock=True, db_path=tmp_path / "db.sqlite")
+    app.state.ctx.embedder = _DownEmbedder()
+    client = TestClient(app, raise_server_exceptions=False)
+    r = client.post("/v1/embeddings", json={"input": "hello"})
+    assert r.status_code == 503 and "did not start" in r.json()["error"]["message"]

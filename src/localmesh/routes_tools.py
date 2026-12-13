@@ -16,6 +16,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
+from localmesh.runtime.embedder import EmbedderUnavailable
 from localmesh import media_chat
 from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest, ProjectItemRequest
 from localmesh.compat import anthropic_error, openai_error
@@ -1051,7 +1052,7 @@ def register(app, ctx) -> None:
             raise HTTPException(status_code=400, detail="Download the embedding model first (System -> Models).")
         try:
             added = ctx.kb.embed_missing()
-        except ctx.EmbedderUnavailable as exc:
+        except EmbedderUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"status": "ok", "embedded": added, **ctx.kb.status()}
 
