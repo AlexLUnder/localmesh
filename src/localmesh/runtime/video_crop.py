@@ -196,9 +196,18 @@ class ReferenceStore:
             return ref
         except FileNotFoundError:
             pass
+        except PermissionError:  # Windows: being replaced by another put of the same photo this instant
+            return ref
         tmp = self.root / f".{ref}.{secrets.token_hex(4)}.tmp"  # two puts of one photo never share a temp file
         tmp.write_bytes(data)
-        os.replace(tmp, path)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            # Windows: another put of the same photo is replacing it right now; same content, so theirs is ours
+            tmp.unlink(missing_ok=True)
+            if not path.is_file():
+                raise
+            return ref
         self._prune()
         return ref
 
