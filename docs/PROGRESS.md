@@ -125,7 +125,7 @@ Things only the owner can do; work does not wait for them.
 
 | Milestone | Issues |
 |---|---|
-| 1.0.0 | #158-#160 (#158 one update channel and clean-install CI: in review) |
+| 1.0.0 | #158-#160 (#158 one update channel and clean-install CI: in review); Documents measure: eval set and runner ([MEASURES_DOCUMENTS.md](MEASURES_DOCUMENTS.md)), real run on the GPU node pending |
 
 ## Log
 

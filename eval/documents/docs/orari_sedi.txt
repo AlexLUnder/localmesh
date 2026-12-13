@@ -1,0 +1,9 @@
+ORARI DELLE SEDI - Cooperativa Lumen Verde (dati di prova inventati)
+
+Sede di Borgo Ventoso: dal lunedì al venerdì dalle 8:30 alle 17:30. Chiusa il sabato e la domenica.
+
+Magazzino di Colle Abete: dal lunedì al sabato dalle 7:00 alle 14:00.
+
+Punto vendita di Riva Salice: dal martedì alla domenica dalle 10:00 alle 19:00. Chiuso il lunedì.
+
+Durante la settimana di Ferragosto tutte le sedi restano chiuse, tranne il servizio di assistenza telefonica.

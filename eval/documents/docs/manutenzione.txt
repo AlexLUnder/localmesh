@@ -1,0 +1,8 @@
+PIANO DI MANUTENZIONE DELLE MACCHINE - reparto produzione (dati di prova inventati)
+
+Saldatrice SX-3: controllo ogni 250 ore di lavoro. Ultimo controllo eseguito il 4 novembre 2025.
+Taglierina laser TL-9: pulizia delle lenti ogni settimana, sostituzione del filtro ogni 6 mesi.
+Banco di collaudo BC-2: taratura annuale, eseguita da Strumenti Pievella.
+
+In caso di guasto della taglierina laser TL-9 si chiama l'interno 214.
+Il registro delle manutenzioni è conservato nell'armadio grigio del reparto produzione.
