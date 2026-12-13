@@ -51,14 +51,22 @@ owner goes under "For the owner" below, and work moves to the next issue.
 | #146 | Idempotent resubmit and Stop requested/confirmed/failed | done (PR #177) |
 | #147 | Job phases timed separately, estimates only when measured | done (PR #175) |
 
-## Next: 0.9.0 (milestone 4), one mesh
+## Released: 0.9.0 (milestone 4), one mesh
 
 | Issue | Change | Status |
 |---|---|---|
-| #148 | Node capability catalogue (functions, limits, readiness, protocol version) | in review |
-| #149 | Per-chat model preference separate from the node default; Auto always available | in review |
-| #150 | Route preview before sending; offline forced node handled | in review |
-| #151 | Forward media jobs to an allowed GPU node, result findable from the entry node | next |
+| #148 | Node capability catalogue (functions, limits, readiness, protocol version) | done (PR #180) |
+| #149 | Per-chat model preference separate from the node default; Auto always available | done (PR #179) |
+| #150 | Route preview before sending; offline forced node handled | done (PR #180) |
+| #151 | Forward media jobs to an allowed GPU node, result findable from the entry node | done (PR #181) |
+
+## Next: 0.10.0 (milestone 5), projects
+
+| Issue | Change | Status |
+|---|---|---|
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results | design |
+| #153 | Cited sources with openable excerpts; Context used panel | design |
+| #154 | Export archive with manifest and hashes; restore tested on a second install | design |
 
 ## For the owner
 
@@ -69,6 +77,11 @@ Things only the owner can do; work does not wait for them.
 - 0.8.0 on real media: start a video or a song, restart the GPU node mid-render, check "Interrupted · Retry" and
   that Retry renders once; press Stop on a running video and check it ends as "stopped" (the restart path was
   verified on the GPU node with a 3D part job).
+- 0.9.0 on the phone: Settings → Network and devices (forwarding selects) and the route line "On gpu-node"
+  with a real peer, Fold closed and opened; the per-chat model chip.
+- 0.9.0 media forwarding with real renders: image, video and song from the entry node to the GPU node. Verified
+  end to end with a 3D part (made on the GPU node, copied into the entry library); the image test could not run
+  because the GPU node's image worker (a service of another project) was not running, and it was left alone.
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
 
@@ -76,7 +89,6 @@ Things only the owner can do; work does not wait for them.
 
 | Milestone | Issues |
 |---|---|
-| 0.10.0 | #152-#154 |
 | 0.11.0 | #155-#157 |
 | 1.0.0 | #158-#160 |
 
@@ -97,3 +109,10 @@ Things only the owner can do; work does not wait for them.
   reviews (no blockers) found a governor stall on a locked jobs.db, liveness fooled by clock steps, Retry
   duplicating chat messages, keys poisoned by failures and stale Stop timers; all fixed before merge. Verified on
   the GPU node: a part job cut by a restart came back as interrupted and Retry ran once.
+- 2026-12-13: 0.9.0 landed (#179-#181): node catalogue and route preview, per-chat model, media forwarding (D8).
+  Independent reviews found two GPU deadlocks in the per-chat model (an image with an alternate model, a drain
+  after the turn limit), a cool-down blaming the wrong model, double switches for API images, and in forwarding a
+  job stuck after a restart during Retry copy, peer calls under the global key lock and a peer-token scope that
+  was too wide; all fixed before merge. Verified on both nodes: a chat on the alternate model answered and the
+  GPU went back to the main model; a part forwarded from the entry node to the GPU node came back into the entry
+  library (test items deleted, forwarding left off). Verified backups `pre-0.9.0a/b/c-*` on both nodes.

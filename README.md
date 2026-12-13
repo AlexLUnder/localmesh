@@ -14,6 +14,24 @@ in Settings), and downloads of models and the engine.
 
 ---
 
+## Highlights (v0.9.0)
+
+One mesh ([1.0 plan](docs/PLAN_1.0.md), milestone 4).
+
+- **Every node says what it can do.** Each LocalMesh publishes a catalogue of its functions (chat models,
+  images, video, music, parts, speech), limits, readiness and protocol version; the other nodes read it with
+  their own token to decide where work runs.
+- **See where a message will run before sending it.** The route line under the composer says "Here", "On
+  gpu-node" or why it cannot run; a forced node that is offline is refused with the same words, never silently
+  replaced.
+- **Each chat keeps its own model.** Pick a model for one chat from the composer chip; Auto is always there and
+  the node default does not change. The chat holds the GPU for its whole message, so it never switches models
+  in the middle; a model that cannot load or read images falls back to Auto and says so.
+- **Media made on the GPU node, found on this one.** When the owner allows it (per node and per kind, off by
+  default), images, video, songs and parts are made on the GPU node and copied back: one job, one library item,
+  one chat link, with progress, Stop, Retry and "Retry copy" if the copy fails. Peer tokens only see the jobs
+  they started.
+
 ## Highlights (v0.8.0)
 
 Long jobs you can trust ([1.0 plan](docs/PLAN_1.0.md), milestone 3).
