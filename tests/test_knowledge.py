@@ -34,7 +34,7 @@ def test_knowledge_base_indexes_folder_and_ranks_bm25(tmp_path: Path) -> None:
     assert len(hits) >= 1
     assert hits[0].source == "notes/architecture.md"
 
-    ctx = kb.format_context("pecorino carbonara")
+    ctx = kb.format_context("pecorino carbonara").text
     assert "recipes.txt" in ctx
     assert "guanciale" in ctx
 

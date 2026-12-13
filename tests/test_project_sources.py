@@ -538,7 +538,7 @@ def test_a_folder_inside_the_data_folder_and_links_into_it_are_never_read(tmp_pa
     except (OSError, NotImplementedError):
         pytest.skip("symlinks not available here")
     assert kb.index_folder(docs)["files_indexed"] == 1
-    assert "segreto" not in kb.format_context("segreto peers")
+    assert "segreto" not in kb.format_context("segreto peers").text
 
 
 def test_linking_a_folder_that_is_already_gone_is_missing_not_ready(tmp_path) -> None:
