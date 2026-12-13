@@ -259,3 +259,13 @@ def test_the_text_kept_with_a_stopped_answer_is_cleaned_as_a_saved_answer(tmp_pa
     pipeline.run = stopped
     assert "cancelled" in _turn(client, "Domanda")
     assert _messages(client)[1]["content"] == "Risposta parziale"  # the proposal marker is never saved
+
+
+def test_an_answer_completing_as_localmesh_stops_lands_in_its_mark(tmp_path) -> None:
+    store = SessionStore(tmp_path / "db.sqlite")
+    pending = store.begin_turn("s", "q", run_id="r1", title="q")
+    assert store.mark_interrupted(pending, "restart", partial="so far") is True  # the stop marked it first
+    store.save_turn("s", "q", "the whole answer", title="q", pending=pending)
+    msgs = store.get_session("s")["messages"]
+    assert [(m["role"], m["content"]) for m in msgs] == [("user", "q"), ("assistant", "the whole answer")]
+    assert not is_interrupted(msgs[1]["telemetry"])

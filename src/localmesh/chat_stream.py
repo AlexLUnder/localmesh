@@ -159,6 +159,7 @@ def iter_pipeline_sse(
                                        profile=work_profile.id, project_id=(project or {}).get("project_id"))
         except Exception:
             _log.warning("could not keep the question of chat %s before its answer", req.session_id, exc_info=True)
+    began = pending  # the answer is written into this mark even if a stop marked it meanwhile (same run id)
     step_text = {"index": -1, "text": ""}  # the text of the step being written (what an interrupted mark keeps)
     interrupt_lock = threading.Lock()
 
@@ -345,7 +346,7 @@ def iter_pipeline_sse(
             if store is not None and req.session_id:
                 try:
                     with interrupt_lock:
-                        mark, pending = pending, None  # the answer takes the mark's place (or the save fails)
+                        pending = None  # the answer takes the mark's place (or the save fails): no later mark
                     replaced = store.save_turn(
                         req.session_id,
                         req.prompt,
@@ -360,7 +361,7 @@ def iter_pipeline_sse(
                         project_id=(project or {}).get("project_id"),
                         context=context_rows,
                         saved_ids=saved_ids,
-                        pending=mark,
+                        pending=began,
                         **save_pref,
                     )
                     saved = True
@@ -369,9 +370,9 @@ def iter_pipeline_sse(
                 except Exception as exc:
                     _log.exception("could not save the chat turn to the session store")
                     saved, save_error = False, f"{type(exc).__name__}: {exc}"[:300]
-                    if mark is not None:  # the question stays, said as not completed (when the store lets us)
+                    if began is not None:  # the question stays, said as not completed (when the store lets us)
                         with interrupt_lock:
-                            pending = mark
+                            pending = began
                         _interrupt("error", save_error, final_answer)
             # a memory proposal (#152): kept pending, saved as an item only if the person accepts it
             memory_proposal: Optional[dict] = None
