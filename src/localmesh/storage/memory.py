@@ -36,7 +36,12 @@ MEMORY_PROPOSALS_MAX = 20
 
 _ENABLED_KEY = "enabled"
 #: what the model appends to propose an item (the Italian and the English word, any case)
-_PROPOSAL_RE = re.compile(r"\[\[\s*(?:ricorda|remember)\s*:\s*(.*?)\s*\]\]", re.IGNORECASE | re.DOTALL)
+#: the proposal line: one line, at the very end of the answer, of bounded length (a marker inside code or prose, or
+#: one spanning lines, is never touched; bounded so a hostile answer cannot make the match slow)
+_PROPOSAL_RE = re.compile(r"(?:^|\n)[ \t]*\[\[[ \t]*(?:ricorda|remember)[ \t]*:[ \t]*([^\]\n]{0,2000}?)[ \t]*\]\][ \t]*\Z",
+                          re.IGNORECASE)
+#: an answer cut off in the middle of its proposal line (max tokens): the half line is dropped, never shown
+_PROPOSAL_CUT_RE = re.compile(r"\n[ \t]*\[\[[ \t]*(?:ricorda|remember)[ \t]*:[^\n\]]{0,2000}\Z", re.IGNORECASE)
 _ZERO_WIDTH_RE = re.compile("[​-‍﻿]")
 
 
@@ -68,11 +73,13 @@ def text_key(text: str) -> str:
 def extract_proposal(answer: str) -> tuple[str, Optional[str]]:
     """The answer without any `[[ricorda: …]]` line, and the text of the last one (None if there is none or it is
     empty or too long). Always strip, even when the text is dropped: the marker is never shown or saved."""
-    found = [clean_memory_text(m.group(1)) for m in _PROPOSAL_RE.finditer(answer or "")]
-    if not found:
-        return answer, None
-    cleaned = _PROPOSAL_RE.sub("", answer).rstrip()
-    text = found[-1]
+    body = (answer or "").rstrip()
+    m = _PROPOSAL_RE.search(body)
+    if not m:
+        cut = _PROPOSAL_CUT_RE.search(body)
+        return (body[:cut.start()].rstrip(), None) if cut else (answer, None)
+    cleaned = body[:m.start()].rstrip()
+    text = clean_memory_text(m.group(1))
     if len(text) < 3 or len(text) > MEMORY_TEXT_MAX:
         return cleaned, None
     return cleaned, text
@@ -250,16 +257,23 @@ class MemoryStore:
             conn.close()
         return self.get_item(memory_id)
 
+    #: what a past answer's Context used keeps of an item deleted since (its words are gone from the database)
+    _FORGOTTEN = "UPDATE message_context SET excerpt = '', content_hash = '', label = '' WHERE kind = 'memory'"
+
     def delete_item(self, memory_id: str) -> bool:
+        """The item, and its words in the Context used rows of past answers (they keep only that an item was used)."""
         with self._connect() as conn:
-            return conn.execute("DELETE FROM memory_items WHERE memory_id = ?", (memory_id,)).rowcount > 0
+            gone = conn.execute("DELETE FROM memory_items WHERE memory_id = ?", (memory_id,)).rowcount > 0
+            conn.execute(self._FORGOTTEN + " AND ref = ?", (memory_id,))
+            return gone
 
     def delete_all(self) -> int:
-        """Every item and every pending proposal (their words). The declined ones are only hashes and stay, so a
-        "No" is still never asked again. Returns how many items were deleted."""
+        """Everything the memory holds: every item, its words in past answers' Context used rows, every proposal,
+        and the hashes of declined ones (a hash of a short fact can be guessed). Returns how many items went."""
         with self._connect() as conn:
             n = conn.execute("DELETE FROM memory_items").rowcount
-            conn.execute("DELETE FROM memory_proposals WHERE status = 'pending'")
+            conn.execute(self._FORGOTTEN)
+            conn.execute("DELETE FROM memory_proposals")
         return int(n)
 
     # ---- proposals -----------------------------------------------------------------------------------------

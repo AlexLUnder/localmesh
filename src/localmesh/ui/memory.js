@@ -90,7 +90,7 @@ function render(focusSel = null) {
   head.innerHTML = `<span class="mem-head-ico" aria-hidden="true">${icon("bookmark", 20)}</span>`;
   const htxt = el("div", "mem-head-text");
   htxt.appendChild(el("h3", "mem-title", t("Memory")));
-  htxt.appendChild(el("div", "mem-sub", `${countLabel(data.items.length)} · ${t("stored only on this node")}`));
+  htxt.appendChild(el("div", "mem-sub", `${countLabel(data.items.length)} · ${t("stored on this node; sent with the chat when another of your nodes writes the answer")}`));
   head.appendChild(htxt);
   root.appendChild(head);
 
@@ -329,7 +329,7 @@ function confirmDeleteAll(btn) {
     returnTo: btn,
     className: "mem-dialog",
     build(body) {
-      body.appendChild(el("p", "mem-dialog-text", `${t("Every item is deleted from this node:")} ${countLabel(n)}. ${t("The model will not see them from the next message. This cannot be undone.")}`));
+      body.appendChild(el("p", "mem-dialog-text", `${t("Every item is deleted from this node:")} ${countLabel(n)}. ${t("Their words also leave past answers' Context used, and the declined proposals are forgotten. The model will not see them from the next message. This cannot be undone.")}`));
     },
     actions: [
       { label: t("Cancel"), id: "cancel" },

@@ -315,6 +315,26 @@ def test_memory_is_exported_only_when_chosen(tmp_path, monkeypatch) -> None:
     assert b"MEMORY-A" not in _all_bytes(blob)
 
 
+def test_memory_words_in_answers_follow_the_memory_option(tmp_path, monkeypatch) -> None:
+    """An answer's Context used row of kind memory carries the item's words: they are in the archive only when
+    the memory is chosen (and the item is still there)."""
+    client, ctx, home = _setup(tmp_path, monkeypatch)
+    ids = _fill(client, ctx, home)
+    assert client.put("/api/memory/settings", json={"enabled": True}).status_code == 200
+    r = client.post("/api/memory", json={"text": "SECRET-MEMORY-CANARY", "project_id": None})
+    assert r.status_code == 200, r.text
+    resp = client.post("/api/run/stream", json={"prompt": "ciao", "session_id": "chat_a1"})
+    assert resp.status_code == 200
+    with sqlite3.connect(ctx.store.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM message_context WHERE kind = 'memory' AND excerpt LIKE '%CANARY%'").fetchone()[0]
+    _st, blob = _export(client, "all")
+    assert b"SECRET-MEMORY-CANARY" not in _all_bytes(blob)
+    _st, blob = _export(client, "all", {"memory": True})
+    assert b"SECRET-MEMORY-CANARY" in _all_bytes(blob)
+    _st, blob = _export(client, f"project:{ids['a']}", {"memory": True})  # a global item is not a project's
+    assert b"SECRET-MEMORY-CANARY" not in _all_bytes(blob)
+
+
 def test_export_is_owner_only_and_checks_its_input(tmp_path, monkeypatch) -> None:
     client, ctx, home = _setup(tmp_path, monkeypatch)
     ids = _fill(client, ctx, home)

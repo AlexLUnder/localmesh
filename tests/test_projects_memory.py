@@ -244,7 +244,7 @@ def test_proposals_are_saved_only_on_accept_and_no_is_never_asked_again(tmp_path
     # already remembered: not proposed again
     assert _turn(client, prompt="ancora", sid="c1")["memory_proposal"] is None
 
-    # "No": the text is dropped and never asked again, even after "delete all"
+    # "No": the text is dropped and not asked again; "delete all" forgets the declined ones too (their hashes)
     extra["line"] = "[[remember: Abito a Torino]]"
     p2 = _turn(client, prompt="dove?", sid="c2")["memory_proposal"]
     assert p2["project_id"] is None
@@ -253,9 +253,10 @@ def test_proposals_are_saved_only_on_accept_and_no_is_never_asked_again(tmp_path
         row = conn.execute("SELECT text, status, text_key FROM memory_proposals WHERE proposal_id = ?",
                            (p2["proposal_id"],)).fetchone()
     assert row == ("", "dismissed", text_key("abito a torino."))
-    assert client.delete("/api/memory", params={"confirm": "all"}).status_code == 200
     extra["line"] = "[[ricorda: abito a  Torino.]]"
-    assert _turn(client, prompt="dove? 2", sid="c2")["memory_proposal"] is None
+    assert _turn(client, prompt="dove? 1", sid="c2")["memory_proposal"] is None  # declined: not asked again
+    assert client.delete("/api/memory", params={"confirm": "all"}).status_code == 200
+    assert _turn(client, prompt="dove? 2", sid="c2")["memory_proposal"] is not None  # everything forgotten
 
     # accept "in every chat" for a proposal made in a project
     extra["line"] = "[[ricorda: Ho un cane.]]"
@@ -267,7 +268,19 @@ def test_proposals_are_saved_only_on_accept_and_no_is_never_asked_again(tmp_path
 def test_proposal_parsing() -> None:
     assert extract_proposal("Ciao") == ("Ciao", None)
     assert extract_proposal("Ciao\n\n[[ricorda: Sono vegetariano.]]") == ("Ciao", "Sono vegetariano.")
-    assert extract_proposal("Ciao [[ RICORDA :  a  b ]] fine") == ("Ciao  fine", "a b")
+    assert extract_proposal("Ciao\n[[ RICORDA :  a  b ]]") == ("Ciao", "a b")
+    # only a line of its own at the very end: a marker in prose or code is left alone
+    inline = "Usa la sintassi `[[remember: foo]]` qui.\nFine."
+    assert extract_proposal(inline) == (inline, None)
+    code = "a [[ricorda: x\n```bash\nif [[ -f y ]]; then\n```"
+    assert extract_proposal(code) == (code, None)
+    # an answer cut off in the middle of its proposal line: the half line is dropped
+    assert extract_proposal("Ciao\n\n[[ricorda: Alex prefer") == ("Ciao", None)
+    # a hostile answer stays fast
+    import time
+    t = time.monotonic()
+    extract_proposal("[[ricorda:" * 40000)
+    assert time.monotonic() - t < 1.0
     assert extract_proposal("Ciao\n[[ricorda: ]]") == ("Ciao", None)
     assert extract_proposal("Ciao\n[[ricorda: " + "x" * (MEMORY_TEXT_MAX + 1) + "]]") == ("Ciao", None)
 
@@ -340,3 +353,22 @@ def test_deleting_a_chat_drops_its_pending_proposals_but_keeps_items(tmp_path: P
     got = client.get("/api/memory").json()
     assert got["proposals"] == [] and p["proposal_id"]
     assert [(i["text"], i["origin_title"]) for i in got["items"]] == [("Ho due gatti.", None)]
+
+
+def test_deleted_memory_words_leave_past_answers_and_exports(tmp_path: Path) -> None:
+    """Context used keeps that an item was used, never the words of one deleted since; "delete all" clears every
+    trace, declined hashes included."""
+    client, ctx, _prompts, _extra = _app(tmp_path)
+    _on(client)
+    mid = _add(client, "SECRET-MEMORY-CANARY abito qui.")
+    _add(client, "Altro fatto da tenere.")
+    _turn(client)
+    assert any("SECRET-MEMORY-CANARY" in (r["excerpt"] or "") for r in _memory_rows(tmp_path / "db.sqlite"))
+    assert client.delete(f"/api/memory/{mid}").status_code == 200
+    rows = _memory_rows(tmp_path / "db.sqlite")
+    assert rows and not any("SECRET-MEMORY-CANARY" in (r["excerpt"] or "") for r in rows)
+    assert any("Altro fatto" in (r["excerpt"] or "") for r in rows)
+    assert client.request("DELETE", "/api/memory", params={"confirm": "all"}).status_code in (200, 204)
+    assert not any((r["excerpt"] or "") for r in _memory_rows(tmp_path / "db.sqlite"))
+    with sqlite3.connect(tmp_path / "db.sqlite") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memory_proposals").fetchone()[0] == 0
