@@ -2278,6 +2278,8 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .hub-job { display: flex; gap: 12px; align-items: flex-start; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
 .hub-job.st-running { border-color: var(--border-bright); }
 .hub-job.st-failed .hub-job-ico { color: var(--err); }
+.hub-job.st-interrupted .hub-job-ico { color: var(--warn); }
+.hub-job.st-interrupted .hub-job-err { color: var(--muted); }
 .hub-job-ico { color: var(--accent); padding-top: 2px; }
 .hub-job-main { flex: 1; min-width: 0; }
 .hub-job-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

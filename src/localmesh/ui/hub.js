@@ -14,7 +14,7 @@ import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandM
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat" };
 const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Project agent", chat: "Answer" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
-  discarded: "Discarded", applied: "Applied" };
+  discarded: "Discarded", applied: "Applied", interrupted: "Interrupted" };
 
 function ago(ts) {
   if (!ts) return "";
@@ -84,7 +84,9 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         </div>
         <div class="hub-job-actions"></div>`;
       li.querySelector(".hub-job-title").textContent = j.title || "";
-      if (j.error) li.querySelector(".hub-job-err").textContent = j.error;
+      // an interrupted job says why (a restart), and why it cannot be sent again when that is the case
+      if (j.error) li.querySelector(".hub-job-err").textContent = t(j.error) + (j.status === "interrupted" && !j.retryable && !j.retried_by && j.not_retryable_reason ? " " + t(j.not_retryable_reason) : "");
+      if (j.retried_by) li.querySelector(".hub-job-meta").append(` · ${t("Retried")}`);
       const actions = li.querySelector(".hub-job-actions");
       const running = j.status === "running" || j.status === "queued";
       // one Stop for every kind (images, videos, parts, agent runs, answers being written)
@@ -104,6 +106,26 @@ export function initHub({ openChat, showToast, onOpenChange }) {
           renderActivity();
         });
         actions.appendChild(stopBtn);
+      }
+      if (j.retryable && j.session_exists === false) {
+        // a deleted chat stays deleted: the server refuses Retry, and the list says why
+        li.querySelector(".hub-job-main").insertAdjacentHTML("beforeend", `<div class="hub-job-meta"></div>`);
+        li.querySelector(".hub-job-main").lastElementChild.textContent = t("The chat of this job was deleted: it cannot be sent again.");
+      } else if (j.retryable) {
+        // Interrupted · Retry: the server sends the stored request through its normal route (and the GPU queue)
+        const retryBtn = button(t("Retry"), "refresh", async () => {
+          retryBtn.disabled = true;
+          try {
+            const res = await apiFetch(`/api/jobs/${encodeURIComponent(j.kind)}/${encodeURIComponent(j.id)}/retry`, { method: "POST" });
+            if (!res.ok) throw new Error(await errorMessage(res));
+            showToast(t("Sent again"));
+          } catch (err) {
+            retryBtn.disabled = false;
+            showToast(t("Could not retry the job:") + " " + (err.message || err));
+          }
+          renderActivity();
+        });
+        actions.appendChild(retryBtn);
       }
       if (j.session_id) actions.appendChild(chatButton(j));
       if (j.library_id) actions.appendChild(button(t("Library"), "grid", () => show("library")));

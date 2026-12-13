@@ -14,7 +14,7 @@ from typing import Any, Optional
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, StrictBool
+from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from localmesh import media_chat
 from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest
@@ -22,6 +22,7 @@ from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
+from localmesh.storage.jobs import job_state, kind_status, snapshot_from_row
 
 
 class LibraryPatchRequest(BaseModel):
@@ -92,6 +93,23 @@ def register(app, ctx) -> None:
     cad_dir = (ctx.db_path.parent / "cad") if ctx.db_path is not None else (default_localmesh_dir() / "cad")
     _CAD_FILES = {"part.scad": "text/plain; charset=utf-8", "part.stl": "model/stl", "part.3mf": "model/3mf"}
 
+    class _LoggedCadJob(cad_mod.CadJob):
+        """A part job whose state changes are written to the job log (see storage/jobs.py)."""
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            super().__setattr__(name, value)
+            if name in ("status", "error", "library_id") and self.__dict__.get("_logged"):
+                lib = self.__dict__.get("library_id")
+                ctx.job_log.update(self.id, state=job_state("part", self.status), phase=str(self.status),
+                                   error=self.__dict__.get("error") or "", result={"library_ids": [lib]} if lib else {})
+
+    def _cad_from_log(job_id: str) -> Optional[dict]:
+        row = ctx.job_log.get(job_id)
+        if row is None or row["kind"] != "part":
+            return None
+        return {"id": job_id, "status": kind_status("part", row["state"]), "request": row.get("title"), "error": row.get("error") or "",
+                "events": [], "elapsed_s": 0, "files": [], "earlier": True}
+
     @app.get("/api/cad/status")
     def cad_status() -> dict:
         return {**cad_mod.cad_status(ctx.resolved_bin_dir), "running": any(j.status == "running" for j in cad_jobs.values())}
@@ -121,13 +139,19 @@ def register(app, ctx) -> None:
         if any(j.status == "running" for j in cad_jobs.values()):
             raise HTTPException(status_code=409, detail="A part is already being designed: wait for it or cancel it.")
         job_id = uuid.uuid4().hex[:12]
-        job = cad_mod.CadJob(job_id, req.prompt.strip(), cad_dir / job_id, max_rounds=req.max_rounds,
-                             check_size=req.check_size, bin_dir=ctx.resolved_bin_dir, code=req.code)
+        job = _LoggedCadJob(job_id, req.prompt.strip(), cad_dir / job_id, max_rounds=req.max_rounds,
+                            check_size=req.check_size, bin_dir=ctx.resolved_bin_dir, code=req.code)
         chat = None if (req.code and not req.prompt.strip()) else _agent_chat_for(job)
         chat_sid = (req.model_extra or {}).get("session_id")
         job.session_id = chat_sid
+        stored = {"prompt": req.prompt, "code": req.code, "check_size": req.check_size, "max_rounds": req.max_rounds,
+                  "session_id": chat_sid}
+        ctx.job_log.create(job_id, "part", state="queued", phase=job.status, title=(req.prompt.strip() or "OpenSCAD part")[:120],
+                           session_id=chat_sid, request=stored, retryable=True, created_at=job.started)
+        job._logged = True
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
-        media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
+        if not ctx._in_retry():  # a retry: the request is already in its chat
+            media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
         cad_jobs[job_id] = job
         while len(cad_jobs) > 50:
             old = cad_jobs.pop(next(iter(cad_jobs)))
@@ -162,7 +186,13 @@ def register(app, ctx) -> None:
 
     @app.get("/api/cad/jobs/{job_id}")
     def cad_get(job_id: str) -> dict:
+        if job_id not in cad_jobs:
+            old = _cad_from_log(job_id)  # a job of an earlier run (interrupted by a restart)
+            if old is not None:
+                return old
         return _cad_get(job_id).snapshot(with_code=True)
+
+    ctx.job_submitters["part"] = lambda stored: cad_start(CadJobRequest(**stored))
 
     @app.post("/api/cad/jobs/{job_id}/cancel")
     def cad_cancel(job_id: str) -> dict:
@@ -292,11 +322,71 @@ def register(app, ctx) -> None:
                     out.append({"id": sid, "kind": "chat", "status": "running", "title": str(run.get("prompt") or "")[:120],
                                 "created_at": int(run.get("started_at") or 0), "progress": None, "session_id": sid,
                                 "error": None})
+        # jobs of earlier runs from the job log: interrupted by a restart (with Retry), or finished before it
+        seen = {x["id"] for x in out}
+        out.extend(snapshot_from_row(r) for r in ctx.job_log.earlier(30) if r["id"] not in seen)
         _mark_chats([x for x in out if x["status"] not in {"running", "queued", "pending"}])  # a new chat's first answer
         out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         running = sum(1 for x in out if x["status"] in {"running", "queued", "pending"})
         gpu = ctx.gov.status() if ctx.gov is not None else None
-        return {"jobs": out, "running": running, "gpu": gpu}
+        rec = ctx.job_log.last_reconcile
+        recovery = {"interrupted": len(rec.get("interrupted") or []), "left_running": rec.get("left_running") or [],
+                    "worker_processes": rec.get("worker_processes") or [], "foreign": rec.get("foreign") or {}}
+        return {"jobs": out, "running": running, "gpu": gpu, "recovery": recovery}
+
+    retry_lock = threading.Lock()
+
+    @app.post("/api/jobs/{kind}/{job_id}/retry")
+    def job_retry(kind: str, job_id: str) -> dict:
+        """Interrupted · Retry: the stored request goes through its normal route again (validation, the chat, the
+        GPU governor). Pressed twice, it answers with the job the first press started."""
+        with retry_lock:
+            row = ctx.job_log.get(job_id)
+            if row is None or row["kind"] != kind:
+                raise HTTPException(status_code=404, detail="No such job in the job log.")
+            done = row.get("retried_by") or ""
+            if done and not done.startswith("pending:"):
+                return {"retried": True, "kind": kind, "id": done, "existing": True}
+            if done:
+                raise HTTPException(status_code=409, detail="This job is being sent again already.")
+            if row["state"] != "interrupted":
+                raise HTTPException(status_code=409, detail="Only an interrupted job can be retried.")
+            submit = ctx.job_submitters.get(kind)
+            if not row["retryable"] or submit is None:
+                raise HTTPException(status_code=409, detail=row.get("not_retryable_reason")
+                                    or "This job cannot be sent again from here.")
+            sid = row.get("session_id")
+            if sid and ctx.store is not None and not media_chat.existing_sessions(ctx.store, [sid]):
+                # a deleted chat stays deleted: Retry would bring it back with a result nobody can open
+                raise HTTPException(status_code=409, detail="The chat of this job was deleted: it cannot be sent again.")
+            token = f"pending:{uuid.uuid4().hex[:12]}"
+            if not ctx.job_log.claim_retry(job_id, token):  # another press (or another LocalMesh) was first
+                again = ctx.job_log.get(job_id) or {}
+                return {"retried": True, "kind": kind, "id": again.get("retried_by"), "existing": True}
+            ok = False
+            ctx._retrying.on = True  # the request is already in its chat: the route does not add it again
+            try:
+                try:
+                    res = submit(dict(row.get("request") or {}))
+                except ValidationError as exc:
+                    raise HTTPException(status_code=400, detail=f"The stored request is no longer valid: {exc}") from exc
+                if isinstance(res, Response):  # the route refused it (e.g. the service is no longer set up)
+                    try:
+                        import json as _json
+
+                        body = _json.loads(bytes(res.body))
+                        msg = (body.get("error") or {}).get("message") or body.get("detail") or ""
+                    except Exception:
+                        msg = ""
+                    raise HTTPException(status_code=res.status_code, detail=msg or f"HTTP {res.status_code}")
+                new_id = str(res["id"])
+                ctx.job_log.link_retry(job_id, new_id)
+                ok = True
+            finally:
+                ctx._retrying.on = False
+                if not ok:
+                    ctx.job_log.release_retry(job_id, token)
+            return {"retried": True, "kind": kind, "id": new_id, "existing": False, "job": res}
 
     @app.post("/api/jobs/{kind}/{job_id}/cancel")
     def job_cancel(kind: str, job_id: str, request: Request = None) -> dict:

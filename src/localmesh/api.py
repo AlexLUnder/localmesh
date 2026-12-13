@@ -1315,6 +1315,7 @@ def create_app(
             if lan_responder is not None:
                 lan_responder.stop()
             state["pool"].close()
+            job_log.close()  # this instance's jobs count as gone for the next start
 
     app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
     active_cancels: dict[str, threading.Event] = {}
@@ -2296,10 +2297,13 @@ def create_app(
         _ensure_external_reservation()
         cancel_ev = threading.Event()
         run_entry: Optional[dict[str, Any]] = None
+        replaced: Optional[dict[str, Any]] = None
         if req.session_id:
-            run_entry = {
+            request_id = uuid.uuid4().hex[:16]
+            run_entry = LoggedJob({  # written to the job log once registered (below)
+                "id": f"chat_{request_id}",
                 "session_id": req.session_id,
-                "request_id": uuid.uuid4().hex[:16],
+                "request_id": request_id,
                 "regenerate": req.regenerate,
                 "prompt": req.prompt,
                 "status": "running",
@@ -2313,7 +2317,7 @@ def create_app(
                 "compressed_context": "",
                 "error": "",
                 "started_at": time.time(),
-            }
+            }, log=None, kind="chat")
             if req.regenerate and store is not None and not store.can_replace_last(req.session_id, req.prompt):
                 raise HTTPException(status_code=409, detail="This chat changed since that answer (a newer message "
                                     "or a media result): ask again instead of regenerating.")
@@ -2331,6 +2335,8 @@ def create_app(
                     raise HTTPException(status_code=409, detail="A response is still being generated for this chat.")
                 active_cancels[req.session_id] = cancel_ev
                 active_runs[req.session_id] = run_entry
+                if current is not None and current is not run_entry and current.get("status") == "running":
+                    replaced = current  # a stale or stopped run whose place is taken: it is over
                 if len(active_runs) > 20:
                     removable = [
                         (k, v.get("started_at", 0.0))
@@ -2340,6 +2346,15 @@ def create_app(
                     removable.sort(key=lambda item: item[1])
                     for k, _ in removable[: len(active_runs) - 20]:
                         active_runs.pop(k, None)
+            # outside the registry's lock: an answer cut by a restart shows as interrupted in Activity (the chat
+            # holds the request: no Retry); a run replaced here is marked as over
+            job_log.create(run_entry["id"], "chat", state="running", phase="running",
+                           title=str(req.prompt or "")[:120], session_id=req.session_id,
+                           created_at=run_entry["started_at"],
+                           not_retryable_reason="Answers are sent again from their chat.")
+            run_entry._log = job_log
+            if replaced is not None:
+                replaced.update(status="error", error="Replaced by a newer request in this chat.")
         with active_jobs_lock:
             state["active_jobs"] += 1
 
@@ -3094,6 +3109,53 @@ def create_app(
     library = MediaLibrary((db_path.parent / "library") if db_path is not None else (default_localmesh_dir() / "library"))
     image_jobs: dict[str, dict] = {}  # images being generated now (synchronous requests), for /api/jobs
 
+    # -- the job log (~/.localmesh/jobs.db): long jobs survive a restart as "interrupted", with Retry --------
+    import platform as _platform
+
+    from localmesh.storage.jobs import JobLog, LoggedJob, job_state as _job_state  # noqa: F401 (routes)
+
+    job_log = JobLog((db_path.parent / "jobs.db") if db_path is not None else None,
+                     node=(_platform.node() or "").split(".")[0][:40])
+
+    def _foreign_gpu_report() -> dict:
+        """Programs LocalMesh does not run that hold the GPU now: reported, never touched (read-only checks)."""
+        out: dict[str, Any] = {}
+        try:
+            if gov is not None and gov.foreign_lock():
+                out["gpu_lock"] = gov.foreign_lock()
+            if gpu_leases is not None:
+                progs = [x.get("program") for x in gpu_leases.status() if x.get("program")]
+                if progs:
+                    out["leases"] = progs
+        except Exception:
+            _log.exception("could not read who else holds the GPU")
+        return out
+
+    for _jid in job_log.reconcile(_foreign_gpu_report())["interrupted"]:
+        # the chat a media job was asked from says it was cut short (a deleted chat stays deleted)
+        _row = job_log.get(_jid) or {}
+        if _row.get("kind") in ("image", "video", "music", "part") and _row.get("session_id"):
+            from localmesh import media_chat as _media_chat
+
+            _media_chat.failed(store, _row["session_id"], _row["kind"], "interrupted by a restart")
+
+    #: set while Retry sends a stored request through its route: the request is already in its chat
+    _retrying = threading.local()
+
+    def _in_retry() -> bool:
+        return bool(getattr(_retrying, "on", False))
+    #: kind -> f(stored request) -> new job snapshot: Retry sends the request through its normal route
+    job_submitters: dict[str, Any] = {}
+
+    def _track_job(kind: str, job: dict, request: Optional[dict] = None, *, retryable: bool = True,
+                   not_retryable_reason: str = "", title: Optional[str] = None) -> "LoggedJob":
+        """A new job, written to the job log now and on each state change (the dict keeps its shape)."""
+        job_log.create(str(job["id"]), kind, state=_job_state(kind, job.get("status")), phase=str(job.get("status") or ""),
+                       title=(title if title is not None else str(job.get("title") or job.get("prompt") or ""))[:120],
+                       session_id=job.get("session_id"), request=request, retryable=retryable and bool(request),
+                       not_retryable_reason=not_retryable_reason, created_at=job.get("created_at"))
+        return LoggedJob(job, log=job_log, kind=kind)
+
     def _startup_sweep() -> None:
         """Leftovers of earlier runs: agent workspaces (up to 200 MB each) and CAD folders nobody can reach any more."""
         from localmesh.agent.workspace import default_workspaces_dir
@@ -3145,6 +3207,7 @@ def create_app(
                 if cancel.is_set():
                     raise _gg.GpuBusy("cancelled")
                 job["_rendering"] = True
+                job_log.set_worker(job["id"], getattr(getattr(vt, "proc", None), "pid", None))  # LocalMesh started it
                 data = vt.generate(body)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")  # stopped while rendering: the partial clip is dropped
