@@ -62,17 +62,21 @@ async function toggleServerDictation() {
 // The browser's own recognition is used only when the person chose it, knowing it may send the audio to an
 // external service (Chrome sends it to Google). Default: off. The choice is kept on this device.
 const BROWSER_DICTATION_KEY = "lm_browser_dictation";
-function browserDictationAllowed() {
+export function browserDictationAllowed() {
   try {
     return localStorage.getItem(BROWSER_DICTATION_KEY) === "1";
   } catch (_) {
     return false;
   }
 }
-function allowBrowserDictation() {
+/** Gives (true) or withdraws (false) the consent; withdrawn, the next dictation asks again. */
+export function setBrowserDictationAllowed(on) {
   try {
-    localStorage.setItem(BROWSER_DICTATION_KEY, "1");
+    if (on) localStorage.setItem(BROWSER_DICTATION_KEY, "1");
+    else localStorage.removeItem(BROWSER_DICTATION_KEY);
   } catch (_) {}
+  const box = document.getElementById("browserDictationToggle");
+  if (box) box.checked = browserDictationAllowed();
 }
 
 if (micBtn) {
@@ -98,7 +102,7 @@ if (micBtn) {
         app.showToast(t("Dictation off: nothing was recorded."));
         return;
       }
-      allowBrowserDictation();
+      setBrowserDictationAllowed(true);
     }
     app.showToast(t("Browser dictation: your voice may go to an external service."));
     recognition = new SR();

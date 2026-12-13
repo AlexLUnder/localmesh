@@ -8,7 +8,7 @@ import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/
 import { initHub } from "/assets/hub.js";
 import {
   bindSettingsPanels, initAgentPanel, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
-  loadKnowledgeBase,
+  initPrivacySettings, loadKnowledgeBase,
 } from "/assets/settings-panels.js";
 import { bindMediaJobs, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
 import { bindDictation } from "/assets/dictation.js";
@@ -18,6 +18,7 @@ import { state } from "/assets/state.js";
 
 // the settings panels (settings-panels.js) use these helpers of the page; function declarations are hoisted
 bindSettingsPanels({ showToast, num, applySystemData, pullModelInUI });
+initPrivacySettings();
 
 const ROLE_FRIENDLY = {
   router: "Selecting specialists...",

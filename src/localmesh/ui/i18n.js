@@ -21,6 +21,11 @@ const IT = {
   "Local dictation is not available on this node (no speech server). Use this browser's speech recognition instead? It may send your voice to an external service (for example Google).":
     "La dettatura locale non è disponibile su questo nodo (nessun server vocale). Usare invece il riconoscimento vocale del browser? Potrebbe inviare la tua voce a un servizio esterno (per esempio Google).",
   "Dictation off: nothing was recorded.": "Dettatura non attiva: non è stato registrato nulla.",
+  "Privacy": "Privacy",
+  "Browser dictation (may use an external service)": "Dettatura del browser (può usare un servizio esterno)",
+  "Used only when this node has no local speech service. The browser may send your voice to its vendor (Chrome sends it to Google). Off: dictation asks again before using it.": "Usata solo quando questo nodo non ha un servizio vocale locale. Il browser può inviare la tua voce al suo produttore (Chrome la invia a Google). Disattivata: la dettatura chiede di nuovo prima di usarla.",
+  "Browser dictation allowed: your voice may go to an external service.": "Dettatura del browser consentita: la tua voce può andare a un servizio esterno.",
+  "Browser dictation off: dictation will ask again.": "Dettatura del browser disattivata: la dettatura chiederà di nuovo.",
   "Browser dictation: your voice may go to an external service.": "Dettatura del browser: la tua voce potrebbe andare a un servizio esterno.",
   // ---- 2026-12-13: no silent failures (#135)
   "Stopping…": "Arresto in corso…",

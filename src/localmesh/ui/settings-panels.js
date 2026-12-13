@@ -4,6 +4,7 @@ import { apiFetch, errorMessage } from "/assets/api.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
+import { browserDictationAllowed, setBrowserDictationAllowed } from "/assets/dictation.js";
 
 let app = {};
 /** Called by app.js before any panel is used: { showToast, num, applySystemData, pullModelInUI }. */
@@ -555,3 +556,18 @@ export function initBenchButton() {
   pollBench(); // a measurement started earlier (or from another device) keeps showing its progress
 }
 
+
+// ---- Privacy: the browser-dictation consent given from the mic, shown and revocable here ----
+export function initPrivacySettings() {
+  const box = document.getElementById("browserDictationToggle");
+  if (!box) return;
+  box.checked = browserDictationAllowed();
+  box.addEventListener("change", () => {
+    setBrowserDictationAllowed(box.checked);
+    showToast(box.checked ? t("Browser dictation allowed: your voice may go to an external service.") : t("Browser dictation off: dictation will ask again."));
+  });
+  // Another tab may have changed it.
+  window.addEventListener("storage", (e) => {
+    if (e.key === "lm_browser_dictation" || e.key === null) box.checked = browserDictationAllowed();
+  });
+}
