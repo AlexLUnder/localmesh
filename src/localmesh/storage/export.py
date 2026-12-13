@@ -208,8 +208,14 @@ class _Scrubber:
     def text(self, s: str) -> str:
         for old, new in self._pairs:
             if old in s:
-                self.hits += s.count(old)
-                s = s.replace(old, new)
+                if new == "[redacted]":  # a secret goes wherever it is
+                    self.hits += s.count(old)
+                    s = s.replace(old, new)
+                    continue
+                # a path only as a whole path: /home/al never rewrites /home/al2 or /home/alex
+                pat = re.compile(re.escape(old) + r"(?=[\\/]|$|[^\w.-])")
+                s, n = pat.subn(new.replace("\\", "\\\\"), s)
+                self.hits += n
         return s
 
     def value(self, v: Any) -> Any:
@@ -270,6 +276,10 @@ class Exporter:
         self._secrets = [s for s in secrets_ if s]
         self._private = list(private_paths)
         self._lock = threading.Lock()
+        try:  # "kept 7 days" holds even when no new export starts (the app starts often)
+            self._sweep()
+        except OSError:
+            pass
 
     # ---- what is in scope ----
 
@@ -503,13 +513,32 @@ class Exporter:
             return {"kind": "project", "id": p["project_id"], "name": p.get("name") or ""}
         return {"kind": "all"}
 
-    def _attachments(self, session_id: str) -> list[tuple[str, Path]]:
-        """A chat's attachments: the files of its own uploads folder (plain names, no links)."""
+    def _shared_upload_keys(self) -> set[str]:
+        """Uploads folder names that more than one chat maps to (the folder name is a lossy form of the chat id:
+        "x.y" and "x_y" share "x_y"). Such a folder cannot be told apart, so it is never exported."""
+        seen: dict[str, int] = {}
+        with self.store._connect() as conn:
+            for (sid,) in conn.execute("SELECT session_id FROM sessions"):
+                key = self.store._safe_session_key(str(sid))
+                seen[key] = seen.get(key, 0) + 1
+        return {k for k, n in seen.items() if n > 1}
+
+    def _attachments(self, session_id: str, missing: Optional[list[str]] = None) -> list[tuple[str, Path]]:
+        """A chat's attachments: the files of its own uploads folder (plain names, no links). A file with a reserved
+        name (token, devices.json...) is skipped and listed in `missing`."""
         d = self.store.uploads_dir / self.store._safe_session_key(session_id)
         if not d.is_dir() or d.is_symlink():
             return []
-        return [(p.name, p) for p in sorted(d.iterdir())
-                if p.is_file() and not p.is_symlink() and p.name not in NEVER_OPENED]
+        out: list[tuple[str, Path]] = []
+        for p in sorted(d.iterdir()):
+            if not p.is_file() or p.is_symlink():
+                continue
+            if p.name in NEVER_OPENED:
+                if missing is not None:
+                    missing.append(f"attachment:{session_id}/{p.name}")
+                continue
+            out.append((p.name, p))
+        return out
 
     # ---- the archive ----
 
@@ -523,10 +552,15 @@ class Exporter:
                 age = now - p.stat().st_mtime
             except OSError:
                 continue
-            if p.name.startswith(".") and p.name.endswith(".part") and age > 3600:
-                p.unlink(missing_ok=True)
-            elif p.name.startswith("localmesh-") and p.suffix == ".zip" and age > KEEP_ARCHIVES_S:
-                p.unlink(missing_ok=True)
+            try:
+                if not p.is_file() or p.is_symlink():
+                    continue
+                if p.name.startswith(".") and p.name.endswith(".part") and age > 3600:
+                    p.unlink(missing_ok=True)
+                elif p.name.startswith("localmesh-") and p.suffix == ".zip" and age > KEEP_ARCHIVES_S:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                continue
 
     def _final_name(self, scope: Scope, rows: dict[str, Any]) -> str:
         day = datetime.now().strftime("%Y-%m-%d")
@@ -565,7 +599,10 @@ class Exporter:
         try:
             phase("write", "")
             with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+                written: set[str] = set()
+
                 def put_bytes(name: str, data: bytes) -> None:
+                    written.add(name)
                     zf.writestr(name, data)
                     files.append({"path": name, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)})
 
@@ -575,11 +612,13 @@ class Exporter:
                     try:
                         with src.open("rb") as fh, zf.open(name, "w", force_zip64=True) as out:
                             for block in iter(lambda: fh.read(1024 * 1024), b""):
+                                check()  # a Stop is honoured inside one big file too
                                 h.update(block)
                                 out.write(block)
                                 size += len(block)
                     except FileNotFoundError:
                         return None  # gone meanwhile: the row stays, the manifest says the file is missing
+                    written.add(name)
                     files.append({"path": name, "sha256": h.hexdigest(), "bytes": size})
                     return h.hexdigest()
 
@@ -609,10 +648,18 @@ class Exporter:
                             missing.append(str(r["source_ref"]))
                         check()
                 n_att = 0
+                shared = self._shared_upload_keys()
                 for s in rows["sessions"]:
-                    key = self.store._safe_session_key(str(s["session_id"]))
-                    for name, p in self._attachments(str(s["session_id"])):
-                        if put_file(f"files/attachments/{key}/{name}", p) is not None:
+                    sid = str(s["session_id"])
+                    key = self.store._safe_session_key(sid)
+                    if key in shared:  # another chat (maybe of another project) has the same folder: never mixed in
+                        missing.append(f"attachments:{sid}")
+                        continue
+                    for name, p in self._attachments(sid, missing):
+                        entry = f"files/attachments/{key}/{name}"
+                        if entry in written:
+                            continue
+                        if put_file(entry, p) is not None:
                             n_att += 1
                     check()
                 n_media = 0
@@ -700,6 +747,7 @@ class Exporter:
                     try:
                         with p.open("rb") as fh:
                             for block in iter(lambda: fh.read(1024 * 1024), b""):
+                                check()  # a Stop is honoured inside one big file too
                                 h.update(block)
                     except OSError:
                         continue

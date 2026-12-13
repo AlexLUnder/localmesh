@@ -8,7 +8,7 @@
 // * A fixed note lists what is never in the archive; a warning names the messages that look like they hold a key.
 // * "Create archive" starts a job (Activity shows its phases); at the end the dialog offers Download and shows the
 //   archive's SHA-256. Progress and the result go through the one polite live region.
-import { apiFetch, errorMessage } from "/assets/api.js";
+import { apiFetch, errorMessage, getToken } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
 import { announce } from "/assets/layout.js";
@@ -333,6 +333,17 @@ export function openExportDialog({ scope, name = "", returnTo = null, openDialog
   }
 
   async function download() {
+    if (!getToken()) {
+      // no token on this node: the browser saves the file itself (a multi-GB archive never sits in the tab's memory)
+      const a = document.createElement("a");
+      a.href = `/api/export/${encodeURIComponent(jobId)}/download`;
+      a.download = job.archive || "localmesh-export.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      toast(t("Archive downloaded"));
+      return;
+    }
     try {
       const res = await apiFetch(`/api/export/${encodeURIComponent(jobId)}/download`);
       if (!res.ok) throw new Error(await errorMessage(res));

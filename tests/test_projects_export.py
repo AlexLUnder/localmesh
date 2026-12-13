@@ -341,3 +341,26 @@ def test_slug_and_names() -> None:
     assert export_mod.slug("Cucina nuova") == "cucina-nuova"
     assert export_mod.slug("Città è bella!") == "citta-e-bella"
     assert export_mod.slug("…") == "project"
+
+
+def test_chats_sharing_an_uploads_folder_never_mix_their_attachments(tmp_path, monkeypatch) -> None:
+    """"x.y" and "x_y" map to the same uploads folder: a project export never takes the other chat's files, and
+    "all" does not write one entry twice (which would fail every export)."""
+    client, ctx, _home = _setup(tmp_path, monkeypatch)
+    a, b = _project(client, "A"), _project(client, "B")
+    _chat(ctx, "x.y", a, "chat of A")
+    _chat(ctx, "x_y", b, "chat of B")
+    ctx.store.save_session_file("x_y", "secret-of-b.txt", "SECRET-ATTACHMENT-OF-B")
+    st, blob = _export(client, f"project:{a}")
+    assert b"SECRET-ATTACHMENT-OF-B" not in _all_bytes(blob)
+    with zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        assert "attachments:x.y" in json.loads(zf.read("manifest.json"))["missing_files"]
+    _st, blob = _export(client, "all")  # completes (no duplicate entry), and still mixes nothing
+    assert b"SECRET-ATTACHMENT-OF-B" not in _all_bytes(blob)
+
+
+def test_the_path_scrub_rewrites_whole_paths_only(tmp_path) -> None:
+    sc = export_mod._Scrubber()
+    sc.add_path(Path("/home/al"), "~")
+    assert sc.text("see /home/al/notes and /home/al") == "see ~/notes and ~"
+    assert sc.text("/home/al2/notes /home/alex/x") == "/home/al2/notes /home/alex/x"
