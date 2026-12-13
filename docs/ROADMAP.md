@@ -3,6 +3,9 @@
 Goal: the best inference environment for local AI on a small group of personal machines.
 Status is updated as work lands. Each item names what exists today, so the gap is concrete.
 
+> Since 2026-12-13 the work follows [PLAN_1.0.md](PLAN_1.0.md) (releases 0.6.2 to 1.0, one GitHub milestone
+> each); status in [PROGRESS.md](PROGRESS.md). This file is the history of phases 0-13.
+
 ## Phase 0: close what is open
 
 - [x] Nightly test with a real (tiny) model (`.github/workflows/nightly.yml`, `scripts/real_model_smoke.py`):
