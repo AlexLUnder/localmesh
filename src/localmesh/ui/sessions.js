@@ -1,6 +1,6 @@
 // The chat list in the sidebar: pages of chats (pinned first, more on scroll), full-text search over every
 // chat on the server (titles and messages, with snippets), an "Archived" section at the bottom, and a ⋯ menu
-// on each chat (rename, pin, move to project, archive, delete).
+// on each chat (rename, pin, move to project, make a variant, archive, delete).
 //
 // Projects (#152): the list shows the chats with no project, under the Projects section that projects.js draws
 // at its top (`renderTop`). Search and the archive still list every chat, with the project as a tag. The project
@@ -41,7 +41,7 @@ function shortDate(iso) {
   return d.toLocaleDateString([], sameYear ? { day: "numeric", month: "short" } : { day: "numeric", month: "short", year: "numeric" });
 }
 
-export function initSessionList({ listEl, searchEl, openSession, deleteSession, toast, renderTop = null, moveSession = null, onLoaded = null }) {
+export function initSessionList({ listEl, searchEl, openSession, deleteSession, toast, renderTop = null, moveSession = null, variantSession = null, onLoaded = null }) {
   const lists = {
     main: { items: [], cursor: null, loading: false },
     archived: { items: [], cursor: null, loading: false },
@@ -374,6 +374,7 @@ export function initSessionList({ listEl, searchEl, openSession, deleteSession, 
       ["edit", t("Rename"), () => { renaming = s.session_id; render(); }],
       ["pin", s.pinned ? t("Unpin") : t("Pin"), () => patch(s, { pinned: !s.pinned }, s.pinned ? t("Chat unpinned") : t("Chat pinned"), root)],
       ...(moveSession ? [["folder", t("Move to project…"), () => moveSession(s, { returnTo: btn.isConnected ? btn : null })]] : []),
+      ...(variantSession ? [["copy", t("Make a variant"), () => variantSession(s)]] : []),
       ["archive", s.archived ? t("Unarchive") : t("Archive"), () => patch(s, { archived: !s.archived }, s.archived ? t("Chat moved back to the list") : t("Chat archived"), root)],
       ["trash", t("Delete"), () => deleteSession(s)],
     ];

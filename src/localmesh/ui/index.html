@@ -307,7 +307,7 @@
         <button class="seg-btn modal-tab-btn" data-tab="mesh" type="button" role="tab" aria-selected="false"><span data-ico="network" data-ico-size="14"></span> Network and devices</button>
         <button class="seg-btn modal-tab-btn" data-tab="settings" type="button" role="tab" aria-selected="false"><span data-ico="sliders" data-ico-size="14"></span> Appearance and preferences</button>
         <span class="modal-tab-group">Tools</span>
-        <button class="seg-btn modal-tab-btn" data-tab="agent" type="button" role="tab" aria-selected="false"><span data-ico="terminal" data-ico-size="14"></span> Project agent</button>
+        <button class="seg-btn modal-tab-btn" data-tab="agent" type="button" role="tab" aria-selected="false"><span data-ico="terminal" data-ico-size="14"></span> Code agent</button>
         <button class="seg-btn modal-tab-btn" data-tab="kb" type="button" role="tab" aria-selected="false"><span data-ico="book" data-ico-size="14"></span> Knowledge Base</button>
         <button class="seg-btn modal-tab-btn" data-tab="connect" type="button" role="tab" aria-selected="false"><span data-ico="code" data-ico-size="14"></span> Connect apps and IDEs</button>
       </div>
@@ -563,6 +563,9 @@
           <form id="agentForm" class="agent-form">
             <input id="agentFolder" class="search-input" type="text" placeholder="Project folder (e.g. ~/progetti/app)" aria-label="Project folder" required>
             <textarea id="agentTask" class="search-input" rows="3" placeholder="What should the agent do?" aria-label="Task" required></textarea>
+            <label class="agent-proj"><span>File the result in</span>
+              <select id="agentProject"><option value="">No project</option></select>
+            </label>
             <div class="agent-actions">
               <button id="agentStartBtn" class="btn-pull" type="submit">Start</button>
               <button id="agentCancelBtn" class="btn-ghost" type="button" hidden>Stop</button>
@@ -576,6 +579,7 @@
             <div class="agent-actions">
               <button id="agentApplyBtn" class="btn-pull" type="button">Apply to my folder</button>
               <button id="agentDiscardBtn" class="btn-ghost" type="button">Discard</button>
+              <button id="agentFileBtn" class="btn-ghost" type="button" hidden>File in the project</button>
             </div>
           </div>
         </div>

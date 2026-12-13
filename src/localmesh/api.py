@@ -63,6 +63,7 @@ from localmesh.storage.db import (
     UNSET,
     ProjectNotFound,
     SessionStore,
+    VariantTooLarge,
     clean_project_name,
     clean_title,
 )
@@ -207,6 +208,8 @@ class AgentRunRequest(BaseModel):
     task: str = Field(min_length=1, max_length=20000)
     max_steps: int = Field(default=30, ge=1, le=100)
     max_minutes: float = Field(default=30.0, gt=0, le=120)
+    #: the project the result is filed in when the run ends (#152): kept in sessions.db, so it survives a restart
+    project_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class EmbeddingsRequest(BaseModel):
@@ -308,6 +311,24 @@ class ProjectUpdateRequest(BaseModel):
     instructions: Optional[str] = Field(default=None, max_length=PROJECT_INSTRUCTIONS_MAX)
     pinned: Optional[bool] = None
     archived: Optional[bool] = None
+
+
+class VariantRequest(BaseModel):
+    """POST /api/sessions/{id}/variant (#152): copy the chat (up to this message, else all of it)."""
+
+    model_config = ConfigDict(extra="forbid")
+    up_to_message_id: Optional[int] = Field(default=None, ge=1)
+    #: the variant's title (the page sends it in its language); default "<title> (variant)"
+    title: Optional[str] = Field(default=None, max_length=200)
+
+
+class ProjectItemRequest(BaseModel):
+    """POST /api/projects/{id}/items (#152): file an item in a project."""
+
+    model_config = ConfigDict(extra="forbid")
+    kind: str = Field(max_length=16)
+    ref: str = Field(min_length=1, max_length=128)
+    variant_of: Optional[str] = Field(default=None, max_length=128)
 
 
 class RemoveUploadRequest(BaseModel):
@@ -2463,6 +2484,25 @@ def create_app(
             memory.clear(sid)
         return {"status": "ok", "project_id": project_id, "deleted_sessions": deleted}
 
+    @app.post("/api/sessions/{session_id}/variant")
+    def make_variant(session_id: str, req: VariantRequest) -> dict:
+        """A variant (#152): the chat copied (up to `up_to_message_id`) into the same project, with `variant_of`
+        set to the original. Deleting the original later keeps the variant."""
+        st = _project_store()
+        try:
+            row = st.create_variant(session_id, up_to_message_id=req.up_to_message_id, title=req.title)
+        except VariantTooLarge as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
+        except OSError as exc:  # nothing was kept (create_variant is all or nothing); 507 only for a full disk
+            import errno as _errno
+            code = 507 if exc.errno in (_errno.ENOSPC, getattr(_errno, "EDQUOT", -1)) else 500
+            raise HTTPException(status_code=code, detail=f"Could not copy the chat's attached files: {exc.strerror or exc}") from None
+        if row is None:
+            raise HTTPException(status_code=404, detail="Session not found.")
+        return {"status": "ok", "session": row}
+
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict:
         if store is None:
@@ -3894,6 +3934,12 @@ def create_app(
     from localmesh.storage.library import LibraryError, MediaLibrary, media_type as _lib_media_type, sweep_old_dirs  # noqa: F401 (routes_tools)
 
     library = MediaLibrary((db_path.parent / "library") if db_path is not None else (default_localmesh_dir() / "library"))
+    if store is not None:  # rotation unfiles what it removes from every project (#152)
+        def _unfile_rotated(ids: list[str]) -> None:
+            for item_id in ids:
+                store.delete_items_for_ref("media", item_id)
+
+        library.on_removed = _unfile_rotated
     image_jobs: dict[str, dict] = {}  # images being generated now (synchronous requests), for /api/jobs
 
     # -- the job log (~/.localmesh/jobs.db): long jobs survive a restart as "interrupted", with Retry --------
@@ -4100,7 +4146,11 @@ def create_app(
             n = sweep_old_dirs(workspaces_dir or default_workspaces_dir(), max_age_s=7 * 86400)
             n += sweep_old_dirs((db_path.parent / "cad") if db_path is not None else (default_localmesh_dir() / "cad"),
                                 max_age_s=86400)
-            n += library.prune()
+            n += len(library.prune())
+            if store is not None and library.root.is_dir():  # filings left behind by rotation (a missing
+                # library folder, e.g. a restore of the database alone, never unfiles everything)
+                t0 = store._now()  # before listing: anything filed from now on is kept
+                n += store.unfile_missing("media", library.all_ids(), before=t0)
             if n:
                 _log.info("startup sweep removed %d old folders/items", n)
         except Exception:

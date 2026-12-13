@@ -66,6 +66,9 @@ class AgentRun:
     finished: float = 0.0
     cancel_event: threading.Event = field(default_factory=threading.Event)
     on_change: Optional[Callable[["AgentRun"], None]] = None
+    #: the project the result is filed in when the run stops (#152), and whether it was filed
+    project_id: Optional[str] = None
+    filed: bool = False
 
     def _event(self, kind: str, **data: Any) -> None:
         self.events.append({"t": round(time.time() - self.started, 1), "kind": kind, **data})
@@ -156,6 +159,7 @@ class AgentRun:
             "folder": str(self.workspace.source), "events": self.events,
             "elapsed_s": round((self.finished or time.time()) - self.started, 1) if self.started else 0,
             "steps": sum(1 for e in self.events if e["kind"] == "tool"),
+            "project_id": self.project_id,
         }
         if with_diff and self.status in {"done", "failed", "cancelled"}:
             try:

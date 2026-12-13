@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, List, Optional
 
 KINDS = ("image", "video", "part", "music")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -55,6 +55,8 @@ class MediaLibrary:
         self._lock = threading.Lock()
         self._last_created = 0.0
         self._fresh: dict[str, float] = {}  # items whose add() is still running (id -> created): never rotated
+        #: called with the ids rotation removed (the store unfiles them from projects, #152)
+        self.on_removed: Optional[Callable[[list[str]], None]] = None
 
     # -- helpers -------------------------------------------------------------------------------
     def _dir(self, item_id: str) -> Path:
@@ -123,7 +125,18 @@ class MediaLibrary:
     def list(self, *, kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
              before: Optional[float] = None) -> list[dict]:
         """Newest first; `before` (a created timestamp) pages backwards."""
-        items = []
+        return self.select(kind=kind, session_id=session_id, before=before)[: max(1, min(limit, 500))]
+
+    def for_project(self, session_ids: "set[str]", item_ids: "set[str]") -> List[dict]:
+        """A project's media (#152): the items made in one of its chats, plus the items filed in it, newest first."""
+        if not session_ids and not item_ids:
+            return []
+        return self.select(match=lambda m: m.get("session_id") in session_ids or m.get("id") in item_ids)
+
+    def select(self, *, kind: Optional[str] = None, session_id: Optional[str] = None,
+               before: Optional[float] = None, match: Any = None) -> List[dict]:
+        """Every item that passes the filters, newest first (no limit)."""
+        items: List[dict] = []
         if not self.root.is_dir():
             return items
         for d in self.root.iterdir():
@@ -138,9 +151,11 @@ class MediaLibrary:
                 continue
             if before is not None and meta.get("created", 0) >= before:
                 continue
+            if match is not None and not match(meta):
+                continue
             items.append(meta)
         items.sort(key=lambda m: m.get("created", 0), reverse=True)
-        return items[: max(1, min(limit, 500))]
+        return items
 
     def get(self, item_id: str) -> Optional[dict]:
         return self._read_meta(self._dir(item_id))
@@ -234,15 +249,16 @@ class MediaLibrary:
             shutil.rmtree(d, ignore_errors=True)
         return True
 
-    def prune(self, *, keep_from: Optional[float] = None) -> int:
+    def prune(self, *, keep_from: Optional[float] = None) -> list[str]:
         """Drop the oldest unprotected items beyond the count or size limit; also leftovers of interrupted writes.
+        Returns the ids removed, which are also passed to `on_removed` (the store unfiles them from projects).
 
         Never removed: protected items, items still being added, and items created at or after `keep_from` (the
         result just added and any added since: two results finishing together do not remove each other). When
         nothing else is left, rotation stops over the limits (usage() reports over_limit)."""
-        removed = 0
+        removed: list[str] = []
         if not self.root.is_dir():
-            return 0
+            return removed
         self._sweep_leftovers()
         items = self._all()
         total = sum(int(m.get("bytes") or 0) for m in items)
@@ -260,7 +276,12 @@ class MediaLibrary:
             if self._remove(d, rotation=True):
                 count -= 1
                 total -= int(oldest.get("bytes") or 0)
-                removed += 1
+                removed.append(d.name)
+        if removed and self.on_removed is not None:
+            try:
+                self.on_removed(list(removed))
+            except Exception:  # noqa: BLE001 - unfiling is best effort; the startup sweep catches what is left
+                pass
         return removed
 
     def _sweep_leftovers(self) -> None:
@@ -287,6 +308,12 @@ class MediaLibrary:
                         e.unlink(missing_ok=True)
             except OSError:
                 continue
+
+    def all_ids(self) -> set[str]:
+        """The ids of every item on disk (folder names only: cheap)."""
+        if not self.root.is_dir():
+            return set()
+        return {d.name for d in self.root.iterdir() if d.is_dir() and not d.name.startswith(".")}
 
     def _all(self) -> list[dict]:
         out = []

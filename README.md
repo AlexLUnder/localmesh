@@ -4,7 +4,7 @@
 
 LocalMesh runs chat, image, video and music models on your own computers and shares one GPU between them in turns
 (the GPU governor). It links your PC, Mac, mini-PC and phone into one mesh, gives IDEs and coding agents an OpenAI-,
-Anthropic- and Ollama-compatible API, and comes with a project agent whose changes you review before Apply, a
+Anthropic- and Ollama-compatible API, and comes with a code agent whose changes you review before Apply, a
 knowledge base, a voice mode with characters, printable 3D parts and an installable phone app (PWA). Site:
 <https://alexlunder.github.io/localmesh/>.
 
@@ -164,7 +164,7 @@ First release of the [1.0 plan](docs/PLAN_1.0.md): protect the user's work.
 - **More of the OpenAI and Anthropic APIs.** `/v1/responses`, `/v1/completions`, `/v1/embeddings`,
   `/v1/images/generations` and `/v1/audio/*` are new, alongside `/v1/chat/completions` and `/v1/messages`.
   Tool calls stream, reasoning is off unless asked for, and a GPU turn returns a 503 that clients can recognise.
-- **Project agent.** It works on a copy of a folder with native tool calls, runs its tests in the bubblewrap
+- **Code agent.** It works on a copy of a folder with native tool calls, runs its tests in the bubblewrap
   sandbox, and shows you the diff; nothing in your folder changes until you press Apply.
 - **Search by meaning.** Qwen3 Embedding runs on the CPU, and the knowledge base merges keyword and meaning
   rankings.
@@ -252,14 +252,16 @@ music need their own Python environments ([Video](#video), [Music](#music)), loc
 - **Italiano / English:** the UI follows the browser language and can be switched in *System & Models → Settings*. Model answers, your messages and code are never altered.
 - **Settings tab:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router. Everything is remembered, and so are the per-message tools in the composer's **+** menu (web search, Knowledge Base, Deep Think).
 
-## Project agent
+## Code agent
 
-**System → Project agent**: give a task on a project folder ("add a --verbose flag", "make the failing test
+**System → Code agent**: give a task on a project folder ("add a --verbose flag", "make the failing test
 pass"). The agent works on a **copy** of the folder with native tool calls (list, read, write and edit files,
 run commands), runs the tests itself and stops when it is done, showing each step live. You review the diff and
 press **Apply** to copy the changed files into your folder, or **Discard**. Commands run only in the Linux
 bubblewrap sandbox: no network, read-only system, `$HOME` hidden, only the copy writable. A Linux node can use a
-stronger model on another node: `serve --agent-model <peer name>` (e.g. a GPU machine in the mesh).
+stronger model on another node: `serve --agent-model <peer name>` (e.g. a GPU machine in the mesh). Pick a project
+under "File the result in" (or press **New code agent run** in a project's Results tab) and the result (summary,
+changed files and diff) is kept in that project, also after a restart.
 
 ## Embeddings and search by meaning
 
@@ -550,7 +552,7 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 - **Default deny:** with a token, every route needs it except the app shell (`/`, `/assets/*`, `/manifest.json`, `/sw.js`), `/health` and PIN pairing confirm. That includes `/flux/*`, `/mcp` and `/docs`. Tokens go in a header (`Authorization: Bearer`, `X-LocalMesh-Token` or `x-api-key`); `?token=` works only on the login link.
 - The owner's actions (device tokens, pairing, peers, app and engine updates) need the main token or this machine; device tokens cannot do them (see the scopes above).
 - Behind a local reverse proxy (`tailscale serve`, nginx) requests are not trusted as "this machine": a server without a token refuses dangerous actions to proxied clients.
-- Generated Python (`--allow-code-exec`) and the project agent run inside a `bubblewrap` sandbox on Linux when available: no network, read-only filesystem, every home directory and `/run` (D-Bus, systemd sockets) hidden, and an empty environment (the server's token and keys are not passed on); results report `isolation`.
+- Generated Python (`--allow-code-exec`) and the code agent run inside a `bubblewrap` sandbox on Linux when available: no network, read-only filesystem, every home directory and `/run` (D-Bus, systemd sockets) hidden, and an empty environment (the server's token and keys are not passed on); results report `isolation`.
 - **Blender** runs arbitrary Python as your user (no sandbox on Windows and macOS), so it is off unless the node starts with `--allow-blender` (`LOCALMESH_ALLOW_BLENDER=1`). A node without it is skipped by peers looking for Blender.
 - Dangerous actions (model deletion, KB indexing, MCP calls, agent runs) are refused for unauthenticated remote callers.
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.

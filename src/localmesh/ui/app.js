@@ -8,7 +8,7 @@ import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/
 import { initHub } from "/assets/hub.js";
 import { createUrlPool, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 import {
-  bindSettingsPanels, initAgentPanel, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
+  bindSettingsPanels, initAgentPanel, setAgentProject, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
   initPrivacySettings, loadKnowledgeBase, peerCatalogueHtml, renderSelfCaps, forwardControlsHtml, bindForwardControls,
 } from "/assets/settings-panels.js";
 import { createRouteLine } from "/assets/route-line.js";
@@ -807,6 +807,11 @@ function switchModalTab(tabName) {
 }
 
 statusPillBtn.addEventListener("click", () => openModal("models"));
+// a project's Results tab → New run: the code agent with that project picked (#152)
+window.addEventListener("lm:open-code-agent", (e) => {
+  openModal("agent");
+  setAgentProject(e.detail?.projectId || "");
+});
 modalCloseBtn.addEventListener("click", closeModal);
 systemModal.addEventListener("click", (e) => {
   if (e.target === systemModal) closeModal();
@@ -2269,6 +2274,7 @@ projects = initProjects({
   renderTopbar: () => renderTopbar(),
   getSessionList: () => sessionList,
   onChatProject: () => renderActiveModeChips(),
+  openLibraryItem: (item, opener) => hub.openItem(item, opener),
 });
 document.getElementById("railProjectsBtn")?.addEventListener("click", () => projects.openList());
 
@@ -2279,6 +2285,7 @@ const sessionList = initSessionList({
   toast: showToast,
   renderTop: (el) => projects.renderNav(el),
   moveSession: (s, opts) => projects.moveChat(s, opts),
+  variantSession: (s) => projects.makeVariant(s),
   onLoaded: () => projects.refresh(),
   openSession: async (sid, opts = {}) => {
     const out = await restoreSession(sid);

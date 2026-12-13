@@ -866,3 +866,23 @@ def test_a_v4_jobs_db_without_origin_gets_the_column(tmp_path: Path) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
     conn.close()
     assert {"forward", "origin"} <= cols
+
+
+def test_forwarded_media_made_in_a_project_chat_appears_in_the_project(nodes, wire) -> None:
+    """#152 step 4: a result made on another node is kept here under the chat it was asked from, so it shows in that
+    chat's project (derived, no extra write) and moves with the chat."""
+    entry, peer, _token = nodes
+    c = _owner(entry)
+    _allow(c, "music")
+    pid = c.post("/api/projects", json={"name": "Canzoni"}).json()["project"]["project_id"]
+    other = c.post("/api/projects", json={"name": "Altro"}).json()["project"]["project_id"]
+    jid = c.post("/api/music", json={"prompt": "a sea song", "session_id": "chat-p", "project_id": pid}).json()["id"]
+    assert _until(lambda: c.get(f"/api/music/{jid}").json()["status"] == "completed")
+    items = c.get(f"/api/projects/{pid}/items", params={"kind": "media"}).json()["items"]
+    assert [(i["ref"], i["derived"]) for i in items] == [(jid, True)]
+    assert items[0]["item"]["extra"]["forwarded"]["peer"] == "gpu-node"
+    c.patch("/api/sessions/chat-p", json={"project_id": other})
+    assert c.get(f"/api/projects/{pid}/items", params={"kind": "media"}).json()["items"] == []
+    assert [i["ref"] for i in c.get(f"/api/projects/{other}/items", params={"kind": "media"}).json()["items"]] == [jid]
+    # the peer has no project and no chat: nothing about them was sent
+    assert peer.state.ctx.store.get_session("chat-p") is None

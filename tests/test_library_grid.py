@@ -105,7 +105,7 @@ def test_all_protected_over_limit_deletes_nothing(tmp_path):
     c = lib.add("image", "c", {"image.png": b"3"})  # a new result is never thrown away on arrival
     assert {m["id"] for m in lib.list()} == {a["id"], b["id"], c["id"]}
     lib.set_protected(c["id"], True)
-    assert lib.prune() == 0
+    assert lib.prune() == []
     u = lib.usage()
     assert u["over_limit"] is True and u["items"] == 3 and u["protected"] == 3
     # unprotecting one never deletes it on the spot; the next result added brings rotation back
@@ -179,7 +179,7 @@ def test_prune_rechecks_protection_under_the_lock(tmp_path, monkeypatch):
         return items
 
     monkeypatch.setattr(lib, "_all", snapshot_then_protect)
-    assert lib.prune() == 1
+    assert len(lib.prune()) == 1
     assert lib.get(old["id"]) is not None and lib.get(old["id"])["protected"] is True
     assert lib.get(new["id"]) is None
 
@@ -216,8 +216,8 @@ def test_items_created_after_keep_from_are_not_pruned(tmp_path):
     lib.max_items = 10
     b = lib.add("image", "b", {"image.png": b"2"})
     lib.max_items = 1
-    assert lib.prune(keep_from=a["created"]) == 0  # both created at/after keep_from
-    assert lib.prune(keep_from=b["created"]) == 1 and lib.get(a["id"]) is None
+    assert lib.prune(keep_from=a["created"]) == []  # both created at/after keep_from
+    assert len(lib.prune(keep_from=b["created"])) == 1 and lib.get(a["id"]) is None
 
 
 def test_readding_an_item_keeps_protection(tmp_path):

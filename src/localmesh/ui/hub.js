@@ -12,7 +12,7 @@ import { escapeHtml } from "/assets/canvas.js";
 import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat" };
-const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Project agent", chat: "Answer" };
+const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Code agent", chat: "Answer" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
   discarded: "Discarded", applied: "Applied", interrupted: "Interrupted", stop_requested: "Stop requested",
   stopped: "Stopped", stop_failed: "Stop failed", not_copied: "Done there, not copied", copying: "Copying" };
@@ -361,7 +361,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     box.setAttribute("role", "dialog");
     box.setAttribute("aria-modal", "true");
     box.setAttribute("aria-label", item.prompt || t(KIND_LABEL[item.kind] || item.kind));
-    box.innerHTML = `<div class="hub-lightbox-bar"><button type="button" class="hub-lb-btn hub-lb-protect"></button><button type="button" class="hub-lb-btn hub-lb-close">${icon("x", 18)}<span></span></button></div><div class="hub-lightbox-stage"></div>`;
+    box.innerHTML = `<div class="hub-lightbox-bar"><button type="button" class="hub-lb-btn hub-lb-project" aria-expanded="false" aria-controls="hubLbProjects"></button><button type="button" class="hub-lb-btn hub-lb-protect"></button><button type="button" class="hub-lb-btn hub-lb-close">${icon("x", 18)}<span></span></button></div><div id="hubLbProjects" class="hub-lb-projects" role="group" hidden></div><div class="hub-lightbox-stage"></div>`;
     box.querySelector(".hub-lb-close span").textContent = t("Close");
     const stage = box.querySelector(".hub-lightbox-stage");
     const viewPool = createUrlPool();
@@ -420,6 +420,8 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       protBtn.focus();
     });
 
+    wireAddToProject(box, item);
+
     if (item.kind === "image") {
       const img = new Image();
       img.alt = item.prompt || "";
@@ -445,6 +447,81 @@ export function initHub({ openChat, showToast, onOpenChange }) {
     }
     document.body.appendChild(box);
     box.querySelector(".hub-lb-close").focus();
+  }
+
+  // "Add to project" (#152 step 4): file a library item in a project. An item made in a project chat is already in
+  // that project (derived on the server): the button says so and still lets it be filed in another one. The list is
+  // inline in the viewer (no second dialog over this one), one 44 px button per project.
+  function wireAddToProject(box, item) {
+    const btn = box.querySelector(".hub-lb-project");
+    const list = box.querySelector(".hub-lb-projects");
+    let projects = null;
+    const inProjects = () => new Set([item.project_id, ...(item.projects || [])].filter(Boolean));
+    const paint = () => {
+      const names = projects ? projects.filter((p) => inProjects().has(p.project_id)).map((p) => p.name) : [];
+      btn.innerHTML = `${icon("folder", 16)}<span></span>`;
+      btn.querySelector("span").textContent = names.length ? `${t("In")} ${names.join(", ")}` : t("Add to project");
+      btn.title = t("Add to project");
+    };
+    const fill = () => {
+      list.innerHTML = "";
+      const head = document.createElement("p");
+      head.className = "hub-lb-projects-head";
+      head.textContent = t("Add to project");
+      list.appendChild(head);
+      if (!projects || !projects.length) {
+        const p = document.createElement("p");
+        p.className = "hub-lb-projects-empty";
+        p.textContent = projects ? t("No projects yet. Create one from the Projects section.") : t("Could not load the projects.");
+        list.appendChild(p);
+        return;
+      }
+      const have = inProjects();
+      projects.forEach((p) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "hub-lb-proj";
+        b.dataset.pid = p.project_id;
+        const on = have.has(p.project_id);
+        b.setAttribute("aria-pressed", String(on));
+        b.disabled = on;
+        b.innerHTML = `${icon(on ? "check" : "folder", 14)}<span></span>`;
+        b.querySelector("span").textContent = on ? `${p.name} · ${t(item.project_id === p.project_id ? "made in its chats" : "added")}` : p.name;
+        b.addEventListener("click", async () => {
+          b.disabled = true;
+          try {
+            const res = await apiFetch(`/api/projects/${encodeURIComponent(p.project_id)}/items`, {
+              method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "media", ref: item.id }),
+            });
+            if (!res.ok) throw new Error(await errorMessage(res));
+            item.projects = [...(item.projects || []), p.project_id];
+            showToast(`${t("Added to")} ${p.name}`);
+            window.dispatchEvent(new CustomEvent("lm:project-items-changed", { detail: { projectId: p.project_id } }));
+            paint();
+            fill();
+            list.hidden = true;
+            btn.setAttribute("aria-expanded", "false");
+            btn.focus();
+          } catch (err) {
+            b.disabled = false;
+            showToast(t("Could not add it to the project:") + " " + (err.message || err));
+          }
+        });
+        list.appendChild(b);
+      });
+    };
+    paint();
+    apiFetch("/api/projects").then((r) => (r.ok ? r.json() : null)).then((d) => { projects = d ? d.projects || [] : null; paint(); fill(); })
+      .catch(() => { projects = null; fill(); });
+    btn.addEventListener("click", () => {
+      const open = list.hidden;
+      list.hidden = !open;
+      btn.setAttribute("aria-expanded", String(open));
+      if (open) {
+        fill();
+        (list.querySelector(".hub-lb-proj:not([disabled])") || btn).focus();
+      }
+    });
   }
 
   // "Open chat" on something whose chat was deleted says so instead of opening nothing
@@ -506,5 +583,5 @@ export function initHub({ openChat, showToast, onOpenChange }) {
   panel.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); close(); } });
   refreshBadge();
   setInterval(() => { if (document.visibilityState === "visible" && !timer) refreshBadge(); }, 15000);
-  return { show, close, isOpen: () => panel.classList.contains("open"), refreshBadge };
+  return { show, close, isOpen: () => panel.classList.contains("open"), refreshBadge, openItem };
 }
