@@ -1,8 +1,16 @@
 # LocalMesh
 
-**Hardware-aware multi-specialist orchestrator for local open-weight AI models.**
+**Open-weight AI on the devices you own.**
 
-LocalMesh brings fast, private, frontier-grade local AI to everyday hardware — from 8 GB laptops and Apple Silicon Macs to 24 GB+ NVIDIA/AMD/Intel workstations and phones via Tailscale — with an **Obsidian + Emerald** workspace, **Casual | Pro** modes, **installable Mobile PWA**, **Zero-Copy Ollama/LM Studio model import**, and **Smart Mesh v2**.
+LocalMesh runs chat, image, video and music models on your own computers and shares one GPU between them in turns
+(the GPU governor). It links your PC, Mac, mini-PC and phone into one mesh, gives IDEs and coding agents an OpenAI-,
+Anthropic- and Ollama-compatible API, and comes with a project agent whose changes you review before Apply, a
+knowledge base, a voice mode with characters, printable 3D parts and an installable phone app (PWA). Site:
+<https://alexlunder.github.io/localmesh/>.
+
+Your chats, files and media stay on your nodes. What can leave them is labelled and off until you choose it: web
+search, the browser's own dictation (which may send audio to the browser vendor; it asks first and can be turned off
+in Settings), and downloads of models and the engine.
 
 ---
 
@@ -139,6 +147,14 @@ curl -fsSL https://alexlunder.github.io/localmesh/install.sh | bash
 ```powershell
 irm https://alexlunder.github.io/localmesh/install.ps1 | iex
 ```
+
+The installers set up the newest release, like the in-app updater. To follow the development line instead, set
+`LOCALMESH_UPDATE_CHANNEL=main` first (`$env:LOCALMESH_UPDATE_CHANNEL="main"` in PowerShell).
+
+Chat, vision, the agent, the knowledge base, the APIs and the mesh work right after install. Some features need a
+separate worker or a large download: images need a FLUX worker ([Images and voice](#images-and-voice)), video and
+music need their own Python environments ([Video](#video), [Music](#music)), local voices come from
+`localmesh voice install`, and sharing one GPU between them is the [GPU governor](#one-referee-for-the-gpu---gpu-governor).
 
 ### Import Existing Models (0 GB Extra) or Download, Then Launch
 
