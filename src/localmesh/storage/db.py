@@ -1089,6 +1089,8 @@ class SessionStore:
                                       "excerpts": 0, "citations": []}
                 if detail.get("reason"):
                     kb["reason"] = detail["reason"]
+                if isinstance(detail.get("searched"), int):
+                    kb["searched"] = detail["searched"]
                 unreadable = detail.get("unreadable")
                 if isinstance(unreadable, list) and unreadable:
                     kb["unreadable"] = [str(u.get("name") or "") if isinstance(u, dict) else str(u) for u in unreadable]

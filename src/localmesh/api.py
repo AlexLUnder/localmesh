@@ -524,6 +524,7 @@ _ALLOWED_UI_ASSETS = {
     "project-sources.js": "application/javascript; charset=utf-8",
     "export-dialog.js": "application/javascript; charset=utf-8",
     "memory.js": "application/javascript; charset=utf-8",
+    "citations.js": "application/javascript; charset=utf-8",
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
@@ -683,6 +684,8 @@ def knowledge_context_event(kctx: Optional[KnowledgeContext]) -> Optional[dict]:
         out["reason"] = kctx.reason
     if kctx.unreadable:
         out["unreadable"] = [n for n, _r in kctx.unreadable]
+    if kctx.searched is not None:
+        out["searched"] = kctx.searched
     return out
 
 
