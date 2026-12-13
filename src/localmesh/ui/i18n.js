@@ -511,6 +511,8 @@ const IT = {
   "Saving": "Salvataggio",
   "in all": "in tutto",
   "Usually": "Di solito",
+  "once it starts": "da quando parte",
+  "under": "meno di",
   "without the queue": "senza l'attesa della GPU",
   "with the jobs ahead": "con i lavori in coda prima",
   "measured runs": "esecuzioni misurate",

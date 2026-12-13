@@ -143,6 +143,7 @@ _ALLOWED_UI_ASSETS = {
     "music-studio.js": "application/javascript; charset=utf-8",
     "settings-panels.js": "application/javascript; charset=utf-8",
     "media-jobs.js": "application/javascript; charset=utf-8",
+    "job-estimate.js": "application/javascript; charset=utf-8",
     "dictation.js": "application/javascript; charset=utf-8",
     "palette.js": "application/javascript; charset=utf-8",
     "sessions.js": "application/javascript; charset=utf-8",

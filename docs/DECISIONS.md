@@ -187,14 +187,24 @@ address and build are part of the engine. Rules out reusing a measurement after 
 
 A media job (image, video, music, printable part) is shown "Usually 2–3 min" only when this node has finished at
 least 5 comparable jobs: same kind and settings bucket (video: size, seconds and steps, i.e. draft or final; music:
-length rounded to 30 s and sung or instrumental; image: size, steps and count; part: rounds and prompt or code).
+length to the nearest 30 s with explicit edges (45–74 s is 60 s), sung or instrumental, and the steps when the
+request sets them; image: size, steps and count; part: rounds and prompt or code).
 The interval is the 10th to the 90th percentile of the newest 30 of them, rounded outwards (5 s steps under 90 s,
-whole minutes above). A sample is a completed job, never stopped, with every phase measured and no wait for a GPU
-lent to another program. It covers the job's own work once it has the GPU, GPU switch and model load included
-(the person waits for them); writing the prompt or the lyrics and the wait in the queue are left out. When every
-job ahead in the GPU queue has an estimate (and no chat answer, part or lent GPU is in the way), what is left of
-them is added and the estimate says so (`covers: "queue"`). The estimate is computed once, when the job starts (a
-song: once its length is known), sent with the job (`estimate: {low_s, high_s, samples, covers}` or null) and kept
-in the job log, so `scripts/measure_gpu_queue.py` can score it against the real time (target 8 of 10 inside).
+whole minutes above; a low bound of 0 is shown "under 5 s"). A sample is a completed job, never stopped, with every
+phase measured and no wait for a GPU lent to another program (a flag kept on the job, `jobs.lent`, jobs.db v6: the
+queue phase's detail is overwritten when what it waits for changes). It covers the job's own work once it has the
+GPU, GPU switch and model load included (the person waits for them); writing the prompt or the lyrics and the wait
+in the queue are left out. The jobs ahead are the media jobs queued or running here when the estimate is given,
+whenever they were submitted (a song gets its estimate after its lyrics, behind a clip that came later). When every
+one of them has an estimate and no chat answer, part or lent GPU is in the way, what is left of them is added and
+the estimate says so (`covers: "queue"`); otherwise it is the job's own work only (`covers: "render"`) and a card
+of a job that still waits says "Usually 1–2 min once it starts" (Activity: "without the queue"). The estimate is
+computed once, when the job starts (a song: once its length is known), sent with the job (`estimate: {low_s,
+high_s, samples, covers}` or null) and kept in the job log, so `scripts/measure_gpu_queue.py` can score it against
+the real time (target 8 of 10 inside).
+Known limits: the sum assumes the jobs ahead go first, but the GPU turn is not first come first served (the
+governor serves the chat model first and lets a batch finish its turn; the video and music worker's render turn is
+a plain lock), so a job that arrives later can overtake one that waits and make its wait longer than shown. Kept
+as it is rather than changing the governor's locking; the measure shows how often it matters.
 Replaces the #147 rule (3 runs, switch and load left out, recomputed on every poll). Rules out a number made up
 from another node, from a model card or from fewer than 5 jobs.

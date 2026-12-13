@@ -184,8 +184,12 @@ def register(app: Any, ctx: Any) -> None:
 
     def _queue_ahead(job: dict) -> Optional[list[tuple[float, float, float]]]:
         """What is left of each media job ahead of `job` in the GPU queue, from their own estimates: [(low_s,
-        high_s, seconds it has worked)]. None when the wait cannot be told: a job ahead without an estimate, a part
-        or a chat answer that needs the GPU, or a GPU lent to another program (D12)."""
+        high_s, seconds it has worked)]. Ahead means queued or running here at the moment the estimate is given,
+        whenever it was submitted: a song gets its estimate once its lyrics are written, behind a video that came
+        later but entered the queue first. None when the wait cannot be told: a job ahead without an estimate (a
+        song still writing its lyrics, a bucket with too few samples), a part or a chat answer that needs the GPU,
+        or a GPU lent to another program (D12). The GPU turn is not strictly first come first served (D12), so the
+        sum is what the person most likely waits, not a promise."""
         gov = getattr(ctx, "gov", None)
         try:
             st = gov.status() if gov is not None else {}
@@ -193,7 +197,7 @@ def register(app: Any, ctx: Any) -> None:
             return None
         if st.get("foreign_lock") or st.get("external_programs"):
             return None
-        if any(getattr(r, "status", "") == "running" for r in getattr(ctx, "cad_jobs", {}).values()):
+        if any(getattr(r, "status", "") in ("running", "pending") for r in getattr(ctx, "cad_jobs", {}).values()):
             return None
         with ctx.active_runs_lock:
             if any(r.get("status") == "running" for r in ctx.active_runs.values()):
@@ -201,11 +205,13 @@ def register(app: Any, ctx: Any) -> None:
         ahead = []
         for store in (ctx.image_jobs, ctx.video_jobs, ctx.music_jobs):
             for other in list(store.values()):
-                if other is job or other.get("id") == job.get("id") or not isinstance(other, LoggedJob):
+                if other is job or other.get("id") == job.get("id"):
+                    continue
+                if not isinstance(other, LoggedJob):
+                    if other.get("status") in ("queued", "running", "in_progress", "writing", "pending"):
+                        return None  # a job this node runs that keeps no estimate: its wait cannot be told
                     continue
                 if _job_state(other._kind, other.get("status")) not in ("queued", "running"):
-                    continue
-                if (other.get("created_at") or 0) > (job.get("created_at") or 0):
                     continue
                 est = other.get("estimate")
                 if not est:

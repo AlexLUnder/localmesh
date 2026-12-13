@@ -26,8 +26,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import contextlib
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -128,20 +130,49 @@ def fetch_scored(node: Node, limit: int, kind: Optional[str] = None) -> list[dic
     return node.get("/api/jobs/estimates", params=params)["jobs"]
 
 
+@contextlib.contextmanager
+def held_ctrl_c():
+    """Ctrl-C waits until the block is over: a job the node accepted is always recorded, so cleanup can stop it and
+    delete what it made. Outside the main thread (tests) the block simply runs."""
+    pending: list[Any] = []
+    try:
+        previous = signal.signal(signal.SIGINT, lambda *a: pending.append(a))
+    except ValueError:  # not the main thread
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        if pending:
+            raise KeyboardInterrupt
+
+
 class Runner:
-    """Submits the jobs one at a time; `cleanup` deletes every library item they made, whatever happened."""
+    """Submits the jobs one at a time; `cleanup` deletes every library item they made, whatever happened, and sets
+    `cleaned` only once every item was deleted."""
 
     def __init__(self, node: Node, kind: str, *, timeout: float, log: Any = print) -> None:
         self.node, self.kind, self.timeout, self.log = node, kind, timeout, log
         self.job_ids: list[str] = []
         self.library_ids: list[str] = []
         self.active: Optional[str] = None
+        self.cleaned = False
+
+    def submit(self) -> dict[str, Any]:
+        """One job, recorded as soon as the node answers: a Ctrl-C during the request waits for the answer."""
+        with held_ctrl_c():
+            job = self.node.post(SUBMIT[self.kind], json=PROMPTS[self.kind])
+            if isinstance(job, dict) and job.get("id"):
+                self.active = job["id"]
+                self.job_ids.append(job["id"])
+        if not isinstance(job, dict) or not job.get("id"):
+            raise RuntimeError(f"the node answered without a job id: {str(job)[:200]}")
+        return job
 
     def run(self, count: int) -> None:
         for i in range(count):
-            job = self.node.post(SUBMIT[self.kind], json=PROMPTS[self.kind])
-            self.active = job["id"]
-            self.job_ids.append(job["id"])
+            job = self.submit()
             e = job.get("estimate")
             t0 = time.monotonic()
             while job.get("status") not in DONE:
@@ -161,6 +192,7 @@ class Runner:
                 self.library_ids.append(lib)
 
     def cleanup(self) -> None:
+        self.cleaned = False
         if self.active:  # stopped mid-job (Ctrl-C, an error): stop it, then delete what it made
             try:
                 self.node.post(f"/api/jobs/{self.kind}/{self.active}/cancel")
@@ -176,14 +208,20 @@ class Runner:
         for job_id in self.job_ids:  # an item filed under the job's own id (a song, a clip)
             if job_id not in self.library_ids:
                 self.library_ids.append(job_id)
-        deleted = 0
+        deleted, failed = 0, 0
         for lib in self.library_ids:
             try:
-                if self.node.delete(f"/api/library/{lib}") < 300:
+                code = self.node.delete(f"/api/library/{lib}")
+                if code < 300:
                     deleted += 1
+                elif code != 404:  # 404: nothing was filed under that id
+                    failed += 1
+                    self.log(f"could not delete library item {lib}: HTTP {code}")
             except Exception as exc:
+                failed += 1
                 self.log(f"could not delete library item {lib}: {exc}")
-        self.log(f"cleanup: {deleted} library item(s) deleted")
+        self.log(f"cleanup: {deleted} library item(s) deleted" + (f", {failed} not" if failed else ""))
+        self.cleaned = not failed
 
 
 # -- mock mode: a server with stand-in engines -------------------------------------------------------------------
@@ -285,7 +323,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if args.mock and not 18200 <= args.port <= 18299:
         ap.error("--port must be within 18200-18299")
 
-    proc, home = None, None
+    proc, home, runner = None, None, None
     try:
         if args.mock:
             WORK_ROOT.mkdir(parents=True, exist_ok=True)
@@ -328,7 +366,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0 if ok else 1
         return 0 if result["met"] else 1
     except KeyboardInterrupt:
-        print("stopped (the library items made so far were deleted)", file=sys.stderr)
+        if runner is None or not runner.job_ids:
+            print("stopped (no job was submitted)", file=sys.stderr)
+        elif runner.cleaned:
+            print("stopped (the library items made so far were deleted)", file=sys.stderr)
+        else:
+            print("stopped before the cleanup finished: look in the library for the items of jobs "
+                  + (", ".join(runner.job_ids) or "(none recorded)"), file=sys.stderr)
         return 1
     except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)

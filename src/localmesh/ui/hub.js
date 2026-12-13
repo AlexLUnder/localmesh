@@ -11,7 +11,7 @@ import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { createGpuLend } from "/assets/gpu-lend.js";
 import { decorateSong } from "/assets/music-studio.js";
-import { estimateRange } from "/assets/media-jobs.js";
+import { estimateRange } from "/assets/job-estimate.js";
 import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat", export: "download", restore: "upload" };

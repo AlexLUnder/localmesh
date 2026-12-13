@@ -4,6 +4,7 @@ import { apiFetch, errorMessage, newIdempotencyKey, submitJob } from "/assets/ap
 import { currentLang, t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
+import { estimateNote } from "/assets/job-estimate.js";
 
 let app = {};
 /** { media, showToast, sessionId(), chatJobBody(fields), scrollFeedToBottom, setEmptyState } from app.js. */
@@ -152,28 +153,6 @@ function routeNotice(answer, job) {
   note.className = "step-notice";
   note.textContent = t(job.localmesh_route_notice);
   answer.prepend(note);
-}
-
-/** A bound of an estimate as the server rounded it: "45 s", "2 min" (whole minutes from 1 min up). */
-function estimateBound(s) {
-  return s >= 60 && s % 60 === 0 ? { n: s / 60, unit: "min" } : { n: s, unit: "s" };
-}
-
-/** "2–3 min", "40–55 s", "50 s – 2 min": the interval of an estimate (D12) in the units it was rounded to (a
- * number never wraps away from its unit on a narrow screen). */
-export function estimateRange(e) {
-  const lo = estimateBound(e.low_s), hi = estimateBound(e.high_s);
-  const nb = "\u00a0", dash = "\u2060–\u2060"; // no break inside "2–3 min"
-  if (e.low_s === e.high_s) return `${hi.n}${nb}${hi.unit}`;
-  return lo.unit === hi.unit ? `${lo.n}${dash}${hi.n}${nb}${hi.unit}` : `${lo.n}${nb}${lo.unit} – ${hi.n}${nb}${hi.unit}`;
-}
-
-/** " · Usually 2–3 min" while a job is queued or running and this node has timed at least 5 comparable jobs (the
- * server sends no estimate otherwise: never a made-up number). Words, not a colour: read by screen readers too. */
-function estimateNote(job) {
-  const e = job?.estimate;
-  if (!e || !Number.isFinite(e.low_s) || !Number.isFinite(e.high_s)) return "";
-  return ` · ${t("Usually")} ${estimateRange(e)}`;
 }
 
 /** What a job waits for in the GPU queue, from the server's timed phases (#147). */

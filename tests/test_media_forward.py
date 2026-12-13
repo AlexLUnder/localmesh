@@ -120,6 +120,7 @@ class Wire:
         self.fail_paths: dict[str, int] = {}  # path prefix -> HTTP status answered instead (once each)
         self.lose_answer: set[str] = set()  # path prefixes: the peer gets the request, its answer is lost (once)
         self.hold: dict[str, threading.Event] = {}  # path prefix -> the request waits for the event (a slow peer)
+        self.rewrite: Optional[Callable[[httpx.Request, bytes], bytes]] = None  # changes a peer's answer body
 
     def handler(self, req: httpx.Request) -> httpx.Response:
         self.sent.append(req)
@@ -142,7 +143,8 @@ class Wire:
                 raise httpx.ReadTimeout("the answer was lost", request=req)
         headers = {k: v for k, v in r.headers.items() if k.lower() not in ("content-encoding", "content-length",
                                                                           "transfer-encoding")}
-        return httpx.Response(r.status_code, headers=headers, content=r.content)
+        body = self.rewrite(req, r.content) if self.rewrite is not None else r.content
+        return httpx.Response(r.status_code, headers=headers, content=body)
 
     def client(self, base_url: str = "", timeout: Any = 5.0) -> httpx.Client:
         return httpx.Client(base_url=base_url, transport=httpx.MockTransport(self.handler), timeout=timeout)
@@ -886,3 +888,56 @@ def test_forwarded_media_made_in_a_project_chat_appears_in_the_project(nodes, wi
     assert [i["ref"] for i in c.get(f"/api/projects/{other}/items", params={"kind": "media"}).json()["items"]] == [jid]
     # the peer has no project and no chat: nothing about them was sent
     assert peer.state.ctx.store.get_session("chat-p") is None
+
+
+def test_a_peer_estimate_with_infinity_nan_or_absurd_bounds_is_dropped() -> None:
+    from localmesh.mesh.forward import _estimate
+
+    ok = {"low_s": 60, "high_s": 120, "samples": 5, "covers": "queue"}
+    assert _estimate(ok) == ok
+    for bad in ({"low_s": float("inf"), "high_s": float("inf")}, {"low_s": 0, "high_s": float("inf")},
+                {"low_s": float("nan"), "high_s": 60}, {"low_s": -3, "high_s": 60}, {"low_s": 10, "high_s": 5},
+                {"low_s": 1e300, "high_s": 1e308}, {"low_s": 60, "high_s": 10 ** 400}, {"low_s": True, "high_s": 60},
+                {"low_s": "x", "high_s": 60}, {"high_s": 60}, None, [], "60"):
+        assert _estimate(bad) is None, bad
+    assert _estimate({"low_s": 60, "high_s": 120, "samples": -3})["samples"] == 0  # clamped, never negative
+    assert _estimate({"low_s": 60, "high_s": 120, "samples": float("inf")})["samples"] == 0
+    assert _estimate({"low_s": 60, "high_s": 120, "samples": float("nan")})["samples"] == 0
+
+
+def test_a_peer_sending_infinity_does_not_fail_the_forwarded_job(nodes, wire) -> None:
+    """Python's json reads Infinity and NaN: a peer's estimate or progress made of them used to raise in the poll,
+    and the outer handler marked the job failed here while the peer kept rendering it."""
+    import re
+
+    entry, peer, _token = nodes
+    c = _owner(entry)
+    _allow(c, "music")
+    started, release = threading.Event(), threading.Event()
+
+    def slow_writer(prompt):
+        started.set()
+        release.wait(10)
+        return _plan(prompt)
+
+    peer.state.ctx.music_writer = slow_writer
+    bad = [b'{"low_s": Infinity, "high_s": Infinity, "samples": 5}', b'{"low_s": NaN, "high_s": 60}',
+           b'{"low_s": -3, "high_s": 60, "samples": -3}', b'{"low_s": 1e308, "high_s": 1e309}']
+    polled: list[int] = []
+
+    def rewrite(req: httpx.Request, body: bytes) -> bytes:
+        if req.method != "GET" or not req.url.path.startswith("/api/jobs/music/"):
+            return body
+        polled.append(1)
+        body = re.sub(rb'"progress":\s*(null|[0-9.]+)', b'"progress": NaN', body)
+        return re.sub(rb'"estimate":\s*(null|\{[^}]*\})', b'"estimate": ' + bad[len(polled) % len(bad)], body)
+
+    wire.rewrite = rewrite
+    jid = c.post("/api/music", json={"prompt": "piano", "session_id": "chat-inf"}).json()["id"]
+    assert started.wait(5)
+    assert _until(lambda: len(polled) >= 8)  # every bad shape went through the poll more than once
+    job = entry.state.ctx.forwarder.get(jid)
+    assert job.status in ("queued", "running") and job.estimate is None
+    assert _activity(c, jid)["estimate"] is None
+    release.set()
+    assert _until(lambda: _activity(c, jid)["status"] == "completed")

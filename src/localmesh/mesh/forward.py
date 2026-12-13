@@ -39,6 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import base64
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -123,17 +124,33 @@ def safe_name(name: Any, kind: str) -> Optional[str]:
     return base
 
 
+#: the longest a peer's estimate may say (a week): anything above is not an estimate but a broken or hostile peer
+_ESTIMATE_MAX_S = 7 * 86400
+
+
 def _estimate(raw: Any) -> Optional[dict[str, Any]]:
-    """A peer's estimate (D12) in its known shape, or None: {low_s, high_s, samples, covers}."""
+    """A peer's estimate (D12) in its known shape, or None: {low_s, high_s, samples, covers}. A peer's JSON can hold
+    Infinity or NaN (Python reads them as floats): such a bound, a negative or an absurd one gives None, never an
+    error that would end the forwarded job while the peer still renders it."""
     if not isinstance(raw, dict):
         return None
-    try:
-        lo, hi, n = int(raw["low_s"]), int(raw["high_s"]), int(raw.get("samples") or 0)
-    except (KeyError, TypeError, ValueError):
+
+    def num(v: Any) -> Optional[float]:
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return f if math.isfinite(f) else None
+
+    lo, hi = num(raw.get("low_s")), num(raw.get("high_s"))
+    if lo is None or hi is None or lo < 0 or hi < lo or hi > _ESTIMATE_MAX_S:
         return None
-    if lo < 0 or hi < lo or hi > 7 * 86400:
-        return None
-    return {"low_s": lo, "high_s": hi, "samples": n, "covers": "queue" if raw.get("covers") == "queue" else "render"}
+    n = num(raw.get("samples") or 0)
+    samples = int(min(max(n or 0.0, 0.0), 1_000_000))
+    return {"low_s": int(lo), "high_s": int(hi), "samples": samples,
+            "covers": "queue" if raw.get("covers") == "queue" else "render"}
 
 
 def _short(text: Any, limit: int = 300) -> str:
@@ -726,7 +743,7 @@ class MediaForwarder:
         if snap.get("estimate"):
             job.estimate = snap["estimate"]
         prog = snap.get("progress")
-        if isinstance(prog, (int, float)) and not isinstance(prog, bool):
+        if isinstance(prog, (int, float)) and not isinstance(prog, bool) and math.isfinite(prog):  # no Infinity, NaN
             job.progress = max(0, min(100, int(prog)))
         rstop = snap.get("stop") or {}
         if rstop.get("state") == "stop_failed" and (job.stop or {}).get("state") == STOP_REQUESTED:

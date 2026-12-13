@@ -40,7 +40,7 @@ from localmesh.storage import estimates as _est
 _log = logging.getLogger("localmesh.jobs")
 
 #: PRAGMA user_version of jobs.db; each version only adds tables or columns
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 #: states that need a live worker; the others are over
 ACTIVE_STATES = frozenset({"queued", "running"})
@@ -399,6 +399,12 @@ class JobLog:
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
                 if "estimate" not in cols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN estimate TEXT NOT NULL DEFAULT ''")
+            if version < 6:
+                # the job waited for a GPU lent to another program (D12): not a sample for estimates. A flag on the
+                # job, because the queue phase's detail is overwritten when what it waits for changes
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+                if "lent" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN lent INTEGER NOT NULL DEFAULT 0")
             if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -440,7 +446,8 @@ class JobLog:
         if self.closed or not fields:
             return
         cols = {"state", "phase", "title", "error", "result", "worker_pid", "worker_started", "retried_by",
-                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket", "forward", "estimate"}
+                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket", "forward", "estimate",
+                "lent"}
         sets, args = [], []
         for k, v in fields.items():
             if k not in cols:
@@ -525,7 +532,8 @@ class JobLog:
     def samples(self, kind: str, bucket: str) -> list[float]:
         """Seconds each of the newest comparable jobs took (same kind and settings bucket), newest first: completed,
         never stopped, every phase measured (none missing, none left open), none that waited for a GPU lent to
-        another program; only the phases an estimate covers (D12)."""
+        another program (the job's `lent` flag, set by PhaseClock; the phase detail too, for older rows); only the
+        phases an estimate covers (D12)."""
         if not bucket:
             return []
         left_out = ",".join("?" * len(ESTIMATE_LEFT_OUT))
@@ -534,7 +542,7 @@ class JobLog:
                       SUM(CASE WHEN p.ended_at IS NULL OR p.duration_s IS NULL THEN 1 ELSE 0 END) AS open_phases,
                       SUM(CASE WHEN p.detail LIKE ? THEN 1 ELSE 0 END) AS lent, COUNT(p.seq) AS n
                FROM jobs j JOIN job_phases p ON p.job_id = j.id
-               WHERE j.kind = ? AND j.bucket = ? AND j.state = 'completed' AND j.stop_state = ''
+               WHERE j.kind = ? AND j.bucket = ? AND j.state = 'completed' AND j.stop_state = '' AND j.lent = 0
                GROUP BY j.id HAVING COUNT(p.seq) = MAX(p.seq) + 1
                ORDER BY COALESCE(j.finished_at, j.created_at) DESC LIMIT ?""",
             (*ESTIMATE_LEFT_OUT, LENT_DETAIL + "%", kind, bucket, ESTIMATE_WINDOW * 2))
@@ -832,9 +840,13 @@ class PhaseClock:
         self.mono = mono  # durations: a clock step (NTP, a sleeping laptop) does not stretch or shrink them
         self.items: list[dict[str, Any]] = []
         self._lock = threading.Lock()
+        self.lent = False  # the job waited for a GPU lent to another program (D12): kept on the job, not a sample
 
     def start(self, phase: str, detail: str = "") -> None:
         with self._lock:
+            if not self.lent and str(detail or "").startswith(LENT_DETAIL):
+                self.lent = True  # the detail is overwritten when the wait changes: the flag stays
+                self._tell(lambda log: log.update(self.job_id, lent=1))
             cur = self.items[-1] if self.items else None
             if cur is not None and "ended_at" not in cur and cur["phase"] == phase:
                 if cur.get("detail") != detail:  # same phase, waiting for something else now
