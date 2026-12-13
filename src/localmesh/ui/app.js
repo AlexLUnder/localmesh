@@ -2176,6 +2176,8 @@ function createBotMessageCard(promptText) {
 }
 
 async function attachToLiveRun(sid, existingEls = null) {
+  // how the run ended ("done", "cancelled", "error"...), for callers that must know more than "attached"
+  state.lastAttachStatus = "";
   if (state.activeAttachSid === sid) return true;
   state.activeAttachSid = sid;
   setRunningButton(true);
@@ -2228,6 +2230,7 @@ async function attachToLiveRun(sid, existingEls = null) {
               scrollFeedToBottom();
             }
           } else if (d.status === "done") {
+            state.lastAttachStatus = d.saved === false ? "unsaved" : "done";
             localStorage.removeItem("lm_active_run_sid");
             if (!els) {
               state.sessionId = sid;
@@ -2257,6 +2260,7 @@ async function attachToLiveRun(sid, existingEls = null) {
             showToast("Response completed!");
             return true;
           } else if (d.status === "cancelled" || d.status === "error") {
+            state.lastAttachStatus = d.status;
             localStorage.removeItem("lm_active_run_sid");
             if (els) {
               els.shimmerBar.style.display = "none";
@@ -2682,6 +2686,12 @@ async function sendChatPrompt(text, regenerate, previous) {
           botEls.setFinal(finalAnswerText);
           state.chatTranscript.push({ role: "assistant", content: finalAnswerText });
           answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
+          // replaced: false = the chat changed meanwhile (e.g. a song's result arrived), so the server kept the
+          // old exchange and added this one: show both
+          if (payload.replaced === false && !previousSettled) {
+            previousSettled = true;
+            previous.forEach((el) => { el.style.display = ""; });
+          }
           settlePrevious(true);
           if (payload.saved === false) {
             // the answer exists but the server could not store it: say so, the person can copy it
@@ -2758,9 +2768,9 @@ async function sendChatPrompt(text, regenerate, previous) {
       // Mobile sleep / network switch / app-switch drops SSE stream while server finishes & saves
       state.currentRunAbort = null;
       const recovered = await attachToLiveRun(state.sessionId, botEls);
-      if (recovered) settlePrevious(true);
+      if (recovered && state.lastAttachStatus === "done") settlePrevious(true);
+      else settlePrevious(false);
       if (!recovered) {
-        settlePrevious(false);
         localStorage.removeItem("lm_active_run_sid");
         shimmerBar.style.display = "none";
         answerEl.innerHTML = `<div class="err-box">Connection interrupted: ${escapeHtml(String(err))}. Reopen the chat from History to check if it finished.</div>`;

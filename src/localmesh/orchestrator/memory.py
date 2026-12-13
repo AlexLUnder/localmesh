@@ -266,11 +266,14 @@ class ConversationMemory:
         state.turns.pop()
         return True
 
-    def pop_last_turn(self, session_id: str) -> Optional[TurnRecord]:
+    def pop_last_turn(self, session_id: str, prompt: Optional[str] = None) -> Optional[TurnRecord]:
         """Take the most recent exchange out of the context, to put it back with restore_turn if a
-        regeneration does not finish (the old answer must not be lost before the new one exists)."""
+        regeneration does not finish (the old answer must not be lost before the new one exists). With
+        `prompt`, only when that exchange is the one being regenerated."""
         state = self._sessions.get(session_id)
         if not state or not state.turns:
+            return None
+        if prompt is not None and state.turns[-1].user_full != _turn_text(prompt):
             return None
         return state.turns.pop()
 

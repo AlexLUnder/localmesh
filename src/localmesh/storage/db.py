@@ -142,6 +142,25 @@ class SessionStore:
             ids.append(rows[idx][0])
         return ids, answers
 
+    @staticmethod
+    def _replaceable_exchange(conn: sqlite3.Connection, session_id: str, prompt: str) -> Optional[list[int]]:
+        """The ids of the last exchange when it is the plain chat turn being regenerated: one question with this
+        text followed by one answer that is not a media result. None otherwise (the chat changed since the
+        person pressed Regenerate: another device's turn, a song's result arrived...)."""
+        rows = conn.execute(
+            "SELECT id, role, content, telemetry_json FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 2",
+            (session_id,),
+        ).fetchall()
+        if len(rows) != 2 or rows[0][1] != "assistant" or rows[1][1] != "user" or rows[1][2] != prompt:
+            return None
+        if "media" in json.loads(rows[0][3] or "{}"):
+            return None
+        return [rows[0][0], rows[1][0]]
+
+    def can_replace_last(self, session_id: str, prompt: str) -> bool:
+        with self._connect() as conn:
+            return self._replaceable_exchange(conn, session_id, prompt) is not None
+
     def remove_last_exchange(self, session_id: str) -> int:
         """Delete the trailing assistant message(s) and the user message before them.
 
@@ -166,27 +185,30 @@ class SessionStore:
         telemetry: Optional[dict] = None,
         artifacts: Optional[list[dict]] = None,
         replace_last: bool = False,
-    ) -> None:
+    ) -> bool:
         """Save one exchange in a single transaction: either the whole turn is stored or nothing changes.
 
         `replace_last` (Regenerate): the previous exchange is replaced by this one in the same transaction, so
         the old answer disappears only once the new one is written; its text is kept in the new answer's
-        telemetry (`previous_answers`) so it can be brought back."""
+        telemetry (`previous_answers`) so it can be brought back. Only a plain exchange with the same question is
+        replaced; if the chat changed meanwhile the turn is appended and nothing is deleted.
+
+        Returns whether an exchange was replaced."""
         now = self._now()
         telemetry = dict(telemetry or {})
+        replaced = False
         conn = self._connect()
         try:
             with conn:  # one transaction: committed at the end, rolled back on any error
-                if replace_last:
-                    ids, answers = self._last_exchange(conn, session_id)
-                    if answers:
-                        old = conn.execute(
-                            "SELECT telemetry_json FROM messages WHERE id = ?", (ids[0],)
-                        ).fetchone()
-                        earlier = json.loads((old[0] if old else "") or "{}").get("previous_answers") or []
-                        telemetry["previous_answers"] = (list(earlier) + list(reversed(answers)))[-5:]
-                    if ids:
-                        conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in ids])
+                ids = self._replaceable_exchange(conn, session_id, user) if replace_last else None
+                if ids:
+                    old = conn.execute(
+                        "SELECT content, telemetry_json FROM messages WHERE id = ?", (ids[0],)
+                    ).fetchone()
+                    earlier = json.loads(old[1] or "{}").get("previous_answers") or []
+                    telemetry["previous_answers"] = (list(earlier) + [old[0]])[-5:]
+                    conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in ids])
+                    replaced = True
                 existing = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 if existing:
                     conn.execute(
@@ -212,6 +234,7 @@ class SessionStore:
                 )
         finally:
             conn.close()
+        return replaced
 
     def list_sessions(self, limit: int = 20) -> list[dict]:
         with self._connect() as conn:

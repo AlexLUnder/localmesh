@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import json
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -147,7 +148,8 @@ def test_after_a_restart_reading_a_chat_restores_its_context(tmp_path) -> None:
 def test_one_generating_turn_per_chat_and_stop_targets_its_turn(tmp_path) -> None:
     client, ctx = _app(tmp_path)
     running = threading.Event()
-    ctx.active_runs["s1"] = {"session_id": "s1", "status": "running", "request_id": "turn-a"}
+    ctx.active_runs["s1"] = {"session_id": "s1", "status": "running", "request_id": "turn-a",
+                             "worker_started": True, "started_at": time.time()}
     ctx.active_cancels["s1"] = running
     r = client.post("/api/run/stream", json={"prompt": "seconda domanda", "session_id": "s1"})
     assert r.status_code == 409 and "already being generated" in r.json()["detail"]
@@ -164,3 +166,54 @@ def test_one_generating_turn_per_chat_and_stop_targets_its_turn(tmp_path) -> Non
     assert client.get("/api/run/status/s1").json()["request_id"] == r.headers["x-request-id"]
     # other chats are never blocked
     assert client.post("/api/run/stream", json={"prompt": "altro", "session_id": "s2"}).status_code == 200
+
+
+def test_regenerate_never_replaces_a_media_result_or_a_newer_turn(tmp_path) -> None:
+    client, ctx = _app(tmp_path)
+    _turn(client, "prima domanda")
+    # a song's result arrived after the answer the person sees as last
+    ctx.store.save_turn("s1", "una canzone", "🎵 Estate", title="x", telemetry={"media": {"kind": "music"}})
+    before = _messages(client)
+    r = client.post("/api/run/stream", json={"prompt": "prima domanda", "session_id": "s1", "regenerate": True})
+    assert r.status_code == 409 and "changed" in r.json()["detail"]
+    r = client.post("/api/run/stream", json={"prompt": "una canzone", "session_id": "s1", "regenerate": True})
+    assert r.status_code == 409  # a media result is never regenerated as a chat answer
+    assert _messages(client) == before
+    assert len(ctx.memory._sessions["s1"].turns) == 1
+
+
+def test_a_result_arriving_during_a_regeneration_is_kept(tmp_path) -> None:
+    client, ctx = _app(tmp_path)
+    _turn(client, "prima domanda")
+    pipeline = ctx.state["pipeline"]
+    real_run = pipeline.run
+
+    def with_media_result(*a, **k):
+        ctx.store.save_turn("s1", "una canzone", "🎵 Estate", title="x", telemetry={"media": {"kind": "music"}})
+        return real_run(*a, **k)
+
+    pipeline.run = with_media_result
+    done = _turn(client, "prima domanda", regenerate=True)["done"]
+    assert done["saved"] is True and done["replaced"] is False
+    roles = [r for r, _ in _messages(client)]
+    assert roles == ["user", "assistant", "user", "assistant", "user", "assistant"]  # nothing deleted
+
+
+def test_reading_a_chat_with_a_lone_request_keeps_the_later_turns(tmp_path) -> None:
+    client, _ = _app(tmp_path)
+    store = SessionStore(tmp_path / "db.sqlite")
+    store.save_turn("s1", "q1", "a1", title="q1")
+    store.append_message("s1", "user", "un video che non è mai arrivato")
+    store.save_turn("s1", "q2", "a2", title="q1")
+    store.save_turn("s1", "q3", "a3", title="q1")
+    client2, ctx2 = _app(tmp_path)
+    client2.get("/api/sessions/s1")
+    assert [t.user_full for t in ctx2.memory._sessions["s1"].turns] == ["q1", "q2", "q3"]
+
+
+def test_a_run_whose_response_never_started_does_not_block_the_chat(tmp_path) -> None:
+    client, ctx = _app(tmp_path)
+    ctx.active_runs["s1"] = {"session_id": "s1", "status": "running", "request_id": "gone",
+                             "started_at": time.time() - 60}
+    ctx.active_cancels["s1"] = threading.Event()
+    assert client.post("/api/run/stream", json={"prompt": "ciao", "session_id": "s1"}).status_code == 200
