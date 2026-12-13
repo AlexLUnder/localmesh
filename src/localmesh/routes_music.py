@@ -4,6 +4,12 @@ A request is plain words ("a summer pop song in Italian about the sea"). The cha
 music model needs (an English style caption, lyrics with [Verse]/[Chorus] tags, the language, a length and a
 tempo), then the song is composed in a governed GPU turn and kept in the media library. Asynchronous like
 /v1/videos: POST /api/music, poll GET /api/music/{id}, download GET /api/music/{id}/content.
+
+The studio (#156): POST /api/music/lyrics writes the lyrics without composing, so the person can read and edit them
+first (GET /api/music/limits says what the worker accepts); POST /api/music/variants composes two takes (A/B) of the
+same lyrics and style with different seeds; POST /api/music/{id}/again repeats a song's stored settings (same seed),
+/restyle keeps its lyrics byte for byte with a new style, /keep keeps one take of an A/B pair and deletes the other.
+Every song stores its effective parameters (lyrics, style, duration, seed, model and version, steps).
 """
 
 # no `from __future__ import annotations`: FastAPI must resolve the route signatures at runtime
@@ -11,6 +17,7 @@ tempo), then the song is composed in a governed GPU turn and kept in the media l
 import json
 import logging
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -42,6 +49,102 @@ chorus); names, brands and invented words written the way they are sung (e.g. "L
 ([Instrumental]) when the user asks for instrumental music, a beat, a background or a soundtrack."""
 
 MAX_SECONDS = 240
+MIN_SECONDS = 10
+MAX_LYRICS_CHARS = 4096
+MAX_CAPTION_CHARS = 512
+#: the section tags ACE-Step knows; others are sung as written, so they are flagged, not refused
+SECTION_TAGS = ("Intro", "Verse", "Pre-Chorus", "Chorus", "Post-Chorus", "Bridge", "Hook", "Interlude", "Break",
+                "Solo", "Outro", "Instrumental")
+#: about one sung line every 4 seconds: more lines than this do not fit the duration (a warning, not a refusal)
+SECONDS_PER_LINE = 4.0
+#: seeds the worker accepts (ACE-Step draws them below 2**31)
+MAX_SEED = 2**31 - 1
+#: the parameters stored with every song (#156): what "Same settings again" sends back
+EFFECTIVE_KEYS = ("title", "caption", "lyrics", "instrumental", "language", "duration", "bpm", "seed", "steps",
+                  "model", "model_version", "lm")
+#: the A/B fields of a song made as one of two takes
+VARIANT_KEYS = ("group_id", "variant")
+
+_TAG_RE = re.compile(r"^\[([^\[\]]*)\]$")
+_TAG_NAME_RE = re.compile(r"^([A-Za-z][A-Za-z -]*?)(?:\s*\d+)?(?:\s*:.*)?$")
+_GROUP_RE = re.compile(r"^grp_[0-9a-f]{8,32}$")
+
+
+def check_lyrics(lyrics: str, duration: Optional[float] = None) -> dict:
+    """What the editor shows under the lyrics: characters, sung lines and sections against the worker's limits.
+    `errors` are refused when composing (too long, a broken section tag); `warnings` are advice (more lines than fit
+    the duration, an unknown tag, no tags at all). The web app mirrors these rules while the person types."""
+    text = lyrics or ""
+    lines = [ln.strip() for ln in text.splitlines()]
+    sections: list[str] = []
+    sung = 0
+    errors: list[dict] = []
+    warnings: list[dict] = []
+    unknown: list[str] = []
+    for n, ln in enumerate(lines, 1):
+        if not ln:
+            continue
+        m = _TAG_RE.match(ln)
+        if m:
+            name_m = _TAG_NAME_RE.match(m.group(1).strip())
+            if not name_m:
+                errors.append({"code": "empty_tag", "line": n, "message": f"Line {n}: the section tag is empty."})
+                continue
+            name = name_m.group(1).strip()
+            sections.append(name)
+            if name.lower() not in {t.lower() for t in SECTION_TAGS} and name not in unknown:
+                unknown.append(name)
+        elif ln.startswith("[") or (ln.endswith("]") and "[" not in ln):
+            errors.append({"code": "broken_tag", "line": n,
+                           "message": f"Line {n}: a section tag must be alone on its line, like [Verse]."})
+        else:
+            sung += 1
+    chars = len(text)
+    if chars > MAX_LYRICS_CHARS:
+        errors.append({"code": "too_long", "message": f"The lyrics are {chars} characters: the limit is "
+                                                      f"{MAX_LYRICS_CHARS}."})
+    instrumental = [s.lower() for s in sections] == ["instrumental"] and sung == 0
+    max_lines = max_sung_lines(duration)
+    if not instrumental and max_lines and sung > max_lines:
+        warnings.append({"code": "too_many_lines", "message": f"{sung} sung lines may not fit {int(duration or 0)} "
+                                                              f"seconds (about {max_lines})."})
+    if sung and not sections:
+        warnings.append({"code": "no_tags", "message": "No section tags: add [Verse], [Chorus]… so the song has a "
+                                                       "shape."})
+    for name in unknown:
+        warnings.append({"code": "unknown_tag", "message": f"[{name}] is not a tag the music model knows."})
+    return {"chars": chars, "max_chars": MAX_LYRICS_CHARS, "lines": sung, "max_lines": max_lines,
+            "sections": sections, "instrumental": instrumental, "errors": errors, "warnings": warnings,
+            "ok": not errors}
+
+
+def max_sung_lines(duration: Optional[float]) -> int:
+    """About how many sung lines fit a song of `duration` seconds (0 when the duration is unknown)."""
+    try:
+        d = float(duration or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(d // SECONDS_PER_LINE) if d > 0 else 0
+
+
+def limits() -> dict:
+    """What the music worker accepts, for the lyrics editor."""
+    return {"max_lyrics_chars": MAX_LYRICS_CHARS, "max_caption_chars": MAX_CAPTION_CHARS,
+            "min_seconds": MIN_SECONDS, "max_seconds": MAX_SECONDS, "default_seconds": 60,
+            "seconds_per_line": SECONDS_PER_LINE, "section_tags": list(SECTION_TAGS), "max_seed": MAX_SEED}
+
+
+def new_seed() -> int:
+    return secrets.randbelow(MAX_SEED) + 1
+
+
+def variant_seeds(seed: Optional[int] = None) -> tuple[int, int]:
+    """Two different seeds for an A/B pair; the first is `seed` when given."""
+    a = seed if seed is not None else new_seed()
+    b = new_seed()
+    while b == a:
+        b = new_seed()
+    return a, b
 
 #: shown with the song when the person asked for words and the chat model could not write them
 NO_LYRICS_NOTICE = "The lyrics could not be written: composed as an instrumental"
@@ -68,12 +171,42 @@ class MusicRequest(BaseModel):
     prompt: str = Field(default="", max_length=2000)
     #: optional: what the music model gets directly (skips the chat model for that part)
     caption: Optional[str] = Field(default=None, max_length=512)
-    lyrics: Optional[str] = Field(default=None, max_length=4096)
+    lyrics: Optional[str] = Field(default=None, max_length=MAX_LYRICS_CHARS)
     instrumental: Optional[bool] = None
     language: Optional[str] = Field(default=None, max_length=8)
     duration: Optional[float] = None
     bpm: Optional[int] = None
-    seed: Optional[int] = None
+    seed: Optional[int] = Field(default=None, ge=0, le=MAX_SEED)
+    #: diffusion steps; None: the worker's default (reported back and stored)
+    steps: Optional[int] = Field(default=None, ge=1, le=200)
+    #: the song's title when the person set it (the lyrics editor); else the chat model's or the prompt
+    title: Optional[str] = Field(default=None, max_length=120)
+    #: A/B: the pair a take belongs to and which one it is (set by /api/music/variants)
+    group_id: Optional[str] = Field(default=None, max_length=40)
+    variant: Optional[str] = Field(default=None, pattern=r"^[AB]$")
+    session_id: Optional[str] = None
+
+
+#: the request fields kept for Retry and passed on unchanged
+STORED_FIELDS = {"prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm", "seed", "steps", "title",
+                 "group_id", "variant"}
+
+
+class LyricsRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=2000)
+    language: Optional[str] = Field(default=None, max_length=8)
+    duration: Optional[float] = None
+    instrumental: Optional[bool] = None
+
+
+class RemakeRequest(BaseModel):
+    """Again / another style from a finished song."""
+    model_config = ConfigDict(extra="allow")
+
+    #: the new style (restyle only); the lyrics are never taken from here
+    caption: Optional[str] = Field(default=None, max_length=MAX_CAPTION_CHARS)
+    #: 2: an A/B pair of takes with the new style
+    variants: int = Field(default=1, ge=1, le=2)
     session_id: Optional[str] = None
 
 
@@ -108,9 +241,40 @@ def _clean(plan: dict, req: MusicRequest) -> dict:
     if bpm is not None and not 30 <= bpm <= 300:
         bpm = None
     language = str(req.language or plan.get("language") or "unknown").strip().lower()[:8] or "unknown"
-    title = str(plan.get("title") or req.prompt or caption).strip()[:120]
+    title = str(req.title or plan.get("title") or req.prompt or caption).strip()[:120]
     return {"title": title, "caption": caption, "lyrics": lyrics.strip()[:4096], "instrumental": bool(instrumental),
             "language": language, "duration": max(10.0, min(float(MAX_SECONDS), duration)), "bpm": bpm}
+
+
+def effective_params(song: dict, body: dict, info: dict, mt: Any) -> dict:
+    """What a song was really made with: the cleaned request, the seed and steps the worker reports (else what was
+    sent), the model and its version. Stored with the song; "Same settings again" sends it back."""
+    out: dict[str, Any] = {k: song[k] for k in ("title", "caption", "lyrics", "instrumental", "language", "duration",
+                                                "bpm") if song.get(k) is not None}
+    seed = info.get("seed", body.get("seed"))
+    steps = info.get("steps", body.get("steps"))
+    model = info.get("model") or getattr(mt, "model", None)
+    extra = {"seed": seed, "steps": steps, "model": model, "model_version": info.get("model_version"),
+             "lm": info.get("lm") or getattr(mt, "lm", None)}
+    for k, v in extra.items():
+        if v is None or v == "":
+            continue
+        if k in ("seed", "steps"):
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                continue
+        out[k] = v if k in ("seed", "steps") else str(v)[:80]
+    return out
+
+
+def _refuse_bad_lyrics(req: "MusicRequest") -> None:
+    """Lyrics the person wrote or edited are checked before anything starts: a broken tag is refused with its line."""
+    if req.lyrics is None or req.instrumental:
+        return
+    report = check_lyrics(req.lyrics, req.duration)
+    if report["errors"]:
+        raise HTTPException(status_code=400, detail=report["errors"][0]["message"])
 
 
 def register(app, ctx) -> None:
@@ -179,7 +343,10 @@ def register(app, ctx) -> None:
                 raise _gg.GpuBusy("cancelled")
             job["status"] = "queued"
             body = {k: song[k] for k in ("caption", "lyrics", "language", "duration", "bpm", "instrumental")}
-            body["seed"] = req.seed
+            # LocalMesh picks the seed when the request has none, so every song knows the one it was made with
+            body["seed"] = req.seed if req.seed is not None else new_seed()
+            if req.steps is not None:
+                body["steps"] = req.steps
             with ctx.gov.lease("music", timeout_s=3600, cancel=cancel, on_phase=phase):
                 if cancel.is_set():
                     raise _gg.GpuBusy("cancelled")
@@ -189,7 +356,11 @@ def register(app, ctx) -> None:
                 timed = ctx._with_phases(mt.generate_song, phase)
                 if phase is not None and not timed:  # a worker that does not time itself: generate starts now
                     phase("generate", "")
-                data, media_type = mt.generate_song(body, **timed)
+                made = mt.generate_song(body, **timed)
+            data, media_type = made[0], made[1]
+            info = made[2] if len(made) > 2 and isinstance(made[2], dict) else {}  # what the worker says it used
+            effective = effective_params(song, body, info, mt)
+            job.update(effective)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
             if phase is not None:
@@ -197,8 +368,8 @@ def register(app, ctx) -> None:
             name = "song.mp3" if media_type == "audio/mpeg" else "song.flac"
             stored = ctx._library_add("music", job["prompt"] or song["title"], {name: data}, item_id=job["id"],
                                       session_id=job.get("session_id"), origin=getattr(job, "_origin", None),
-                                      extra={k: song[k] for k in ("title", "caption", "lyrics", "language", "duration",
-                                                                  "notice") if k in song})
+                                      extra={**effective, **{k: job[k] for k in VARIANT_KEYS if job.get(k)},
+                                             **({"notice": song["notice"]} if song.get("notice") else {})})
             job["_audio"] = None if stored else (data, media_type)  # kept in memory only when the library failed
             job.update(status="completed", completed_at=int(time.time()), file=name, media_type=media_type,
                        render_s=round(time.perf_counter() - t0), library_id=job["id"] if stored else None)
@@ -231,7 +402,8 @@ def register(app, ctx) -> None:
         name = next((f for f in meta.get("files", []) if f.startswith("song.")), "song.mp3")
         return {"id": music_id, "object": "music", "status": "completed", "created_at": int(meta.get("created", 0)),
                 "prompt": meta.get("prompt"), "file": name, "library_id": music_id, "error": None,
-                **{k: ex.get(k) for k in ("title", "caption", "lyrics", "language", "duration", "notice")}}
+                **{k: ex.get(k) for k in ("title", "caption", "lyrics", "language", "duration", "notice")},
+                **{k: ex[k] for k in (*EFFECTIVE_KEYS, *VARIANT_KEYS) if k in ex}}
 
     def _lookup(music_id: str) -> Optional[dict]:
         fj = ctx.forwarder.get(music_id, "music")  # made on another node (#151)
@@ -253,9 +425,9 @@ def register(app, ctx) -> None:
     def _create_music(req: MusicRequest, hop: bool = False) -> Any:
         if not req.prompt.strip() and not (req.caption or "").strip():
             raise HTTPException(status_code=400, detail="Describe the music you want.")
+        _refuse_bad_lyrics(req)
         session_id = req.session_id or (req.model_extra or {}).get("session_id")
-        stored = req.model_dump(include={"prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm",
-                                         "seed"}, exclude_none=True)
+        stored = req.model_dump(include=STORED_FIELDS, exclude_none=True)
         stored["session_id"] = session_id
         # an allowed GPU node composes it (#151): the request goes there, the song comes back here
         fj, refused, notice = fwd_mod.route(ctx.forwarder, "music", hop=hop, fields=req.model_dump(),
@@ -283,14 +455,15 @@ def register(app, ctx) -> None:
         job = {"id": f"music_{uuid.uuid4().hex[:20]}", "object": "music", "model": mt.model, "status": "queued",
                "created_at": int(time.time()), "prompt": req.prompt.strip(), "error": None,
                "session_id": req.session_id or (req.model_extra or {}).get("session_id"),
+               **{k: getattr(req, k) for k in VARIANT_KEYS if getattr(req, k)},
                "_cancel": threading.Event()}
         # what Retry sends again after a restart: the request's own fields (all of them are shown in the UI)
-        stored = req.model_dump(include={"prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm",
-                                         "seed"}, exclude_none=True)
+        stored = req.model_dump(include=STORED_FIELDS, exclude_none=True)
         stored["session_id"] = job["session_id"]
         job = ctx._track_job("music", job, stored)
-        # the chat exists before the job: a first request in a new chat creates it (with the request in it)
-        if not ctx._in_retry():  # a retry: the request is already in its chat
+        # the chat exists before the job: a first request in a new chat creates it (with the request in it); the
+        # second take of an A/B pair answers the same request, so it is recorded once
+        if not ctx._in_retry() and req.variant != "B":  # a retry: the request is already in its chat
             media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "",
                              media_chat.project_of(req))
         with jobs_lock:
@@ -305,6 +478,148 @@ def register(app, ctx) -> None:
                                ctx._body_hash(req))
 
     ctx.job_submitters["music"] = _submit
+
+    # -- the studio (#156): lyrics before composing, A/B takes, again, another style ---------------------------
+
+    @app.get("/api/music/limits")
+    def music_limits() -> dict:
+        """What the lyrics editor checks against (the worker's limits)."""
+        return limits()
+
+    @app.post("/api/music/lyrics")
+    def write_lyrics(body: LyricsRequest) -> dict:
+        """The chat model writes title, style and lyrics, and nothing is composed: the editor shows them to the
+        person first. When it cannot, the answer says so (`planned` false) and the person types the lyrics."""
+        req = MusicRequest(prompt=body.prompt, language=body.language, duration=body.duration,
+                           instrumental=body.instrumental)
+        plan, planned = _write_song(req, {"_cancel": threading.Event()})
+        song = _clean(plan, req)
+        if not planned and not wants_instrumental(req):
+            song["lyrics"], song["instrumental"] = "", False
+            song["notice"] = "The lyrics could not be written: type them, or try again."
+        return {**song, "planned": planned, "check": check_lyrics(song["lyrics"], song["duration"]),
+                "limits": limits()}
+
+    def _variants(req: MusicRequest, request: Optional[Request], hop: bool = False) -> dict:
+        """Two takes of the same lyrics and style with different seeds, sharing a group id. The lyrics are settled
+        first (written once by the chat model when the request has none), so A and B sing the same words."""
+        if not req.prompt.strip() and not (req.caption or "").strip():
+            raise HTTPException(status_code=400, detail="Describe the music you want.")
+        _refuse_bad_lyrics(req)
+        if req.duration is not None and not MIN_SECONDS <= req.duration <= MAX_SECONDS:
+            raise HTTPException(status_code=400, detail=f"duration must be {MIN_SECONDS} to {MAX_SECONDS} seconds.")
+        settled: dict[str, Any] = {}
+
+        def fields() -> dict:  # once, and only when a take is really made (not for a key sent again)
+            if "fields" not in settled:
+                settled["fields"] = {}
+                if req.caption is None or (req.lyrics is None and not req.instrumental):
+                    plan, planned = _write_song(req, {"_cancel": threading.Event()})
+                    if not planned and not wants_instrumental(req):
+                        raise HTTPException(status_code=503, detail="The lyrics could not be written: open the lyrics "
+                                                                    "editor and type them, then compose the two takes.")
+                    song = _clean(plan, req)
+                    settled["fields"] = {k: song[k] for k in ("title", "caption", "lyrics", "instrumental", "language",
+                                                              "duration", "bpm")}
+            return settled["fields"]
+
+        group_id = f"grp_{uuid.uuid4().hex[:16]}"
+        seeds = variant_seeds(req.seed)
+        key = ctx._idem_key(request, req.model_extra)
+        out = []
+        for letter, seed in zip("AB", seeds):
+            def make(letter: str = letter, seed: int = seed) -> Any:
+                take = req.model_copy(update={**fields(), "seed": seed, "group_id": group_id, "variant": letter})
+                return _create_music(take, hop=hop)
+            # the key's body is the request as sent (the seeds and the written lyrics are new each time)
+            out.append(ctx._idempotent("music", f"{key}#{letter}" if key else None, _lookup, make,
+                                       ctx._body_hash(req.model_copy(update={"variant": letter}))))
+        for snap in out:  # an answer the job came back with (the same key sent again): its own pair
+            if isinstance(snap, dict) and snap.get("group_id"):
+                group_id = snap["group_id"]
+        return {"object": "music.variants", "group_id": group_id, "data": out}
+
+    @app.post("/api/music/variants")
+    def create_variants(req: MusicRequest, request: Request) -> dict:
+        """A/B: two songs from one request, same lyrics and style, different seeds."""
+        ctx._drop_session(req, request)
+        return _variants(req, request, hop=fwd_mod.is_hop(request))
+
+    def _source(music_id: str) -> tuple[dict, dict]:
+        """A finished song of the library and its stored parameters (404 when it is not one, or not the caller's)."""
+        try:
+            meta = ctx.library.get(music_id)
+        except ctx.LibraryError:
+            meta = None
+        if meta is None or meta.get("kind") != "music" or ctx.origin_denied(meta.get("origin")):
+            raise HTTPException(status_code=404, detail=f"Song '{music_id}' not found.")
+        return meta, dict(meta.get("extra") or {})
+
+    def _remake(meta: dict, fields: dict, body: RemakeRequest, request: Request) -> Any:
+        session_id = body.session_id or (body.model_extra or {}).get("session_id") or meta.get("session_id")
+        extra = {k: v for k, v in (body.model_extra or {}).items() if k in ("project_id", "idempotency_key")}
+        req = MusicRequest(prompt=meta.get("prompt") or fields.get("title") or "", session_id=session_id,
+                           **{k: v for k, v in fields.items() if v is not None}, **extra)
+        ctx._drop_session(req, request)
+        hop = fwd_mod.is_hop(request)
+        if body.variants == 2:
+            return _variants(req.model_copy(update={"seed": None}), request, hop=hop)
+        return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup,
+                               lambda: _create_music(req, hop=hop), ctx._body_hash(req))
+
+    @app.post("/api/music/{music_id}/again")
+    def music_again(music_id: str, body: RemakeRequest, request: Request) -> Any:
+        """Same settings again: the stored lyrics, style, duration, tempo, steps and seed, so the same model makes
+        the same song. A song made before its settings were stored has no seed: refused, with the reason."""
+        meta, ex = _source(music_id)
+        if ex.get("seed") is None or not ex.get("caption"):
+            raise HTTPException(status_code=409, detail="This song was made before its settings were stored: use "
+                                                        "\"Same lyrics, another style\" instead.")
+        fields = {k: ex.get(k) for k in ("title", "caption", "lyrics", "instrumental", "language", "duration", "bpm",
+                                         "seed", "steps")}
+        if body.variants == 2:
+            raise HTTPException(status_code=400, detail="Same settings again makes one song.")
+        return _remake(meta, fields, body, request)
+
+    @app.post("/api/music/{music_id}/restyle")
+    def music_restyle(music_id: str, body: RemakeRequest, request: Request) -> Any:
+        """Same lyrics, another style: the song's lyrics byte for byte, a new style, a new seed (two with A/B)."""
+        meta, ex = _source(music_id)
+        caption = (body.caption or "").strip()
+        if not caption:
+            raise HTTPException(status_code=400, detail="Describe the new style.")
+        if not isinstance(ex.get("lyrics"), str) or not ex["lyrics"]:
+            raise HTTPException(status_code=409, detail="This song has no stored lyrics.")
+        fields = {"title": ex.get("title"), "caption": caption, "lyrics": ex["lyrics"],
+                  "instrumental": bool(ex.get("instrumental")) or ex["lyrics"].strip().lower() == "[instrumental]",
+                  "language": ex.get("language"), "duration": ex.get("duration"), "steps": ex.get("steps")}
+        return _remake(meta, fields, body, request)
+
+    @app.post("/api/music/{music_id}/keep")
+    def music_keep(music_id: str, request: Request) -> dict:
+        """A/B: keep this take and delete the other one of its pair (only that one; the web app confirms first).
+        Refused while the other take is still being made."""
+        ctx._require_admin(request)
+        meta, ex = _source(music_id)
+        group_id = ex.get("group_id")
+        if not isinstance(group_id, str) or not _GROUP_RE.match(group_id):
+            raise HTTPException(status_code=409, detail="This song is not one of two takes.")
+        busy = [j for j in list(jobs.values()) if j.get("group_id") == group_id and j["id"] != music_id
+                and j.get("status") in {"queued", "writing", "in_progress"}]
+        if busy:
+            raise HTTPException(status_code=409, detail="The other take is still being composed.")
+        others = ctx.library.select(kind="music", match=lambda m: (m.get("extra") or {}).get("group_id") == group_id
+                                    and m.get("id") != music_id and not ctx.origin_denied(m.get("origin")))
+        deleted = []
+        for other in others:
+            try:
+                if ctx.library.delete(other["id"]):
+                    deleted.append(other["id"])
+                    if ctx.store is not None:  # its filings go with it, as with any delete
+                        ctx.store.delete_items_for_ref("media", other["id"])
+            except ctx.LibraryError:
+                continue
+        return {"kept": music_id, "deleted": deleted, "group_id": group_id}
 
     @app.get("/api/music")
     def list_music() -> dict:
