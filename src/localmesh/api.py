@@ -583,9 +583,12 @@ def knowledge_context(
         if in_project:
             return kb.format_context(prompt, top_k=4, scope=set(kb_scope or ()), unreadable=kb_unreadable,
                                      searched=len(kb_scope or ()))
-        return kb.format_context(prompt, top_k=4)
+        found = kb.format_context(prompt, top_k=4)
+        # a chat with no project keeps the global KB as before: nothing found adds nothing to the prompt (no
+        # "your files do not cover it" on every turn of someone who never indexed anything)
+        return None if found.status == "no_results" else found
     except Exception as exc:
-        _log.warning("the knowledge base search failed: %s", type(exc).__name__)
+        _log.warning("the knowledge base search failed: %s", type(exc).__name__, exc_info=True)
         return KnowledgeContext.unreachable_ctx("index_error", unreadable=kb_unreadable, project=in_project)
 
 
@@ -2820,6 +2823,9 @@ def create_app(
                 "compaction": dict(entry.get("compaction") or {}),
                 "compressed_context": entry.get("compressed_context", ""),
                 "error": entry.get("error", ""),
+                # a client back after a reload reads the saved answer's id and its sources as the done event gave them
+                "message_id": entry.get("message_id"),
+                "context": entry.get("context"),
             }
 
     def _node_name() -> str:

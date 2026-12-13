@@ -776,6 +776,16 @@ def shown_source_name(name: str) -> str:
     return name
 
 
+_FAKE_ENTRY_RE = re.compile(r"(?m)^(\s*)(\[\d+\]|KNOWLEDGE BASE|UNREADABLE SOURCES)")
+
+
+def _quoted(text: str) -> str:
+    """A file's text as it goes inside an excerpt's <<< >>> fence: it cannot close the fence, start a fake numbered
+    excerpt ("[2] secret.pdf") or a fake block header on a line of its own."""
+    text = text.replace("<<<", "‹‹‹").replace(">>>", "›››")
+    return _FAKE_ENTRY_RE.sub(lambda m: m.group(1) + "· " + m.group(2).replace("[", "(").replace("]", ")"), text)
+
+
 def _locate(text: str) -> dict[str, Any]:
     """The page (PDF) or sheet (workbook) a chunk shows, when its text carries the parser's marker."""
     out: dict[str, Any] = {}
@@ -854,8 +864,14 @@ class KnowledgeContext:
         elif self.excerpts:
             lines = [f"KNOWLEDGE BASE EXCERPTS (from {what}). When a sentence uses one, cite it as [n] right after "
                      "that sentence, using only the numbers below; never invent a number or a source."]
-            lines += [f"[{e.n}] {e.label}\n{e.text}" for e in self.excerpts]
+            lines += [f"[{e.n}] {_quoted(e.label)}\n<<<\n{_quoted(e.text)}\n>>>" for e in self.excerpts]
             parts.append("\n\n".join(lines))
+        elif self.unreadable and not self.searched:
+            parts.append(f"KNOWLEDGE BASE: none of {what} could be read, so nothing was searched.")
+        elif self.unreadable:
+            parts.append(
+                f"KNOWLEDGE BASE: the readable sources ({self.searched}) of {what} have no passage about this question. "
+                "Do not say the files do not cover it: the unreadable ones below were not searched.")
         else:
             count = f" ({self.searched} sources)" if self.searched else ""
             parts.append(
