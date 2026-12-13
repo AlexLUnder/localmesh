@@ -242,6 +242,14 @@ class UploadBinaryRequest(BaseModel):
     content_base64: str = Field(min_length=1)
 
 
+class SessionUpdateRequest(BaseModel):
+    """PATCH /api/sessions/{id}: only the fields given change."""
+
+    title: Optional[str] = Field(default=None, max_length=200)
+    pinned: Optional[bool] = None
+    archived: Optional[bool] = None
+
+
 class SessionResetRequest(BaseModel):
     session_id: str = Field(min_length=1)
     #: /api/run/cancel: stop only this turn (a stale Stop must not cancel a newer turn in the same chat)
@@ -387,6 +395,7 @@ _ALLOWED_UI_ASSETS = {
     "media-jobs.js": "application/javascript; charset=utf-8",
     "dictation.js": "application/javascript; charset=utf-8",
     "palette.js": "application/javascript; charset=utf-8",
+    "sessions.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
     "state.js": "application/javascript; charset=utf-8",
     "library-media.js": "application/javascript; charset=utf-8",
@@ -2036,10 +2045,33 @@ def create_app(
         return {"profiles": [p.model_dump() for p in WORK_PROFILES.values()]}
 
     @app.get("/api/sessions")
-    def list_sessions() -> dict:
+    def list_sessions(limit: int = 50, before: Optional[str] = None, archived: int = 0) -> dict:
+        """One page of chats, pinned first; `next_cursor` (None on the last page) is the `before` of the next."""
         if store is None:
-            return {"sessions": []}
-        return {"sessions": store.list_sessions(limit=25)}
+            return {"sessions": [], "next_cursor": None}
+        rows, cursor = store.list_sessions_page(
+            max(1, min(int(limit), 200)), before=before or None, archived=bool(archived)
+        )
+        return {"sessions": rows, "next_cursor": cursor}
+
+    @app.get("/api/sessions/search")
+    def search_sessions(q: str = "", limit: int = 20) -> dict:
+        """Full-text search over every chat's title and messages (archived included), one result per chat."""
+        query = q.strip()[:200]
+        if store is None or not query:
+            return {"results": [], "query": query}
+        return {"results": store.search_sessions(query, limit=max(1, min(int(limit), 50))), "query": query}
+
+    @app.patch("/api/sessions/{session_id}")
+    def update_session(session_id: str, req: SessionUpdateRequest) -> dict:
+        if store is None:
+            raise HTTPException(status_code=404, detail="Session storage unavailable.")
+        if req.title is not None and not req.title.strip():
+            raise HTTPException(status_code=422, detail="The title cannot be empty.")
+        row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived)
+        if row is None:
+            raise HTTPException(status_code=404, detail="Session not found.")
+        return {"status": "ok", "session": row}
 
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict:

@@ -89,6 +89,46 @@ with sync_playwright() as p:
     toasts = page.locator("#toastWrap .toast").all_inner_texts()
     check(any("copied" in t.lower() or "copy failed" in t.lower() for t in toasts), f"copy gives feedback ({toasts[-1:]})")
 
+    # Chat list: server-side search with a snippet, the ⋯ menu (keyboard, Esc, focus return), pin, rename
+    page.wait_for_selector("#sessionList .session-item .session-more", timeout=10000)
+    page.fill("#sessionSearch", "snake")
+    try:
+        page.wait_for_selector("#sessionList .search-hit mark", timeout=5000)
+        check(True, "chat search shows results with highlighted matches")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"chat search shows results with highlighted matches ({exc})")
+    page.locator("#sessionList .search-hit").first.click()
+    page.wait_for_timeout(800)
+    check(page.locator("#feedInner [data-msg-index]").count() >= 2, "restored messages carry data-msg-index")
+    page.fill("#sessionSearch", "")
+    page.wait_for_timeout(400)
+    more = page.locator("#sessionList .session-item .session-more").first
+    more.focus()
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(200)
+    check(page.locator(".session-menu[role=menu] [role=menuitem]").count() == 4, "chat ⋯ menu opens with 4 actions")
+    page.keyboard.press("ArrowDown")
+    focused = page.evaluate("document.activeElement.textContent.trim()")
+    check(focused in ("Pin", "Unpin"), f"arrow keys move through the menu ({focused!r})")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".session-menu").count() == 0 and page.evaluate(
+        "document.activeElement.classList.contains('session-more')"), "Esc closes the menu and focus returns")
+    more.click()
+    page.locator(".session-menu-item", has_text="Pin").first.click()
+    page.wait_for_timeout(600)
+    check(page.locator("#sessionList .session-item.pinned .session-pin").count() >= 1, "pinned chat shows a pin icon")
+    page.locator("#sessionList .session-item .session-more").first.click()
+    page.locator(".session-menu-item", has_text="Rename").click()
+    page.wait_for_selector("#sessionList .session-rename", timeout=2000)
+    page.fill("#sessionList .session-rename", "Smoke renamed chat")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(600)
+    titles = page.locator("#sessionList .session-title").all_inner_texts()
+    check("Smoke renamed chat" in titles, "inline rename saves on Enter")
+    check(page.locator("#sessionList .session-archive-toggle").count() == 1, "Archived toggle at the bottom of the list")
+    page.screenshot(path=f"{SHOTS}/chat-list.png")
+
     # Switching chats while idle works; modal + KB tab + Esc
     page.locator("#statusPillBtn").click()
     page.wait_for_timeout(300)
