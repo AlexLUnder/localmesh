@@ -305,11 +305,15 @@ class CollaborationPipeline:
         on_step_start: Optional[StepStartCallback] = None,
         on_step_done: Optional[StepDoneCallback] = None,
         on_token: Optional[StepTokenCallback] = None,
+        on_plan: Optional[Callable[[RoutePlan], None]] = None,
     ) -> PipelineRunResult:
-        """Route, execute specialists sequentially with hot-swapping, and return the result."""
+        """Route, execute specialists sequentially with hot-swapping, and return the result. `on_plan` hears the
+        steps before the first one runs (e.g. the chat's own model cannot do one of them)."""
         plan = self.plan_steps(user_request, routing_prompt=routing_prompt, has_images=bool(attached_images),
                                use_router_model=use_router_model, explicit_roles=explicit_roles)
 
+        if on_plan is not None:
+            on_plan(plan)
         handoff = HandoffPacket(original_goal=user_request, token_budget=token_budget)
         total_steps = len(plan.steps)
         mcp_hint = self._mcp_tools_hint()

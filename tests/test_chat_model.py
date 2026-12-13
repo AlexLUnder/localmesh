@@ -316,3 +316,226 @@ def test_patch_ids_are_trimmed_and_case_insensitive(tmp_path) -> None:
     r = client.patch("/api/sessions/a", json={"model_pref": " Qwen4-Cyber "})
     assert r.status_code == 200 and r.json()["session"]["model_pref"] == "qwen4-cyber"
     assert client.patch("/api/sessions/a", json={"model_pref": " AUTO "}).json()["session"]["model_pref"] is None
+
+
+# ---- the run-long lease never deadlocks (re-check of the review): images, a drain, two chats, Stop, a time limit ----
+
+def _main_answers_every_role(ctx) -> None:
+    """As on a real GPU node: the main Qwen4 server answers every role (the router stays the small local one)."""
+    reg = ctx.registry
+    orig = reg.select_best_model
+
+    def pick(role, profile, prefer_available=True):
+        if role.value in ("reasoner", "coder", "writer", "vision"):
+            return reg.get(f"qwen4-35b-a3b-{role.value}")
+        return orig(role, profile, prefer_available=prefer_available)
+
+    reg.select_best_model = pick
+
+
+def _turn_bounded(client, sid: str, limit_s: float = 15.0, **kw) -> dict:
+    """A turn in a thread: it must end (answer, error or cancelled) within `limit_s`."""
+    import threading
+
+    out: dict = {}
+
+    def go():
+        r = client.post("/api/run/stream", json={"session_id": sid, "prompt": kw.pop("prompt", "ciao"), **kw})
+        out["status"] = r.status_code
+        out["ev"] = _events(r.text)
+
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    th.join(limit_s)
+    assert not th.is_alive(), f"the turn in {sid} did not end within {limit_s} s"
+    return out
+
+
+IMG = "data:image/png;base64,iVBORw0KGgo="
+
+
+def test_an_alt_chat_with_an_image_never_deadlocks_the_gpu(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    ctx.memory.add_image("img", "cat.png", IMG)
+    for i in range(2):
+        out = _turn_bounded(client, "img", prompt=f"cosa vedi {i}?", model_pref="qwen4-abliterated",
+                            roles=["vision", "writer"])
+        assert "done" in out["ev"], out
+        # one model for the whole message (no switch back and forth inside it), said in the answer
+        assert {m for m in used if "router" not in m} <= {"qwen4-35b-a3b-vision", "qwen4-35b-a3b-writer"}
+        assert _switches(log) == [], log
+        info = out["ev"]["done"]["model"]
+        assert info["fallback"] is True and "cannot read images" in info["notice"]
+        used.clear()
+    # a text message in the same chat without a vision step uses the chosen model again
+    out = _turn_bounded(client, "img", prompt="e adesso?", model_pref="qwen4-abliterated", roles=["writer"])
+    assert set(used) == {"qwen4-abliterated"} and out["ev"]["done"]["model"]["fallback"] is False
+    used.clear()
+    gov = ctx.test_gov
+    assert all(v == 0 for v in gov.active.values()) and all(v == 0 for v in gov.waiting.values())
+    assert "done" in _turn_bounded(client, "other", prompt="ciao")["ev"]  # the rest of the node goes on
+
+
+def test_the_run_lease_is_not_drained_by_its_own_steps(tmp_path) -> None:
+    """After max_turn_s with another tenant waiting, the run's own steps do not queue behind its own lease."""
+    import threading
+    import time
+
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    gov = ctx.test_gov
+    _turn(client, "a", prompt="primo", model_pref="qwen4-abliterated")
+    gov.turn_started -= 400  # the alternate has had the card for longer than max_turn_s
+    pool = ctx.state["pool"]
+    inner = pool.backend.generate
+    first = threading.Event()
+
+    def slow(model, *a, **k):
+        if not first.is_set():
+            first.set()
+            time.sleep(1.0)
+        return inner(model, *a, **k)
+
+    pool.backend.generate = slow
+    other: dict = {}
+
+    def waiter():  # e.g. an IDE request, FLUX, a video
+        first.wait()
+        gov.acquire("llm", timeout_s=10)
+        other["ok"] = True
+        gov.release("llm")
+
+    threading.Thread(target=waiter, daemon=True).start()
+    out = _turn_bounded(client, "a", limit_s=8, prompt="secondo", model_pref="qwen4-abliterated",
+                        roles=["reasoner", "coder", "writer"])
+    assert "done" in out["ev"] and {m for m in used if "router" not in m} == {"qwen4-abliterated"}
+    time.sleep(1.0)
+    assert other.get("ok"), "the other tenant never got the card"
+
+
+def test_two_chats_on_different_models_both_finish(tmp_path) -> None:
+    import threading
+    import time
+
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    pool = ctx.state["pool"]
+    inner = pool.backend.generate
+
+    def slow(model, *a, **k):
+        time.sleep(0.3)
+        return inner(model, *a, **k)
+
+    pool.backend.generate = slow
+    res: dict = {}
+    a = threading.Thread(target=lambda: res.setdefault("alt", _turn_bounded(
+        client, "A", limit_s=20, prompt="x", model_pref="qwen4-abliterated", roles=["reasoner", "coder", "writer"])))
+    b = threading.Thread(target=lambda: (time.sleep(0.2), res.setdefault("auto", _turn_bounded(
+        client, "B", limit_s=20, prompt="y", roles=["reasoner", "coder", "writer"]))))
+    a.start()
+    b.start()
+    a.join(25)
+    b.join(25)
+    assert "done" in res["alt"]["ev"] and "done" in res["auto"]["ev"]
+    assert len(_switches(log)) <= 2  # to the alternate once, back to the main model once
+
+
+def test_stop_ends_a_chat_waiting_for_the_gpu(tmp_path) -> None:
+    import threading
+    import time
+
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    gov = ctx.test_gov
+    gov.acquire("llm")  # another job keeps the main model working
+    try:
+        res: dict = {}
+        th = threading.Thread(target=lambda: res.setdefault("out", _turn_bounded(
+            client, "a", limit_s=20, prompt="ciao", model_pref="qwen4-abliterated")), daemon=True)
+        th.start()
+        time.sleep(1.5)
+        assert "out" not in res  # waiting for its turn
+        client.post("/api/run/cancel", json={"session_id": "a"})
+        th.join(8)
+        assert not th.is_alive() and "cancelled" in res["out"]["ev"], res
+        assert gov.waiting["llm-alt"] == 0 and ctx._load_failures == {}
+    finally:
+        gov.release("llm")
+
+
+def test_a_chat_waits_for_the_gpu_only_up_to_a_limit(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    gov = ctx.test_gov
+    ctx._chat_gpu_wait["s"] = 1.0
+    gov.acquire("llm")
+    try:
+        out = _turn_bounded(client, "a", limit_s=10, prompt="ciao", model_pref="qwen4-abliterated")
+        assert "did not become free" in out["ev"]["error"]["message"], out
+        assert ctx._load_failures == {}  # a busy GPU is not the model's fault
+    finally:
+        gov.release("llm")
+
+
+def test_a_previous_holder_that_does_not_stop_is_not_blamed_on_the_chosen_model(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    llm = ctx.test_gov.tenants["llm"]
+    real_release = llm.release
+    calls = {"n": 0}
+
+    def flaky_release():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("the main model did not stop within 90 s")
+        real_release()
+
+    llm.release = flaky_release
+    ev = _turn(client, "a", prompt="q0", model_pref="qwen4-abliterated")
+    notice = ev["done"]["model"]["notice"]
+    assert ev["done"]["model"]["fallback"] is True and "did not stop" in notice and "Abliterated" not in notice
+    assert ctx._load_failures == {}
+    used.clear()
+    ev = _turn(client, "a", prompt="q1", model_pref="qwen4-abliterated")  # no cool-down: tried again, works
+    assert ev["done"]["model"]["fallback"] is False and set(used) == {"qwen4-abliterated"}
+
+
+def test_the_cool_down_ends_when_the_model_loads(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path)
+    alt = ctx.test_gov.tenants["llm-alt"]
+    real_prepare = alt.prepare
+    calls = {"n": 0}
+
+    def once_broken():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("the server did not start")
+        real_prepare()
+
+    alt.prepare = once_broken
+    assert _turn(client, "a", model_pref="qwen4-abliterated")["done"]["model"]["fallback"] is True
+    assert ctx._load_failures
+    gate = ctx._GovernorGate()
+    abl = ctx.registry.get("qwen4-abliterated")
+    assert gate.acquire(abl)  # e.g. an API client names it, and it starts fine now
+    gate.release(abl.id)
+    assert ctx._load_failures == {}
+    used.clear()
+    assert _turn(client, "a", prompt="di nuovo", model_pref="qwen4-abliterated")["done"]["model"]["fallback"] is False
+    assert set(used) == {"qwen4-abliterated"}
+
+
+def test_node_default_alternate_with_an_image_brings_the_model_that_runs_the_step(tmp_path) -> None:
+    import time
+
+    client, ctx, log, used = _gov_app(tmp_path, realistic=True)
+    _main_answers_every_role(ctx)
+    ctx.alt_default["on"] = True
+    ctx.memory.add_image("img", "cat.png", IMG)
+    for i in range(2):
+        t0 = time.time()
+        out = _turn_bounded(client, "img", prompt=f"cosa vedi {i}?", roles=["vision"])
+        assert "done" in out["ev"] and time.time() - t0 < 10
+        assert _switches(log) == [] and used == ["qwen4-35b-a3b-vision"], (log, used)
+        used.clear()
