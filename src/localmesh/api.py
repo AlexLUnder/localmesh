@@ -220,6 +220,9 @@ class StreamRunRequest(BaseModel):
     use_kb: bool = False
     think_mode: Literal["fast", "deep"] = "fast"
     max_tokens: Optional[int] = None
+    #: Regenerate: answer the last question again; the saved exchange is replaced only once the new answer is
+    #: stored, and an interrupted regeneration leaves the old one in place
+    regenerate: bool = False
 
 
 class BenchRunRequest(BaseModel):
@@ -241,6 +244,8 @@ class UploadBinaryRequest(BaseModel):
 
 class SessionResetRequest(BaseModel):
     session_id: str = Field(min_length=1)
+    #: /api/run/cancel: stop only this turn (a stale Stop must not cancel a newer turn in the same chat)
+    request_id: Optional[str] = None
 
 
 class TierSwitchRequest(BaseModel):
@@ -441,6 +446,10 @@ def iter_pipeline_sse(
         kb_ctx = kb.format_context(req.prompt, top_k=4)
         if kb_ctx:
             base_prompt = f"{base_prompt}\n\n{kb_ctx}"
+    # Regenerate: the old exchange leaves the context for this run only; it comes back if the run does not finish
+    dropped_turn = (memory.pop_last_turn(req.session_id)
+                    if req.regenerate and memory is not None and req.session_id else None)
+    finished = threading.Event()
     enriched_prompt = (
         memory.build_enriched_prompt(req.session_id, base_prompt)
         if memory is not None and req.session_id
@@ -545,6 +554,7 @@ def iter_pipeline_sse(
             final_answer = answer_filter(res.final_answer) if answer_filter else res.final_answer
             if memory is not None and req.session_id:
                 memory.record_turn(req.session_id, req.prompt, final_answer)
+            finished.set()
 
             compaction = memory.compaction_info(req.session_id) if memory is not None else {
                 "compacted_turns": 0,
@@ -571,25 +581,28 @@ def iter_pipeline_sse(
                 "notices": [s.notice for s in res.steps if s.notice],
             }
 
+            # saved: True (stored), False (the store failed: the person must know the answer is not kept),
+            # None (no store or no session)
+            saved: Optional[bool] = None
+            save_error = ""
             if store is not None and req.session_id:
                 try:
-                    store.upsert_session(
+                    store.save_turn(
                         req.session_id,
+                        req.prompt,
+                        final_answer,
                         title=req.prompt,
                         profile=work_profile.id,
                         compacted_turns=compaction["compacted_turns"],
                         compacted_summary=compaction["compacted_summary"],
-                    )
-                    store.append_message(req.session_id, "user", req.prompt)
-                    store.append_message(
-                        req.session_id,
-                        "assistant",
-                        final_answer,
                         telemetry=telemetry_payload,
                         artifacts=ui_artifacts_dicts,
+                        replace_last=req.regenerate,
                     )
-                except Exception:
+                    saved = True
+                except Exception as exc:
                     _log.exception("could not save the chat turn to the session store")
+                    saved, save_error = False, f"{type(exc).__name__}: {exc}"[:300]
 
             _update_run_state(
                 {
@@ -599,6 +612,8 @@ def iter_pipeline_sse(
                     "telemetry": telemetry_payload,
                     "compaction": compaction,
                     "compressed_context": res.handoff.compressed_context,
+                    "saved": saved,
+                    "save_error": save_error,
                 }
             )
             event_queue.put(
@@ -612,6 +627,8 @@ def iter_pipeline_sse(
                         "artifacts": res.handoff.artifacts,
                         "ui_artifacts": ui_artifacts_dicts,
                         "compaction": compaction,
+                        "saved": saved,
+                        "save_error": save_error,
                         "total_generation_time_ms": res.total_generation_time_ms,
                         "total_swap_time_ms": res.total_swap_time_ms,
                         "peak_memory_gb": res.pool_stats.peak_memory_gb,
@@ -624,6 +641,8 @@ def iter_pipeline_sse(
             _update_run_state({"status": "error", "error": str(exc)})
             event_queue.put(_format_sse("error", {"message": str(exc)}))
         finally:
+            if dropped_turn is not None and not finished.is_set() and memory is not None and req.session_id:
+                memory.restore_turn(req.session_id, dropped_turn)
             if on_finished is not None:
                 try:
                     on_finished()
@@ -2014,18 +2033,21 @@ def create_app(
         data = store.get_session(session_id)
         if not data:
             raise HTTPException(status_code=404, detail="Session not found.")
-        # Rehydrate ConversationMemory turns + persisted uploaded files
-        memory.clear(session_id)
-        msgs = data["messages"]
-        for i in range(0, len(msgs) - 1, 2):
-            if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
-                memory.record_turn(session_id, msgs[i]["content"], msgs[i + 1]["content"])
-
-        attached_files = []
+        # A read never changes the live conversation (another device may be in the middle of it): the memory is
+        # filled from the store only when it does not hold this chat yet (after a restart), and nothing in it
+        # (images, documents, turns) is cleared.
+        with active_runs_lock:
+            running = active_runs.get(session_id, {}).get("status") == "running"
+        if not running and not memory.has_history(session_id):
+            msgs = data["messages"]
+            for i in range(0, len(msgs) - 1, 2):
+                if msgs[i]["role"] == "user" and msgs[i + 1]["role"] == "assistant":
+                    memory.record_turn(session_id, msgs[i]["content"], msgs[i + 1]["content"])
+        known = {name for name, _ in memory.document_names(session_id)}
         for fname, raw_content in store.load_session_files(session_id).items():
-            doc = memory.add_document(session_id, fname, raw_content)
-            attached_files.append({"name": doc.name, "size": doc.size_bytes})
-        data["attached_files"] = attached_files
+            if fname not in known:
+                memory.add_document(session_id, fname, raw_content)
+        data["attached_files"] = [{"name": n, "size": size} for n, size in memory.document_names(session_id)]
         data["compaction"] = memory.compaction_info(session_id)  # the context meter shows it on restore
         return data
 
@@ -2152,10 +2174,14 @@ def create_app(
 
     @app.post("/api/run/cancel")
     def cancel_run(req: SessionResetRequest) -> dict:
-        ev = active_cancels.get(req.session_id)
+        with active_runs_lock:
+            ev = active_cancels.get(req.session_id)
+            current = (active_runs.get(req.session_id) or {}).get("request_id")
+        if req.request_id and current and req.request_id != current:
+            return {"status": "ok", "session_id": req.session_id, "cancelled": False}  # an older turn: already over
         if ev is not None:
             ev.set()
-        return {"status": "ok", "session_id": req.session_id}
+        return {"status": "ok", "session_id": req.session_id, "cancelled": ev is not None}
 
     @app.get("/api/run/status/{session_id}")
     def run_status(session_id: str) -> dict:
@@ -2165,6 +2191,10 @@ def create_app(
                 return {"status": "idle", "session_id": session_id}
             return {
                 "session_id": entry.get("session_id", session_id),
+                "request_id": entry.get("request_id", ""),
+                "regenerate": bool(entry.get("regenerate")),
+                "saved": entry.get("saved"),
+                "save_error": entry.get("save_error", ""),
                 "prompt": entry.get("prompt", ""),
                 "status": entry.get("status", "idle"),
                 "role": entry.get("role", ""),
@@ -2179,15 +2209,21 @@ def create_app(
             }
 
     def _run_stream(req: StreamRunRequest, *, guidance: Optional[str] = None,
-                    answer_filter: Optional[Callable[[str], str]] = None) -> tuple[Iterator[str], threading.Event]:
-        """Start a chat run: its SSE events and the event that cancels it (used by the chat and the voice mode)."""
+                    answer_filter: Optional[Callable[[str], str]] = None,
+                    exclusive: bool = False) -> tuple[Iterator[str], threading.Event]:
+        """Start a chat run: its SSE events and the event that cancels it (used by the chat and the voice mode).
+
+        `exclusive` (the chat): one generating turn per chat. A second send while one runs (another device or
+        tab) gets 409 instead of overwriting the first turn's state and cancel; the other device can follow the
+        running answer with /api/run/status."""
         _ensure_external_reservation()
         cancel_ev = threading.Event()
         run_entry: Optional[dict[str, Any]] = None
         if req.session_id:
-            active_cancels[req.session_id] = cancel_ev
             run_entry = {
                 "session_id": req.session_id,
+                "request_id": uuid.uuid4().hex[:16],
+                "regenerate": req.regenerate,
                 "prompt": req.prompt,
                 "status": "running",
                 "role": "",
@@ -2202,6 +2238,15 @@ def create_app(
                 "started_at": time.time(),
             }
             with active_runs_lock:
+                current = active_runs.get(req.session_id)
+                current_cancel = active_cancels.get(req.session_id)
+                if (exclusive and current is not None and current.get("status") == "running"
+                        and not (current_cancel is not None and current_cancel.is_set())):
+                    raise HTTPException(status_code=409, detail="A response is already being generated in this "
+                                        "chat (on another device or tab). Wait for it or stop it, then send again.")
+                if req.regenerate and current is not None and current.get("status") == "running":
+                    raise HTTPException(status_code=409, detail="A response is still being generated for this chat.")
+                active_cancels[req.session_id] = cancel_ev
                 active_runs[req.session_id] = run_entry
                 if len(active_runs) > 20:
                     removable = [
@@ -2261,11 +2306,14 @@ def create_app(
 
     @app.post("/api/run/stream")
     def stream_run(req: StreamRunRequest) -> StreamingResponse:
-        events, _cancel = _run_stream(req)
+        events, _cancel = _run_stream(req, exclusive=True)
+        with active_runs_lock:
+            request_id = (active_runs.get(req.session_id or "") or {}).get("request_id", "")
         return StreamingResponse(
             events,
             media_type="text/event-stream",
             headers={
+                "X-Request-Id": request_id,
                 "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",

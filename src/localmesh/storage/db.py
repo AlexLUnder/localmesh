@@ -125,25 +125,93 @@ class SessionStore:
             )
             conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
 
+    @staticmethod
+    def _last_exchange(conn: sqlite3.Connection, session_id: str) -> tuple[list[int], list[str]]:
+        """Ids of the trailing assistant message(s) and the user message before them, and the assistant texts."""
+        rows = conn.execute(
+            "SELECT id, role, content FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 8", (session_id,)
+        ).fetchall()
+        ids: list[int] = []
+        answers: list[str] = []
+        idx = 0
+        while idx < len(rows) and rows[idx][1] == "assistant":
+            ids.append(rows[idx][0])
+            answers.append(rows[idx][2])
+            idx += 1
+        if idx < len(rows) and rows[idx][1] == "user":
+            ids.append(rows[idx][0])
+        return ids, answers
+
     def remove_last_exchange(self, session_id: str) -> int:
-        """Delete the trailing assistant message(s) and the user message before them (for Regenerate).
+        """Delete the trailing assistant message(s) and the user message before them.
 
         Returns the number of rows removed (0 if the session is empty).
         """
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT id, role FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 8", (session_id,)
-            ).fetchall()
-            to_delete: list[int] = []
-            idx = 0
-            while idx < len(rows) and rows[idx][1] == "assistant":
-                to_delete.append(rows[idx][0])
-                idx += 1
-            if idx < len(rows) and rows[idx][1] == "user":
-                to_delete.append(rows[idx][0])
+            to_delete, _ = self._last_exchange(conn, session_id)
             if to_delete:
                 conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in to_delete])
             return len(to_delete)
+
+    def save_turn(
+        self,
+        session_id: str,
+        user: str,
+        assistant: str,
+        *,
+        title: str,
+        profile: str = "general",
+        compacted_turns: int = 0,
+        compacted_summary: str = "",
+        telemetry: Optional[dict] = None,
+        artifacts: Optional[list[dict]] = None,
+        replace_last: bool = False,
+    ) -> None:
+        """Save one exchange in a single transaction: either the whole turn is stored or nothing changes.
+
+        `replace_last` (Regenerate): the previous exchange is replaced by this one in the same transaction, so
+        the old answer disappears only once the new one is written; its text is kept in the new answer's
+        telemetry (`previous_answers`) so it can be brought back."""
+        now = self._now()
+        telemetry = dict(telemetry or {})
+        conn = self._connect()
+        try:
+            with conn:  # one transaction: committed at the end, rolled back on any error
+                if replace_last:
+                    ids, answers = self._last_exchange(conn, session_id)
+                    if answers:
+                        old = conn.execute(
+                            "SELECT telemetry_json FROM messages WHERE id = ?", (ids[0],)
+                        ).fetchone()
+                        earlier = json.loads((old[0] if old else "") or "{}").get("previous_answers") or []
+                        telemetry["previous_answers"] = (list(earlier) + list(reversed(answers)))[-5:]
+                    if ids:
+                        conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in ids])
+                existing = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                if existing:
+                    conn.execute(
+                        "UPDATE sessions SET profile = ?, compacted_turns = ?, compacted_summary = ?, updated_at = ?"
+                        " WHERE session_id = ?",
+                        (profile, compacted_turns, compacted_summary, now, session_id),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO sessions (session_id, title, profile, compacted_turns, compacted_summary,"
+                        " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (session_id, title.strip()[:64] or "New chat", profile, compacted_turns,
+                         compacted_summary, now, now),
+                    )
+                conn.executemany(
+                    "INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        (session_id, "user", user, "{}", "[]", now),
+                        (session_id, "assistant", assistant, json.dumps(telemetry, ensure_ascii=False),
+                         json.dumps(artifacts or [], ensure_ascii=False), now),
+                    ],
+                )
+        finally:
+            conn.close()
 
     def list_sessions(self, limit: int = 20) -> list[dict]:
         with self._connect() as conn:

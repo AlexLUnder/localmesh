@@ -266,6 +266,27 @@ class ConversationMemory:
         state.turns.pop()
         return True
 
+    def pop_last_turn(self, session_id: str) -> Optional[TurnRecord]:
+        """Take the most recent exchange out of the context, to put it back with restore_turn if a
+        regeneration does not finish (the old answer must not be lost before the new one exists)."""
+        state = self._sessions.get(session_id)
+        if not state or not state.turns:
+            return None
+        return state.turns.pop()
+
+    def restore_turn(self, session_id: str, turn: TurnRecord) -> None:
+        self.get_or_create(session_id).turns.append(turn)
+
+    def has_history(self, session_id: str) -> bool:
+        """Whether this session's conversation is already in memory (then a chat read must not rebuild it)."""
+        state = self._sessions.get(session_id)
+        return bool(state and (state.turns or state.compacted_turns))
+
+    def document_names(self, session_id: Optional[str]) -> list[tuple[str, int]]:
+        if not session_id or session_id not in self._sessions:
+            return []
+        return [(d.name, d.size_bytes) for d in self._sessions[session_id].documents]
+
     def compact_session(self, session_id: str, *, keep_recent: int = 2) -> dict:
         """Compact older turns into a concise running summary while preserving recent turns."""
         state = self.get_or_create(session_id)

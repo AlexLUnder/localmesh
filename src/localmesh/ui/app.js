@@ -2124,25 +2124,13 @@ function createBotMessageCard(promptText) {
       sendPrompt(promptText);
       return;
     }
-    // Last answer: replace it instead of appending a duplicate turn.
-    try {
-      const res = await apiFetch("/api/session/rewind", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: state.sessionId }),
-      });
-      if (!res.ok) {
-        showToast(await errorMessage(res));
-        return;
-      }
-    } catch (_) {}
+    // Last answer: replace it instead of appending a duplicate turn. The old answer stays (hidden) until the new
+    // one is saved: if the regeneration fails or is stopped, it comes back, and the server keeps it too.
     const userEl = botEl.previousElementSibling;
-    if (userEl && userEl.classList.contains("user")) userEl.remove();
-    botEl.remove();
-    // keep the client-side transcript (used for export) in sync
-    if (state.chatTranscript.length && state.chatTranscript[state.chatTranscript.length - 1].role === "assistant") state.chatTranscript.pop();
-    if (state.chatTranscript.length && state.chatTranscript[state.chatTranscript.length - 1].role === "user") state.chatTranscript.pop();
-    sendPrompt(promptText);
+    sendPrompt(promptText, {
+      regenerate: true,
+      previous: [userEl && userEl.classList.contains("user") ? userEl : null, botEl].filter(Boolean),
+    });
   });
   botEl.querySelector(".copy-msg-btn").addEventListener("click", () => {
     if (finalAnswerText) {
@@ -2387,8 +2375,11 @@ canvas.onFixRequest = (prompt) => {
   sendPrompt(t(prompt)); // in the UI language, so the model answers in it too
 };
 
-async function sendPrompt(text) {
+async function sendPrompt(text, opts = {}) {
   if (!text.trim()) return;
+  const regenerate = Boolean(opts.regenerate);
+  const previous = opts.previous || [];
+  if (regenerate) return sendChatPrompt(text, regenerate, previous);
   if (imageModeToggle && imageModeToggle.checked && media.images) {
     consumeOneShotMode(imageModeToggle);
     return sendImagePrompt(text.trim());
@@ -2405,7 +2396,33 @@ async function sendPrompt(text) {
     consumeOneShotMode(musicModeToggle);
     return sendMusicPrompt(text.trim());
   }
+  return sendChatPrompt(text, false, []);
+}
+
+async function sendChatPrompt(text, regenerate, previous) {
   setEmptyState("none");
+  // Regenerate: the old exchange is hidden, not removed, until the new answer is saved
+  let previousSettled = !regenerate;
+  const transcriptBefore = state.chatTranscript.length;
+  previous.forEach((el) => { el.style.display = "none"; });
+  const settlePrevious = (replaced) => {
+    if (previousSettled) return;
+    previousSettled = true;
+    if (replaced) {
+      previous.forEach((el) => el.remove());
+      // keep the client-side transcript (used for export) in sync: drop the replaced exchange
+      const newer = state.chatTranscript.splice(transcriptBefore);
+      if (state.chatTranscript.length && state.chatTranscript[state.chatTranscript.length - 1].role === "assistant") state.chatTranscript.pop();
+      if (state.chatTranscript.length && state.chatTranscript[state.chatTranscript.length - 1].role === "user") state.chatTranscript.pop();
+      state.chatTranscript.push(...newer);
+    } else {
+      userEl.remove();
+      botEl.remove();
+      state.chatTranscript.splice(transcriptBefore);
+      previous.forEach((el) => { el.style.display = ""; });
+      showToast(t("Regeneration did not finish: the previous answer is kept"));
+    }
+  };
 
   const userEl = createUserMessage(text);
   feedInner.appendChild(userEl);
@@ -2439,6 +2456,7 @@ async function sendPrompt(text) {
         if (!ok) {
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Could not load WebGPU model on this device.</div>`;
+          settlePrevious(false);
           return;
         }
       }
@@ -2473,6 +2491,7 @@ async function sendPrompt(text) {
       finalAnswerText = res.content;
       botEls.setFinal(finalAnswerText);
       state.chatTranscript.push({ role: "assistant", content: finalAnswerText });
+      settlePrevious(true);
       answerEl.innerHTML = "";
       answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
 
@@ -2489,6 +2508,7 @@ async function sendPrompt(text) {
     } catch (err) {
       shimmerBar.style.display = "none";
       answerEl.innerHTML = `<div class="err-box">On-Device error: ${escapeHtml(String(err))}</div>`;
+      settlePrevious(false);
     } finally {
       localStorage.removeItem("lm_active_run_sid");
       releaseWakeLock();
@@ -2502,6 +2522,7 @@ async function sendPrompt(text) {
   bumpContextMeter(text.length);
   const body = {
     prompt: text,
+    regenerate,
     session_id: state.sessionId,
     profile: profileSelect.value,
     roles: preset === "auto" ? null : preset.split(","),
@@ -2528,6 +2549,13 @@ async function sendPrompt(text) {
     });
     if (!response.ok || !response.body) {
       const msg = await errorMessage(response);
+      if (regenerate) {
+        localStorage.removeItem("lm_active_run_sid");
+        settlePrevious(false);
+        showToast(msg);
+        return;
+      }
+      if (response.status === 409 && !promptInput.value.trim()) promptInput.value = text;  // not lost
       localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Request failed</span>`;
@@ -2654,6 +2682,14 @@ async function sendPrompt(text) {
           botEls.setFinal(finalAnswerText);
           state.chatTranscript.push({ role: "assistant", content: finalAnswerText });
           answerEl.appendChild(renderMarkdown(finalAnswerText, showToast));
+          settlePrevious(true);
+          if (payload.saved === false) {
+            // the answer exists but the server could not store it: say so, the person can copy it
+            const warn = document.createElement("div");
+            warn.className = "err-box";
+            warn.textContent = t("Answer ready, but it could not be saved in the chat. Copy it if you need it.");
+            answerEl.appendChild(warn);
+          }
 
           if (payload.ui_artifacts && payload.ui_artifacts.length) {
             canvas.register(payload.ui_artifacts, true);
@@ -2699,11 +2735,13 @@ async function sendPrompt(text) {
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           ribbonRow.innerHTML = `${icon("stop", 13)}<span>Cancelled by user</span>`;
+          settlePrevious(false);
         } else if (eventType === "error") {
           streamRenderer.cancel();
           localStorage.removeItem("lm_active_run_sid");
           shimmerBar.style.display = "none";
           answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(payload.message)}</div>`;
+          settlePrevious(false);
         }
         scrollFeedToBottom();
       }
@@ -2715,11 +2753,14 @@ async function sendPrompt(text) {
       localStorage.removeItem("lm_active_run_sid");
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Stopped</span>`;
+      settlePrevious(false);
     } else {
       // Mobile sleep / network switch / app-switch drops SSE stream while server finishes & saves
       state.currentRunAbort = null;
       const recovered = await attachToLiveRun(state.sessionId, botEls);
+      if (recovered) settlePrevious(true);
       if (!recovered) {
+        settlePrevious(false);
         localStorage.removeItem("lm_active_run_sid");
         shimmerBar.style.display = "none";
         answerEl.innerHTML = `<div class="err-box">Connection interrupted: ${escapeHtml(String(err))}. Reopen the chat from History to check if it finished.</div>`;
