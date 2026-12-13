@@ -2297,6 +2297,7 @@ def create_app(
         _ensure_external_reservation()
         cancel_ev = threading.Event()
         run_entry: Optional[dict[str, Any]] = None
+        replaced: Optional[dict[str, Any]] = None
         if req.session_id:
             request_id = uuid.uuid4().hex[:16]
             run_entry = LoggedJob({  # written to the job log once registered (below)
@@ -2334,12 +2335,8 @@ def create_app(
                     raise HTTPException(status_code=409, detail="A response is still being generated for this chat.")
                 active_cancels[req.session_id] = cancel_ev
                 active_runs[req.session_id] = run_entry
-                # an answer cut by a restart shows as interrupted in Activity (the chat holds the request: no Retry)
-                job_log.create(run_entry["id"], "chat", state="running", phase="running",
-                               title=str(req.prompt or "")[:120], session_id=req.session_id,
-                               created_at=run_entry["started_at"],
-                               not_retryable_reason="Answers are sent again from their chat.")
-                run_entry._log = job_log
+                if current is not None and current is not run_entry and current.get("status") == "running":
+                    replaced = current  # a stale or stopped run whose place is taken: it is over
                 if len(active_runs) > 20:
                     removable = [
                         (k, v.get("started_at", 0.0))
@@ -2349,6 +2346,15 @@ def create_app(
                     removable.sort(key=lambda item: item[1])
                     for k, _ in removable[: len(active_runs) - 20]:
                         active_runs.pop(k, None)
+            # outside the registry's lock: an answer cut by a restart shows as interrupted in Activity (the chat
+            # holds the request: no Retry); a run replaced here is marked as over
+            job_log.create(run_entry["id"], "chat", state="running", phase="running",
+                           title=str(req.prompt or "")[:120], session_id=req.session_id,
+                           created_at=run_entry["started_at"],
+                           not_retryable_reason="Answers are sent again from their chat.")
+            run_entry._log = job_log
+            if replaced is not None:
+                replaced.update(status="error", error="Replaced by a newer request in this chat.")
         with active_jobs_lock:
             state["active_jobs"] += 1
 
@@ -3125,7 +3131,19 @@ def create_app(
             _log.exception("could not read who else holds the GPU")
         return out
 
-    job_log.reconcile(_foreign_gpu_report())
+    for _jid in job_log.reconcile(_foreign_gpu_report())["interrupted"]:
+        # the chat a media job was asked from says it was cut short (a deleted chat stays deleted)
+        _row = job_log.get(_jid) or {}
+        if _row.get("kind") in ("image", "video", "music", "part") and _row.get("session_id"):
+            from localmesh import media_chat as _media_chat
+
+            _media_chat.failed(store, _row["session_id"], _row["kind"], "interrupted by a restart")
+
+    #: set while Retry sends a stored request through its route: the request is already in its chat
+    _retrying = threading.local()
+
+    def _in_retry() -> bool:
+        return bool(getattr(_retrying, "on", False))
     #: kind -> f(stored request) -> new job snapshot: Retry sends the request through its normal route
     job_submitters: dict[str, Any] = {}
 

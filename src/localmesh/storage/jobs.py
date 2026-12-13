@@ -9,8 +9,13 @@ what was going on:
 * a job owned by another LocalMesh process that is still alive (two servers sharing one home) is left alone;
 * worker processes and foreign programs are only reported: nothing here kills, adopts or unlocks anything.
 
-A job's owner is the LocalMesh process that ran it (pid + the process's start time, so a reused pid does not look
-alive) and the app instance inside it (tests and embedders can build several apps in one process).
+A job's owner is the app instance that ran it. Each instance holds an OS file lock on `jobs.d/<instance>.lock`
+next to the database for as long as it runs (flock on POSIX, msvcrt on Windows; the OS drops it when the process
+dies, whatever the clock does): if the reconciliation can take that lock, the owner is gone. The pid and the
+process start time are kept as a secondary signal for when the lock file cannot be checked.
+
+Writes go through one background writer thread with its own connection: a caller (a route, the governor, the
+chat run registry) only queues them and never waits on SQLite while holding a lock. Reads flush the queue first.
 
 What is stored is what the UI already shows: the request's fields needed to send it again (never reference images,
 tokens or other secrets), result references (library ids), the error, timestamps.
@@ -21,6 +26,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import sqlite3
 import threading
 import time
@@ -55,6 +61,54 @@ _STATE_MAP: dict[str, dict[str, str]] = {
 
 #: app instances alive in this process (several apps can share a process: tests, embedders)
 _LIVE: "weakref.WeakValueDictionary[str, JobLog]" = weakref.WeakValueDictionary()
+
+
+#: each kind's own status words for a log state, for the pollers of a job of an earlier run
+_KIND_STATUS: dict[str, dict[str, str]] = {
+    "video": {"running": "in_progress"},
+    "music": {"running": "in_progress"},
+    "part": {"queued": "pending", "completed": "done"},
+    "chat": {"completed": "done", "failed": "error"},
+}
+
+
+def kind_status(kind: str, state: str, phase: str = "") -> str:
+    """A log state in the words of the kind's own API (music still writing its lyrics is "writing")."""
+    if kind == "music" and state == "running" and phase in ("writing", "prompt"):
+        return "writing"
+    return _KIND_STATUS.get(kind, {}).get(state, state)
+
+
+def _try_lock(fh: Any) -> bool:
+    """Take an exclusive, non-blocking OS lock on an open file: True when taken (the OS frees it with the process)."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fh: Any) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
 
 
 def default_jobs_path() -> Path:
@@ -128,17 +182,115 @@ class JobLog:
         self.last_reconcile: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._conn: Optional[sqlite3.Connection] = None
+        self._q: "queue.Queue[Optional[tuple[str, tuple]]]" = queue.Queue()
+        self._writer: Optional[threading.Thread] = None
+        self._lock_fh: Any = None
+        conn: Optional[sqlite3.Connection] = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.path), timeout=10.0, check_same_thread=False, isolation_level=None)
+            conn = sqlite3.connect(str(self.path), timeout=2.0, check_same_thread=False, isolation_level=None)
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=10000")
+            conn.execute("PRAGMA busy_timeout=2000")
             self._migrate(conn)
             self._conn = conn
         except (sqlite3.Error, OSError):
             _log.exception("the job log %s cannot be opened: jobs are kept in memory only", self.path)
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+        if self._conn is not None:
+            self._take_instance_lock()
+            self._writer = threading.Thread(target=self._write_loop, name="job-log-writer", daemon=True)
+            self._writer.start()
         _LIVE[self.instance] = self
+
+    # -- the instance lock: held while this app runs, so a later start can tell it is gone ----------
+    @property
+    def lock_dir(self) -> Path:
+        return self.path.parent / "jobs.d"
+
+    def _take_instance_lock(self) -> None:
+        try:
+            self.lock_dir.mkdir(parents=True, exist_ok=True)
+            fh = open(self.lock_dir / f"{self.instance}.lock", "a+b")
+            if _try_lock(fh):
+                self._lock_fh = fh
+            else:
+                fh.close()
+        except OSError:
+            _log.exception("job log: the instance lock cannot be taken (liveness falls back to pids)")
+
+    def instance_alive(self, instance: str) -> Optional[bool]:
+        """True while the instance holds its lock, False once it is gone (its lock can be taken, or no lock file),
+        None when it cannot be told (the lock file cannot be opened)."""
+        if instance == self.instance:
+            return True
+        path = self.lock_dir / f"{instance}.lock"
+        if not path.exists():
+            return False
+        try:
+            with open(path, "a+b") as fh:
+                if not _try_lock(fh):
+                    return True
+                _unlock(fh)
+            return False
+        except OSError:
+            return None
+
+    def _drop_dead_locks(self) -> None:
+        """Lock files of instances that are gone (taken here, then removed: they are LocalMesh's own files)."""
+        try:
+            paths = list(self.lock_dir.glob("*.lock"))
+        except OSError:
+            return
+        for path in paths:
+            if path.stem == self.instance:
+                continue
+            try:
+                with open(path, "a+b") as fh:
+                    if not _try_lock(fh):
+                        continue
+                    _unlock(fh)
+                path.unlink()
+            except OSError:
+                continue
+
+    # -- the writer thread -----------------------------------------------------------------------
+    def _write_loop(self) -> None:
+        conn = None
+        try:
+            conn = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
+            conn.execute("PRAGMA busy_timeout=10000")
+        except sqlite3.Error:
+            _log.exception("job log: the writer cannot open %s", self.path)
+        while True:
+            item = self._q.get()
+            try:
+                if item is None:
+                    break
+                if conn is not None:
+                    try:
+                        conn.execute(item[0], item[1])
+                    except sqlite3.Error:
+                        _log.exception("job log: %s failed", item[0].split(None, 2)[:2])
+            finally:
+                self._q.task_done()
+        if conn is not None:
+            conn.close()
+
+    def _write(self, sql: str, args: Iterable[Any] = ()) -> None:
+        """Queue a write (never blocks on SQLite)."""
+        if self.closed or self._writer is None:
+            return
+        self._q.put((sql, tuple(args)))
+
+    def flush(self) -> None:
+        """Wait until the queued writes are in the database."""
+        if self._writer is not None and self._writer.is_alive() and threading.current_thread() is not self._writer:
+            self._q.join()
 
     # -- schema --------------------------------------------------------------------------------
     @staticmethod
@@ -183,6 +335,8 @@ class JobLog:
             raise
 
     def _exec(self, sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
+        """A synchronous statement (reads, startup work): the queued writes land first."""
+        self.flush()
         with self._lock:
             if self._conn is None:
                 return []
@@ -200,7 +354,7 @@ class JobLog:
         if self.closed:
             return
         now = self.clock()
-        self._exec(
+        self._write(
             """INSERT OR REPLACE INTO jobs (id, kind, state, phase, node, title, session_id, request, retryable,
                not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -233,22 +387,53 @@ class JobLog:
             return
         sets.append("updated_at = ?")
         args.append(self.clock())
-        self._exec(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", (*args, job_id))
+        self._write(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", (*args, job_id))
 
     def set_worker(self, job_id: str, pid: Optional[int]) -> None:
         """The worker process LocalMesh started for this job (e.g. the video worker), for the reconciliation report."""
         if pid:
             self.update(job_id, worker_pid=int(pid), worker_started=process_started(int(pid)))
 
+    def _count(self, sql: str, args: Iterable[Any]) -> int:
+        self.flush()
+        with self._lock:
+            if self._conn is None:
+                return 0
+            try:
+                return int(self._conn.execute(sql, tuple(args)).rowcount)
+            except sqlite3.Error:
+                _log.exception("job log: %s failed", sql.split(None, 2)[:2])
+                return 0
+
+    def claim_retry(self, old_id: str, token: str) -> bool:
+        """Mark a job as being retried, only if nobody did (one conditional UPDATE: safe across processes)."""
+        return self._count("UPDATE jobs SET retried_by = ? WHERE id = ? AND retried_by IS NULL", (token, old_id)) == 1
+
+    def release_retry(self, old_id: str, token: str) -> None:
+        """The retry did not start a job: Retry is offered again."""
+        self._count("UPDATE jobs SET retried_by = NULL WHERE id = ? AND retried_by = ?", (old_id, token))
+
     def link_retry(self, old_id: str, new_id: str) -> None:
         self.update(old_id, retried_by=new_id)
         self.update(new_id, retry_of=old_id)
 
     def close(self) -> None:
-        """This app instance is over (shutdown): its jobs count as gone for the next start, later writes are dropped."""
+        """This app instance is over (shutdown): queued writes land, its lock is released (its jobs count as gone
+        for the next start), later writes are dropped."""
+        if self._writer is not None and self._writer.is_alive():
+            self._q.put(None)
+            self._writer.join(timeout=10)
         with self._lock:
             self.closed = True
             _LIVE.pop(self.instance, None)
+            if self._lock_fh is not None:
+                _unlock(self._lock_fh)
+                try:
+                    self._lock_fh.close()
+                    (self.lock_dir / f"{self.instance}.lock").unlink()
+                except OSError:
+                    pass
+                self._lock_fh = None
             if self._conn is not None:
                 try:
                     self._conn.close()
@@ -273,11 +458,22 @@ class JobLog:
         return self._row(rows[0]) if rows else None
 
     def earlier(self, limit: int = 30) -> list[dict[str, Any]]:
-        """Jobs of earlier runs (other instances) that are over, newest first: what Activity shows after a restart."""
+        """Jobs of earlier runs (other instances) that are over, newest first: what Activity shows after a restart.
+        Every interrupted job that can still be retried is in it (however old); finished answers are not (their
+        chat has them), so they cannot push an interrupted video out of the list."""
+        retry = self._exec("SELECT * FROM jobs WHERE owner_instance != ? AND state = 'interrupted' AND retryable = 1 "
+                           "AND retried_by IS NULL ORDER BY created_at DESC LIMIT 100", (self.instance,))
+        ids = [r["id"] for r in retry]
         marks = ",".join("?" * len(FINISHED_STATES))
-        rows = self._exec(f"SELECT * FROM jobs WHERE owner_instance != ? AND state IN ({marks}) "
-                          "ORDER BY created_at DESC LIMIT ?", (self.instance, *sorted(FINISHED_STATES), int(limit)))
-        return [self._row(r) for r in rows]
+        skip = ",".join("?" * len(ids)) or "''"
+        others = self._exec(
+            f"SELECT * FROM jobs WHERE owner_instance != ? AND state IN ({marks}) "
+            "AND NOT (kind = 'chat' AND state != 'interrupted') "
+            f"AND id NOT IN ({skip}) ORDER BY created_at DESC LIMIT ?",
+            (self.instance, *sorted(FINISHED_STATES), *ids, int(limit)))
+        rows = [self._row(r) for r in (*retry, *others)]
+        rows.sort(key=lambda r: r.get("created_at") or 0, reverse=True)
+        return rows
 
     # -- after a restart -----------------------------------------------------------------------
     def owner_alive(self, row: dict[str, Any]) -> Optional[bool]:
@@ -285,9 +481,16 @@ class JobLog:
         inst = row.get("owner_instance") or ""
         if inst == self.instance:
             return True
+        if inst:
+            held = self.instance_alive(inst)  # the OS lock: not fooled by a clock step or a reused pid
+            if held is not None:
+                return held
+        # secondary signal, only when the lock cannot be checked: the pid and its start time
         pid, started = row.get("owner_pid"), row.get("owner_started")
-        if pid == self.pid and (started is None or self.started is None or abs(float(started) - self.started) < 2.0):
+        if pid == self.pid:
             return inst in _LIVE  # another app in this same process: alive while it is open
+        if started is None:
+            return False  # a pid without its start time may belong to anything by now
         return process_alive(pid, started)
 
     def reconcile(self, foreign: Optional[dict[str, Any]] = None) -> dict[str, Any]:
@@ -310,6 +513,7 @@ class JobLog:
             else:  # a live (or unknowable) owner keeps its job: another LocalMesh may still be working on it
                 left.append({"job": row["id"], "owner_pid": row.get("owner_pid"),
                              "why": "its LocalMesh is still running" if alive else "its owner cannot be checked"})
+        self._drop_dead_locks()
         self._prune()
         self.last_reconcile = {"at": self.clock(), "interrupted": interrupted, "left_running": left,
                                "worker_processes": workers, "foreign": foreign or {}}

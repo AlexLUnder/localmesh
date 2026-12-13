@@ -3,6 +3,7 @@ reconciliation never touches processes or locks LocalMesh did not start."""
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import threading
@@ -12,7 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from localmesh.runtime.gpu_governor import GpuGovernor
-from localmesh.storage.jobs import INTERRUPTED_ERROR, JobLog, process_alive, process_started
+from localmesh.storage.jobs import INTERRUPTED_ERROR, JobLog, LoggedJob, process_alive, process_started
 
 
 class FakeTenant:
@@ -202,19 +203,21 @@ def test_foreign_processes_and_locks_are_only_reported(tmp_path, monkeypatch) ->
     touched: list[str] = []
     for name in ("kill", "terminate", "send_signal", "suspend"):
         monkeypatch.setattr(psutil.Process, name, lambda self, *a, _n=name, **k: touched.append(_n))
-    foreign = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    # another LocalMesh on the same home, in its own process: it holds its instance lock while it runs
+    script = ("import sys, time; from localmesh.storage.jobs import JobLog; "
+              f"j = JobLog({str(tmp_path / 'jobs.db')!r}); print(j.instance, flush=True); time.sleep(60)")
+    foreign = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True,
+                               env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
     try:
-        for _ in range(100):  # psutil sees it once it really started
-            if process_started(foreign.pid):
-                break
-            time.sleep(0.02)
+        other_instance = foreign.stdout.readline().strip()
+        assert other_instance
         lock = tmp_path / "gpu.lock"
         lock.write_text("another-app-4242", encoding="utf-8")
         seed = JobLog(tmp_path / "jobs.db")
-        # 1) a job whose owner is a live process (another LocalMesh on the same home): left as it is
+        # 1) a job whose owner is that live LocalMesh: left as it is (even with a stepped clock: no start times)
         seed.create("video_live", "video", state="running", request={"prompt": "x"}, retryable=True)
-        seed._exec("UPDATE jobs SET owner_pid = ?, owner_started = ?, owner_instance = 'other' WHERE id = 'video_live'",
-                   (foreign.pid, process_started(foreign.pid)))
+        seed._exec("UPDATE jobs SET owner_pid = ?, owner_started = ?, owner_instance = ? WHERE id = 'video_live'",
+                   (foreign.pid, (process_started(foreign.pid) or 0) + 3600, other_instance))
         # 2) a dead owner whose worker pid is that same live process: interrupted, the process only reported
         seed.create("video_dead", "video", state="running", request={"prompt": "y"}, retryable=True)
         seed._exec("UPDATE jobs SET owner_pid = 999999999, owner_started = 1, owner_instance = 'gone', "
@@ -288,3 +291,131 @@ def test_earlier_jobs_of_other_kinds_answer_their_pollers(tmp_path, kind) -> Non
     url = f"/v1/videos/{kind}_x" if kind == "video" else f"/api/cad/jobs/{kind}_x"
     body = client.get(url).json()
     assert body["status"] == "interrupted"
+
+
+# -- review fixes ------------------------------------------------------------------------------------------
+
+
+def _interrupted(jl_path, job_id, kind="music", session_id=None, created_at=None, request=None):
+    seed = JobLog(jl_path)
+    seed.create(job_id, kind, state="running", session_id=session_id, request=request or {"prompt": "sea"},
+                retryable=True, created_at=created_at)
+    seed.close()  # its instance lock is released: the next start finds the owner gone
+
+
+def test_finished_answers_never_push_an_interrupted_job_out_of_activity(tmp_path) -> None:
+    _interrupted(tmp_path / "jobs.db", "video_old", kind="video", created_at=time.time() - 86400)
+    seed = JobLog(tmp_path / "jobs.db")
+    for i in range(40):  # a busy day of chat answers after it
+        seed.create(f"chat_{i}", "chat", state="completed", title=f"answer {i}")
+    seed.create("chat_cut", "chat", state="running", title="cut answer")
+    seed.close()
+    jl = JobLog(tmp_path / "jobs.db")
+    jl.reconcile()
+    ids = [r["id"] for r in jl.earlier(30)]
+    assert "video_old" in ids and "chat_cut" in ids  # interrupted: listed; the old video keeps its Retry
+    assert not any(i.startswith("chat_") and i != "chat_cut" for i in ids)  # finished answers stay in their chat
+
+
+def test_retry_neither_repeats_the_request_nor_brings_back_a_deleted_chat(tmp_path) -> None:
+    from localmesh.api import create_app
+
+    log: list[str] = []
+    app0 = create_app(mock=True, db_path=tmp_path / "db.sqlite")
+    store = app0.state.ctx.store
+    for sid in ("s1", "s9"):
+        store.upsert_session(sid, title="piano")
+        store.append_message(sid, "user", "piano sul mare", telemetry={"media": "music"})
+    app0.state.ctx.job_log.close()
+    _interrupted(tmp_path / "jobs.db", "music_a", session_id="s1", request={"prompt": "piano sul mare", "session_id": "s1"})
+    _interrupted(tmp_path / "jobs.db", "music_b", session_id="s9", request={"prompt": "piano sul mare", "session_id": "s9"})
+    music = FakeMusic(log)
+    app = _app(tmp_path, _gov(log, music=music), _plan)
+    store = app.state.ctx.store
+    # the restart is said in the chat the job was asked from
+    msgs = store.get_session("s1")["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant"] and "interrupted by a restart" in msgs[-1]["content"]
+    client = TestClient(app)
+    new_id = client.post("/api/jobs/music/music_a/retry").json()["id"]
+    assert _wait_music(client, new_id)["status"] == "completed"
+    for _ in range(200):  # the result is written in the chat just after the job completes
+        roles = [m["role"] for m in store.get_session("s1")["messages"]]
+        if len(roles) == 3:
+            break
+        time.sleep(0.02)
+    assert roles == ["user", "assistant", "assistant"]  # the request is not written a second time
+    # a chat deleted since: Retry is refused (and Activity says why), the chat is not created again
+    store.delete_session("s9")
+    entry = next(j for j in client.get("/api/jobs").json()["jobs"] if j["id"] == "music_b")
+    assert entry["retryable"] is True and entry["session_exists"] is False
+    r = client.post("/api/jobs/music/music_b/retry")
+    assert r.status_code == 409 and "deleted" in r.json()["detail"]
+    assert not store.session_exists("s9") and len(music.bodies) == 1
+    assert app.state.ctx.job_log.get("music_b")["retried_by"] is None  # offered again if the chat came back
+
+
+def test_liveness_survives_a_clock_step_and_a_null_start_time_is_not_trusted(tmp_path, monkeypatch) -> None:
+    live = JobLog(tmp_path / "jobs.db")  # alive: holds its lock
+    live.create("img_live", "image", state="running")
+    # the wall clock jumps: the recorded start time no longer matches the process; the lock still says alive
+    live._exec("UPDATE jobs SET owner_started = owner_started + 3600 WHERE id = 'img_live'")
+    other = JobLog(tmp_path / "jobs.db")
+    assert other.reconcile()["interrupted"] == [] and other.get("img_live")["state"] == "running"
+    # when the lock cannot be checked: a pid without its start time (maybe reused) counts as gone
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        live._exec("INSERT INTO jobs (id, kind, state, created_at, updated_at, owner_pid, owner_instance) "
+                   "VALUES ('img_null', 'image', 'running', 1, 1, ?, 'unknown')", (sleeper.pid,))
+        third = JobLog(tmp_path / "jobs.db")
+        monkeypatch.setattr(third, "instance_alive", lambda inst: None)
+        assert "img_null" in third.reconcile()["interrupted"]
+        assert sleeper.poll() is None  # and the process is left alone
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_writes_never_wait_on_a_locked_database(tmp_path) -> None:
+    import sqlite3
+
+    jl = JobLog(tmp_path / "jobs.db")
+    jl.create("music_w", "music", state="running")
+    jl.flush()
+    other = sqlite3.connect(str(tmp_path / "jobs.db"), isolation_level=None)
+    other.execute("BEGIN EXCLUSIVE")  # another process holds the write lock
+    t0 = time.monotonic()
+    for _ in range(20):
+        jl.update("music_w", state="running", error="x")
+    jl.update("music_w", state="completed")
+    assert time.monotonic() - t0 < 0.2  # queued: the caller (a route, the governor) does not wait
+    other.execute("ROLLBACK")
+    other.close()
+    assert jl.get("music_w")["state"] == "completed"  # and it lands once the lock is gone
+
+
+def test_a_retry_claim_is_conditional_and_pollers_get_the_kind_words(tmp_path) -> None:
+    from localmesh.storage.jobs import kind_status
+
+    jl = JobLog(tmp_path / "jobs.db")
+    jl.create("music_c", "music", state="interrupted")
+    assert jl.claim_retry("music_c", "pending:a") is True
+    assert jl.claim_retry("music_c", "pending:b") is False  # one claim wins, also across processes
+    jl.release_retry("music_c", "pending:a")
+    assert jl.claim_retry("music_c", "pending:b") is True
+    assert kind_status("part", "completed") == "done" and kind_status("part", "queued") == "pending"
+    assert kind_status("video", "running") == "in_progress" and kind_status("music", "running", "writing") == "writing"
+    assert kind_status("video", "interrupted") == "interrupted"
+
+
+def test_a_stale_chat_run_replaced_by_a_new_send_is_marked_over(tmp_path) -> None:
+    from localmesh.api import create_app
+
+    app = create_app(mock=True, db_path=tmp_path / "db.sqlite")
+    ctx = app.state.ctx
+    old = LoggedJob({"id": "chat_old", "session_id": "s1", "status": "running", "started_at": time.time() - 60},
+                    log=ctx.job_log, kind="chat")
+    ctx.job_log.create("chat_old", "chat", state="running", session_id="s1")
+    ctx.active_runs["s1"] = old  # never started its worker: stale after 30 s
+    r = TestClient(app).post("/api/run/stream", json={"prompt": "ciao", "session_id": "s1"})
+    assert r.status_code == 200
+    assert old["status"] == "error" and ctx.job_log.get("chat_old")["state"] == "failed"

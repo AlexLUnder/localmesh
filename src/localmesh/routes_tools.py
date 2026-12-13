@@ -22,7 +22,7 @@ from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
-from localmesh.storage.jobs import job_state, snapshot_from_row
+from localmesh.storage.jobs import job_state, kind_status, snapshot_from_row
 
 
 class LibraryPatchRequest(BaseModel):
@@ -107,7 +107,7 @@ def register(app, ctx) -> None:
         row = ctx.job_log.get(job_id)
         if row is None or row["kind"] != "part":
             return None
-        return {"id": job_id, "status": row["state"], "request": row.get("title"), "error": row.get("error") or "",
+        return {"id": job_id, "status": kind_status("part", row["state"]), "request": row.get("title"), "error": row.get("error") or "",
                 "events": [], "elapsed_s": 0, "files": [], "earlier": True}
 
     @app.get("/api/cad/status")
@@ -150,7 +150,8 @@ def register(app, ctx) -> None:
                            session_id=chat_sid, request=stored, retryable=True, created_at=job.started)
         job._logged = True
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
-        media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
+        if not ctx._in_retry():  # a retry: the request is already in its chat
+            media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
         cad_jobs[job_id] = job
         while len(cad_jobs) > 50:
             old = cad_jobs.pop(next(iter(cad_jobs)))
@@ -343,29 +344,48 @@ def register(app, ctx) -> None:
             row = ctx.job_log.get(job_id)
             if row is None or row["kind"] != kind:
                 raise HTTPException(status_code=404, detail="No such job in the job log.")
-            if row.get("retried_by"):
-                return {"retried": True, "kind": kind, "id": row["retried_by"], "existing": True}
+            done = row.get("retried_by") or ""
+            if done and not done.startswith("pending:"):
+                return {"retried": True, "kind": kind, "id": done, "existing": True}
+            if done:
+                raise HTTPException(status_code=409, detail="This job is being sent again already.")
             if row["state"] != "interrupted":
                 raise HTTPException(status_code=409, detail="Only an interrupted job can be retried.")
             submit = ctx.job_submitters.get(kind)
             if not row["retryable"] or submit is None:
                 raise HTTPException(status_code=409, detail=row.get("not_retryable_reason")
                                     or "This job cannot be sent again from here.")
+            sid = row.get("session_id")
+            if sid and ctx.store is not None and not media_chat.existing_sessions(ctx.store, [sid]):
+                # a deleted chat stays deleted: Retry would bring it back with a result nobody can open
+                raise HTTPException(status_code=409, detail="The chat of this job was deleted: it cannot be sent again.")
+            token = f"pending:{uuid.uuid4().hex[:12]}"
+            if not ctx.job_log.claim_retry(job_id, token):  # another press (or another LocalMesh) was first
+                again = ctx.job_log.get(job_id) or {}
+                return {"retried": True, "kind": kind, "id": again.get("retried_by"), "existing": True}
+            ok = False
+            ctx._retrying.on = True  # the request is already in its chat: the route does not add it again
             try:
-                res = submit(dict(row.get("request") or {}))
-            except ValidationError as exc:
-                raise HTTPException(status_code=400, detail=f"The stored request is no longer valid: {exc}") from exc
-            if isinstance(res, Response):  # the route refused it (e.g. the service is no longer set up)
                 try:
-                    import json as _json
+                    res = submit(dict(row.get("request") or {}))
+                except ValidationError as exc:
+                    raise HTTPException(status_code=400, detail=f"The stored request is no longer valid: {exc}") from exc
+                if isinstance(res, Response):  # the route refused it (e.g. the service is no longer set up)
+                    try:
+                        import json as _json
 
-                    body = _json.loads(bytes(res.body))
-                    msg = (body.get("error") or {}).get("message") or body.get("detail") or ""
-                except Exception:
-                    msg = ""
-                raise HTTPException(status_code=res.status_code, detail=msg or f"HTTP {res.status_code}")
-            new_id = str(res["id"])
-            ctx.job_log.link_retry(job_id, new_id)
+                        body = _json.loads(bytes(res.body))
+                        msg = (body.get("error") or {}).get("message") or body.get("detail") or ""
+                    except Exception:
+                        msg = ""
+                    raise HTTPException(status_code=res.status_code, detail=msg or f"HTTP {res.status_code}")
+                new_id = str(res["id"])
+                ctx.job_log.link_retry(job_id, new_id)
+                ok = True
+            finally:
+                ctx._retrying.on = False
+                if not ok:
+                    ctx.job_log.release_retry(job_id, token)
             return {"retried": True, "kind": kind, "id": new_id, "existing": False, "job": res}
 
     @app.post("/api/jobs/{kind}/{job_id}/cancel")

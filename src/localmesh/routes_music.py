@@ -237,7 +237,8 @@ def register(app, ctx) -> None:
         stored["session_id"] = job["session_id"]
         job = ctx._track_job("music", job, stored)
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
-        media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "")
+        if not ctx._in_retry():  # a retry: the request is already in its chat
+            media_chat.start(ctx.store, job["session_id"], "music", job["prompt"] or req.caption or "")
         with jobs_lock:
             jobs[job["id"]] = job
             evict_finished(jobs, 100)

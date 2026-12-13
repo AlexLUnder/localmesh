@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse, Response
 from localmesh import media_chat
 from localmesh.compat import openai_error
 from localmesh.runtime.media import MediaError, evict_finished, fit_size, parse_multipart
+from localmesh.storage.jobs import kind_status
 from typing import Any, Optional
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 
@@ -153,7 +154,8 @@ def register(app, ctx) -> None:
         if row is None or row["kind"] != kind:
             return None
         lib = (row.get("result") or {}).get("library_ids") or []
-        return {"id": job_id, "object": kind, "status": row["state"], "created_at": int(row["created_at"]),
+        return {"id": job_id, "object": kind, "status": kind_status(kind, row["state"], row.get("phase") or ""),
+                "created_at": int(row["created_at"]),
                 "prompt": (row.get("request") or {}).get("prompt") or row.get("title"),
                 "session_id": row.get("session_id"), "library_id": lib[0] if lib else None,
                 "error": {"message": row["error"]} if row.get("error") else None}
@@ -205,7 +207,8 @@ def register(app, ctx) -> None:
         job = ctx._track_job("video", job, stored, retryable=not req.input_reference_base64,
                              not_retryable_reason="The first image is not kept: start it again from the chat."
                              if req.input_reference_base64 else "")
-        media_chat.start(ctx.store, job["session_id"], "video", req.prompt)  # a new chat is created here
+        if not ctx._in_retry():  # a retry: the request is already in its chat
+            media_chat.start(ctx.store, job["session_id"], "video", req.prompt)  # a new chat is created here
         with ctx._video_lock:
             ctx.video_jobs[job["id"]] = job
             evict_finished(ctx.video_jobs, 100)
@@ -287,7 +290,8 @@ def register(app, ctx) -> None:
                              not_retryable_reason="The reference images are not kept: start it again from the chat."
                              if req.reference_images_base64 else "")
         ctx.image_jobs[job["id"]] = job
-        media_chat.start(ctx.store, session_id, "image", req.prompt)  # a first request in a new chat creates it
+        if not ctx._in_retry():  # a retry: the request is already in its chat
+            media_chat.start(ctx.store, session_id, "image", req.prompt)  # a first request in a new chat creates it
         evict_finished(ctx.image_jobs, 50)
         return job, width, height, steps
 

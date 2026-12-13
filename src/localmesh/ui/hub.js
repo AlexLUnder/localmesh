@@ -107,7 +107,11 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         });
         actions.appendChild(stopBtn);
       }
-      if (j.retryable) {
+      if (j.retryable && j.session_exists === false) {
+        // a deleted chat stays deleted: the server refuses Retry, and the list says why
+        li.querySelector(".hub-job-main").insertAdjacentHTML("beforeend", `<div class="hub-job-meta"></div>`);
+        li.querySelector(".hub-job-main").lastElementChild.textContent = t("The chat of this job was deleted: it cannot be sent again.");
+      } else if (j.retryable) {
         // Interrupted · Retry: the server sends the stored request through its normal route (and the GPU queue)
         const retryBtn = button(t("Retry"), "refresh", async () => {
           retryBtn.disabled = true;

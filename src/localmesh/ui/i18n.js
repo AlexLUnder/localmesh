@@ -24,6 +24,7 @@ const IT = {
   "The first image is not kept: start it again from the chat.": "L'immagine iniziale non viene conservata: riavvialo dalla chat.",
   "The reference images are not kept: start it again from the chat.": "Le immagini di riferimento non vengono conservate: riavvialo dalla chat.",
   "Answers are sent again from their chat.": "Le risposte si inviano di nuovo dalla loro chat.",
+  "The chat of this job was deleted: it cannot be sent again.": "La chat di questo lavoro è stata eliminata: non si può inviare di nuovo.",
   // ---- 2026-12-13: composer, grouped + menu, removable chips, drafts, resend (#141)
   "Attach": "Allega",
   "File": "File",
