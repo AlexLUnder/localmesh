@@ -28,8 +28,13 @@ if (-not (Test-Path $InstallDir)) {
     }
     # a developer's own checkout: never wipe work that is not committed and pushed
     if ((Test-Path (Join-Path $InstallDir ".git")) -and (Get-Command git -ErrorAction SilentlyContinue)) {
+        # PowerShell 5.1 turns a native command's stderr into an error under "Stop": relax it for these two calls
+        $Prev = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
         $Dirty = git -C $InstallDir status --porcelain 2>$null
         $Ahead = git -C $InstallDir log --oneline '@{u}..HEAD' 2>$null
+        if ($LASTEXITCODE -ne 0) { $Ahead = $null }  # no upstream (a release tag checked out): nothing unpushed to lose
+        $ErrorActionPreference = $Prev
         if ($Dirty -or $Ahead) {
             Write-Error "$InstallDir has uncommitted or unpushed changes: not removing it."
             exit 1
