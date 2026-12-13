@@ -46,6 +46,11 @@ _GIT_ALLOWED = frozenset({"rev-parse", "fetch", "tag", "merge-base", "ls-remote"
 
 
 # -- versions ---------------------------------------------------------------------------------------------------
+
+def _on_windows() -> bool:
+    """A seam for tests: patching os.name breaks pathlib on Python 3.11."""
+    return os.name == "nt"
+
 def parse_version(text: Any) -> Optional[tuple[int, int, int]]:
     """``v1.2.3``, ``1.2.3``, ``1.2.3+abc1234-dirty`` -> (1, 2, 3); anything else -> None."""
     m = _VERSION_RE.match(str(text or ""))
@@ -424,7 +429,7 @@ def apply_app_update(
         )
 
     reinstall_cmd = f'"{sys.executable}" -m pip install -e "{target}[data]"'
-    if os.name == "nt":
+    if _on_windows():
         # Windows locks the running localmesh.exe: pip would uninstall the package and fail to write it back,
         # leaving "No module named 'localmesh'". The reinstall must happen with LocalMesh stopped.
         return AppUpdateApplyResult(

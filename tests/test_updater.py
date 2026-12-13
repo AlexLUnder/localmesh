@@ -44,7 +44,7 @@ def test_code_only_update_does_not_run_pip(tmp_path, monkeypatch):
 
 def test_packaging_change_on_windows_never_reinstalls_while_running(tmp_path, monkeypatch):
     monkeypatch.setattr(upd, "_run_git", _fake_git("pyproject.toml\nsrc/x.py\n"))
-    monkeypatch.setattr(upd.os, "name", "nt")
+    monkeypatch.setattr(upd, "_on_windows", lambda: True)
     pip_calls = []
     monkeypatch.setattr(upd.subprocess, "run", lambda *a, **k: pip_calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
     res = upd.apply_app_update(tmp_path, channel="main")
@@ -54,7 +54,7 @@ def test_packaging_change_on_windows_never_reinstalls_while_running(tmp_path, mo
 
 def test_packaging_change_on_posix_installs_with_dependencies(tmp_path, monkeypatch):
     monkeypatch.setattr(upd, "_run_git", _fake_git("pyproject.toml\n"))
-    monkeypatch.setattr(upd.os, "name", "posix")
+    monkeypatch.setattr(upd, "_on_windows", lambda: False)
     cmds = []
     monkeypatch.setattr(upd.subprocess, "run", lambda cmd, **k: cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
     res = upd.apply_app_update(tmp_path, channel="main")
