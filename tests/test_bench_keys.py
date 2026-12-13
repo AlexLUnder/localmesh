@@ -109,7 +109,7 @@ def _setup(tmp_path: Path, *model_ids: str):
         (models / reg.get(mid).filename).write_bytes(mid.encode() * 1000)
     binary = _fake_engine(tmp_path / "llama-server", 12969, "3f9e2a1", "CUDA", 1_700_000_000)
     keys = BenchKeys(models_dir=models, bin_dir=tmp_path, cache_path=tmp_path / "weights_ids.json",
-                     node="omen", find_binary=lambda: binary, probe=lambda p: p.read_text(encoding="utf-8"))
+                     node="gpu-node", find_binary=lambda: binary, probe=lambda p: p.read_text(encoding="utf-8"))
     return reg, keys, binary
 
 
@@ -147,7 +147,7 @@ def test_an_external_server_is_part_of_the_engine(tmp_path: Path) -> None:
             return self._build
 
     ext = BenchKeys(models_dir=None, bin_dir=None, cache_path=tmp_path / "w.json", external={model.filename: Srv()},
-                    node="omen")
+                    node="gpu-node")
     first = ext.key_for(model)  # build not asked yet: asked in the background, nothing matches meanwhile
     assert not first.complete()
     for _ in range(100):
@@ -209,7 +209,7 @@ def test_a_result_is_never_reused_across_keys(tmp_path: Path) -> None:
     assert store.get(model).tasks_passed == 6 and len(store.all()) == 2  # the older engine's result stays
 
     stale_test = keys.key_for(model).model_copy(update={"test_version": TEST_VERSION - 1})
-    other_node = keys.key_for(model).model_copy(update={"node": "minisforum"})
+    other_node = keys.key_for(model).model_copy(update={"node": "laptop"})
     for k, why in ((stale_test, ["test"]), (other_node, ["node"])):
         assert store.status(_result(model, 10, 99.0, k), keys.key_for(model)) == ("stale", why)
 

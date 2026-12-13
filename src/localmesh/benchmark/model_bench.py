@@ -242,9 +242,10 @@ class BenchStore:
 
     def all(self) -> dict[str, ModelBenchResult]:
         try:
-            stamp = self.path.stat().st_mtime_ns
+            st = self.path.stat()
         except OSError:
             return {}
+        stamp = (st.st_mtime_ns, st.st_size)
         cached = getattr(self, "_cache", None)
         if cached is not None and cached[0] == stamp:
             return dict(cached[1])  # model selection asks on every request: do not re-read an unchanged file
@@ -356,6 +357,13 @@ class BenchStore:
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps({"version": 2, "results": results}, indent=1), encoding="utf-8")
             tmp.replace(self.path)
+            # the file's clock can be coarse (two saves in one tick keep one mtime on Windows): cache what was
+            # written, or the next save would read the previous contents back and drop this result
+            try:
+                st = self.path.stat()
+                self._cache = ((st.st_mtime_ns, st.st_size), dict(items))
+            except OSError:
+                self._cache = None
 
 
 def key_fields(result: ModelBenchResult, status: str, diff: list[str]) -> dict:
