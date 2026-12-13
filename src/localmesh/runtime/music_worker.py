@@ -8,7 +8,7 @@ for, and exits on /unload so every byte of VRAM goes back. It imports nothing fr
     <ACE-Step>/.venv/Scripts/python music_worker.py --ace <ACE-Step dir> [--model acestep-v15-xl-turbo]
         [--lm acestep-5Hz-lm-1.7B] --port 11438 [--lock C:\\...\\gpu.lock]
 
-Measured on omen (RTX 4090, 2026-12-08): XL turbo + 1.7B LM load in ~50 s and hold ~16 GB; a 60 s song takes
+Measured on gpu-node (RTX 4090, 2026-12-08): XL turbo + 1.7B LM load in ~50 s and hold ~16 GB; a 60 s song takes
 35-40 s, a 15 s jingle ~17 s, most of it the LM planning the song.
 
 API (127.0.0.1 only):

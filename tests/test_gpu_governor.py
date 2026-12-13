@@ -353,13 +353,13 @@ def test_a_foreign_gpu_lock_freezes_every_switch(tmp_path) -> None:
 def test_windows_commands_lose_their_grouping_quotes() -> None:
     from localmesh.runtime.gpu_governor import split_command
 
-    cmd = r'C:\Windows\System32\schtasks.exe /run /tn "\LivingTable\LT turn stop"'
-    assert split_command(cmd, windows=True) == [r"C:\Windows\System32\schtasks.exe", "/run", "/tn", r"\LivingTable\LT turn stop"]
+    cmd = r'C:\Windows\System32\schtasks.exe /run /tn "\MyApps\LLM stop"'
+    assert split_command(cmd, windows=True) == [r"C:\Windows\System32\schtasks.exe", "/run", "/tn", r"\MyApps\LLM stop"]
     assert split_command("systemctl --user stop 'my llm'", windows=False) == ["systemctl", "--user", "stop", "my llm"]
 
 
 def test_video_worker_reads_the_request_body(tmp_path) -> None:
-    """omen 2026-12-05: /generate answered 422 'query.req missing' (the model class was not resolvable)."""
+    """gpu-node 2026-12-05: /generate answered 422 'query.req missing' (the model class was not resolvable)."""
     import socket
     import subprocess
     import sys

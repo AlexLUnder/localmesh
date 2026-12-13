@@ -215,7 +215,7 @@ class MeshCoordinator:
     health_ttl_offline_s: float = 30.0
 
     #: an online peer's last health is still used (and refreshed in the background) for this long: a chat step
-    #: does not wait for a probe of a peer that answered a minute ago (on omen a cold /health took 1-3 s)
+    #: does not wait for a probe of a peer that answered a minute ago (on gpu-node a cold /health took 1-3 s)
     health_stale_online_s: float = 90.0
 
     def _refresh_in_background(self, peer: MeshPeer, key: str, cache: dict) -> None:

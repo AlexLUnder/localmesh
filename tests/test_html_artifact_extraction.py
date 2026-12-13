@@ -19,7 +19,7 @@ def _html(answer: str):
 
 
 def test_unclosed_fence_with_chatter_after_html_still_gives_a_playable_app() -> None:
-    # the real Qwen4 answer on omen: no closing fence, a continuation sentence glued after </html>
+    # the real Qwen4 answer on gpu-node: no closing fence, a continuation sentence glued after </html>
     answer = (
         "```html\n" + GAME + "The game is complete — the file above ends with `</html>` and a closing code fence.\n\n"
         "**Features**\n- three lanes\n- touch controls\n"

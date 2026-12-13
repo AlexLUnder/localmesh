@@ -43,7 +43,7 @@ RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 NoNewPrivileges=true
 # No PrivateTmp: for a user service it runs LocalMesh inside a user namespace, where bubblewrap cannot create
-# its own, so the code runner and the project agent would lose their sandbox (seen on minisforum, 2026-12-05).
+# its own, so the code runner and the project agent would lose their sandbox (seen on home-pc, 2026-12-05).
 # The sandboxed commands get a private /tmp from bubblewrap anyway.
 
 [Install]

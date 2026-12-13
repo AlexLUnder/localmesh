@@ -11,11 +11,11 @@ Status is updated as work lands. Each item names what exists today, so the gap i
 - [x] Nightly test with a real (tiny) model (`.github/workflows/nightly.yml`, `scripts/real_model_smoke.py`):
   engine start, generation, streaming, slot count and structured output.
 - [x] **The flaky test** (`test_smoke_test_runs_the_app_presses_play_and_blocks_local_network`, ~1 local run in 15,
-  never in CI): not LocalMesh. `moshi-hook serve` on the minisforum sends `GET /` to every new listening port, and
+  never in CI): not LocalMesh. `moshi-hook serve` on the home-pc sends `GET /` to every new listening port, and
   sometimes hit the test's spy server; the test now counts only its own unique paths (PR #43).
-- [x] Agent verified live (2026-12-05): on minisforum with omen's Qwen4 it fixed a failing test and added a
+- [x] Agent verified live (2026-12-05): on home-pc with gpu-node's Qwen4 it fixed a failing test and added a
   function with 5 tests in 20 s and 11 steps; the original folder changed only on Apply.
-- [x] Confirmed on omen (2026-12-04) with the real turn commands: while the LLM service was stopped the request
+- [x] Confirmed on gpu-node (2026-12-04) with the real turn commands: while the LLM service was stopped the request
   showed "waiting for the GPU", did not fall back to a small model, and resumed on Qwen4 when it came back.
 
 ## Phase 1: engine correctness and speed
@@ -24,7 +24,7 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   load time, errors, notices) in `~/.localmesh/metrics.db`. Read with `localmesh stats` or `GET /api/metrics`.
 - [x] **Structured output on `/v1`.** `response_format`, `json_schema`, `grammar`, `seed` and sampling options are
   forwarded to the model server; a model's own recommended sampling fills what the client leaves unset.
-- [x] **Sampling defaults: measured, not changed.** Tested on Qwen4 (omen) with the generic defaults
+- [x] **Sampling defaults: measured, not changed.** Tested on Qwen4 (gpu-node) with the generic defaults
   (`repeat_penalty 1.15`, `presence_penalty 0.25`) against none: 30/30 function tasks each, and the same games
   passed and failed in both. No evidence to change them. Not yet measured on the 27B or smaller models.
 - [x] **Thinking sampling (2026-12-05).** Claude Code through LocalMesh looped on Qwen4 without closing a task
@@ -39,7 +39,7 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   - images inside tool results (a screenshot, a PNG the agent read) reached the model as "(empty result)": now
     they follow the tool results as a user image;
   - a missing `max_tokens` (Codex, OpenAI SDKs) meant 4096, which a thinking model spends before answering: now
-    the context window's reply budget (16K on omen);
+    the context window's reply budget (16K on gpu-node);
   - context overflow now answers `prompt is too long: …` (Anthropic, Claude Code compacts) and
     `code: context_length_exceeded` (OpenAI, Codex);
   - the model's reasoning streams to Anthropic clients as thinking blocks, and comes back to the model as
@@ -58,7 +58,7 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   are skipped instead of failing, and reasoning items return to the model. Anthropic stop sequences are matched
   by LocalMesh, so the reply names the one that fired (llama-server does not say). PDF documents reach the model
   as their text; a block LocalMesh cannot read (a scanned PDF, a file id) is a 400 that names it.
-- [x] **Conversation prompts: measured, no speed work needed.** First-token time over a 5-turn chat on omen
+- [x] **Conversation prompts: measured, no speed work needed.** First-token time over a 5-turn chat on gpu-node
   stays between 0.14 and 0.65 s, so cache reuse would save well under a second. Open question, moved to
   Phase 4: the model sees a summary of earlier answers, not the answers, which limits follow-up quality.
 - [x] **Request queue.** The pool reads each model server's slot count (`/props`), runs that many requests at
@@ -68,11 +68,11 @@ Status is updated as work lands. Each item names what exists today, so the gap i
   take turns there; raising it is a setting of that service.
 
 Done: turn 5 of a chat starts within 0.7 s (turn 1: 0.14 s), and two devices are served in order with the
-position shown. Generating truly in parallel on omen needs more slots on the external Qwen4 service.
+position shown. Generating truly in parallel on gpu-node needs more slots on the external Qwen4 service.
 
 ## Phase 2: sharing the GPU
 
-Finding (2026-12-04): the GPU already has an arbiter. The image worker (FLUX, Living Table project) waits
+Finding (2026-12-04): the GPU already has an arbiter. The image worker (FLUX, the owner's game project) waits
 for the LLM server to finish its current request, stops it, renders, restarts it, and guarantees each side
 a share of the time (`turns.py`: 10 min per side by default). A second controller in LocalMesh that starts
 and stops services would fight that one, so it is not built. LocalMesh is a participant, not the arbiter.
@@ -115,7 +115,7 @@ and stops services would fight that one, so it is not built. LocalMesh is a part
   repository name or file link, the list of its GGUF files with size and whether each fits, one or more roles.
   Saved in `~/.localmesh/custom_models.yaml` as opt-in entries (never suggested, used once downloaded); they
   download, run, are measured and selected like bundled models. Public repositories only; split files work.
-- [x] **Settings sweep on Qwen4 (omen, 2026-12-05).** Generation speed with the phone app's sampling, thinking
+- [x] **Settings sweep on Qwen4 (gpu-node, 2026-12-05).** Generation speed with the phone app's sampling, thinking
   off, median of 4 replies: MTP draft 2 = 89.5 tok/s (kept), 1 = 93.5 (within noise), 3 = 76, 4 = 69; KV cache
   q8_0 = same speed and 0.6 GB less; 128K context fits (q8_0: 23.4 GB of 24.5) at the same speed. No change made:
   nothing beat the current setting by 5%. 128K with q8_0 is available if longer agent sessions need it.
@@ -133,7 +133,7 @@ Done when: on a new machine, one button picks the models and shows the numbers b
   live in the panel with its output; Stop cancels.
 - [x] **Sandbox decision (2026-12-05, owner).** Commands run only in the Linux bubblewrap sandbox (no network,
   read-only system, `$HOME` hidden, only the copy writable; the project's `.venv`/`node_modules` mounted
-  read-only). On minisforum the model is omen's Qwen4 through the mesh (`serve --agent-model omen`); a node
+  read-only). On home-pc the model is gpu-node's Qwen4 through the mesh (`serve --agent-model gpu-node`); a node
   without the sandbox refuses agent runs.
 
 Done when: "add feature X to this repo" yields a diff that passes its tests.
@@ -149,12 +149,12 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   llama-server **on the CPU**: no VRAM, and it keeps working during GPU turns; started on first use, stopped
   after 10 idle minutes. The knowledge base stores a vector per chunk and merges keyword and meaning rankings;
   on a test set (Italian and English documents) it answered 4/4 questions against 1/4 for keywords alone.
-  64 chunks embed in about 1 s on the minisforum CPU.
+  64 chunks embed in about 1 s on the home-pc CPU.
 - [x] **Images through the FLUX worker and speech through Speaches.** `/v1/images/generations` waits through
   the GPU turn (the worker's 503 + Retry-After) instead of failing; `/v1/audio/transcriptions` and
-  `/v1/audio/speech` go to Speaches (Whisper small and Kokoro, voice `if_sara`, on the minisforum CPU: about
+  `/v1/audio/speech` go to Speaches (Whisper small and Kokoro, voice `if_sara`, on the home-pc CPU: about
   3 s each way for a sentence). The web app dictates and reads aloud through the server and has a
-  "Create image" mode. A node without Speaches (omen) points `--speech-url` at the LocalMesh that has it.
+  "Create image" mode. A node without Speaches (gpu-node) points `--speech-url` at the LocalMesh that has it.
 - [x] **`/v1/responses` and `/v1/completions`.** The Responses API (input items, function tools,
   `previous_response_id` from the last 200 responses in memory, typed stream events) is translated to the direct
   chat path; tested with the official `openai` SDK. `/v1/completions` sends a raw prompt to the model.
@@ -182,19 +182,19 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] **Video generation.** `/v1/videos` with Wan 2.2 TI2V-5B in LocalMesh's video worker, in governed GPU turns.
 - [x] **Music.** `/api/music` with ACE-Step 1.5 XL turbo (MIT) in LocalMesh's music worker, in governed GPU turns:
   the chat model writes caption and lyrics, a 60 s song takes 35-40 s. Chosen over the 2B model after a test on
-  omen (2026-12-08): same speed, lyrics far clearer (Whisper heard 94% vs 45% of an Italian song).
+  gpu-node (2026-12-08): same speed, lyrics far clearer (Whisper heard 94% vs 45% of an Italian song).
 
 ## Phase 8: LocalMesh governs the GPU (decided by the owner on 2026-12-05)
 
 - [x] **Governor.** One queue for the chat model, images and video: leases, chat model first, nothing
   interrupted, batches in one turn, idle turns end; idle Ollama models are unloaded. The image worker's own
   turns are switched off. LocalMesh serves the worker's API at `/flux/*`, so the game keeps its code.
-- [x] **Switch over on omen (2026-12-05).** `FLUX_TURN_*` is off in `worker.cmd`; LocalMesh runs with the governor
-  and video; the Living Table game uses LocalMesh (`FLUX_HTTP_URL=…/flux`, heavy LLM = Qwen4 via `/v1`, chosen by
+- [x] **Switch over on gpu-node (2026-12-05).** `FLUX_TURN_*` is off in `worker.cmd`; LocalMesh runs with the governor
+  and video; the owner's game uses LocalMesh (`FLUX_HTTP_URL=…/flux`, heavy LLM = Qwen4 via `/v1`, chosen by
   the owner over the Ollama 27B). Measured switches: chat model to images 10 s, back 58-90 s; to video 100-160 s,
   back 60-80 s.
 - [ ] **The game's writing quality on Qwen4.** Judged by the owner while playing; the Ollama 27B is the fallback.
-- [x] **Images in bursts.** On omen, images asked a minute apart made the card go back to the chat model after
+- [x] **Images in bursts.** On gpu-node, images asked a minute apart made the card go back to the chat model after
   each one (idle release), so every next image waited for a ~60 s chat model restart. Now a service that gets
   the card back within 10 minutes of its last turn keeps it twice as long when idle (60 s, 2, 4, up to 8 min);
   a chat still takes the card at once.
@@ -225,7 +225,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] **Proxy-aware trust.** Behind `tailscale serve`/nginx, proxied requests are not "this machine".
 - [x] **Tokens out of logs.** Services do not print the token (`localmesh link` shows the login link); the access
   log redacts `token=`.
-- [ ] Move the existing omen ↔ minisforum pairing and the game to scoped tokens (owner's decision).
+- [ ] Move the existing gpu-node ↔ home-pc pairing and the game to scoped tokens (owner's decision).
 
 ## Phase 10: reliability and release (plan B)
 
@@ -240,7 +240,7 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
 - [x] `/health` never blocks: pool stats answer from the last snapshot during a model load, telemetry is cached
   for 2 s (no nvidia-smi per call), the swap log is bounded.
 - [x] Desktop bundles: include `localmesh/data` (the catalog) and smoke-test the bundle before publishing.
-- [x] Pinned llama.cpp engine (`b12969`, tested on omen; `LOCALMESH_ENGINE_TAG` overrides, `latest` allowed),
+- [x] Pinned llama.cpp engine (`b12969`, tested on gpu-node; `LOCALMESH_ENGINE_TAG` overrides, `latest` allowed),
   archives checked against GitHub's SHA-256 digests, previous engine kept in `bin/previous` and restored on a
   failed unpack.
 - [x] App updates follow release tags instead of `main` (2026-12-06): the default `stable` channel fast-forwards to the newest `vX.Y.Z` tag; a build already past it stays put; `LOCALMESH_UPDATE_CHANNEL=main` (or `localmesh update --channel main`) follows every commit.
@@ -280,20 +280,20 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   Tools: project agent, knowledge base, connect apps and IDEs) and one scrolling tab row, full screen, on phones.
 - [x] Tokens and base components (2026-12-06): one scale for text sizes (`--fs-2xs`…`--fs-base`) and corners (`--r-xs`…`--r-pill`) used across styles.css and inline styles; shared pieces (`.hint`, `.row`, `.row-between`, `.box`, `.mono-box`, `.section-sep`); `scripts/ui_tokens_check.py` in CI (also caught two undefined colours, `--surface-1` and `--danger`, and hard-coded greens that ignored the light theme).
 - [x] Full answers in the conversation memory (2026-12-06): the most recent turns reach the model as they were written (up to 16K characters each, images stripped), older ones become their summary once the full texts no longer fit the memory budget; an edit follow-up does not carry the code twice. Closes the open question "the model sees a summary of earlier answers".
-- [x] Chat memory follows the model (2026-12-06): with a long-context external model the conversation memory scales with its window (~37% for history, ~9% for files; Qwen4 at 128K: ~48K tokens of chat instead of 3.5K, raised from 16K on 2026-12-06 at the owner's request; measured on omen: an 87K-token conversation is read in 20 s on a cold prompt cache, 0.8 s once cached), and a small node in front of a stronger mesh peer adopts the peer's memory budget (`/health` advertises it) instead of its own ~1.6K tokens. The context meter shows it.
+- [x] Chat memory follows the model (2026-12-06): with a long-context external model the conversation memory scales with its window (~37% for history, ~9% for files; Qwen4 at 128K: ~48K tokens of chat instead of 3.5K, raised from 16K on 2026-12-06 at the owner's request; measured on gpu-node: an 87K-token conversation is read in 20 s on a cold prompt cache, 0.8 s once cached), and a small node in front of a stronger mesh peer adopts the peer's memory budget (`/health` advertises it) instead of its own ~1.6K tokens. The context meter shows it.
 - [x] Command palette (2026-12-06): Ctrl+K / Cmd+K or the search button in the top bar; new chat, Activity, Library, Canvas, every settings section and the recent chats, with accent-insensitive search, arrows/Enter/Esc and the back button; full width on the Fold cover, centred on the opened Fold and desktop (`ui/palette.js`, it drives existing buttons and holds no state).
 
 ## Phase 13: differentiators (plan E) and refactor (plan F)
 
-- [x] `localmesh launch claude|codex|opencode|pi` (2026-12-05): checks the node and model, configures and starts the agent; verified live against omen with Claude Code (wrote and ran a file), Codex and Pi.
+- [x] `localmesh launch claude|codex|opencode|pi` (2026-12-05): checks the node and model, configures and starts the agent; verified live against gpu-node with Claude Code (wrote and ran a file), Codex and Pi.
 - [x] Claude Code's per-request billing header no longer breaks llama.cpp's prompt cache (22.7K-token turn: 4.4-5 s -> 0.8-1.4 s).
 - [x] The GPU governor as a documented standalone component with an MCP interface (2026-12-06): `docs/GPU_GOVERNOR.md`; leases for programs outside LocalMesh (`/api/gpu/leases`: acquire blocks until the card is free, renew, release, expiry so a crashed job cannot keep the GPU; one program at a time; scope `api`); `localmesh gpu-mcp` exposes gpu_status / gpu_acquire / gpu_renew / gpu_release.
-- [x] Public agent-fidelity suite (2026-12-06): `scripts/agent_fidelity.py`, documented in `docs/AGENT_FIDELITY.md`, with 9 checks (Anthropic streaming, usage, thinking, tool round trip, stop sequences; OpenAI with no max_tokens and parallel tools; Responses function calls; count_tokens; prompt-cache reuse with Claude Code's billing line). Result on omen's Qwen4: 9/9. The attribution header does not break llama.cpp's cache (cold 3.05 s, warm 0.46 s).
+- [x] Public agent-fidelity suite (2026-12-06): `scripts/agent_fidelity.py`, documented in `docs/AGENT_FIDELITY.md`, with 9 checks (Anthropic streaming, usage, thinking, tool round trip, stop sequences; OpenAI with no max_tokens and parallel tools; Responses function calls; count_tokens; prompt-cache reuse with Claude Code's billing line). Result on gpu-node's Qwen4: 9/9. The attribution header does not break llama.cpp's cache (cold 3.05 s, warm 0.46 s).
 - [x] Media refresh by licence (2026-12-06, `docs/MEDIA_MODELS.md`): images already run FLUX.2 [klein] 4B (Apache 2.0); video stays on Wan 2.2 TI2V-5B (Apache 2.0, image-to-video fixed); LTX-2.x needs 32 GB+ and its community licence adds duties, so not on a 24 GB card. Optional: a side-by-side test of Z-Image Turbo (Apache 2.0, 6B) against klein before adopting a second image model.
 - [x] Split `create_app` into routers (2026-12-06): `routes_ollama`, `routes_tools`, `routes_mesh`, `routes_openai`, `routes_media` (api.py 4,490 -> ~2,950 lines); `ui/app.js` 3,816 -> ~2,950 lines (`settings-panels.js`, `media-jobs.js`, `dictation.js`, `palette.js`).
 - [x] `ui/app.js` state (2026-12-06): the twelve top-level variables shared by chat, sessions, attachments and the answer being written (open chat, attachments, transcript, abort handle, system snapshot...) live in one module, `ui/state.js`; app.js reads and writes `state.x` (moved with a scope-aware AST rewrite, 122 places, locals of the same name untouched), so the next pieces can leave app.js and import the state instead of receiving getters.
-- [ ] **0. Claudia live through LocalMesh.** It calls Qwen4 directly on omen (port 11450), so it bypasses the queue
-  and the GPU governor ("Claudia is resting" during an image or video turn). Point it at omen's `/v1` with an
+- [ ] **0. Claudia live through LocalMesh.** It calls Qwen4 directly on gpu-node (port 11450), so it bypasses the queue
+  and the GPU governor ("Claudia is resting" during an image or video turn). Point it at gpu-node's `/v1` with an
   `api` device token. A change in that project, not here.
 - [x] **1. Voice mode v1 (2026-12-06).** `POST /api/voice/turn` streams a spoken answer as NDJSON: the transcript,
   then each sentence as text and WAV as soon as the model has written it; the turn is an ordinary chat turn
@@ -301,9 +301,9 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   the web app (the + menu or the palette: hold, or tap to start and tap to send; pressing while it speaks
   interrupts), subtitles, the turn shown in the chat afterwards. Local voices with Piper in their own
   environment (`localmesh voice install it_IT-paola-medium`, GPL, a separate process): 0.07 s per sentence on
-  minisforum once loaded. `/v1/audio/speech` answers with a Piper voice when the caller names one or a language
+  home-pc once loaded. `/v1/audio/speech` answers with a Piper voice when the caller names one or a language
   (so read-aloud and other nodes get it too). "Let me think" is said only when the model has not started after
-  1.2 s. Measured on minisforum with omen's Qwen4: transcription 0.9 s, first spoken sentence 2.3-2.9 s after
+  1.2 s. Measured on home-pc with gpu-node's Qwen4: transcription 0.9 s, first spoken sentence 2.3-2.9 s after
   the end of the question (stage 3 is about the first part).
 - [x] **2. Timing data for a face (2026-12-06).** `face=1` on `/api/voice/turn`: the model tags its tone before a
   sentence (`[happy]`, `[surprised]`, `[sad]`, `[thinking]`, `[angry]`, `[neutral]`; the tags are not spoken nor
@@ -316,26 +316,26 @@ Done when: "add feature X to this repo" yields a diff that passes its tests.
   chunks (`/api/voice/live`, `/audio`, `/pause`, `/end`; plain HTTP, no new dependency). At a 260 ms pause the
   server transcribes what was said and starts the answer, held; the end (700 ms of silence) releases it, more
   speech drops it (and takes back a turn already saved). Talking over the answer stops it (a higher threshold
-  while it speaks). Measured on minisforum: first sentence 1.7-1.9 s after the pause; transcription (faster-whisper
+  while it speaks). Measured on home-pc: first sentence 1.7-1.9 s after the pause; transcription (faster-whisper
   small on the CPU, ~1 s) is now most of it. Still to judge on a real phone: echo and background noise.
 - [x] **4. Characters (2026-12-06).** `~/.localmesh/characters/<id>/` with `character.json`, a persona, voices per
   language and an optional face module the folder ships (`createFace(canvas, baseUrl)`; format in
   `docs/CHARACTERS.md`). The voice panel lists them as chips; a character talks in its own conversation with its
   persona (never saved) and voice; its face gets each sentence's emotion and visemes. Face files are served under a
-  random per-start key. First character, on minisforum only: Claudia, with her animated photo and MuseTalk mouth
-  atlas built from `~/projects/claudia-live` (nothing of hers in this repository). The voice guidance is in the
+  random per-start key. First character, on home-pc only: Claudia, with her animated photo and MuseTalk mouth
+  atlas built from the owner's character project (nothing of hers in this repository). The voice guidance is in the
   conversation's language (an English one pulled Qwen4 into English; 8/8 expressions right, 0/8 English after).
-- [x] **4b. Hearing right (2026-12-06).** Whisper small on minisforum's Speaches misheard Italian often enough that
+- [x] **4b. Hearing right (2026-12-06).** Whisper small on home-pc's Speaches misheard Italian often enough that
   Claudia answered sentences nobody said ("com'è sta' a", "un posto ancora"). `localmesh voice install whisper`
   puts Whisper large-v3-turbo (faster-whisper, int8, all physical cores) in its own environment under
   `~/.localmesh/whisper`; the node then transcribes itself, for the voice mode, dictation and
-  `/v1/audio/transcriptions` (listed first in `/v1/models`, so omen, which uses minisforum as its speech server,
-  gets it too). About 2.2 s per utterance on minisforum's CPU (Whisper small: 1.0 s, often wrong); with
+  `/v1/audio/transcriptions` (listed first in `/v1/models`, so gpu-node, which uses home-pc as its speech server,
+  gets it too). About 2.2 s per utterance on home-pc's CPU (Whisper small: 1.0 s, often wrong); with
   hands-free most of it runs during the pause. The character's name goes to Whisper as a sentence ("Conversazione
   con Claudia."; a bare name made it drop the words before it). The voice guidance now says to ask again when a
   sentence makes no sense instead of guessing.
 - [ ] **5. A face made of real video.** Short loops (listening, thinking, smiling, nodding) rendered ahead of time
-  from the character's reference photo with the video model on omen, under a GPU lease; the browser alternates
+  from the character's reference photo with the video model on gpu-node, under a GPU lease; the browser alternates
   them and overlays the mouth, tracked frame by frame. No GPU cost while talking.
 - [ ] **6. Owner's decisions.** A blind listening test of three or four Italian voices; the GPU memory budget on
-  omen (a smaller Qwen4 window or a second 12-16 GB card) if a natural voice or faster transcription needs the card.
+  gpu-node (a smaller Qwen4 window or a second 12-16 GB card) if a natural voice or faster transcription needs the card.

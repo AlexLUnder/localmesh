@@ -22,7 +22,7 @@ from localmesh.registry.catalog import ModelSpec
 
 LLAMA_CPP_RELEASES_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10"
 LLAMA_CPP_TAG_API = "https://api.github.com/repos/ggml-org/llama.cpp/releases/tags/{tag}"
-#: the llama.cpp build LocalMesh is tested with (omen, 2026-12-05). Installs and updates use it unless
+#: the llama.cpp build LocalMesh is tested with (gpu-node, 2026-12-05). Installs and updates use it unless
 #: LOCALMESH_ENGINE_TAG says otherwise ("latest" = the newest release, untested)
 LLAMA_CPP_TAG = "b12969"
 

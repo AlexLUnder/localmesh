@@ -151,7 +151,7 @@ def test_api_system_marks_externally_served_specialists(tmp_path: Path, monkeypa
 
 
 def test_output_budget_is_not_shrunk_by_vram_held_by_the_external_server(tmp_path: Path, monkeypatch, fake_server) -> None:
-    """omen: Qwen4 service holds the GPU -> 1.5 GB local budget; replies were capped at tier 0's 3584 tokens."""
+    """gpu-node: Qwen4 service holds the GPU -> 1.5 GB local budget; replies were capped at tier 0's 3584 tokens."""
     from fastapi.testclient import TestClient
 
     from localmesh import api as api_mod
@@ -202,7 +202,7 @@ def _free_4090(cls=None, override_tier=None):
 
 
 def test_vram_of_a_local_external_server_is_reserved_even_when_it_looks_free(tmp_path: Path, monkeypatch, fake_server) -> None:
-    """omen 2026-12-04: Qwen4 (lazy loading) had just restarted, LocalMesh saw 22 GB free and loaded a 26B beside it."""
+    """gpu-node 2026-12-04: Qwen4 (lazy loading) had just restarted, LocalMesh saw 22 GB free and loaded a 26B beside it."""
     from fastapi.testclient import TestClient
 
     from localmesh import api as api_mod
@@ -250,7 +250,7 @@ def test_a_remote_external_server_reserves_nothing_here() -> None:
 
 
 def test_wizard_shows_the_external_model_even_while_it_is_paused(tmp_path: Path, monkeypatch) -> None:
-    """omen 2026-12-05: with Qwen4 paused for another app's GPU turn, the wizard offered 4B downloads."""
+    """gpu-node 2026-12-05: with Qwen4 paused for another app's GPU turn, the wizard offered 4B downloads."""
     from fastapi.testclient import TestClient
 
     from localmesh import api as api_mod

@@ -268,7 +268,7 @@ def register(app, ctx) -> None:
         return JSONResponse(status_code=status, content=openai_error(msg, status=status))
 
     def _video_max_seconds() -> int:
-        # 720p clips longer than ~5 s run out of memory on a 24 GB card (measured on omen, 2026-12-05: 8 s and 10 s
+        # 720p clips longer than ~5 s run out of memory on a 24 GB card (measured on gpu-node, 2026-12-05: 8 s and 10 s
         # failed at the first denoising step), so the default ceiling is 5 s; a bigger GPU can raise it
         return max(1, min(10, int(os.environ.get("LOCALMESH_VIDEO_MAX_SECONDS") or 5)))
 

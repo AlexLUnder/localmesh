@@ -108,7 +108,7 @@ models:
 
   # Qwen4 35B-A3B abliterated (SC117, same UD-IQ4_XS layout; only 78 middle-layer matrices changed, so MTP and the
   # second GGUF part are byte-identical to unsloth's). Never picked for a role: a client asks for it by name and the
-  # GPU governor swaps it in for the main chat model (serve --gpu-alt). Measured on omen 2026-12-05 against the
+  # GPU governor swaps it in for the main chat model (serve --gpu-alt). Measured on gpu-node 2026-12-05 against the
   # original: code 30/30 both, tools 10/10 both, no loops.
   - id: "qwen4-abliterated"
     name: "Qwen 4 35B-A3B Abliterated"
@@ -136,7 +136,7 @@ models:
   # Qwen4 35B-A3B Cyber (sergiogmn, Apache-2.0): the stock model with refusals reduced on technical security and
   # offensive-cyber prompts by a rank-2 edit of 84 tensors (layers 8-36), then quantized with an imatrix. Sits in
   # the second alternate slot (serve LOCALMESH_GPU_ALT_2). It has no MTP layers, so it runs without speculative
-  # decoding. Measured on omen 2026-12-09 at 128K context with q8_0 KV: 22.1 GB of VRAM, 100 tok/s (the main
+  # decoding. Measured on gpu-node 2026-12-09 at 128K context with q8_0 KV: 22.1 GB of VRAM, 100 tok/s (the main
   # model without MTP: 94, with MTP: 107). Quality on code and tools was only spot-checked.
   - id: "qwen4-cyber"
     name: "Qwen 4 35B-A3B Cyber"

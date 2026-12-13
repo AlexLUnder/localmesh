@@ -146,7 +146,7 @@ _INCOMPLETE_APP_NOTICE = "The app is incomplete: the answer stopped before the e
 
 
 def _peer_max_tokens(mesh, peer, local_max: int) -> int:
-    """A step sent to a mesh peer may be as long as the PEER writes (omen's Qwen4: 32K), not this node's own,
+    """A step sent to a mesh peer may be as long as the PEER writes (gpu-node's Qwen4: 32K), not this node's own,
     smaller limit: a game asked from a small node was cut off mid-file at the small node's reply size."""
     try:
         peer_max = mesh.cached_health(peer).max_output_tokens

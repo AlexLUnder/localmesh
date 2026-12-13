@@ -310,27 +310,27 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9 9h6v6H9zM9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
           </div>
           <h3>One GPU, shared in turns</h3>
-          <p>The GPU governor decides whether the chat model, the image worker, video or music holds the card. Work in progress is never interrupted, chats get the card back first, and batches of images keep it for one turn.</p>
+          <p>The GPU governor decides whether the chat model, the image worker, video or music holds the card. Work in progress is never interrupted, chats get the card back first, and batches of images keep it for one turn. Lend the card to a game or a 3D render from the app and take it back when you want.</p>
         </div>
         <div class="card">
           <div class="ico-badge">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-5-5L5 21"/></svg>
           </div>
           <h3>Images, video, music, 3D parts</h3>
-          <p>FLUX images, Wan 2.2 video clips, ACE-Step songs with sung lyrics, and printable parts written in OpenSCAD, checked and exported as STL/3MF. Everything is kept in a media library and comes back in its chat.</p>
+          <p>FLUX images, Wan 2.2 video clips, ACE-Step songs with sung lyrics, and printable parts written in OpenSCAD, checked and exported as STL/3MF. Turn a photo into a clip with a crop preview; edit the lyrics before a song is made and compare two takes. Everything is kept in a media library and comes back in its chat.</p>
         </div>
         <div class="card">
           <div class="ico-badge">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v4"/></svg>
           </div>
           <h3>Voice mode with characters</h3>
-          <p>Talk to any chat and hear the answer sentence by sentence while it is written, with local Piper voices and Whisper. Hands-free or hold to talk. Characters add a persona, their own voices and an optional face.</p>
+          <p>Talk to any chat and hear the answer sentence by sentence while it is written, with local Piper voices and Whisper. Hands-free with barge-in, or hold to talk. Characters add a persona, their own voices and an optional face.</p>
         </div>
         <div class="card">
           <div class="ico-badge">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
           </div>
-          <h3>Project agent with reviewed Apply</h3>
+          <h3>Code agent with reviewed Apply</h3>
           <p>Give it a task on a folder. It works on a copy, runs your tests in a sandbox and shows the diff. Apply writes only the files you reviewed, and refuses if one of them changed in the meantime.</p>
         </div>
         <div class="card">
@@ -345,14 +345,14 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3M21 8V5a2 2 0 0 0-2-2h-3M3 16v3a2 2 0 0 0 2 2h3M16 21h3a2 2 0 0 0 2-2v-3"/><path d="M8 12h8"/></svg>
           </div>
           <h3>An API for IDEs and agents</h3>
-          <p>OpenAI <code>/v1</code> (chat, responses, embeddings, images, audio), Anthropic <code>/v1/messages</code>, an Ollama-compatible API and MCP. Cline, Cursor and Continue work with a device token; <code>localmesh launch</code> starts Claude Code, Codex or OpenCode on it.</p>
+          <p>OpenAI <code>/v1</code> (chat, responses, embeddings, images, audio), Anthropic <code>/v1/messages</code>, an Ollama-compatible API and MCP. Cline, Cursor and Continue work with a device token; <code>localmesh launch</code> starts Claude Code, Codex, OpenCode or Pi on it.</p>
         </div>
         <div class="card">
           <div class="ico-badge">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3M12 12V8"/></svg>
           </div>
           <h3>A mesh of your own devices</h3>
-          <p>A small node hands heavy work to a GPU node over your LAN or VPN. Nodes pair with a 6-digit PIN and revocable tokens; if a peer drops mid-answer, another one continues from where it stopped.</p>
+          <p>A small node hands chats to a GPU node over your LAN or VPN, and media jobs only for the kinds you allow; the result comes back into the library you asked from. Nodes pair with a 6-digit PIN and revocable tokens; if a peer drops mid-answer, another one continues from where it stopped.</p>
         </div>
         <div class="card">
           <div class="ico-badge">
@@ -366,7 +366,28 @@
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
           </div>
           <h3>Measured, not guessed</h3>
-          <p>Profiles your GPU and RAM to pick models that fit, reuses models already in Ollama or LM Studio without copying them, records each model's speed per engine build and flags slowdowns.</p>
+          <p>Profiles your GPU and RAM to pick models that fit, reuses models already in Ollama or LM Studio without copying them, records each model's speed per engine build and flags slowdowns. A benchmark result is used only while the weights, engine and test it was measured on are unchanged.</p>
+        </div>
+        <div class="card">
+          <div class="ico-badge">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          </div>
+          <h3>Projects with cited sources</h3>
+          <p>A project groups chats with its own instructions and sources. Answers cite the excerpts they used, a tap opens the passage, and <em>Context used</em> shows what the model was given. Chats are searchable, and can be pinned and archived.</p>
+        </div>
+        <div class="card">
+          <div class="ico-badge">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9M10 13h4"/></svg>
+          </div>
+          <h3>Memory and archives you control</h3>
+          <p>Personal memory is off until you turn it on, saves only the facts you accept, and every item can be edited or deleted. Export a project or everything to one .zip with SHA-256 checksums; a restore is checked first and never replaces what is there.</p>
+        </div>
+        <div class="card">
+          <div class="ico-badge">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          </div>
+          <h3>Long jobs that survive restarts</h3>
+          <p>Every answer, image, clip and song is in a job log with its phases. Close the phone, reopen it on the PC and find it in Activity; a job cut by a restart shows Interrupted with Retry, and Stop says whether it really stopped.</p>
         </div>
       </div>
     </section>
@@ -380,9 +401,9 @@
         <div class="card">
           <h3>Stays on your nodes</h3>
           <ul class="ext">
-            <li>Chats, knowledge base, media library and logs (<code>~/.localmesh</code>)</li>
+            <li>Chats, projects, personal memory, knowledge base, media library and logs (<code>~/.localmesh</code>)</li>
             <li>Model inference, images, video, music and voice with local workers</li>
-            <li>Traffic between your devices: your LAN or your own VPN</li>
+            <li>Traffic between your devices: your LAN or your own VPN; media jobs go to another node only when you allow it</li>
           </ul>
         </div>
         <div class="card">
@@ -454,13 +475,13 @@
           <code id="installCode">irm https://alexlunder.github.io/localmesh/install.ps1 | iex</code>
           <button id="copyInstallBtn" class="copy-btn" type="button">Copy</button>
         </div>
-        <p class="note">Then <code>localmesh app --real</code>: a guided setup downloads the engine and the models for your tier. Needs Python 3.11+ and git. Updates come from GitHub releases only: <em>Check Updates</em> in the app, <code>localmesh update</code>, or the same one-liner again (never while a job is running; your data in <code>~/.localmesh</code> is not touched). Uninstall with <code>uninstall.sh</code> / <code>uninstall.ps1</code> from this site.</p>
+        <p class="note">Then start <code>localmesh app --real</code> (the installer prints its full path): a guided setup downloads the engine and the models for your tier. Needs Python 3.11+ and git. Updates come from GitHub releases only: <em>Check Updates</em> in the app, <code>localmesh update</code>, or the same one-liner again (never while a job is running; your data in <code>~/.localmesh</code> is not touched). Uninstall with <code>uninstall.sh</code> / <code>uninstall.ps1</code> from this site.</p>
       </div>
       <div class="split">
         <div class="card">
           <h3>Works out of the box</h3>
           <ul class="ext">
-            <li>Chat, vision, project agent, knowledge base</li>
+            <li>Chat, vision, projects, code agent, knowledge base</li>
             <li>OpenAI / Anthropic / Ollama APIs and MCP</li>
             <li>Mesh pairing, the phone app, device tokens</li>
             <li>Printable parts (installs OpenSCAD on first use; needs Node)</li>
@@ -501,7 +522,7 @@
     const cmds = {
       win: 'irm https://alexlunder.github.io/localmesh/install.ps1 | iex',
       unix: 'curl -fsSL https://alexlunder.github.io/localmesh/install.sh | bash',
-      docker: 'git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh && docker compose up -d --build'
+      docker: 'git clone https://github.com/AlexLUnder/localmesh.git && cd localmesh && git checkout "$(git describe --tags --abbrev=0)" && docker compose up -d --build'
     };
     const codeEl = document.getElementById('installCode');
     document.querySelectorAll('.tab-btn').forEach(btn => {

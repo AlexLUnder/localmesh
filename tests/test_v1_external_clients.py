@@ -103,10 +103,10 @@ def test_reasoning_is_off_by_default_and_follows_the_client(tmp_path: Path, monk
 
 
 def test_no_role_prompt_is_injected_for_a_named_model_or_with_tools(tmp_path: Path, monkeypatch, fake_server) -> None:
-    """With LocalMesh's coder prompt Qwen4 skipped the tool call 2 times in 6 (omen, 2026-12-05)."""
+    """With LocalMesh's coder prompt Qwen4 skipped the tool call 2 times in 6 (gpu-node, 2026-12-05)."""
     client = _client(tmp_path, monkeypatch, fake_server)
     tools = [{"type": "function", "function": {"name": "stato_macchine", "parameters": {"type": "object", "properties": {}}}}]
-    msgs = [{"role": "user", "content": "Come sta il Minisforum?"}]
+    msgs = [{"role": "user", "content": "Come sta il home PC?"}]
     client.post("/v1/chat/completions", json={"model": "qwen4-35b-a3b", "messages": msgs})
     client.post("/v1/chat/completions", json={"model": "localmesh-coder", "messages": msgs, "tools": tools})
     client.post("/v1/chat/completions", json={"model": "localmesh-coder", "messages": msgs})

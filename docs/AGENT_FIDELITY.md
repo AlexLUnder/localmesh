@@ -30,7 +30,7 @@ actually use.
 
 ## Results
 
-omen (RTX 4090), `qwen4-35b-a3b-coder` through LocalMesh, 2026-12-06: **9/9 passed**.
+A GPU node (RTX 4090), `qwen4-35b-a3b-coder` through LocalMesh, 2026-12-06: **9/9 passed**.
 
 | Check | Time | Note |
 |---|---|---|

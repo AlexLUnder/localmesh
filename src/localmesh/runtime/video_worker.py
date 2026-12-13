@@ -118,7 +118,7 @@ def _fit(img, width: int, height: int):
 def load(model_dir: str) -> None:
     """Transformer (bf16, ~10 GB) and VAE stay on the GPU; the ~11 GB text encoder stays on the CPU and only
     encodes the prompt (the official recipe's t5_cpu). diffusers' enable_model_cpu_offload() was tried first:
-    on omen (32 GB RAM) it pushed the process to 115 GB of virtual memory and Windows killed it."""
+    on gpu-node (32 GB RAM) it pushed the process to 115 GB of virtual memory and Windows killed it."""
     import torch
     from diffusers import AutoencoderKLWan, WanPipeline
 
@@ -204,7 +204,7 @@ def main() -> None:
                 return kwargs
 
             pipe = STATE["pipe"]
-            # the prompt is encoded on the GPU (on the CPU bf16 took ~4.5 min on omen): transformer and VAE step
+            # the prompt is encoded on the GPU (on the CPU bf16 took ~4.5 min on gpu-node): transformer and VAE step
             # aside while the ~11 GB text encoder visits, then everything goes back (seconds of transfers)
             te = STATE["text_encoder"]
             pipe.vae.to("cpu")
@@ -237,7 +237,7 @@ def main() -> None:
 
                         # built from the very same modules. from_pipe() cast them again and kept a second copy of
                         # the transformer: 12.9 -> 22.8 GB allocated, so every image-to-video clip ran out of memory
-                        # (measured on omen; built this way a 73-frame 544x960 clip peaks at 15 GB)
+                        # (measured on gpu-node; built this way a 73-frame 544x960 clip peaks at 15 GB)
                         STATE["i2v"] = WanImageToVideoPipeline(
                             tokenizer=pipe.tokenizer, text_encoder=None, vae=pipe.vae, scheduler=pipe.scheduler,
                             transformer=pipe.transformer,
@@ -259,7 +259,7 @@ def main() -> None:
             return Response(content=data, media_type="video/mp4")
         except Exception as exc:
             if type(exc).__name__ == "OutOfMemoryError":
-                # an out-of-memory render leaves ~10 GB allocated that nothing frees (seen on omen: every later
+                # an out-of-memory render leaves ~10 GB allocated that nothing frees (seen on gpu-node: every later
                 # clip then failed, even at a lower size). Answer, then exit: LocalMesh starts a fresh worker.
                 STATE["restart"] = True
             raise

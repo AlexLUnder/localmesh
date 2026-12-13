@@ -6,7 +6,7 @@ digits, `-` and `_`. Nothing about a character lives in this repository: images,
 the owner's disk.
 
 ```
-~/.localmesh/characters/claudia/
+~/.localmesh/characters/nova/
   character.json
   persona.md
   face/face.js        (plus whatever the face loads: photos, meshes, atlases, videos)
@@ -16,12 +16,12 @@ the owner's disk.
 
 ```json
 {
-  "name": "Claudia",
+  "name": "Nova",
   "description": "One line shown to whoever picks a character.",
   "persona": "persona.md",
   "voices": {"it": "it_IT-paola-medium", "en": "en_GB-cori-high"},
   "face": {"module": "face/face.js", "aspect": "887:1112"},
-  "credits": "Claudia by anabology"
+  "credits": "Portrait by <author>, CC BY 4.0"
 }
 ```
 
@@ -51,8 +51,8 @@ the owner's disk.
 
   `aspect` (optional, `"W:H"`, `"W/H"` or a number): the face's shape. With it the canvas keeps that shape, whole
   and centred at the top of the space, on the panel's own background (like a video-call tile); without it the
-  canvas fills the space and the module frames itself. Give it for a photo: filling a wide screen cropped
-  Claudia's photo and showed an imitation of its background around it.
+  canvas fills the space and the module frames itself. Give it for a photo: filling a wide screen crops the
+  photo and shows an imitation of its background around it.
 - **credits**: shown over the face; put there what the character's licence asks for.
 
 The web app lists the characters as chips at the top of the voice panel ("Voice only" first). The choice is
@@ -68,7 +68,7 @@ does the talking. `talk` is the one played while the character speaks: head, bro
 talking, the mouth stays almost still under the overlaid one. Settings in `character.json`:
 
 ```json
-"loops": {"reference": "face/claudia-front.jpg", "look": "A woman with a glossy black jaw-length bob, ...",
+"loops": {"reference": "face/front.jpg", "look": "A woman with a glossy black jaw-length bob, ...",
           "size": "832x1056"}
 ```
 
