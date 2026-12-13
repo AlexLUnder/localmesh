@@ -1,6 +1,6 @@
 // Printable parts, videos, music and spoken replies started from the chat, split out of app.js; app.js binds the page
 // helpers they use.
-import { apiFetch, errorMessage } from "/assets/api.js";
+import { apiFetch, errorMessage, newIdempotencyKey, submitJob } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
@@ -101,6 +101,43 @@ async function cadFile(jobId, name) {
   return res;
 }
 
+/** Stop on a chat media card: "Stop requested…" until the job's own end confirms it; a refusal (or no confirmation
+ * in time) is shown with its reason and the button comes back. Never an optimistic "stopped". */
+function stopButton(kind, getId) {
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "msg-act-btn cad-stop-btn";
+  btn.textContent = t("Stop");
+  btn.addEventListener("click", async () => {
+    const id = getId();
+    if (!id) return;
+    btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/jobs/${kind}/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      if (!res.ok) throw new Error(await errorMessage(res));
+      const out = await res.json();
+      if (out.stop?.state === "stop_failed") throw new Error(t(out.stop.reason || "Stop failed"));
+      btn.textContent = t("Stop requested…");
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = t("Stop");
+      app.showToast(t("Could not stop the job:") + " " + (err.message || err));
+    }
+  });
+  return btn;
+}
+
+/** The stop state of a polled job, for the card's ribbon (and the button back when the stop failed). */
+function stopNote(job, btn) {
+  const st = job?.stop?.state;
+  if (st === "stop_failed") {
+    btn.disabled = false;
+    btn.textContent = t("Stop");
+    return ` · ${t("Stop failed:")} ${t(job.stop.reason || "")}`;
+  }
+  return st === "stop_requested" ? ` · ${t("Stop requested…")}` : "";
+}
+
 export async function sendCadPrompt(text) {
   app.setEmptyState("none");
   const userEl = document.createElement("div");
@@ -118,28 +155,22 @@ export async function sendCadPrompt(text) {
   const ribbonText = botEl.querySelector(".ribbon-text");
   const answer = botEl.querySelector(".answer");
   try {
-    let res = await apiFetch("/api/cad/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, session_id: app.sessionId() }) });
+    const key = newIdempotencyKey(); // one key for this request: a resend (or a reconnect) never makes a second part
+    let res = await submitJob("/api/cad/jobs", { prompt: text, session_id: app.sessionId() }, key);
     if (res.status === 400) {
       const detail = (await res.json()).detail || "";
       if (/not installed/i.test(detail)) {
         ribbonText.textContent = t("Installing OpenSCAD on the server (15 MB, once)…");
         const inst = await apiFetch("/api/cad/install", { method: "POST" });
         if (!inst.ok) throw new Error(await errorMessage(inst));
-        res = await apiFetch("/api/cad/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, session_id: app.sessionId() }) });
+        res = await submitJob("/api/cad/jobs", { prompt: text, session_id: app.sessionId() }, key);
       } else {
         throw new Error(detail);
       }
     }
     if (!res.ok) throw new Error(await errorMessage(res));
     let job = await res.json();
-    const stopBtn = document.createElement("button");  // a part can take minutes: it can be stopped
-    stopBtn.type = "button";
-    stopBtn.className = "msg-act-btn cad-stop-btn";
-    stopBtn.textContent = t("Stop");
-    stopBtn.addEventListener("click", async () => {
-      stopBtn.disabled = true;
-      try { await apiFetch(`/api/cad/jobs/${job.id}/cancel`, { method: "POST" }); } catch (_) {}
-    });
+    const stopBtn = stopButton("part", () => job.id); // a part can take minutes: it can be stopped
     botEl.querySelector(".ribbon-row").appendChild(stopBtn);
     const labels = { think: "Writing the OpenSCAD file", problem: "Fixing what OpenSCAD reported", render: "Checking the size", wait: "Waiting for the GPU" };
     while (job.status === "pending" || job.status === "running") {
@@ -148,8 +179,9 @@ export async function sendCadPrompt(text) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       job = await r.json();
       const last = job.events[job.events.length - 1];
-      if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s`;
+      if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s` + stopNote(job, stopBtn);
     }
+    if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "done") throw new Error(job.error || job.status);
     const rep = job.report || {};
     const [x, y, z] = rep.size_mm || [0, 0, 0];
@@ -201,10 +233,13 @@ export async function sendVideoPrompt(text) {
   const ribbonText = botEl.querySelector(".ribbon-text");
   const answer = botEl.querySelector(".answer");
   const t0 = performance.now();
+  let job = null;
+  const stopBtn = stopButton("video", () => job?.id);
+  botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
-    const res = await apiFetch("/v1/videos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, seconds: "5", session_id: app.sessionId() }) });
+    const res = await submitJob("/v1/videos", { prompt: text, seconds: "5", session_id: app.sessionId() });
     if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error?.message || m; } catch (_) {} throw new Error(m); }
-    let job = await res.json();
+    job = await res.json();
     while (job.status === "queued" || job.status === "in_progress") {
       await new Promise((r) => setTimeout(r, 3000));
       const r = await apiFetch(`/v1/videos/${job.id}`);
@@ -214,7 +249,9 @@ export async function sendVideoPrompt(text) {
       ribbonText.textContent = job.status === "queued" ? t("Video queued…")
         : job.progress > 0 ? `${t("Rendering the video")} · ${job.progress}% · ${mins} min`
         : `${t("Preparing the GPU and loading the video model (a few minutes)…")} · ${mins} min`;
+      ribbonText.textContent += stopNote(job, stopBtn);
     }
+    if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
     const blob = await (await apiFetch(`/v1/videos/${job.id}/content`)).blob();
     const url = URL.createObjectURL(blob);
@@ -249,17 +286,10 @@ export async function sendMusicPrompt(text) {
   const answer = botEl.querySelector(".answer");
   const t0 = performance.now();
   let job = null;
-  const stopBtn = document.createElement("button");
-  stopBtn.type = "button";
-  stopBtn.className = "msg-act-btn cad-stop-btn";
-  stopBtn.textContent = t("Stop");
-  stopBtn.addEventListener("click", async () => {
-    stopBtn.disabled = true;
-    if (job) { try { await apiFetch(`/api/music/${job.id}/cancel`, { method: "POST" }); } catch (_) {} }
-  });
+  const stopBtn = stopButton("music", () => job?.id);
   botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
-    const res = await apiFetch("/api/music", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: text, session_id: app.sessionId() }) });
+    const res = await submitJob("/api/music", { prompt: text, session_id: app.sessionId() });
     if (!res.ok) throw new Error(await errorMessage(res));
     job = await res.json();
     while (["queued", "writing", "in_progress"].includes(job.status)) {
@@ -270,9 +300,9 @@ export async function sendMusicPrompt(text) {
       const secs = Math.round((performance.now() - t0) / 1000);
       ribbonText.textContent = (job.status === "writing" ? t("Writing the lyrics…")
         : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
-        : t("Composing the music…")) + ` · ${secs} s`;
+        : t("Composing the music…")) + ` · ${secs} s` + stopNote(job, stopBtn);
     }
-    if (job.status === "cancelled") throw new Error(t("stopped"));
+    if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
     const blob = await (await apiFetch(`/api/music/${job.id}/content`)).blob();
     const url = URL.createObjectURL(blob);

@@ -3147,6 +3147,55 @@ def create_app(
     #: kind -> f(stored request) -> new job snapshot: Retry sends the request through its normal route
     job_submitters: dict[str, Any] = {}
 
+    # -- resubmit keys (#146): the same Idempotency-Key (header or body field) answers with the same job ------
+    idem_lock = threading.RLock()
+
+    def _idem_key(request: Optional[Request], extra: Optional[dict] = None) -> Optional[str]:
+        key = (request.headers.get("idempotency-key") if request is not None else None) \
+            or (extra or {}).get("idempotency_key")
+        key = str(key or "").strip()[:200]
+        return key or None
+
+    def _idempotent(kind: str, key: Optional[str], lookup: Callable[[str], Any], create: Callable[[], Any]) -> Any:
+        """`create()` once per key: a second submit with the key (double tap, reconnect, Retry pressed twice) gets
+        the existing job's current snapshot instead of a second job. Keys expire after a day."""
+        if not key:
+            return create()
+        with idem_lock:
+            prev = job_log.key_job(kind, key)
+            if prev is not None:
+                old = lookup(prev)
+                if isinstance(old, dict):
+                    return {**old, "idempotent_replay": True}
+            res = create()
+            if isinstance(res, dict) and res.get("id"):
+                job_log.claim_key(kind, key, str(res["id"]))
+            return res
+
+    from localmesh.storage.jobs import JobFinished as _JobFinished
+
+    def _stop_job(kind: str, job: Optional[dict], job_id: str, worker_cancel: Optional[Callable[[], Any]] = None) -> dict:
+        """Stop a job: the stop is requested (never "stopped" here), the job's cancel event is set and the worker is
+        told; a worker that refuses or cannot be reached makes it "stop_failed" with the reason. "stopped" comes
+        only from the job's own end (see LoggedJob)."""
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"No such {kind} job.")
+        if isinstance(job, LoggedJob):
+            try:
+                job.request_stop()
+            except _JobFinished as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+        job.setdefault("_cancel", threading.Event()).set()
+        if worker_cancel is not None:
+            try:
+                err = worker_cancel()
+            except Exception as exc:
+                err = f"The worker could not be told to stop ({type(exc).__name__})."
+            if isinstance(err, str) and err and isinstance(job, LoggedJob):
+                job.stop_failed(err)
+        stop = job.get("stop") or {}
+        return {"status": stop.get("state") or "stop_requested", "kind": kind, "id": job_id, "stop": stop or None}
+
     def _track_job(kind: str, job: dict, request: Optional[dict] = None, *, retryable: bool = True,
                    not_retryable_reason: str = "", title: Optional[str] = None) -> "LoggedJob":
         """A new job, written to the job log now and on each state change (the dict keeps its shape)."""

@@ -14,7 +14,8 @@ import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandM
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat" };
 const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Project agent", chat: "Answer" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
-  discarded: "Discarded", applied: "Applied", interrupted: "Interrupted" };
+  discarded: "Discarded", applied: "Applied", interrupted: "Interrupted", stop_requested: "Stop requested",
+  stopped: "Stopped", stop_failed: "Stop failed" };
 
 function ago(ts) {
   if (!ts) return "";
@@ -81,14 +82,17 @@ export function initHub({ openChat, showToast, onOpenChange }) {
           <div class="hub-job-meta">${escapeHtml(t(KIND_LABEL[j.kind] || j.kind))} · ${escapeHtml(t(STATUS_LABEL[j.status] || j.status))} · ${escapeHtml(ago(j.created_at))}${j.session_exists === false ? ` · ${escapeHtml(t("Chat deleted"))}` : ""}</div>
           ${pct !== null ? `<div class="hub-bar"><div style="width:${Math.max(3, pct)}%"></div></div>` : ""}
           ${j.error ? `<div class="hub-job-err"></div>` : ""}
+          ${j.stop?.state === "stop_failed" && j.stop.reason ? `<div class="hub-job-err hub-job-stop"></div>` : ""}
         </div>
         <div class="hub-job-actions"></div>`;
       li.querySelector(".hub-job-title").textContent = j.title || "";
       // an interrupted job says why (a restart), and why it cannot be sent again when that is the case
       if (j.error) li.querySelector(".hub-job-err").textContent = t(j.error) + (j.status === "interrupted" && !j.retryable && !j.retried_by && j.not_retryable_reason ? " " + t(j.not_retryable_reason) : "");
+      if (j.stop?.state === "stop_failed" && j.stop.reason) li.querySelector(".hub-job-stop").textContent = `${t("Stop failed:")} ${t(j.stop.reason)}`;
       if (j.retried_by) li.querySelector(".hub-job-meta").append(` · ${t("Retried")}`);
       const actions = li.querySelector(".hub-job-actions");
-      const running = j.status === "running" || j.status === "queued";
+      // Stop comes back after a failed stop; while a stop is requested the job only waits for its confirmation
+      const running = j.status === "running" || j.status === "queued" || j.status === "stop_failed";
       // one Stop for every kind (images, videos, parts, agent runs, answers being written)
       const cancelUrl = running ? `/api/jobs/${encodeURIComponent(j.kind)}/${encodeURIComponent(j.id)}/cancel` : null;
       if (cancelUrl) {
@@ -98,7 +102,9 @@ export function initHub({ openChat, showToast, onOpenChange }) {
           try {
             const res = await apiFetch(cancelUrl, { method: "POST" });
             if (!res.ok) throw new Error(await errorMessage(res));
-            showToast(t("Stopping…"));
+            const out = await res.json();
+            if (out.stop?.state === "stop_failed") throw new Error(t(out.stop.reason || "Stop failed"));
+            showToast(t("Stop requested"));
           } catch (err) {
             stopBtn.disabled = false;
             showToast(t("Could not stop the job:") + " " + (err.message || err));

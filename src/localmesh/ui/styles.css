@@ -2280,6 +2280,8 @@ textarea:focus-visible, .search-input:focus-visible { outline: none; }
 .hub-job.st-failed .hub-job-ico { color: var(--err); }
 .hub-job.st-interrupted .hub-job-ico { color: var(--warn); }
 .hub-job.st-interrupted .hub-job-err { color: var(--muted); }
+.hub-job.st-stop_requested .hub-job-ico, .hub-job.st-stop_failed .hub-job-ico { color: var(--warn); }
+.hub-job.st-stopped .hub-job-ico { color: var(--muted); }
 .hub-job-ico { color: var(--accent); padding-top: 2px; }
 .hub-job-main { flex: 1; min-width: 0; }
 .hub-job-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

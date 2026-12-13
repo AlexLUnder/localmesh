@@ -38,11 +38,23 @@ from typing import Any, Callable, Iterable, Optional
 _log = logging.getLogger("localmesh.jobs")
 
 #: PRAGMA user_version of jobs.db; each version only adds tables or columns
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 #: states that need a live worker; the others are over
 ACTIVE_STATES = frozenset({"queued", "running"})
 FINISHED_STATES = frozenset({"completed", "failed", "cancelled", "interrupted"})
+
+#: how long a resubmit key keeps answering with its job (double tap, reconnect, Retry pressed twice)
+IDEMPOTENCY_TTL_S = 24 * 3600
+
+#: Stop: requested -> stopped (the worker or the process confirmed it) or stop_failed (with the reason)
+STOP_REQUESTED, STOPPED, STOP_FAILED = "stop_requested", "stopped", "stop_failed"
+#: seconds to wait for the confirmation before saying the stop failed (an image being drawn finishes first)
+STOP_CONFIRM_S = {"image": 300.0, "chat": 60.0}
+STOP_CONFIRM_DEFAULT_S = 120.0
+STOP_NO_CONFIRMATION = "No confirmation from the worker after {s} s: the job is still running."
+STOP_TOO_LATE = "The job finished before it could stop."
+STOP_ERROR_FIRST = "The job ended with an error before it could stop."
 
 INTERRUPTED_ERROR = "LocalMesh stopped while this job was running (a restart or a crash)."
 
@@ -327,6 +339,20 @@ class JobLog:
                     )""")
                 conn.execute("CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state)")
                 conn.execute("CREATE INDEX IF NOT EXISTS jobs_created ON jobs (created_at)")
+            if version < 2:
+                # resubmit keys (#146) and the stop state of each job
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS idempotency (
+                        kind TEXT NOT NULL,
+                        key TEXT NOT NULL,
+                        job_id TEXT NOT NULL,
+                        created_at REAL NOT NULL,
+                        PRIMARY KEY (kind, key)
+                    )""")
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+                for col in ("stop_state", "stop_reason"):
+                    if col not in cols:
+                        conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
             if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -367,7 +393,7 @@ class JobLog:
         if self.closed or not fields:
             return
         cols = {"state", "phase", "title", "error", "result", "worker_pid", "worker_started", "retried_by",
-                "retry_of", "finished_at", "session_id"}
+                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason"}
         sets, args = [], []
         for k, v in fields.items():
             if k not in cols:
@@ -416,6 +442,22 @@ class JobLog:
     def link_retry(self, old_id: str, new_id: str) -> None:
         self.update(old_id, retried_by=new_id)
         self.update(new_id, retry_of=old_id)
+
+    # -- resubmit keys --------------------------------------------------------------------------
+    def key_job(self, kind: str, key: str) -> Optional[str]:
+        """The job a resubmit key started (within IDEMPOTENCY_TTL_S), or None."""
+        rows = self._exec("SELECT job_id FROM idempotency WHERE kind = ? AND key = ? AND created_at >= ?",
+                          (kind, key, self.clock() - IDEMPOTENCY_TTL_S))
+        return str(rows[0]["job_id"]) if rows else None
+
+    def claim_key(self, kind: str, key: str, job_id: str) -> None:
+        """Remember which job this key started (expired keys are dropped first). The caller holds its own lock
+        between key_job() and claim_key(), so two submits with one key cannot both start a job."""
+        if self.closed:
+            return
+        self._exec("DELETE FROM idempotency WHERE created_at < ?", (self.clock() - IDEMPOTENCY_TTL_S,))
+        self._exec("INSERT OR REPLACE INTO idempotency (kind, key, job_id, created_at) VALUES (?, ?, ?, ?)",
+                   (kind, key, job_id, self.clock()))
 
     def close(self) -> None:
         """This app instance is over (shutdown): queued writes land, its lock is released (its jobs count as gone
@@ -533,7 +575,41 @@ class JobLog:
 
 
 #: keys of a job dict whose change is written through
-_WATCHED = frozenset({"status", "error", "library_id", "library_ids", "done", "title"})
+_WATCHED = frozenset({"status", "error", "library_id", "library_ids", "done", "title", "stop"})
+
+
+def stop_confirm_s(kind: str) -> float:
+    return STOP_CONFIRM_S.get(kind, STOP_CONFIRM_DEFAULT_S)
+
+
+def resolve_stop(stop: Optional[dict], state: str) -> Optional[dict]:
+    """The stop record once the job reached `state` (a job log state), or None when it does not change. Only the
+    worker's own end confirms a stop: "cancelled" means it stopped; finishing anyway means the stop failed."""
+    if not stop:
+        return None
+    now = time.time()
+    if state == "cancelled" and stop.get("state") != STOPPED:
+        return {**stop, "state": STOPPED, "reason": None, "confirmed_at": now}
+    if state in ("completed", "failed") and stop.get("state") == STOP_REQUESTED:
+        return {**stop, "state": STOP_FAILED, "reason": STOP_TOO_LATE if state == "completed" else STOP_ERROR_FIRST,
+                "failed_at": now}
+    return None
+
+
+def stop_status(state: str, stop: Optional[dict]) -> str:
+    """What Activity shows: the stop state while it matters, else the job's own state."""
+    st = (stop or {}).get("state")
+    if st == STOPPED or (state == "cancelled" and stop):
+        return STOPPED
+    if st == STOP_REQUESTED and state in ACTIVE_STATES:
+        return STOP_REQUESTED
+    if st == STOP_FAILED and state in ACTIVE_STATES:
+        return STOP_FAILED
+    return state
+
+
+class JobFinished(RuntimeError):
+    """Stop asked for a job that is already over."""
 
 
 def _error_text(err: Any) -> str:
@@ -542,7 +618,47 @@ def _error_text(err: Any) -> str:
     return "" if err is None else str(err)
 
 
-class LoggedJob(dict):
+class StopMixin:
+    """Stop: requested, then confirmed by the worker's own end or failed with the reason. Never says "stopped" by
+    itself. Used by job dicts (LoggedJob) and the part jobs (objects)."""
+
+    _kind: str
+
+    def _stop_status_value(self) -> Any:
+        raise NotImplementedError
+
+    def _stop_value(self) -> Optional[dict]:
+        raise NotImplementedError
+
+    def _set_stop(self, rec: dict) -> None:
+        raise NotImplementedError
+
+    def request_stop(self, confirm_s: Optional[float] = None) -> dict:
+        """Mark the stop as requested (the caller then signals the worker); without the worker's confirmation
+        after `confirm_s` the stop is reported as failed."""
+        if job_state(self._kind, self._stop_status_value()) not in ACTIVE_STATES:
+            raise JobFinished("This job has already finished.")
+        rec = dict(self._stop_value() or {})
+        if rec.get("state") != STOP_REQUESTED:
+            self._set_stop({"state": STOP_REQUESTED, "requested_at": time.time(), "reason": None})
+            wait = stop_confirm_s(self._kind) if confirm_s is None else confirm_s
+            timer = threading.Timer(wait, self._stop_timeout, args=(wait,))
+            timer.daemon = True
+            timer.start()
+        return dict(self._stop_value() or {})
+
+    def stop_failed(self, reason: str) -> None:
+        """The worker refused or could not be reached: the job goes on, and the user is told why."""
+        rec = self._stop_value() or {}
+        if rec.get("state") == STOP_REQUESTED:
+            self._set_stop({**rec, "state": STOP_FAILED, "reason": reason, "failed_at": time.time()})
+
+    def _stop_timeout(self, waited: float) -> None:
+        if job_state(self._kind, self._stop_status_value()) in ACTIVE_STATES:
+            self.stop_failed(STOP_NO_CONFIRMATION.format(s=int(waited)))
+
+
+class LoggedJob(StopMixin, dict):
     """A job dict (the shape the routes, the UI and media_chat use) whose state changes are written to the log."""
 
     def __init__(self, data: dict, *, log: Optional[JobLog], kind: str) -> None:
@@ -554,13 +670,28 @@ class LoggedJob(dict):
         changed = key in _WATCHED and self.get(key) != value
         super().__setitem__(key, value)
         if changed:
-            self.sync()
+            self._changed()
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         before = {k: self.get(k) for k in _WATCHED}
         super().update(*args, **kwargs)
         if any(self.get(k) != v for k, v in before.items()):
-            self.sync()
+            self._changed()
+
+    def _changed(self) -> None:
+        resolved = resolve_stop(self.get("stop"), job_state(self._kind, self.get("status")))
+        if resolved is not None:
+            super().__setitem__("stop", resolved)
+        self.sync()
+
+    def _stop_status_value(self) -> Any:
+        return self.get("status")
+
+    def _stop_value(self) -> Optional[dict]:
+        return self.get("stop")
+
+    def _set_stop(self, rec: dict) -> None:
+        self["stop"] = rec
 
     def sync(self) -> None:
         if self._log is None:
@@ -572,13 +703,18 @@ class LoggedJob(dict):
                                   "error": _error_text(self.get("error")), "result": {"library_ids": ids} if ids else {}}
         if self.get("title"):
             fields["title"] = str(self["title"])
+        stop = self.get("stop") or {}
+        if stop:
+            fields.update(stop_state=str(stop.get("state") or ""), stop_reason=str(stop.get("reason") or ""))
         self._log.update(str(self["id"]), **fields)
 
 
 def snapshot_from_row(row: dict[str, Any]) -> dict[str, Any]:
     """A log row as an Activity entry (/api/jobs)."""
     lib = (row.get("result") or {}).get("library_ids") or []
-    return {"id": row["id"], "kind": row["kind"], "status": row["state"], "title": row.get("title") or "",
+    stop = {"state": row["stop_state"], "reason": row.get("stop_reason") or None} if row.get("stop_state") else None
+    return {"id": row["id"], "kind": row["kind"], "status": stop_status(row["state"], stop), "stop": stop,
+            "title": row.get("title") or "",
             "created_at": int(row.get("created_at") or 0), "progress": None, "session_id": row.get("session_id"),
             "library_id": lib[0] if lib else None, "error": row.get("error") or None, "earlier": True,
             "retryable": bool(row.get("retryable")) and row["state"] == "interrupted" and not row.get("retried_by"),

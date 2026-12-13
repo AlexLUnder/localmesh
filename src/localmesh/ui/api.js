@@ -115,6 +115,26 @@ export async function apiFetch(input, init = {}) {
   return res;
 }
 
+/** A resubmit key for one submit (works without a secure context, where crypto.randomUUID is missing). */
+export function newIdempotencyKey() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+
+/** POST a long job (image, video, music, part) with an Idempotency-Key. A dropped connection is retried once
+ * with the same key: the server answers with the job the first attempt started, never a second one. */
+export async function submitJob(url, body, key = newIdempotencyKey()) {
+  const init = { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(body) };
+  try {
+    return await apiFetch(url, init);
+  } catch (err) {
+    if (!(err instanceof TypeError)) throw err; // network errors only
+    await new Promise((r) => setTimeout(r, 1500));
+    return apiFetch(url, init);
+  }
+}
+
 /** Extract a human-readable error message from a failed response. */
 export async function errorMessage(res) {
   let detail = "";
