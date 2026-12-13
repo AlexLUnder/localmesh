@@ -1,7 +1,7 @@
 # The GPU governor
 
-One graphics card, several programs that want all of it: the chat model, an image model, a video model,
-Ollama, and programs LocalMesh does not run (a training job, a benchmark, another app's test). The governor is
+One graphics card, several programs that want all of it: the chat model, an image model, a video model, a
+music model, Ollama, and programs LocalMesh does not run (a training job, a benchmark, another app's test). The governor is
 the single referee: every job asks it for a **lease**, and it decides who holds the card and when it changes
 hands. Code: `src/localmesh/runtime/gpu_governor.py` (no LocalMesh dependencies besides `httpx`).
 
@@ -10,11 +10,11 @@ hands. Code: `src/localmesh/runtime/gpu_governor.py` (no LocalMesh dependencies 
 - **Tenants.** Each service is a tenant with four methods: `is_loaded`, `busy`, `release` (free the card,
   blocking) and `prepare` (make the service ready, blocking). Built in: `llm` (the chat server, stopped and
   started by commands), `llm-alt` (a second chat model in the same slot), `flux` (the image worker), `video`,
-  `ollama`, and `external` (programs outside LocalMesh, below).
+  `music`, `ollama`, and `external` (programs outside LocalMesh, below).
 - **Nothing is interrupted.** A switch waits until the holder has no active lease and is idle by itself
   (the chat server's `/slots`, the image worker's lock).
 - **The chat model comes first.** It gets the card back as soon as another holder is idle. After a switch
-  back it keeps the card for `min_default_s` (120 s) while chats keep coming. A batch of images or videos
+  back it keeps the card for `min_default_s` (120 s) while chats keep coming. A batch of images, videos or songs
   runs in one turn, up to `max_turn_s` (300 s) when chats are waiting.
 - **Idle hand-back.** A holder other than the chat model that nobody asks for during `idle_release_s` (60 s)
   hands the card back. If the same holder returns soon after (images a minute apart), that wait doubles each
@@ -35,6 +35,7 @@ hands. Code: `src/localmesh/runtime/gpu_governor.py` (no LocalMesh dependencies 
 | `LOCALMESH_GPU_LLM_STOP_CMD` / `LOCALMESH_GPU_LLM_START_CMD` | commands that stop and start it |
 | `--image-worker url` | the image worker (`flux`) |
 | `LOCALMESH_VIDEO_PYTHON`, `LOCALMESH_VIDEO_MODEL` | the video model (`video`) |
+| `LOCALMESH_MUSIC_PYTHON`, `LOCALMESH_MUSIC_DIR`, `LOCALMESH_MUSIC_MODEL` | the music model (`music`) |
 | `LOCALMESH_GPU_ALT`, `LOCALMESH_GPU_ALT_CMD` | an alternate chat model (`llm-alt`) |
 | `LOCALMESH_GPU_OLLAMA` | Ollama URLs, comma-separated |
 | `LOCALMESH_GPU_LOCK` | the shared lock file other programs use |
@@ -108,7 +109,7 @@ image or video job loads. It is kept in `gpu_settings.json` next to the database
 `~/.localmesh/token`. Example for Claude Code:
 
 ```bash
-claude mcp add localmesh-gpu -- localmesh gpu-mcp --url http://omen:8000 --token-file ~/.localmesh/omen-gpu.token
+claude mcp add localmesh-gpu -- localmesh gpu-mcp --url http://gpu-node:8000 --token-file ~/.localmesh/gpu-node.token
 ```
 
 An agent can then take the card before a benchmark or a training run, and give it back at the end.

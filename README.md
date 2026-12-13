@@ -12,6 +12,43 @@ Your chats, files and media stay on your nodes. What can leave them is labelled 
 search, the browser's own dictation (which may send audio to the browser vendor; it asks first and can be turned off
 in Settings), and downloads of models and the engine.
 
+Requirements: Windows 10/11, macOS (Apple Silicon or Intel), Linux or WSL, with Python 3.11+ and git ([Quickstart](#quickstart)).
+A GPU is optional: an NVIDIA card (CUDA), Apple Silicon or an AMD/Intel card (Vulkan) runs larger models; a CPU-only
+machine runs the small tier, or uses a GPU node in the mesh.
+
+## What it does
+
+- **Chats and projects.** Full-text search over every chat, rename, pin and archive. A project groups chats with
+  its own instructions and sources; answers cite the excerpts they used as `[1]`, and **Context used** shows what
+  the model was given for each answer.
+- **Personal memory, off by default.** Turn it on in Settings → Memory. The assistant proposes a fact and it is
+  saved only when you accept it; every item can be read, edited and deleted.
+- **Export and restore.** Settings → Appearance and preferences → Data, or a project's menu: one `.zip` with a
+  manifest and a SHA-256 per file, never your tokens. A restore is checked first and never replaces what is there.
+- **Images, video, music and 3D parts**, kept in the media library and in their chat. **Photo to clip**: "Make a
+  clip" on a library image or an attached photo, with format, crop and draft or final quality. **Music studio**:
+  edit the lyrics before composing, get two takes (A/B), keep one, then "Same settings again" or "Same lyrics,
+  another style".
+- **Live voice.** Hands-free talk with barge-in, local Whisper and Piper voices, and optional
+  [characters](docs/CHARACTERS.md). `?debug=voice` shows the timings; [VOICE_TEST.md](docs/VOICE_TEST.md) is the
+  phone test.
+- **Code agent** (Settings → Code agent): works on a copy of a folder, runs your tests in a sandbox, and Apply
+  writes only the files in the diff you reviewed.
+- **Knowledge base**: your folders and documents, searched by keyword and by meaning.
+- **One GPU, taken in turns** ([GPU governor](docs/GPU_GOVERNOR.md)). Running work is never cut. **Lend the GPU**
+  to another app (a 3D render, a game) from Settings → This computer or Activity, and take it back when you want.
+- **A mesh of your devices.** Nodes pair with a PIN and revocable tokens. A small node sends chats to a stronger
+  one; media jobs go to a GPU node only for the kinds you allow (Settings → Network and devices), and the result
+  comes back into the library of the node you asked from.
+- **Long jobs that survive restarts.** Every job is in a job log with its phases; Activity shows it, Stop says
+  whether it really stopped, and a job cut by a restart shows "Interrupted" with Retry.
+- **APIs for apps and agents**: OpenAI `/v1`, Anthropic `/v1/messages`, an Ollama-compatible API and MCP;
+  `localmesh launch` starts Claude Code, Codex, OpenCode or Pi on a node.
+- **Models that fit, measured.** LocalMesh reads your hardware and suggests a tier, reuses models already in
+  Ollama or LM Studio, and records each model's speed per engine build. Benchmark results (Settings → Models →
+  Measure models, or `localmesh bench-models`) are kept with the weights, engine build and test version they were
+  measured on, and only results that match the model as it is now are used to pick models.
+
 ---
 
 ## Highlights (v0.11.0)
@@ -24,7 +61,7 @@ Media and voice ([1.0 plan](docs/PLAN_1.0.md), milestone 6).
   different seeds. Keep one and the other goes; "Again" and "Another style" reuse the stored parameters.
 - **Live voice that survives a bad network.** Voice chunks are numbered and retried, a lost chunk is sent again
   once, and `?debug=voice` shows timings; `docs/VOICE_TEST.md` is the phone test.
-- **Lend the GPU to another app.** Settings → GPU frees the card for a 3D render or a game: LocalMesh unloads
+- **Lend the GPU to another app.** Settings → This computer (or Activity) frees the card for a 3D render or a game: LocalMesh unloads
   its own models, writes the shared GPU lock, and takes the card back when you press Resume or after the idle
   time you chose. It never stops another program's model.
 
@@ -256,7 +293,7 @@ first time. With pip: `pip install "localmesh[data] @ git+https://github.com/Ale
 
 ### Updating: one channel, GitHub releases
 
-LocalMesh updates to the newest GitHub release, whichever way you ask: **System → Diagnostics → Check Updates**,
+LocalMesh updates to the newest GitHub release, whichever way you ask: **Settings → This computer → Check Updates**,
 `localmesh update`, or running the install one-liner again. It knows how it was installed and updates the right way:
 
 | Installed with | What an update does |
@@ -266,7 +303,8 @@ LocalMesh updates to the newest GitHub release, whichever way you ask: **System 
 | pip | prints the exact `pip install --upgrade ...@vX.Y.Z` command |
 | Docker | prints `git checkout vX.Y.Z && docker compose up -d --build` |
 
-An update is refused while a job (an answer, an image, a video, a song, a download, an export) is still running;
+An update is refused while a job (an answer, an image, a video, a song, a 3D part, an export or a restore) is still
+running;
 wait for it or stop it in Activity. The updater only moves the code: chats, library, models, tokens and settings in
 `~/.localmesh` are never touched. `localmesh update --check` only looks. Developers working on a checkout can follow
 every commit on `main` instead with `LOCALMESH_UPDATE_CHANNEL=main` (or `localmesh update --channel main`); it is
@@ -310,26 +348,37 @@ music need their own Python environments ([Video](#video), [Music](#music)), loc
 | `localmesh tray [--real] [--host 0.0.0.0]` | Launch in Windows/macOS/Linux System Tray (`pip install -e ".[tray]"`) |
 | `localmesh serve [--real] [--host 0.0.0.0] [--port 8000] [--peer URL] [--token SECRET] [--no-auth]` | Start Web UI, Mobile PWA, OpenAI, Anthropic `/v1/messages`, and `/mcp` |
 | `localmesh import-local` | Zero-copy link existing GGUFs from Ollama, LM Studio, and HF cache |
-| `localmesh doctor [--tier 0\|1\|2]` | Inspect CPU/RAM/GPU (NVIDIA, Apple, AMD/Intel Vulkan) and recommended models |
-| `localmesh pull [--tier 0\|1\|2] [--roles coder,writer,vision]` | Install `llama-server` and download GGUF + `mmproj` weights |
+| `localmesh doctor [--tier 0-3]` | Inspect CPU/RAM/GPU (NVIDIA, Apple, AMD/Intel Vulkan) and recommended models |
+| `localmesh pull [--tier 0-3] [--roles coder,writer,vision]` | Install `llama-server` and download GGUF + `mmproj` weights |
+| `localmesh verify-models` | Hash downloaded models once and flag copies older than the tested upload |
 | `localmesh status` | Show local status of `llama-server` and downloaded GGUF files |
 | `localmesh mesh-status [--peer URL \| --config mesh.yaml]` | Probe online status, latency, and backend of Tailscale/LAN peers |
 | `localmesh mcp [--real] [--peer URL]` | Run LocalMesh as a stdio MCP Server for Claude Desktop, Cursor, or VS Code |
 | `localmesh update [--check]` | Update to the newest GitHub release the right way for this install (refused while a job runs) |
 | `localmesh kb-add <folder>` / `localmesh kb-search "<query>"` | Index local folders into SQLite FTS5 Knowledge Base and search via BM25 |
-| `localmesh bench [--real]` / `localmesh compare a.json b.json` | Run reproducible benchmarks and compare models/tiers |
+| `localmesh bench [--real]` / `localmesh compare a.json b.json` | Run reproducible pipeline benchmarks and compare two reports |
+| `localmesh bench-models [--models a,b]` | Measure each downloaded model (code tasks with tests, writing and reading speed); stop `serve` first, or use Settings → Models → Measure models |
+| `localmesh stats [--hours 24]` | Per-model speed, waits, errors and notices recorded by `serve` |
+| `localmesh run "<prompt>" [--real]` | Run one prompt through the specialist pipeline in the terminal |
+| `localmesh link` | Print this node's one-tap login link (with its token) |
+| `localmesh devices list\|add\|scope\|revoke` | One access token per device ([Access tokens per device](#access-tokens-per-device)) |
+| `localmesh launch claude\|codex\|opencode\|pi` | Start a coding agent configured for a node ([below](#start-a-coding-agent-on-localmesh-localmesh-launch)) |
+| `localmesh voice list` / `localmesh voice install <voice>...` | Local Piper voices for the voice mode; `install whisper` adds a local Whisper |
+| `localmesh gpu-mcp --url URL` | Stdio MCP server for GPU leases ([GPU_GOVERNOR.md](docs/GPU_GOVERNOR.md#mcp)) |
+| `localmesh character-loops <id> --url URL` | Render a character's expression clips ([CHARACTERS.md](docs/CHARACTERS.md)) |
+| `localmesh rpc-worker` | Lend this machine's GPU to llama.cpp RPC pooling over a wired LAN |
 
 ---
 
 ## First Run, Language & Settings
 
 - **Guided setup:** in real mode, if the engine or the essential models are missing, LocalMesh opens a 3-step wizard (your hardware → install with progress → first prompt). It preselects only the essentials, groups roles that share a GGUF into one download, checks free disk space, and can reuse models already in Ollama / LM Studio. Downloads are server-side jobs: closing the wizard or reloading never loses progress.
-- **Italiano / English:** the UI follows the browser language and can be switched in *System & Models → Settings*. Model answers, your messages and code are never altered.
-- **Settings tab:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router. Everything is remembered, and so are the per-message tools in the composer's **+** menu (web search, Knowledge Base, Deep Think).
+- **Italiano / English:** the UI follows the browser language and can be switched in *Settings → Appearance and preferences*. Model answers, your messages and code are never altered.
+- **Appearance and preferences:** language, theme (dark, light or same as system), Casual/Pro, telemetry details, pipeline and router, browser dictation, and Data (export and restore). Everything is remembered, and so are the per-message tools in the composer's **+** menu (Web, Knowledge base, Deep thinking).
 
 ## Code agent
 
-**System → Code agent**: give a task on a project folder ("add a --verbose flag", "make the failing test
+**Settings → Code agent**: give a task on a project folder ("add a --verbose flag", "make the failing test
 pass"). The agent works on a **copy** of the folder with native tool calls (list, read, write and edit files,
 run commands), runs the tests itself and stops when it is done, showing each step live. You review the diff and
 press **Apply** to copy the changed files into your folder, or **Discard**. Commands run only in the Linux
@@ -342,7 +391,7 @@ changed files and diff) is kept in that project, also after a restart.
 
 `POST /v1/embeddings` (OpenAI format; `dimensions` shortens the vectors, `input_type: "query"` marks search
 queries) runs **Qwen3 Embedding 0.6B** on the CPU, so it never takes VRAM from the chat models and works
-while the GPU is busy with something else. Download it from System → Models (role *embedder*). With it, the
+while the GPU is busy with something else. Download it from Settings → Models (role *embedder*). With it, the
 knowledge base finds passages by meaning as well as by keyword ("come riavvio il server" finds "restart the
 service"); chunks indexed earlier get their vectors with **Prepare the rest** in the Knowledge Base panel
 (`POST /api/kb/embed`).
@@ -351,18 +400,18 @@ service"); chunks indexed earlier get their vectors with **Prepare the rest** in
 
 Every generation is logged in `~/.localmesh/metrics.db` with the model, its speed, how long it waited, any error,
 and the **engine build** that served it: the installed llama-server's version, or `build_info` from an external
-server's `/props`. **System → Speed and health** charts each model's median speed over 24 hours, 7 days or 30
+server's `/props`. **Settings → Models → Speed and health** charts each model's median speed over 24 hours, 7 days or 30
 days, with its errors and the latest notices. When a model's median speed on the current engine build is at
 least 15% below the build before it, measured over 5 or more generations on each, the card and
 `localmesh stats` show an alert. This also catches an update of an external server LocalMesh does not manage.
 `GET /api/metrics/dashboard?hours=24` returns the same data.
 ## Media library and jobs
 
-Every image, video and printable part is kept in `~/.localmesh/library` (one folder per item with its files and
+Every image, video, song and printable part is kept in `~/.localmesh/library` (one folder per item with its files and
 prompt), so a 10-minute clip survives a reload, a restart or a chat switch. The oldest items go first beyond
-1000 items or 20 GB. `GET /api/library` lists them (filter by `kind` = image | video | part, or by `session_id`),
+1000 items or 20 GB, except the ones you protect. `GET /api/library` lists them (filter by `kind` = image | video | music | part, or by `session_id`),
 `GET /api/library/{id}/files/{name}` serves a file, `DELETE /api/library/{id}` removes one. `GET /api/jobs` lists
-everything long-running in one place (images, videos, parts, agent runs) with its status and who holds the GPU.
+everything long-running in one place (images, videos, songs, parts, agent runs, downloads, benchmarks) with its status and who holds the GPU.
 At start-up LocalMesh removes agent workspaces untouched for 7 days and stale part folders.
 
 ## Logs and diagnosis
@@ -375,7 +424,7 @@ server's own output to `~/.localmesh/logs/engine-<model>.log` for its whole life
 
 ## Printable parts (3D printing)
 
-**+ → Printable part** in the web app, or `POST /api/cad/jobs {"prompt": "..."}`. Describe a part ("a wall hook for
+**+ → Create → 3D part** in the web app, or `POST /api/cad/jobs {"prompt": "..."}`. Describe a part ("a wall hook for
 a 12 mm rail, two M4 screw holes") and the coder model writes an **OpenSCAD** file. LocalMesh renders it, checks
 the mesh (closed solid, size, volume, base at z = 0, fits a 220 × 220 × 250 mm bed) and sends any errors back to
 the model to fix. It then shows the model the measured size so the model can confirm it or correct it. You get
@@ -417,8 +466,8 @@ Configuration (the image worker's own turns must be switched off):
 
 ```bash
 LOCALMESH_GPU_GOVERNOR=1
-LOCALMESH_GPU_LLM_STOP_CMD='schtasks /run /tn "\LivingTable\LT turn stop"'
-LOCALMESH_GPU_LLM_START_CMD='schtasks /run /tn "\LivingTable\LT turn start"'
+LOCALMESH_GPU_LLM_STOP_CMD='schtasks /run /tn "\LocalMesh\llm stop"'     # your own commands that stop/start
+LOCALMESH_GPU_LLM_START_CMD='schtasks /run /tn "\LocalMesh\llm start"'   # the chat model server
 LOCALMESH_GPU_OLLAMA=http://127.0.0.1:11434,http://127.0.0.1:11435
 LOCALMESH_GPU_LOCK=C:\path\to\gpu.lock            # the lock file shared with the image worker
 LOCALMESH_VIDEO_PYTHON=...\video\venv\Scripts\python.exe   # see Video below
@@ -476,7 +525,7 @@ prompt, and a CUDA memory cap makes the worker fail cleanly instead of spilling 
 
 The worker runs only during its GPU turn. It loads the model, which takes a few minutes, holds the shared GPU
 lock, and exits when the turn ends. It runs in its own Python environment with torch, diffusers 0.36 and the
-34 GB model. In the web app: **+ → Create video**.
+34 GB model. In the web app: **+ → Create → Video**, or **Make a clip** on a photo (photo to clip).
 
 ### Music
 
@@ -504,7 +553,7 @@ LOCALMESH_MUSIC_MODEL=acestep-v15-xl-turbo   # optional; acestep-v15-turbo needs
 ```
 
 The worker runs only during its music turn of the GPU governor, like the video worker. In the web app:
-**+ → Create music**.
+**+ → Create → Music** opens the music studio (lyrics first, two takes A/B).
 
 ## Images and voice
 
@@ -516,7 +565,7 @@ formats:
   The size is scaled to the worker's limits (at most 1280 px per side and 1280×768 in area, in multiples of 16):
   `1024x1024` becomes 976×976 and `1536x1024` becomes 1200×800. When the worker must first take the GPU from the
   chat model, LocalMesh waits and retries, for up to 15 minutes, so the client sees one slow request instead
-  of a refusal. In the web app: **+ → Create image**.
+  of a refusal. In the web app: **+ → Create → Image**.
 - **Voice**: `serve --speech-url http://127.0.0.1:8000` points at a [Speaches](https://speaches.ai) server, or
   at another LocalMesh that has one (its device token goes in `LOCALMESH_SPEECH_KEY`).
   `POST /v1/audio/transcriptions` (Whisper) and `POST /v1/audio/speech` (Kokoro) are forwarded. OpenAI model
@@ -529,16 +578,16 @@ formats:
 ## Access tokens per device
 
 A server reachable from the network needs an access token (`~/.localmesh/token`, created on first start).
-Instead of sharing that one, give each phone, computer or app its own: **System → Devices and access →
-Create access link**, or `localmesh devices add "Phone"`. The link (or token) is shown once. Revoke a lost
+Instead of sharing that one, give each phone, computer or app its own: **Settings → Models → Devices and
+access → Create access link**, or `localmesh devices add "Phone"`. The link (or token) is shown once. Revoke a lost
 device alone from the same card or with `localmesh devices revoke <id>`; every other device keeps working.
 Each device token has a **scope**:
 
 | Scope | For | Can use |
 |---|---|---|
 | `full` (default) | your phone or laptop | everything except the owner's actions: devices, pairing, peers, app and engine updates |
-| `api` | an app such as a game or an agent | only the model APIs (`/v1/*`, `/flux/*`) |
-| `peer` | another LocalMesh node (created by PIN pairing) | the model APIs, status, diagnostics and delegated Blender runs |
+| `api` | an app such as a game or an agent | only the model APIs (`/v1/*`, `/flux/*`, the Ollama endpoints) and GPU leases (`/api/gpu`, `/api/gpu/leases`) |
+| `peer` | another LocalMesh node (created by PIN pairing) | the model APIs, status, diagnostics, delegated Blender runs, and the media jobs it forwards (start, follow, stop and fetch only its own) |
 
 `localmesh devices add "Game" --scope api`, or change an existing one with `localmesh devices scope <id> --scope api`.
 
@@ -611,7 +660,7 @@ Two more OpenAI endpoints use the same direct mode:
   per request.
 
 ```bash
-# Claude Code — set Context to Extended (64K) in System & Models first: agent prompts are ~20K tokens
+# Claude Code — set Context Window to Extended in Settings → Models first: agent prompts are ~20K tokens
 export ANTHROPIC_BASE_URL="http://127.0.0.1:8000"
 export ANTHROPIC_AUTH_TOKEN="<token or any string on loopback>"
 export ANTHROPIC_MODEL="localmesh-coder" ANTHROPIC_SMALL_FAST_MODEL="localmesh-coder"
@@ -631,7 +680,7 @@ Tool calling needs a model whose chat template supports tools (Qwen 3.x coders d
 - **Blender** runs arbitrary Python as your user (no sandbox on Windows and macOS), so it is off unless the node starts with `--allow-blender` (`LOCALMESH_ALLOW_BLENDER=1`). A node without it is skipped by peers looking for Blender.
 - Dangerous actions (model deletion, KB indexing, MCP calls, agent runs) are refused for unauthenticated remote callers.
 - LAN hostnames like `gpu-pc:8000`, `*.lan`, `*.local`, `*.ts.net` are accepted by the DNS-rebinding guard; add others with `LOCALMESH_ALLOWED_HOSTS=ai.example.org`.
-- **Mesh pairing:** on node B open *Mesh → Pair PIN* (owner only); on node A enter B's URL + the PIN and click *Add Peer*. B creates a revocable `peer` token for A (listed with B's devices), and A uses it for every delegated call: B's main token never leaves B. The PIN expires after 2 minutes or 5 wrong attempts. Nodes paired before v0.5 still hold the main token: pair again to switch them to a peer token.
+- **Mesh pairing:** on node B open *Settings → Network and devices → Pair PIN* (owner only); on node A enter B's URL + the PIN and click *Add Peer*. B creates a revocable `peer` token for A (listed with B's devices), and A uses it for every delegated call: B's main token never leaves B. The PIN expires after 2 minutes or 5 wrong attempts. Nodes paired before v0.5 still hold the main token: pair again to switch them to a peer token.
 - The llama.cpp engine LocalMesh downloads is pinned to a tested build and checked against the SHA-256 GitHub publishes; the previous engine is kept in `~/.localmesh/bin/previous`. `LOCALMESH_ENGINE_TAG=b13019` (or `latest`) picks another build.
 - When a client sets no `max_tokens`, a reply may use a quarter of the model's context, at most 32,768 tokens with a 128K+ window (Qwen's recommendation, thinking included) and 16,384 otherwise. `LOCALMESH_MAX_OUTPUT_TOKENS` sets another ceiling; a client that asks for more still gets it within the free context.
 - A model server may stay silent for up to 10 minutes (reading a long prompt, or a whole non-streamed reply) before LocalMesh gives up. Slow CPU-only machines can raise it with `LOCALMESH_GEN_TIMEOUT=1800` (seconds).
