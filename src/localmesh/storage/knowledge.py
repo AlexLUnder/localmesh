@@ -14,11 +14,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 import re
 import sqlite3
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from pydantic import BaseModel
 
-from localmesh.orchestrator.doc_parser import parse_binary_document
+from localmesh.orchestrator.doc_parser import parse_binary_document, parse_document_coverage
 from localmesh.runtime.downloader import default_localmesh_dir
 
 
@@ -76,6 +76,23 @@ def root_identity(root: Path) -> str:
 
 def folder_source_id(root_id: str, rel: str) -> str:
     return f"{root_id}:{rel}"
+
+
+#: source ids of the files uploaded into a project (#153) start with this; the global KB (a chat with no project)
+#: never searches them, and clearing the global KB keeps them
+PROJECT_SOURCE_PREFIX = "proj:"
+
+
+def project_source_id(project_id: str, sha256: str) -> str:
+    return f"{PROJECT_SOURCE_PREFIX}{project_id}:{sha256}"
+
+
+#: the file types the KB reads (a project upload of any other type is refused)
+INDEXABLE_EXTS = frozenset(_TEXT_EXTS | _BINARY_EXTS)
+
+#: what a search covers: None = the global KB (every folder and file, never a project's uploads); a set = only these
+#: source ids and folder root identities (a project's sources), an empty set = nothing
+Scope = Optional[Iterable[str]]
 
 
 class KnowledgeBase:
@@ -224,7 +241,36 @@ class KnowledgeBase:
                 self._delete_source(conn, key)
             return 0
 
-        shown = display_name or resolved
+        self._store_chunks(key, chunks, display_name or resolved, _root, drop_legacy=bool(display_name))
+        return len(chunks)
+
+    def index_document(self, data: bytes, name: str, *, source_id: str, display_name: str) -> tuple[int, Optional[dict]]:
+        """Index one document given as bytes (a project upload, #153): `name` only says its type. Returns the chunk
+        count and its coverage (None when all of it was read, else what parse_document_coverage says). Raises
+        UnreadableDocument when there is no text (a scanned PDF, an encrypted file, an empty one); the source's
+        older chunks are removed then, so nothing stale stays searchable."""
+        from localmesh.orchestrator.doc_parser import UnreadableDocument
+
+        ext = Path(name).suffix.lower()
+        coverage: Optional[dict] = None
+        try:
+            if ext in _TEXT_EXTS:
+                text = data.decode("utf-8", errors="replace")
+            elif ext in _BINARY_EXTS:
+                text, _kind, coverage = parse_document_coverage(name, data)
+            else:
+                raise UnreadableDocument("unsupported", f"Files of type '{ext or name}' are not indexed.")
+            chunks = self._chunk_text(text)
+            if not chunks:
+                raise UnreadableDocument("empty", "The file has no text.")
+        except Exception:
+            self.remove_source(source_id)
+            raise
+        self._store_chunks(source_id, chunks, display_name, None, drop_legacy=False)
+        return len(chunks), coverage
+
+    def _store_chunks(self, key: str, chunks: list[str], shown: str, _root: Optional[tuple[str, str, str]], *,
+                      drop_legacy: bool) -> None:
         root_id, root_path, rel_path = _root or (None, None, None)
         now = self._now()
         vectors = self._embed_chunks(chunks)
@@ -252,9 +298,8 @@ class KnowledgeBase:
                 """,
                 (key, len(chunks), now, shown, root_id, root_path, rel_path),
             )
-            if display_name and display_name != key:
-                self._drop_redundant_legacy(conn, display_name, chunks)
-        return len(chunks)
+            if drop_legacy and shown != key:
+                self._drop_redundant_legacy(conn, shown, chunks)
 
     @classmethod
     def _drop_redundant_legacy(cls, conn: sqlite3.Connection, name: str, chunks: list[str]) -> None:
@@ -419,8 +464,24 @@ class KnowledgeBase:
             done += len(part)
         return done
 
-    def _semantic_ranking(self, query: str, limit: int) -> list[tuple[str, int, float]]:
+    @staticmethod
+    def _scope_sql(scope: Scope) -> Optional[tuple[str, list[str]]]:
+        """The WHERE condition on a `source` column for a search scope; None when the scope is empty (nothing to
+        search). The global scope leaves the projects' uploads out."""
+        if scope is None:
+            return f"substr(source, 1, {len(PROJECT_SOURCE_PREFIX)}) != '{PROJECT_SOURCE_PREFIX}'", []
+        keys = sorted({str(k) for k in scope if k})
+        if not keys:
+            return None
+        marks = ",".join("?" * len(keys))
+        return (f"source IN (SELECT source FROM kb_sources WHERE source IN ({marks}) OR root_id IN ({marks}))",
+                keys + keys)
+
+    def _semantic_ranking(self, query: str, limit: int, scope: Scope = None) -> list[tuple[str, int, float]]:
         if self.embed is None:
+            return []
+        where = self._scope_sql(scope)
+        if where is None:
             return []
         try:
             qvec = self.embed([query], query=True)[0]
@@ -428,7 +489,7 @@ class KnowledgeBase:
             return []
         scored: list[tuple[float, str, int]] = []
         with self._connect() as conn:
-            for r in conn.execute("SELECT source, chunk_index, vec FROM kb_vectors"):
+            for r in conn.execute(f"SELECT source, chunk_index, vec FROM kb_vectors WHERE {where[0]}", where[1]):
                 v = array.array("f")
                 v.frombytes(r["vec"])
                 if len(v) != len(qvec):
@@ -440,12 +501,17 @@ class KnowledgeBase:
         floor = scored[0][0] * _MEANING_FLOOR
         return [(src, idx, score) for score, src, idx in scored[:limit] if score >= floor]
 
-    def search(self, query: str, *, top_k: int = 5) -> list[KnowledgeHit]:
-        """Keyword (BM25) search, merged with search by meaning when an embedder is available."""
-        keyword = self._keyword_search(query, top_k=_CANDIDATES if self._semantic() else top_k)
+    def search(self, query: str, *, top_k: int = 5, scope: Scope = None) -> list[KnowledgeHit]:
+        """Keyword (BM25) search, merged with search by meaning when an embedder is available.
+
+        `scope` (#153): None searches the global KB (a chat with no project: every indexed folder and file, never a
+        project's uploads); a set of source ids and folder root identities searches only those (a project chat)."""
+        if scope is not None:
+            scope = set(scope)
+        keyword = self._keyword_search(query, top_k=_CANDIDATES if self._semantic() else top_k, scope=scope)
         if not self._semantic():
             return keyword
-        meaning = self._semantic_ranking(query, _CANDIDATES)
+        meaning = self._semantic_ranking(query, _CANDIDATES, scope)
         if not meaning:
             return keyword[:top_k]
         fused: dict[tuple[str, int], float] = {}
@@ -471,23 +537,24 @@ class KnowledgeBase:
                                          content=content, score=round(score * 1000, 3)))
         return hits
 
-    def _keyword_search(self, query: str, *, top_k: int = 5) -> list[KnowledgeHit]:
+    def _keyword_search(self, query: str, *, top_k: int = 5, scope: Scope = None) -> list[KnowledgeHit]:
         """Search indexed chunks using SQLite FTS5 BM25 ranking."""
         tokens = _TOKEN_RE.findall(query.lower())
-        if not tokens:
+        where = self._scope_sql(scope)
+        if not tokens or where is None:
             return []
         # Quote every term so FTS5 operators (AND/OR/NEAR, '-', '*') in user text are taken literally.
         fts_query = " OR ".join('"' + t.replace('"', "") + '"' for t in dict.fromkeys(tokens[:12]))
         with self._connect() as conn:
             rows = conn.execute(
-                """
+                f"""
                 SELECT source, chunk_index, content, bm25(kb_chunks_fts) AS rank
                 FROM kb_chunks_fts
-                WHERE kb_chunks_fts MATCH ?
+                WHERE kb_chunks_fts MATCH ? AND {where[0]}
                 ORDER BY rank ASC
                 LIMIT ?
                 """,
-                (fts_query, top_k),
+                (fts_query, *where[1], top_k),
             ).fetchall()
             names = self._display_names(conn, [str(r["source"]) for r in rows])
         return [
@@ -517,13 +584,18 @@ class KnowledgeBase:
 
     def status(self) -> dict:
         with self._connect() as conn:
-            totals = conn.execute("SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks FROM kb_sources").fetchone()
+            # the global KB only: the projects' uploads are listed in their project (#153)
+            where, params = self._scope_sql(None) or ("1", [])
+            totals = conn.execute(
+                f"SELECT COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks FROM kb_sources WHERE {where}", params
+            ).fetchone()
             rows = conn.execute(
-                """SELECT source, display_name, chunk_count, updated_at, root_id, rel_path, needs_reindex
-                   FROM kb_sources ORDER BY updated_at DESC LIMIT 50"""
+                f"""SELECT source, display_name, chunk_count, updated_at, root_id, rel_path, needs_reindex
+                   FROM kb_sources WHERE {where} ORDER BY updated_at DESC LIMIT 50""", params
             ).fetchall()
-            vectors = int(conn.execute("SELECT COUNT(*) FROM kb_vectors").fetchone()[0])
-            stale = int(conn.execute("SELECT COUNT(*) FROM kb_sources WHERE needs_reindex = 1").fetchone()[0])
+            vectors = int(conn.execute(f"SELECT COUNT(*) FROM kb_vectors WHERE {where}", params).fetchone()[0])
+            stale = int(conn.execute(f"SELECT COUNT(*) FROM kb_sources WHERE needs_reindex = 1 AND {where}",
+                                     params).fetchone()[0])
         sources = [
             {
                 # `source` stays the name people see (as before); `source_id` is the stable identity
@@ -547,13 +619,56 @@ class KnowledgeBase:
         }
 
     def clear(self) -> None:
+        """Empty the global KB. The projects' uploads stay (they are removed with their source or project)."""
+        where, params = self._scope_sql(None) or ("1", [])
         with self._connect() as conn:
-            conn.execute("DELETE FROM kb_chunks_fts")
-            conn.execute("DELETE FROM kb_sources")
-            conn.execute("DELETE FROM kb_vectors")
+            conn.execute(f"DELETE FROM kb_chunks_fts WHERE {where}", params)
+            conn.execute(f"DELETE FROM kb_sources WHERE {where}", params)
+            conn.execute(f"DELETE FROM kb_vectors WHERE {where}", params)
 
-    def format_context(self, query: str, *, top_k: int = 4, max_chars: int = 2400) -> str:
-        hits = self.search(query, top_k=top_k)
+    def remove_prefix(self, prefix: str) -> int:
+        """Drop every source whose id starts with `prefix` (a deleted project's uploads). Returns how many."""
+        if not prefix:
+            raise ValueError("An empty prefix would remove every source.")
+        with self._connect() as conn:
+            keys = [str(r["source"]) for r in conn.execute(
+                "SELECT source FROM kb_sources WHERE substr(source, 1, ?) = ?", (len(prefix), prefix))]
+            for key in keys:
+                self._delete_source(conn, key)
+        return len(keys)
+
+    def remove_root(self, root_id: str) -> int:
+        """Drop every source of an indexed folder (a folder that is gone). Returns how many."""
+        with self._connect() as conn:
+            keys = [str(r["source"]) for r in conn.execute("SELECT source FROM kb_sources WHERE root_id = ?", (root_id,))]
+            for key in keys:
+                self._delete_source(conn, key)
+        return len(keys)
+
+    def source_chunks(self, source_id: str) -> int:
+        """How many chunks a source has in the index now (0 when it is not indexed)."""
+        with self._connect() as conn:
+            return int(conn.execute("SELECT COUNT(*) FROM kb_chunks_fts WHERE source = ?", (source_id,)).fetchone()[0])
+
+    def roots(self) -> list[dict]:
+        """The indexed folders: identity, folder name (never the absolute path), files and chunks."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """SELECT root_id, MAX(root_path) AS root_path, COUNT(*) AS files, COALESCE(SUM(chunk_count), 0) AS chunks
+                   FROM kb_sources WHERE root_id IS NOT NULL GROUP BY root_id ORDER BY MAX(updated_at) DESC"""
+            ).fetchall()
+        return [{"root_id": str(r["root_id"]), "name": Path(str(r["root_path"] or "")).name or str(r["root_id"]),
+                 "files": int(r["files"]), "chunks": int(r["chunks"])} for r in rows]
+
+    def root_path(self, root_id: str) -> Optional[Path]:
+        """The absolute path of an indexed folder (server side only, never sent to clients)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT root_path FROM kb_sources WHERE root_id = ? AND root_path IS NOT NULL LIMIT 1",
+                               (root_id,)).fetchone()
+        return Path(str(row["root_path"])) if row else None
+
+    def format_context(self, query: str, *, top_k: int = 4, max_chars: int = 2400, scope: Scope = None) -> str:
+        hits = self.search(query, top_k=top_k, scope=scope)
         if not hits:
             return ""
         parts = ["KNOWLEDGE BASE EXCERPTS (from indexed local folders):"]

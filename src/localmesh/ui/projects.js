@@ -14,6 +14,7 @@ import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
 import { state } from "/assets/state.js";
 import { announce, trapFocus } from "/assets/layout.js";
+import { createProjectSources } from "/assets/project-sources.js";
 
 /** The colours a project can have (storage/db.py PROJECT_COLORS), with their names for screen readers. */
 export const PROJECT_COLORS = [
@@ -225,6 +226,16 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
   let navChats = { pid: null, items: [] }; // the expanded project's latest chats in the sidebar
   let homeChats = { pid: null, items: [], loading: false, error: "" };
   let loadSeq = 0;
+  let homeTab = "chats"; // the project home's tab: "chats" | "sources" (#153)
+  const sources = createProjectSources({
+    toast, openDialog, popupMenu,
+    onChange: (pid) => {
+      // the tab's count follows the sources
+      if (state.view !== "project" || state.viewProjectId !== pid) return;
+      const n = homeEl?.querySelector("#phTabSources .ph-tab-count");
+      if (n) n.textContent = String(sources.total(pid) ?? "");
+    },
+  });
   const placeholder = promptInput?.getAttribute("placeholder") || "Ask anything...";
 
   const byId = (pid) => state.projects.find((p) => p.project_id === pid) || archived.find((p) => p.project_id === pid) || null;
@@ -308,8 +319,10 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     if ((await newChat({ projectId: pid })) === false) return;
     setView("project", pid);
     if (!p) await refresh();
+    if (homeChats.pid !== pid) homeTab = "chats";
     homeChats = { pid, items: homeChats.pid === pid ? homeChats.items : [], loading: true, error: "" };
     renderHome();
+    sources.load(pid);
     appShell.classList.remove("mobile-drawer-open");
     if (focus) requestAnimationFrame(() => homeEl.querySelector("h1")?.focus({ preventScroll: true }));
     await loadHomeChats(pid);
@@ -614,6 +627,13 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     const focusMore = keepFocus?.classList?.contains("session-more");
     const focusHead = keepFocus?.tagName === "H1";
     const focusOpts = keepFocus?.classList?.contains("ph-more");
+    const focusTab = keepFocus?.getAttribute?.("role") === "tab" ? keepFocus.id : null;
+    const srcPanel = homeEl.querySelector("#phPanelSources");
+    if (srcPanel && keepFocus && srcPanel.contains(keepFocus) && homeTab === "sources" && homeEl.querySelector("h1")?.textContent === p?.name) {
+      // the Sources panel redraws itself; the rest of the home stays as it is so the focus is not lost
+      updateTabCounts(p);
+      return;
+    }
     homeEl.innerHTML = "";
     if (!p) {
       homeEl.innerHTML = `<p class="pp-empty"></p>`;
@@ -634,9 +654,47 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     more.addEventListener("click", (e) => { e.stopPropagation(); projectMenu(more, p); });
     homeEl.appendChild(head);
 
+    // the tabs (#153): Chats · Sources, with their counts; arrows move between them (role="tablist")
+    const tabs = document.createElement("div");
+    tabs.className = "ph-tabs";
+    tabs.setAttribute("role", "tablist");
+    tabs.innerHTML = `<button id="phTabChats" class="ph-tab" type="button" role="tab" aria-controls="phPanelChats" data-tab="chats"><span></span> <span class="ph-tab-count"></span></button>
+      <button id="phTabSources" class="ph-tab" type="button" role="tab" aria-controls="phPanelSources" data-tab="sources"><span></span> <span class="ph-tab-count"></span></button>`;
+    tabs.setAttribute("aria-label", t("Project sections"));
+    tabs.querySelector("#phTabChats span").textContent = t("Chats");
+    tabs.querySelector("#phTabSources span").textContent = t("Sources");
+    const tabBtns = [...tabs.querySelectorAll(".ph-tab")];
+    tabBtns.forEach((b) => {
+      const on = b.dataset.tab === homeTab;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+      b.addEventListener("click", () => selectTab(b.dataset.tab));
+      b.addEventListener("keydown", (e) => {
+        const i = tabBtns.indexOf(b);
+        const to = e.key === "ArrowRight" ? tabBtns[(i + 1) % tabBtns.length]
+          : e.key === "ArrowLeft" ? tabBtns[(i - 1 + tabBtns.length) % tabBtns.length]
+            : e.key === "Home" ? tabBtns[0] : e.key === "End" ? tabBtns[tabBtns.length - 1] : null;
+        if (!to) return;
+        e.preventDefault();
+        selectTab(to.dataset.tab);
+      });
+    });
+    homeEl.appendChild(tabs);
+    updateTabCounts(p);
+
+    const srcSec = document.createElement("section");
+    srcSec.id = "phPanelSources";
+    srcSec.className = "ph-sources";
+    srcSec.setAttribute("role", "tabpanel");
+    srcSec.setAttribute("aria-labelledby", "phTabSources");
+    srcSec.hidden = homeTab !== "sources";
+
     const sec = document.createElement("section");
     sec.className = "ph-chats";
-    sec.setAttribute("aria-labelledby", "phChatsTitle");
+    sec.id = "phPanelChats";
+    sec.setAttribute("role", "tabpanel");
+    sec.setAttribute("aria-labelledby", "phTabChats");
+    sec.hidden = homeTab !== "chats";
     sec.innerHTML = `<h2 id="phChatsTitle" class="ph-section">${icon("chat", 14)}<span></span></h2><div class="ph-list"></div>`;
     sec.querySelector(".ph-section span").textContent = t("Project chats");
     const list = sec.querySelector(".ph-list");
@@ -659,11 +717,39 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
       homeChats.items.forEach((s) => list.appendChild(sl.row(s, { container: homeEl, rerender: renderHome })));
     }
     homeEl.appendChild(sec);
+    homeEl.appendChild(srcSec);
+    if (homeTab === "sources") sources.render(srcSec, pid);
+    if (focusTab) homeEl.querySelector(`#${focusTab}`)?.focus({ preventScroll: true });
     if (focusHead) homeEl.querySelector("h1")?.focus({ preventScroll: true });
     if (focusOpts) homeEl.querySelector(".ph-more")?.focus({ preventScroll: true });
     if (focusSid) {
       const row = homeEl.querySelector(`.session-item[data-sid="${CSS.escape(focusSid)}"]`);
       (focusMore ? row?.querySelector(".session-more") : row?.querySelector(".session-open"))?.focus({ preventScroll: true });
+    }
+  }
+
+  function updateTabCounts(p) {
+    const c = homeEl.querySelector("#phTabChats .ph-tab-count");
+    if (c) c.textContent = String(Number(p.chat_count) || 0);
+    const s = homeEl.querySelector("#phTabSources .ph-tab-count");
+    if (s) s.textContent = String(sources.total(p.project_id) ?? "");
+  }
+
+  function selectTab(tab) {
+    homeTab = tab === "sources" ? "sources" : "chats";
+    const wasFocused = homeEl.contains(document.activeElement);
+    homeEl.querySelectorAll(".ph-tab").forEach((b) => {
+      const on = b.dataset.tab === homeTab;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+      if (on && wasFocused) b.focus({ preventScroll: true });
+    });
+    const chats = homeEl.querySelector("#phPanelChats");
+    const src = homeEl.querySelector("#phPanelSources");
+    if (chats) chats.hidden = homeTab !== "chats";
+    if (src) {
+      src.hidden = homeTab !== "sources";
+      if (homeTab === "sources") sources.render(src, state.viewProjectId);
     }
   }
 

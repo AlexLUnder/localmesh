@@ -577,6 +577,73 @@ with sync_playwright() as p:
     check(page.locator(f'#sessionList .proj-row[data-pid="{pid}"]').count() == 1, "the project is listed in the sidebar")
     check(page.locator("#projectChip .proj-chip").count() == 1, "the project home's composer carries the project chip")
 
+    # Sources (#153, step 5): the tab, an upload that is read, a scanned PDF that is not (with Replace / Remove),
+    # the Link folder dialog (Esc gives the focus back), and the tab at 411 px (no overflow, 44 px targets)
+    page.locator("#phTabSources").click()
+    page.wait_for_selector("#phPanelSources:not([hidden]) .src-upload", timeout=5000)
+    check(page.get_attribute("#phTabSources", "aria-selected") == "true" and page.locator("#phPanelChats").is_hidden(),
+          "Sources tab: selected, the chats panel hidden")
+    page.focus("#phTabSources")
+    page.keyboard.press("ArrowLeft")
+    check(page.evaluate("document.activeElement.id") == "phTabChats" and page.get_attribute("#phTabChats", "aria-selected") == "true",
+          "project tabs: the arrow keys move between them")
+    page.keyboard.press("ArrowRight")
+    page.wait_for_selector("#phPanelSources:not([hidden]) .src-upload", timeout=5000)
+    page.locator("#phPanelSources .src-file").set_input_files(
+        files=[{"name": "note-cucina.md", "mimeType": "text/markdown", "buffer": "Il piano di lavoro e in quarzo.".encode()}])
+    try:
+        page.wait_for_selector('#phPanelSources .src-row.src-ready', timeout=10000)
+        check(True, "Sources: an uploaded file is listed as Ready")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Sources: an uploaded file is listed as Ready ({exc})")
+    scanned = b""
+    try:
+        import io as _io
+
+        from pypdf import PdfWriter
+
+        _w = PdfWriter()
+        _w.add_blank_page(width=595, height=842)
+        _buf = _io.BytesIO()
+        _w.write(_buf)
+        scanned = _buf.getvalue()
+    except ImportError:
+        pass
+    if scanned:
+        page.locator("#phPanelSources .src-file").set_input_files(
+            files=[{"name": "planimetria.pdf", "mimeType": "application/pdf", "buffer": scanned}])
+        try:
+            page.wait_for_selector('#phPanelSources .src-row.src-unreadable [data-action="replace"]', timeout=10000)
+            check(True, "Sources: a scanned PDF is Unreadable, with Replace and Remove")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"Sources: a scanned PDF is Unreadable ({exc})")
+    srcs = page.evaluate(api_json, f"/api/projects/{pid}/sources")
+    states = sorted(x["state"] for x in srcs.get("sources", []))
+    check(states == (["ready", "unreadable"] if scanned else ["ready"]), f"Sources: the server agrees ({states})")
+    check(page.locator("#phTabSources .ph-tab-count").inner_text().strip() == str(len(states)), "Sources: the tab shows the count")
+    link_btn = page.locator("#phPanelSources .src-link")
+    link_btn.click()
+    page.wait_for_selector(".pdlg-link-folder", timeout=3000)
+    page.wait_for_timeout(100)
+    check(page.evaluate("!!document.activeElement.closest('.pdlg-link-folder')"), "Link folder dialog: it takes the focus")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg-link-folder").count() == 0
+          and page.evaluate("document.activeElement.classList.contains('src-link')"),
+          "Link folder dialog: Esc closes it and the focus goes back")
+    page.screenshot(path=f"{SHOTS}/project-sources.png")
+    page.set_viewport_size({"width": 411, "height": 880})
+    page.wait_for_timeout(400)
+    over = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+    small = page.evaluate("""[...document.querySelectorAll('#phPanelSources button, .ph-tab')]
+        .filter((b) => b.getClientRects().length).map((b) => b.getBoundingClientRect())
+        .filter((r) => r.height < 44 || r.width < 44).length""")
+    check(not over and small == 0, f"Sources at 411 px: no horizontal overflow, 44 px targets ({over}, {small} small)")
+    page.screenshot(path=f"{SHOTS}/project-sources-411.png")
+    page.set_viewport_size({"width": 1280, "height": 860})
+    page.wait_for_timeout(300)
+    page.locator("#phTabChats").click()
+
     # move a chat in from its ⋯ menu: it leaves "Chats without a project" and is listed in the project
     page.locator(f'#sessionList .session-item[data-sid="{move_sid}"] .session-more').click()
     page.locator('.session-menu-item[data-action="folder"]').click()
