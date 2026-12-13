@@ -64,9 +64,9 @@ owner goes under "For the owner" below, and work moves to the next issue.
 
 | Issue | Change | Status |
 |---|---|---|
-| #152 | Projects: instructions, chats, attachments, sources, media, agent results | steps 1-3 done (PRs #184-#186) |
-| #153 | Cited sources with openable excerpts; Context used panel | design done (PR #183) |
-| #154 | Export archive with manifest and hashes; restore tested on a second install | design done (PR #183) |
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results | steps 1-5 done (PRs #184-#186, #188, #189); step 8 (memory) to do |
+| #153 | Cited sources with openable excerpts; Context used panel | sources done (#188); step 6 (context capture) in progress |
+| #154 | Export archive with manifest and hashes; restore tested on a second install | step 9 (export) in progress |
 
 ## For the owner
 
@@ -86,6 +86,12 @@ Things only the owner can do; work does not wait for them.
   2026-12-13, before the 0.10.0 deploy; the only delete path is the chat's Delete with confirmation (or a direct
   API call with a token). If it was not deleted on purpose it is in the GPU node's backup
   `backups/pre-0.9.0c-*/sessions.db`; nothing was restored automatically.
+- Fold touch pass (PR #190) on the real phone: the "Auto" chip menu with the keyboard open (Model is now first,
+  the list fits above the composer), the + menu, a chat's ⋯ menu, Fold closed and opened; check Samsung Internet
+  and One UI zoom with `?debug=viewport`. Decide whether one of the two "Auto" entries (Model / Mode) should be
+  renamed.
+- Projects on the phone: the project home tabs (Chat, Media, Results, Sources), "Add to project" in the Library
+  viewer, "Make a variant" from a chat's ⋯ menu.
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
 
@@ -126,3 +132,12 @@ Things only the owner can do; work does not wait for them.
   Reviews found a move/delete race, and a silent double `project_id` between #185 and #186 that would have lost
   every first turn of a project chat; fixed before merge. Verified on the entry node: a project's instructions
   reached the model and were recorded with the answer (test project deleted). Backups `pre-0.10.0a/b-*`.
+
+- 2026-12-13: #152 steps 4-5 and a Fold touch pass landed: project sources with scoped search and source states
+  (#188; folders inside the data folder and links into it are refused), project items, variants, "Add to project"
+  and the Code agent filed in projects (#189; a Discard after Apply no longer rewrites the filed result, a variant
+  cut keeps files its turns mention), and the Fold pass (#190: menus fit between the top bar and the composer with
+  the keyboard open, Model first in the chip menu, nav hidden while typing and back after the field loses focus,
+  toasts under the top bar on touch layouts, new `scripts/ui_touch.py` in CI). The two project PRs met in one tab
+  bar (Chat, Media, Results, Sources). Verified on the GPU node: a project chat answered from an uploaded source,
+  a variant linked to its original (test project deleted with its chats). Backups `pre-0.10.0c-*` on both nodes.
