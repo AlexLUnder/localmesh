@@ -13,6 +13,7 @@
 //   elsewhere are filed with "Add to project" in the Library viewer; Results lists the Canvas work and the code agent
 //   runs filed in the project (kept across restarts). "Make a variant" copies a chat into its project.
 // * Step 9 (#154): "Export…" in a project's ⋯ menu and "Export" in its header (desktop) open export-dialog.js.
+// * Step 10 (#154): the Projects page's ⋯ → "Restore from archive…" opens restore-dialog.js.
 import { apiFetch, errorMessage, getToken } from "/assets/api.js";
 import { libFileUrl, libThumbUrl } from "/assets/library-media.js";
 import { t } from "/assets/i18n.js";
@@ -22,6 +23,7 @@ import { state } from "/assets/state.js";
 import { announce, trapFocus } from "/assets/layout.js";
 import { createProjectSources } from "/assets/project-sources.js";
 import { openExportDialog } from "/assets/export-dialog.js";
+import { openRestoreDialog } from "/assets/restore-dialog.js";
 
 /** The colours a project can have (storage/db.py PROJECT_COLORS), with their names for screen readers. */
 export const PROJECT_COLORS = [
@@ -626,7 +628,10 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     pageEl.innerHTML = `
       <header class="pp-head">
         <div class="pp-head-text"><h1 tabindex="-1"></h1><p class="pp-sub"></p></div>
-        <button class="pp-new btn-new-chat" type="button">${icon("plus", 15)}<span></span></button>
+        <div class="pp-head-actions">
+          <button class="pp-new btn-new-chat" type="button">${icon("plus", 15)}<span></span></button>
+          <button class="btn-ghost btn-icon pp-more" type="button" aria-haspopup="menu" aria-expanded="false">${icon("more", 18)}</button>
+        </div>
       </header>
       <input id="projectsSearch" class="search-input pp-search" type="search" />
       <div class="pp-grid"></div>
@@ -637,6 +642,13 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     const newBtn = pageEl.querySelector(".pp-new");
     newBtn.querySelector("span").textContent = t("New project");
     newBtn.addEventListener("click", () => newProjectDialog({ returnTo: newBtn }));
+    const more = pageEl.querySelector(".pp-more");
+    more.setAttribute("aria-label", t("More project actions"));
+    more.title = t("More project actions");
+    more.addEventListener("click", () => popupMenu(more, [
+      { id: "restore", ico: "upload", label: t("Restore from archive…"), keepFocus: true,
+        run: () => openRestoreDialog({ returnTo: more, openDialog, toast, onDone: () => refresh() }) },
+    ]));
     const search = pageEl.querySelector(".pp-search");
     search.placeholder = t("Search projects");
     search.setAttribute("aria-label", t("Search projects"));

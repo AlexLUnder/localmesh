@@ -11,8 +11,8 @@ import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
-const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat", export: "download" };
-const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Code agent", chat: "Answer", export: "Export" };
+const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat", export: "download", restore: "upload" };
+const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Code agent", chat: "Answer", export: "Export", restore: "Restore" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
   discarded: "Discarded", applied: "Applied", interrupted: "Interrupted", stop_requested: "Stop requested",
   stopped: "Stopped", stop_failed: "Stop failed", not_copied: "Done there, not copied", copying: "Copying" };

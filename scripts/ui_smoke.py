@@ -715,6 +715,7 @@ with sync_playwright() as p:
     page.locator(".project-home .ph-export").click()
     page.wait_for_selector('.pdlg-export [data-action="create"]', timeout=8000)
     page.locator('.pdlg-export [data-action="create"]').click()
+    export_zip = None
     try:
         page.wait_for_selector('.pdlg-export [data-action="download"]', timeout=20000)
         page.wait_for_timeout(300)  # the live region speaks after a short delay
@@ -727,6 +728,7 @@ with sync_playwright() as p:
             page.locator('.pdlg-export [data-action="download"]').click()
         name = dl.value.suggested_filename
         check(name.startswith("localmesh-smoke-project-") and name.endswith(".zip"), f"Export: Download saves {name}")
+        export_zip = dl.value.path()  # restored below, once its project is gone
     except Exception as exc:  # noqa: BLE001
         check(False, f"Export: the archive is made and downloaded ({exc})")
     jobs = page.evaluate(api_json, "/api/jobs").get("jobs", [])
@@ -934,6 +936,94 @@ with sync_playwright() as p:
                             " return m.state.newChatProject === null; })()"),
           "archiving a project takes the composer chip off it")
 
+    # Restore (#154, step 10): the Projects page's ⋯ → "Restore from archive…" (File → Check → Restore). The archive
+    # is the export made above, whose project was deleted since: the check adds it back, and a second check of the
+    # same archive finds everything already there ("Nothing to restore").
+    def open_restore():
+        page.locator("#projectsPage .pp-more").click()
+        page.locator('.session-menu-item[data-action="restore"]').click()
+        page.wait_for_selector(".pdlg-restore .rst-pick", timeout=5000)
+        page.wait_for_timeout(200)
+
+    try:
+        open_restore()
+        check(True, "Restore dialog: it opens from the Projects page's ⋯ menu")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Restore dialog: it opens from the Projects page's ⋯ menu ({exc})")
+    check(page.evaluate("document.activeElement.dataset.action") == "pick", "Restore dialog: the focus goes to Choose an archive")
+    check(page.locator(".pdlg-restore .rst-steps [aria-current=step]").count() == 1, "Restore dialog: the steps, the current one marked")
+    for _ in range(12):
+        page.keyboard.press("Tab")
+    check(page.evaluate("!!document.activeElement.closest('.pdlg-restore')"), "Restore dialog: Tab stays inside")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg-restore").count() == 0 and page.evaluate("document.activeElement.classList.contains('pp-more')"),
+          "Restore dialog: Esc closes it and the focus goes back to ⋯")
+    if export_zip:
+        open_restore()
+        page.set_input_files("#rstFile", export_zip)
+        try:
+            page.wait_for_selector(".pdlg-restore .rst-checks", timeout=20000)
+            check(True, "Restore: the archive is checked (dry run)")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"Restore: the archive is checked ({exc})")
+        page.wait_for_timeout(300)
+        go = page.locator('.pdlg-restore [data-action="restore"]')
+        check(page.locator(".pdlg-restore .rst-checks li").count() == 3 and page.locator(".pdlg-restore .rst-dry").count() == 1,
+              "Restore: the three checks and the dry-run note")
+        check(go.count() == 1 and go.is_enabled() and any(ch.isdigit() for ch in go.inner_text()),
+              f"Restore: 'Restore N items' is ready ({go.inner_text() if go.count() else ''})")
+        check(page.evaluate("document.activeElement.dataset.action") == "restore", "Restore: the focus goes to Restore")
+        for vw, vh in ((411, 880), (820, 900), (1440, 900)):
+            page.set_viewport_size({"width": vw, "height": vh})
+            page.wait_for_timeout(250)
+            over = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+            out = page.evaluate("""(() => { const r = document.querySelector('.pdlg-restore').getBoundingClientRect();
+                return r.left < 0 || r.right > window.innerWidth + 0.5; })()""")
+            small = page.evaluate("""[...document.querySelectorAll('.pdlg-restore button, .pdlg-restore .pdlg-choice')]
+                .filter((b) => b.getClientRects().length).map((b) => b.getBoundingClientRect())
+                .filter((r) => r.height < 44 || r.width < 44).length""")
+            check(not over and not out and small == 0,
+                  f"Restore dialog at {vw} px: no overflow, inside the screen, 44 px targets ({over}, {out}, {small} small)")
+            page.screenshot(path=f"{SHOTS}/restore-{vw}.png")
+        page.set_viewport_size({"width": 1280, "height": 860})
+        page.wait_for_timeout(200)
+        go.click()
+        try:
+            page.wait_for_selector(".pdlg-restore .exp-done", timeout=30000)
+            page.wait_for_timeout(300)
+            check(page.evaluate("document.activeElement.dataset.action") == "close", "Restore: done, the focus goes to Close")
+            live = page.inner_text("#liveRegion").lower()
+            check("restored" in live or "ripristinat" in live, "Restore: the result is announced in the live region")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"Restore: the archive is restored ({exc})")
+        names = [p.get("name") for p in page.evaluate(api_json, "/api/projects").get("projects", [])]
+        check("Smoke project" in names, f"Restore: the deleted project is back ({names})")
+        jobs = page.evaluate(api_json, "/api/jobs").get("jobs", [])
+        check(any(j.get("kind") == "restore" and j.get("status") == "completed" for j in jobs), "Restore: Activity lists the job")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        open_restore()
+        page.set_input_files("#rstFile", export_zip)
+        try:
+            page.wait_for_selector(".pdlg-restore .rst-checks", timeout=20000)
+            page.wait_for_timeout(200)
+            go = page.locator('.pdlg-restore [data-action="restore"]')
+            check(go.is_disabled() and page.locator(".pdlg-restore .rst-same").count() >= 1,
+                  "Restore again: everything is already here, 'Restore' is disabled")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"Restore again: the second check ({exc})")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        # leave the node as it was (the token run shares this data folder): the restored project goes again
+        restored = [p.get("project_id") for p in page.evaluate(api_json, "/api/projects").get("projects", [])
+                    if p.get("name") == "Smoke project"]
+        for rpid in restored:
+            page.evaluate("""async (url) => { await fetch(url, {method: 'DELETE', headers: {Authorization: 'Bearer '
+                + (localStorage.getItem('localmesh_token') || '')}}); }""", f"/api/projects/{rpid}?chats=keep")
+        names = [p.get("name") for p in page.evaluate(api_json, "/api/projects").get("projects", [])]
+        check("Smoke project" not in names, "Restore: the smoke leaves no restored project behind")
+
     # Items (#152, step 4): the project home's Media tab, "Add to project" in the Library viewer, unfiling, and a
     # chat's "Make a variant". The library item is seeded on disk (LOCALMESH_SMOKE_LIBRARY: the server's library
     # folder, e.g. ~/.localmesh/library of the CI runner); without it only the tabs are checked.
@@ -1105,6 +1195,16 @@ with sync_playwright() as p:
     check(page.locator(".pdlg-export").count() == 0 and page.locator("#systemModal.open").count() == 1
           and page.evaluate("document.activeElement.id") == "exportAllBtn",
           "Export everything: Esc closes only the dialog and the focus goes back to its button")
+    page.locator("#restoreBtn").click()
+    try:
+        page.wait_for_selector(".pdlg-restore .rst-pick", timeout=5000)
+        check(True, "Settings → Data: Restore… opens the restore dialog")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Settings → Data: Restore… opens the restore dialog ({exc})")
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(200)
+    check(page.locator(".pdlg-restore").count() == 0 and page.evaluate("document.activeElement.id") == "restoreBtn",
+          "Restore…: Esc closes only the dialog and the focus goes back to its button")
     page.keyboard.press("Escape")
     page.wait_for_timeout(200)
 
