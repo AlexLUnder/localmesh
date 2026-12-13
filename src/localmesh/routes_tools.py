@@ -17,12 +17,13 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool, ValidationError
 
 from localmesh import media_chat
-from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest
+from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest, ProjectItemRequest
 from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.mesh import forward as fwd_mod
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
+from localmesh.storage.db import ProjectNotFound
 from localmesh.storage.jobs import (JobFinished, LoggedJob, PhaseClock, StopMixin, job_state, kind_status,
                                     snapshot_from_row, stop_status)
 
@@ -310,11 +311,23 @@ def register(app, ctx) -> None:
 
     # -- library and jobs overview (the backend of the Activity and Library views) ----------------
     def _mark_chats(entries: list) -> None:
-        """session_exists on each entry made in a chat: "Open chat" says so when that chat was deleted."""
+        """session_exists on each entry made in a chat: "Open chat" says so when that chat was deleted. For the owner's
+        pages (not another node), also where each one is in a project (#152): `project_id`, the project of the chat it
+        was made in (derived), and `projects`, the ones it was filed in with "Add to project"."""
         alive = media_chat.existing_sessions(ctx.store, (e.get("session_id") for e in entries))
         for e in entries:
             if e.get("session_id"):
                 e["session_exists"] = e["session_id"] in alive
+        if ctx.store is None or ctx.request_origin() or not entries:
+            return
+        try:
+            of_chat = ctx.store.sessions_projects(e.get("session_id") for e in entries)
+            filed = ctx.store.projects_for_refs("media", (e.get("id") for e in entries))
+        except Exception:
+            return
+        for e in entries:
+            e["project_id"] = of_chat.get(e.get("session_id") or "")
+            e["projects"] = filed.get(e.get("id") or "", [])
 
     @app.get("/api/library")
     def library_list(kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
@@ -387,7 +400,133 @@ def register(app, ctx) -> None:
             ok = False
         if not ok:
             raise HTTPException(status_code=404, detail="No such item.")
+        if ctx.store is not None:  # its filings go with it (foreign keys are off: by hand)
+            ctx.store.delete_items_for_ref("media", item_id)
         return {"deleted": item_id}
+
+    # -- project items (#152, step 4): media, Canvas work and agent results of a project -----------------------
+    # Media and Canvas made in a project chat are derived (the library item's session_id, the messages' artifacts),
+    # so moving a chat moves them; anything else is filed explicitly (project_items). Same access as the projects:
+    # the main token or a full-scope device token (the scope middleware keeps peer and api tokens out); agent
+    # results, which hold code diffs, only for the callers that may see the agent runs (_require_admin).
+
+    def _items_store() -> Any:
+        if ctx.store is None:
+            raise HTTPException(status_code=404, detail="Session storage unavailable.")
+        return ctx.store
+
+    def _live_project(st: Any, project_id: str) -> dict:
+        proj = st.get_project(project_id)
+        if proj is None:
+            raise HTTPException(status_code=404, detail="Project not found.")
+        return proj
+
+    def _can_see_agent(request: Optional[Request]) -> bool:
+        try:
+            ctx._require_admin(request)
+        except HTTPException:
+            return False
+        return True
+
+    def _media_entry(meta: dict, *, filed: Optional[dict], derived: bool) -> dict:
+        return {"kind": "media", "ref": meta["id"], "item_ref": filed["item_ref"] if filed else None,
+                "derived": derived, "title": meta.get("prompt") or "", "created": meta.get("created"),
+                "variant_of": filed.get("variant_of") if filed else None, "item": meta}
+
+    def _agent_entry(row: dict) -> dict:
+        data = row.get("data") or {}
+        return {"kind": "agent", "ref": row["ref"], "item_ref": row["item_ref"], "derived": False,
+                "title": row.get("title") or data.get("task") or "", "created_at": row["created_at"],
+                "variant_of": row.get("variant_of"), "data": data}
+
+    def _project_items(st: Any, project_id: str, kind: str, request: Optional[Request]) -> list[dict]:
+        if kind == "media":
+            filed = {r["ref"]: r for r in st.list_project_items(project_id, "media")}
+            sids = set(st.project_session_ids(project_id))
+            metas = ctx.library.for_project(sids, set(filed))  # a filed item rotated out of the library is skipped
+            _mark_chats(metas)
+            return [_media_entry(m, filed=filed.get(m["id"]), derived=m.get("session_id") in sids) for m in metas]
+        if kind == "canvas":
+            derived = st.project_canvas(project_id)
+            seen = {e["ref"] for e in derived}
+            rows = [r for r in st.list_project_items(project_id, "canvas") if r["ref"] not in seen]
+            found = st.canvas_by_refs(r["ref"] for r in rows)
+            out = [{**e, "item_ref": None, "derived": True} for e in derived]
+            for r in rows:
+                if r["ref"] in found:
+                    out.append({**found[r["ref"]], "item_ref": r["item_ref"], "derived": False,
+                                "variant_of": r.get("variant_of")})
+            out.sort(key=lambda e: e.get("created_at") or "", reverse=True)
+            return out
+        if not _can_see_agent(request):
+            return []
+        return [_agent_entry(r) for r in st.list_project_items(project_id, "agent")]
+
+    @app.get("/api/projects/{project_id}/items")
+    def project_items(project_id: str, kind: str = "media", limit: int = 60, offset: int = 0,
+                      request: Request = None) -> dict:  # type: ignore[assignment]
+        """A project's media, Canvas work or agent results (`kind`), derived and filed, newest first, paginated
+        (`offset`, `next_offset`). `total` is the count of every page."""
+        if kind not in {"media", "canvas", "agent"}:
+            raise HTTPException(status_code=422, detail="kind must be media, canvas or agent.")
+        st = _items_store()
+        _live_project(st, project_id)
+        items = _project_items(st, project_id, kind, request)
+        start = max(0, int(offset))
+        size = max(1, min(int(limit), 200))
+        page = items[start:start + size]
+        nxt = start + size if start + size < len(items) else None
+        return {"items": page, "total": len(items), "next_offset": nxt}
+
+    @app.post("/api/projects/{project_id}/items")
+    def project_item_add(project_id: str, req: ProjectItemRequest,
+                         request: Request = None) -> dict:  # type: ignore[assignment]
+        """File an item in a project: a library item ("Add to project"), a Canvas artifact ("<message id>:<index>")
+        or a finished agent run (its summary, changed files and diff are kept, so it survives a restart)."""
+        st = _items_store()
+        proj = _live_project(st, project_id)
+        if proj.get("archived"):
+            raise HTTPException(status_code=409, detail="The project is archived: unarchive it first.")
+        kind, ref = req.kind, req.ref.strip()
+        title, data = "", None
+        if kind == "media":
+            try:
+                meta = ctx.library.get(ref)
+            except ctx.LibraryError:
+                meta = None
+            if meta is None:
+                raise HTTPException(status_code=404, detail="No such library item.")
+            title = (meta.get("prompt") or "")[:200]
+        elif kind == "canvas":
+            found = st.canvas_by_refs([ref])
+            if ref not in found:
+                raise HTTPException(status_code=404, detail="No such Canvas artifact.")
+            title = found[ref]["title"]
+        elif kind == "agent":
+            ctx._require_admin(request)
+            run = agent_runs.get(ref)
+            if run is None:
+                raise HTTPException(status_code=404, detail="No such agent run (runs are kept in memory until a restart: "
+                                    "file it before then).")
+            if run.status in {"pending", "running"}:
+                raise HTTPException(status_code=409, detail="The run is still going: it is filed once it stops.")
+            data = _agent_result(run)
+            title = run.task[:200]
+        else:
+            raise HTTPException(status_code=422, detail="kind must be media, canvas or agent.")
+        try:
+            row = st.add_project_item(project_id, kind, ref, title=title, variant_of=req.variant_of, data=data)
+        except ProjectNotFound:
+            raise HTTPException(status_code=404, detail="Project not found.") from None
+        return {"status": "ok", "item": row}
+
+    @app.delete("/api/projects/{project_id}/items/{item_ref}")
+    def project_item_delete(project_id: str, item_ref: str) -> dict:
+        """Unfile an item (the library item, the chat or the run itself is left alone). A derived item has no
+        item_ref: it leaves the project with its chat."""
+        if not _items_store().delete_project_item(project_id, item_ref):
+            raise HTTPException(status_code=404, detail="No such item in this project.")
+        return {"status": "ok", "item_ref": item_ref}
 
     @app.get("/api/jobs")
     def jobs_overview() -> dict:
@@ -668,6 +807,45 @@ def register(app, ctx) -> None:
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
 
+    #: an agent result kept in a project (#152): what the Results tab shows after a restart
+    _AGENT_DIFF_MAX = 200_000
+
+    def _agent_result(run: "AgentRun") -> dict:
+        snap = run.snapshot(with_diff=True)
+        diff = snap.get("diff") or ""
+        return {"task": run.task[:2000], "status": run.status, "summary": (run.summary or "")[:8000],
+                "error": (run.error or "")[:1000], "folder": snap.get("folder") or "", "steps": snap.get("steps", 0),
+                "elapsed_s": snap.get("elapsed_s", 0), "changed": (snap.get("changed") or [])[:500],
+                "diff": diff[:_AGENT_DIFF_MAX], "diff_truncated": len(diff) > _AGENT_DIFF_MAX,
+                "finished": run.finished or None}
+
+    def _file_agent_run(run: "AgentRun") -> None:
+        """File a stopped run in its project, once (when the run stops, or at Apply / Discard if that comes first,
+        while the diff is still there); a project deleted meanwhile just gets nothing."""
+        if ctx.store is None or not run.project_id:
+            return
+        with agent_lock:
+            if run.filed:
+                return
+            run.filed = True
+        try:
+            ctx.store.add_project_item(run.project_id, "agent", run.id, title=run.task[:200], data=_agent_result(run))
+        except ProjectNotFound:
+            pass
+        except Exception:  # never let the filing break the run's own state
+            import logging
+
+            logging.getLogger("localmesh.agent").exception("could not file agent run %s in project %s", run.id,
+                                                           run.project_id)
+
+    def _refile(run: "AgentRun") -> None:
+        """Apply / discard after the filing: the kept result says so."""
+        if ctx.store is not None:
+            try:
+                ctx.store.update_project_item_data("agent", run.id, {"status": run.status})
+            except Exception:
+                pass
+
     def _agent_get(run_id: str) -> "AgentRun":
         run = agent_runs.get(run_id)
         if run is None:
@@ -687,6 +865,13 @@ def register(app, ctx) -> None:
                     else "this machine does not have it. Run the agent on a Linux node.")
             raise HTTPException(status_code=400, detail="The agent runs commands only inside the Linux sandbox "
                                 f"(bubblewrap): {hint}")
+        project_id = (req.project_id or "").strip() or None
+        if project_id is not None:
+            proj = ctx.store.get_project(project_id) if ctx.store is not None else None
+            if proj is None:
+                raise HTTPException(status_code=404, detail="Project not found.")
+            if proj.get("archived"):
+                raise HTTPException(status_code=409, detail="The project is archived: unarchive it first.")
         with agent_lock:
             if any(r.status == "running" for r in agent_runs.values()):
                 raise HTTPException(status_code=409, detail="An agent run is already in progress.")
@@ -696,7 +881,7 @@ def register(app, ctx) -> None:
             except (WorkspaceError, OSError) as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             run = AgentRun(task=req.task, workspace=ws, chat=lambda m, t: {}, max_steps=req.max_steps,
-                           max_seconds=req.max_minutes * 60, id=run_id)
+                           max_seconds=req.max_minutes * 60, id=run_id, project_id=project_id)
             try:
                 run.chat = _agent_chat_for(run)
             except HTTPException:
@@ -706,7 +891,11 @@ def register(app, ctx) -> None:
             finished = [k for k, r in agent_runs.items() if r.status != "running"]
             for k in finished[: max(0, len(agent_runs) - 50)]:  # bounded history (a run keeps its whole log)
                 agent_runs.pop(k, None)
-        threading.Thread(target=run.run, daemon=True, name=f"agent-{run_id}").start()
+        def _go() -> None:
+            run.run()
+            _file_agent_run(run)
+
+        threading.Thread(target=_go, daemon=True, name=f"agent-{run_id}").start()
         return run.snapshot()
 
     @app.get("/api/agent/runs")
@@ -734,6 +923,7 @@ def register(app, ctx) -> None:
         run = _agent_get(run_id)
         if run.status not in {"done", "failed", "cancelled"}:
             raise HTTPException(status_code=409, detail=f"The run is {run.status}: apply it once it has stopped.")
+        _file_agent_run(run)  # before the workspace goes: the filed result keeps its diff
         try:
             applied = run.workspace.apply()
         except ApplyConflict as exc:
@@ -743,6 +933,7 @@ def register(app, ctx) -> None:
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         run.status = "applied"
         run.workspace.discard()
+        _refile(run)
         return {**run.snapshot(), "applied": applied}
 
     @app.post("/api/agent/runs/{run_id}/discard")
@@ -751,8 +942,10 @@ def register(app, ctx) -> None:
         run = _agent_get(run_id)
         if run.status == "running":
             raise HTTPException(status_code=409, detail="Cancel the run first.")
+        _file_agent_run(run)
         run.workspace.discard()
         run.status = "discarded"
+        _refile(run)
         return run.snapshot()
 
     @app.exception_handler(RequestValidationError)

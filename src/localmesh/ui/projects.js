@@ -8,7 +8,12 @@
 //   by default). On phones they are bottom sheets, elsewhere centred dialogs; Esc closes and the focus goes back.
 // * The composer's project chip: the next message of a new chat starts it inside the project; removing the chip
 //   starts a chat with no project. The top bar shows the open chat's project as a breadcrumb.
-import { apiFetch, errorMessage } from "/assets/api.js";
+// * Step 4: the project home's tabs (Chat · Media · Results, a side column of Media and Results cards on desktop).
+//   Media and Canvas work made in a project chat are derived on the server (they follow the chat); items made
+//   elsewhere are filed with "Add to project" in the Library viewer; Results lists the Canvas work and the code agent
+//   runs filed in the project (kept across restarts). "Make a variant" copies a chat into its project.
+import { apiFetch, errorMessage, getToken } from "/assets/api.js";
+import { libFileUrl, libThumbUrl } from "/assets/library-media.js";
 import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
@@ -27,6 +32,9 @@ export const PROJECT_COLORS = [
 const NAV_MAX = 4;
 const NAV_CHATS = 3;
 const NAME_MAX = 80;
+const SIDE_THUMBS = 4;
+const MEDIA_KIND_ICON = { image: "image", video: "film", music: "music", part: "cube" };
+const MEDIA_KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part" };
 
 /** The initial shown in a project's tile: the first letter or digit of its name. */
 export function projectInitial(name, fallback = "#") {
@@ -208,7 +216,8 @@ export function popupMenu(btn, items) {
  * `openSession(sid)`, `toast(text)`, `focusPrompt()`, `renderTopbar()`; `getSessionList()` gives sessions.js.
  * `onChatProject()` is called when the composer's chat may have moved in or out of a project (chatProject()).
  */
-export function initProjects({ appShell, newChat, openSession, toast, focusPrompt, renderTopbar, getSessionList, onChatProject }) {
+export function initProjects({ appShell, newChat, openSession, toast, focusPrompt, renderTopbar, getSessionList,
+  onChatProject, openLibraryItem = null }) {
   const homeEl = document.getElementById("projectHome");
   const pageEl = document.getElementById("projectsPage");
   const chipBox = document.getElementById("projectChip");
@@ -227,13 +236,18 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
   let navChats = { pid: null, items: [] }; // the expanded project's latest chats in the sidebar
   let homeChats = { pid: null, items: [], loading: false, error: "" };
   let loadSeq = 0;
-  let homeTab = "chats"; // the project home's tab: "chats" | "sources" (#153)
+  // the home's tabs (#152 step 4): what each one holds for the project shown
+  let homeTab = "chat"; // "chat" | "media" | "results" | "sources" (#153)
+  const emptyItems = () => ({ items: [], total: 0, loading: true, error: "" });
+  let homeItems = { pid: null, media: emptyItems(), results: emptyItems() };
+  let itemsSeq = 0;
+  const thumbs = new Map(); // library id -> thumbnail URL (object URLs with a token: revoked when the project changes)
   const sources = createProjectSources({
     toast, openDialog, popupMenu,
     onChange: (pid) => {
       // the tab's count follows the sources
       if (state.view !== "project" || state.viewProjectId !== pid) return;
-      const n = homeEl?.querySelector("#phTabSources .ph-tab-count");
+      const n = homeEl?.querySelector('.ph-tab[data-tab="sources"] .ph-tab-n');
       if (n) n.textContent = String(sources.total(pid) ?? "");
     },
   });
@@ -269,7 +283,9 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
       const want = [];
       if (pid && byId(pid)) want.push(fetchChats(pid, NAV_CHATS).then((items) => { navChats = { pid, items }; }));
       else navChats = { pid: null, items: [] };
-      if (state.view === "project" && state.viewProjectId) want.push(loadHomeChats(state.viewProjectId, false));
+      if (state.view === "project" && state.viewProjectId) {
+        want.push(loadHomeChats(state.viewProjectId, false), loadHomeItems(state.viewProjectId, false));
+      }
       await Promise.all(want.map((p) => p.catch(() => {})));
     } catch (_) {
       return;
@@ -292,6 +308,43 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
       if (homeChats.pid === pid) homeChats = { pid, items: [], loading: false, error: exc.message || "" };
     }
     if (draw && state.view === "project") renderHome();
+  }
+
+  async function fetchItems(pid, kind) {
+    const res = await apiFetch(`/api/projects/${encodeURIComponent(pid)}/items?${new URLSearchParams({ kind, limit: "200" })}`);
+    if (!res.ok) throw new Error(await errorMessage(res));
+    return res.json();
+  }
+
+  function dropThumbs() {
+    thumbs.forEach((u) => { if (u && u.startsWith("blob:")) URL.revokeObjectURL(u); });
+    thumbs.clear();
+  }
+
+  /** A project's media and results (Canvas work + code agent runs, newest first). */
+  async function loadHomeItems(pid, draw = true) {
+    const mine = ++itemsSeq;
+    if (homeItems.pid !== pid) {
+      dropThumbs();
+      homeItems = { pid, media: emptyItems(), results: emptyItems() };
+      if (draw) renderHome();
+    }
+    const [media, canvas, agent] = await Promise.allSettled([fetchItems(pid, "media"), fetchItems(pid, "canvas"), fetchItems(pid, "agent")]);
+    if (mine !== itemsSeq || homeItems.pid !== pid) return;
+    const fail = (r) => (r.status === "rejected" ? r.reason?.message || "error" : "");
+    homeItems.media = media.status === "fulfilled"
+      ? { items: media.value.items || [], total: media.value.total || 0, loading: false, error: "" }
+      : { items: [], total: 0, loading: false, error: fail(media) };
+    const res = [canvas, agent].filter((r) => r.status === "fulfilled").flatMap((r) => r.value.items || []);
+    const when = (i) => Date.parse(i.created_at || "") || 0;
+    res.sort((a, b) => when(b) - when(a));
+    homeItems.results = {
+      items: res,
+      total: [canvas, agent].reduce((n, r) => n + (r.status === "fulfilled" ? r.value.total || 0 : 0), 0),
+      loading: false,
+      error: canvas.status === "rejected" ? fail(canvas) : "",
+    };
+    if (draw && state.view === "project" && state.viewProjectId === pid) renderHome();
   }
 
   // ---- views ----
@@ -320,10 +373,11 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     if ((await newChat({ projectId: pid })) === false) return;
     setView("project", pid);
     if (!p) await refresh();
-    if (homeChats.pid !== pid) homeTab = "chats";
     homeChats = { pid, items: homeChats.pid === pid ? homeChats.items : [], loading: true, error: "" };
+    if (homeItems.pid !== pid) homeTab = "chat";
     renderHome();
     sources.load(pid);
+    loadHomeItems(pid);
     appShell.classList.remove("mobile-drawer-open");
     if (focus) requestAnimationFrame(() => homeEl.querySelector("h1")?.focus({ preventScroll: true }));
     await loadHomeChats(pid);
@@ -636,8 +690,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     const focusMore = keepFocus?.classList?.contains("session-more");
     const focusHead = keepFocus?.tagName === "H1";
     const focusOpts = keepFocus?.classList?.contains("ph-more");
-    const focusTab = keepFocus?.getAttribute?.("role") === "tab" ? keepFocus.id : null;
-    const srcPanel = homeEl.querySelector("#phPanelSources");
+    const srcPanel = homeEl.querySelector(".ph-panel-sources");
     if (srcPanel && keepFocus && srcPanel.contains(keepFocus) && homeTab === "sources" && homeEl.querySelector("h1")?.textContent === p?.name) {
       // the Sources panel redraws itself; the rest of the home stays as it is so the focus is not lost
       updateTabCounts(p);
@@ -663,72 +716,66 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     more.addEventListener("click", (e) => { e.stopPropagation(); projectMenu(more, p); });
     homeEl.appendChild(head);
 
-    // the tabs (#153): Chats · Sources, with their counts; arrows move between them (role="tablist")
-    const tabs = document.createElement("div");
-    tabs.className = "ph-tabs";
-    tabs.setAttribute("role", "tablist");
-    tabs.innerHTML = `<button id="phTabChats" class="ph-tab" type="button" role="tab" aria-controls="phPanelChats" data-tab="chats"><span></span> <span class="ph-tab-count"></span></button>
-      <button id="phTabSources" class="ph-tab" type="button" role="tab" aria-controls="phPanelSources" data-tab="sources"><span></span> <span class="ph-tab-count"></span></button>`;
-    tabs.setAttribute("aria-label", t("Project sections"));
-    tabs.querySelector("#phTabChats span").textContent = t("Chats");
-    tabs.querySelector("#phTabSources span").textContent = t("Sources");
-    const tabBtns = [...tabs.querySelectorAll(".ph-tab")];
-    tabBtns.forEach((b) => {
-      const on = b.dataset.tab === homeTab;
-      b.setAttribute("aria-selected", String(on));
-      b.tabIndex = on ? 0 : -1;
-      b.addEventListener("click", () => selectTab(b.dataset.tab));
-      b.addEventListener("keydown", (e) => {
-        const i = tabBtns.indexOf(b);
-        const to = e.key === "ArrowRight" ? tabBtns[(i + 1) % tabBtns.length]
-          : e.key === "ArrowLeft" ? tabBtns[(i - 1 + tabBtns.length) % tabBtns.length]
-            : e.key === "Home" ? tabBtns[0] : e.key === "End" ? tabBtns[tabBtns.length - 1] : null;
-        if (!to) return;
-        e.preventDefault();
-        selectTab(to.dataset.tab);
-      });
+    const focusTab = keepFocus?.getAttribute?.("role") === "tab" ? keepFocus.dataset.tab : null;
+    const focusKey = keepFocus?.dataset?.focusKey || null;
+
+    const grid = document.createElement("div");
+    grid.className = "ph-grid";
+    const main = document.createElement("div");
+    main.className = "ph-main";
+    grid.appendChild(main);
+
+    // tabs (WAI-ARIA tabs: arrows move between them, the panel follows)
+    const counts = { chat: Number(p.chat_count) || 0, media: homeItems.pid === pid ? homeItems.media.total : 0,
+      results: homeItems.pid === pid ? homeItems.results.total : 0, sources: sources.total(pid) ?? "" };
+    const tabs = [["chat", t("Chat")], ["media", t("Media")], ["results", t("Results")], ["sources", t("Sources")]];
+    const tablist = document.createElement("div");
+    tablist.className = "ph-tabs";
+    tablist.setAttribute("role", "tablist");
+    tablist.setAttribute("aria-label", t("Project sections"));
+    tabs.forEach(([key, label]) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "ph-tab";
+      b.id = `phTab-${key}`;
+      b.dataset.tab = key;
+      b.setAttribute("role", "tab");
+      b.setAttribute("aria-selected", String(homeTab === key));
+      b.setAttribute("aria-controls", "phPanel");
+      b.tabIndex = homeTab === key ? 0 : -1;
+      b.innerHTML = `<span></span><span class="ph-tab-n"></span>`;
+      b.firstChild.textContent = label;
+      b.querySelector(".ph-tab-n").textContent = String(counts[key]);
+      b.addEventListener("click", () => selectTab(key, true));
+      tablist.appendChild(b);
     });
-    homeEl.appendChild(tabs);
-    updateTabCounts(p);
+    tablist.addEventListener("keydown", (e) => {
+      const keys = tabs.map(([k]) => k);
+      const i = keys.indexOf(homeTab);
+      let next = null;
+      if (e.key === "ArrowRight") next = keys[(i + 1) % keys.length];
+      else if (e.key === "ArrowLeft") next = keys[(i - 1 + keys.length) % keys.length];
+      else if (e.key === "Home") next = keys[0];
+      else if (e.key === "End") next = keys[keys.length - 1];
+      if (next) { e.preventDefault(); selectTab(next, true); }
+    });
+    main.appendChild(tablist);
 
-    const srcSec = document.createElement("section");
-    srcSec.id = "phPanelSources";
-    srcSec.className = "ph-sources";
-    srcSec.setAttribute("role", "tabpanel");
-    srcSec.setAttribute("aria-labelledby", "phTabSources");
-    srcSec.hidden = homeTab !== "sources";
+    const panel = document.createElement("section");
+    panel.className = `ph-panel ph-panel-${homeTab}`;
+    panel.id = "phPanel";
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", `phTab-${homeTab}`);
+    main.appendChild(panel);
+    if (homeTab === "media") renderMediaPanel(panel, pid, p);
+    else if (homeTab === "results") renderResultsPanel(panel, pid, p);
+    else if (homeTab === "sources") { panel.classList.add("ph-sources"); sources.render(panel, pid); }
+    else renderChatPanel(panel, pid);
 
-    const sec = document.createElement("section");
-    sec.className = "ph-chats";
-    sec.id = "phPanelChats";
-    sec.setAttribute("role", "tabpanel");
-    sec.setAttribute("aria-labelledby", "phTabChats");
-    sec.hidden = homeTab !== "chats";
-    sec.innerHTML = `<h2 id="phChatsTitle" class="ph-section">${icon("chat", 14)}<span></span></h2><div class="ph-list"></div>`;
-    sec.querySelector(".ph-section span").textContent = t("Project chats");
-    const list = sec.querySelector(".ph-list");
-    if (homeChats.pid === pid && homeChats.loading && !homeChats.items.length) {
-      list.setAttribute("aria-busy", "true");
-      for (let i = 0; i < 3; i++) list.insertAdjacentHTML("beforeend", `<div class="ph-skel" aria-hidden="true"></div>`);
-    } else if (homeChats.error) {
-      list.innerHTML = `<p class="session-note"></p>`;
-      list.querySelector("p").textContent = `${t("Could not load the chats:")} ${homeChats.error}`;
-    } else if (!homeChats.items.length) {
-      const empty = document.createElement("div");
-      empty.className = "ph-empty";
-      empty.innerHTML = `<span class="ph-empty-ico">${icon("chat", 20)}</span><strong></strong><p></p>`;
-      empty.querySelector("strong").textContent = t("No chats yet");
-      empty.querySelector("p").textContent = t("Write below: the chat starts inside the project. Existing chats move in from their ⋯ menu.");
-      list.appendChild(empty);
-    } else {
-      const sl = getSessionList();
-      // keyed by the home itself (it stays in the page): sessions.js redraws it with the chat list
-      homeChats.items.forEach((s) => list.appendChild(sl.row(s, { container: homeEl, rerender: renderHome })));
-    }
-    homeEl.appendChild(sec);
-    homeEl.appendChild(srcSec);
-    if (homeTab === "sources") sources.render(srcSec, pid);
-    if (focusTab) homeEl.querySelector(`#${focusTab}`)?.focus({ preventScroll: true });
+    grid.appendChild(sideColumn(pid, p));
+    homeEl.appendChild(grid);
+    if (focusTab) homeEl.querySelector(`.ph-tab[data-tab="${focusTab}"]`)?.focus({ preventScroll: true });
+    if (focusKey) homeEl.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
     if (focusHead) homeEl.querySelector("h1")?.focus({ preventScroll: true });
     if (focusOpts) homeEl.querySelector(".ph-more")?.focus({ preventScroll: true });
     if (focusSid) {
@@ -737,29 +784,301 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     }
   }
 
-  function updateTabCounts(p) {
-    const c = homeEl.querySelector("#phTabChats .ph-tab-count");
-    if (c) c.textContent = String(Number(p.chat_count) || 0);
-    const s = homeEl.querySelector("#phTabSources .ph-tab-count");
-    if (s) s.textContent = String(sources.total(p.project_id) ?? "");
+  function selectTab(key, focus = false) {
+    homeTab = key;
+    renderHome();
+    if (focus) homeEl.querySelector(`.ph-tab[data-tab="${key}"]`)?.focus({ preventScroll: true });
   }
 
-  function selectTab(tab) {
-    homeTab = tab === "sources" ? "sources" : "chats";
-    const wasFocused = homeEl.contains(document.activeElement);
-    homeEl.querySelectorAll(".ph-tab").forEach((b) => {
-      const on = b.dataset.tab === homeTab;
-      b.setAttribute("aria-selected", String(on));
-      b.tabIndex = on ? 0 : -1;
-      if (on && wasFocused) b.focus({ preventScroll: true });
-    });
-    const chats = homeEl.querySelector("#phPanelChats");
-    const src = homeEl.querySelector("#phPanelSources");
-    if (chats) chats.hidden = homeTab !== "chats";
-    if (src) {
-      src.hidden = homeTab !== "sources";
-      if (homeTab === "sources") sources.render(src, state.viewProjectId);
+  function renderChatPanel(panel, pid) {
+    const list = document.createElement("div");
+    list.className = "ph-list";
+    panel.appendChild(list);
+    if (homeChats.pid === pid && homeChats.loading && !homeChats.items.length) {
+      list.setAttribute("aria-busy", "true");
+      for (let i = 0; i < 3; i++) list.insertAdjacentHTML("beforeend", `<div class="ph-skel" aria-hidden="true"></div>`);
+    } else if (homeChats.error) {
+      list.innerHTML = `<p class="session-note"></p>`;
+      list.querySelector("p").textContent = `${t("Could not load the chats:")} ${homeChats.error}`;
+    } else if (!homeChats.items.length) {
+      list.appendChild(emptyBox("chat", t("No chats yet"),
+        t("Write below: the chat starts inside the project. Existing chats move in from their ⋯ menu.")));
+    } else {
+      const sl = getSessionList();
+      // keyed by the home itself (it stays in the page): sessions.js redraws it with the chat list
+      homeChats.items.forEach((s) => list.appendChild(sl.row(s, { container: homeEl, rerender: renderHome })));
     }
+  }
+
+  function emptyBox(ico, title, text) {
+    const empty = document.createElement("div");
+    empty.className = "ph-empty";
+    empty.innerHTML = `<span class="ph-empty-ico">${icon(ico, 20)}</span><strong></strong><p></p>`;
+    empty.querySelector("strong").textContent = title;
+    empty.querySelector("p").textContent = text;
+    return empty;
+  }
+
+  function skeletons(box, n, cls = "ph-skel") {
+    box.setAttribute("aria-busy", "true");
+    for (let i = 0; i < n; i++) box.insertAdjacentHTML("beforeend", `<div class="${cls}" aria-hidden="true"></div>`);
+  }
+
+  /** The thumbnail of a library image: the server's small WebP, or the original without one. With a token every
+   * file goes through apiFetch (the token is only ever sent in a header). */
+  function fillThumb(img, item) {
+    const cached = thumbs.get(item.id);
+    if (cached) { img.src = cached; return; }
+    if (!getToken()) {
+      img.addEventListener("error", function once() { img.removeEventListener("error", once); img.src = libFileUrl(item, "image.png"); });
+      img.src = libThumbUrl(item);
+      thumbs.set(item.id, img.src);
+      return;
+    }
+    const pid = homeItems.pid;
+    const get = (url) => apiFetch(url).then((r) => (r.ok ? r.blob() : Promise.reject(new Error(String(r.status)))));
+    get(libThumbUrl(item)).catch(() => get(libFileUrl(item, "image.png"))).then((blob) => {
+      const u = URL.createObjectURL(blob);
+      if (homeItems.pid !== pid) { URL.revokeObjectURL(u); return; }
+      thumbs.set(item.id, u);
+      img.src = u;
+    }).catch(() => {});
+  }
+
+  /** A media tile: the thumbnail (or the kind's icon) opens the Library viewer. */
+  function mediaThumb(entry, { small = false } = {}) {
+    const item = entry.item;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `ph-thumb kind-${item.kind}${small ? " ph-thumb-sm" : ""}`;
+    b.dataset.focusKey = `${small ? "side" : "media"}:${item.id}`;
+    const label = item.prompt || t(MEDIA_KIND_LABEL[item.kind] || item.kind);
+    b.setAttribute("aria-label", `${t("Open")}: ${label}`);
+    b.innerHTML = `<span class="ph-thumb-ico" aria-hidden="true">${icon(MEDIA_KIND_ICON[item.kind] || "file", small ? 18 : 24)}</span>`;
+    if (item.kind === "image" && (item.files || []).includes("image.png")) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.decoding = "async";
+      img.loading = "lazy";
+      img.addEventListener("load", () => b.querySelector(".ph-thumb-ico")?.remove(), { once: true });
+      b.prepend(img);
+      fillThumb(img, item);
+    }
+    b.addEventListener("click", () => {
+      if (openLibraryItem) openLibraryItem(item, b);
+    });
+    return b;
+  }
+
+  function renderMediaPanel(panel, pid, p) {
+    const data = homeItems.pid === pid ? homeItems.media : emptyItems();
+    const grid = document.createElement("div");
+    grid.className = "ph-media";
+    panel.appendChild(grid);
+    if (data.loading && !data.items.length) { skeletons(grid, 4, "ph-skel ph-skel-tile"); return; }
+    if (data.error) {
+      grid.outerHTML = `<p class="session-note"></p>`;
+      panel.querySelector("p").textContent = `${t("Could not load the media:")} ${data.error}`;
+      return;
+    }
+    if (!data.items.length) {
+      grid.replaceWith(emptyBox("image", t("No media yet"),
+        t("Images, videos, music and parts made in this project's chats appear here. Add others from the Library with “Add to project”.")));
+      return;
+    }
+    data.items.forEach((entry) => {
+      const item = entry.item;
+      const tile = document.createElement("div");
+      tile.className = "ph-media-tile";
+      tile.appendChild(mediaThumb(entry));
+      const cap = document.createElement("div");
+      cap.className = "ph-media-cap";
+      cap.innerHTML = `<span class="ph-media-title" data-no-i18n></span><span class="ph-media-meta"></span>`;
+      cap.querySelector(".ph-media-title").textContent = item.prompt || item.id;
+      const meta = [t(MEDIA_KIND_LABEL[item.kind] || item.kind)];
+      if (!entry.derived) meta.push(t("Added to the project"));
+      cap.querySelector(".ph-media-meta").textContent = meta.join(" · ");
+      tile.appendChild(cap);
+      if (!entry.derived && entry.item_ref) tile.appendChild(unfileButton(pid, p, entry, item.prompt || item.id));
+      grid.appendChild(tile);
+    });
+  }
+
+  function unfileButton(pid, p, entry, label) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn-ghost btn-icon ph-unfile";
+    b.dataset.focusKey = `unfile:${entry.item_ref}`;
+    b.innerHTML = icon("x", 16);
+    b.setAttribute("aria-label", `${t("Remove from the project")}: ${label}`);
+    b.title = t("Remove from the project");
+    b.addEventListener("click", async () => {
+      try {
+        const res = await apiFetch(`/api/projects/${encodeURIComponent(pid)}/items/${encodeURIComponent(entry.item_ref)}`, { method: "DELETE" });
+        if (!res.ok) throw new Error(await errorMessage(res));
+        toast(`${t("Removed from")} ${p.name}`);
+        await loadHomeItems(pid);
+        homeEl.querySelector(`.ph-tab[data-tab="${homeTab}"]`)?.focus({ preventScroll: true });
+      } catch (exc) {
+        toast(`${t("Could not remove it:")} ${exc.message || ""}`);
+      }
+    });
+    return b;
+  }
+
+  const AGENT_STATUS = { done: "Done", failed: "Failed", cancelled: "Cancelled", applied: "Applied", discarded: "Discarded" };
+
+  function agentLine(entry) {
+    const d = entry.data || {};
+    const n = (d.changed || []).length;
+    return [n === 1 ? t("1 file changed") : t(`${n} files changed`), t(AGENT_STATUS[d.status] || d.status || "")].filter(Boolean).join(" · ");
+  }
+
+  function renderResultsPanel(panel, pid, p) {
+    const bar = document.createElement("div");
+    bar.className = "ph-results-bar";
+    const run = document.createElement("button");
+    run.type = "button";
+    run.className = "btn-ghost ph-newrun";
+    run.dataset.focusKey = "newrun";
+    run.innerHTML = `${icon("terminal", 15)}<span></span>`;
+    run.querySelector("span").textContent = t("New code agent run");
+    run.disabled = Boolean(p.archived);
+    run.addEventListener("click", () => window.dispatchEvent(new CustomEvent("lm:open-code-agent", { detail: { projectId: pid } })));
+    bar.appendChild(run);
+    panel.appendChild(bar);
+    const list = document.createElement("div");
+    list.className = "ph-results";
+    panel.appendChild(list);
+    const data = homeItems.pid === pid ? homeItems.results : emptyItems();
+    if (data.loading && !data.items.length) { skeletons(list, 2); return; }
+    if (data.error) {
+      list.innerHTML = `<p class="session-note"></p>`;
+      list.querySelector("p").textContent = `${t("Could not load the results:")} ${data.error}`;
+      return;
+    }
+    if (!data.items.length) {
+      list.appendChild(emptyBox("layout", t("No results yet"),
+        t("Canvas work made in this project's chats and the code agent runs filed here appear here.")));
+      return;
+    }
+    data.items.forEach((entry) => list.appendChild(entry.kind === "agent" ? agentRow(pid, p, entry) : canvasRow(pid, p, entry)));
+  }
+
+  function canvasRow(pid, p, entry) {
+    const row = document.createElement("div");
+    row.className = "ph-result";
+    row.innerHTML = `<span class="ph-result-ico" aria-hidden="true">${icon("layout", 16)}</span>
+      <button type="button" class="ph-result-open"><span class="ph-result-title"></span><span class="ph-result-meta"></span></button>`;
+    const open = row.querySelector(".ph-result-open");
+    open.dataset.focusKey = `canvas:${entry.ref}`;
+    row.querySelector(".ph-result-title").textContent = `${t("Canvas")} · ${entry.title || t("Untitled")}`;
+    row.querySelector(".ph-result-meta").textContent = `${t("In the chat")} ${entry.session_title || ""}${entry.derived ? "" : ` · ${t("Added to the project")}`}`;
+    open.setAttribute("aria-label", `${t("Open the chat of")} ${entry.title || t("Untitled")}`);
+    open.addEventListener("click", () => openSession(entry.session_id));
+    if (!entry.derived && entry.item_ref) row.appendChild(unfileButton(pid, p, entry, entry.title || ""));
+    return row;
+  }
+
+  function agentRow(pid, p, entry) {
+    const d = entry.data || {};
+    const row = document.createElement("div");
+    row.className = "ph-result ph-result-agent";
+    const det = document.createElement("details");
+    det.className = "ph-result-det";
+    det.innerHTML = `<summary data-focus-key="agent:${escapeHtml(entry.item_ref || entry.ref)}"><span class="ph-result-ico" aria-hidden="true">${icon("terminal", 16)}</span>
+      <span class="ph-result-text"><span class="ph-result-title"></span><span class="ph-result-meta"></span></span></summary>
+      <div class="ph-result-body"><p class="ph-result-sum"></p><ul class="ph-result-files"></ul><pre class="agent-diff"></pre></div>`;
+    det.querySelector(".ph-result-title").textContent = `${t("Code agent")} · «${entry.title || d.task || ""}»`;
+    det.querySelector(".ph-result-meta").textContent = agentLine(entry);
+    det.querySelector(".ph-result-sum").textContent = d.summary || d.error || "";
+    const ul = det.querySelector(".ph-result-files");
+    (d.changed || []).slice(0, 50).forEach((f) => {
+      const li = document.createElement("li");
+      li.textContent = `${f.path} (${t(f.kind || "")})`;
+      ul.appendChild(li);
+    });
+    if (!ul.children.length) ul.remove();
+    const pre = det.querySelector("pre");
+    pre.textContent = d.diff ? d.diff + (d.diff_truncated ? `\n… ${t("diff cut here")}` : "") : "";
+    if (!d.diff) pre.remove();
+    row.appendChild(det);
+    if (entry.item_ref) row.appendChild(unfileButton(pid, p, entry, entry.title || ""));
+    return row;
+  }
+
+  /** Desktop: the Media and Results cards beside the chats (CSS shows them from 1024 px). */
+  function sideColumn(pid, p) {
+    const side = document.createElement("aside");
+    side.className = "ph-side";
+    side.setAttribute("aria-label", t("Project summary"));
+    const media = homeItems.pid === pid ? homeItems.media : emptyItems();
+    const results = homeItems.pid === pid ? homeItems.results : emptyItems();
+    const card = (key, ico, title, n) => {
+      const c = document.createElement("section");
+      c.className = `ph-card ph-card-${key}`;
+      c.innerHTML = `<div class="ph-card-head"><h2>${icon(ico, 15)}<span></span></h2><button type="button" class="ph-card-all"></button></div><div class="ph-card-body"></div>`;
+      c.querySelector("h2 span").textContent = title;
+      const all = c.querySelector(".ph-card-all");
+      all.dataset.focusKey = `all:${key}`;
+      all.textContent = `${t("All")} (${n})`;
+      all.setAttribute("aria-label", `${t("All")} ${title} (${n})`);
+      all.addEventListener("click", () => selectTab(key, true));
+      return c;
+    };
+    const mc = card("media", "image", t("Media"), media.total);
+    const mb = mc.querySelector(".ph-card-body");
+    if (media.loading && !media.items.length) skeletons(mb, 1);
+    else if (!media.items.length) mb.innerHTML = `<p class="ph-card-empty"></p>`, mb.querySelector("p").textContent = t("No media yet");
+    else {
+      const row = document.createElement("div");
+      row.className = "ph-card-thumbs";
+      media.items.slice(0, SIDE_THUMBS).forEach((e) => row.appendChild(mediaThumb(e, { small: true })));
+      mb.appendChild(row);
+    }
+    side.appendChild(mc);
+    const rc = card("results", "terminal", t("Results"), results.total);
+    const rb = rc.querySelector(".ph-card-body");
+    if (results.loading && !results.items.length) skeletons(rb, 1);
+    else if (!results.items.length) rb.innerHTML = `<p class="ph-card-empty"></p>`, rb.querySelector("p").textContent = t("No results yet");
+    else {
+      results.items.slice(0, 3).forEach((e) => {
+        const line = document.createElement("p");
+        line.className = "ph-card-line";
+        line.textContent = e.kind === "agent"
+          ? `${t("Code agent")} · «${e.title || ""}» · ${agentLine(e)}`
+          : `${t("Canvas")} · ${e.title || t("Untitled")}`;
+        rb.appendChild(line);
+      });
+    }
+    side.appendChild(rc);
+    return side;
+  }
+
+  // ---- variants ----
+  /** "Make a variant" (a chat's ⋯ menu): the chat copied into the same project, linked to the original, opened. */
+  async function makeVariant(s) {
+    try {
+      const res = await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}/variant`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: `${s.title} (${t("variant")})`.slice(0, 64) }),
+      });
+      if (!res.ok) throw new Error(await errorMessage(res));
+      const v = (await res.json()).session;
+      await openSession(v.session_id);
+      toast(`${t("Variant created:")} ${v.title}`);
+      await getSessionList()?.load();
+    } catch (exc) {
+      toast(`${t("Could not make the variant:")} ${exc.message || ""}`);
+    }
+  }
+
+  function updateTabCounts(p) {
+    const c = homeEl.querySelector('.ph-tab[data-tab="chat"] .ph-tab-n');
+    if (c) c.textContent = String(Number(p.chat_count) || 0);
+    const n = homeEl.querySelector('.ph-tab[data-tab="sources"] .ph-tab-n');
+    if (n) n.textContent = String(sources.total(p.project_id) ?? "");
   }
 
   // ---- project actions ----
@@ -1047,9 +1366,14 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
   }
 
   window.addEventListener("lm:projects-changed", () => refresh());
+  // "Add to project" in the Library viewer, a code agent run filed: the open home re-reads its items
+  window.addEventListener("lm:project-items-changed", (e) => {
+    const pid = e.detail?.projectId;
+    if (state.view === "project" && state.viewProjectId && (!pid || pid === state.viewProjectId)) loadHomeItems(state.viewProjectId);
+  });
 
   return {
-    refresh, renderNav, openList, openProject, moveChat, newProjectDialog,
+    refresh, renderNav, openList, openProject, moveChat, newProjectDialog, makeVariant,
     onNewChat, onChatOpened, onEmptyState, pendingProject, settled, confirm,
     topbarTitle, renderChip, renderCrumb, byId, chatProject,
   };

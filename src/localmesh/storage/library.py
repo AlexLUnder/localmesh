@@ -24,7 +24,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 KINDS = ("image", "video", "part", "music")
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -123,7 +123,18 @@ class MediaLibrary:
     def list(self, *, kind: Optional[str] = None, session_id: Optional[str] = None, limit: int = 60,
              before: Optional[float] = None) -> list[dict]:
         """Newest first; `before` (a created timestamp) pages backwards."""
-        items = []
+        return self.select(kind=kind, session_id=session_id, before=before)[: max(1, min(limit, 500))]
+
+    def for_project(self, session_ids: "set[str]", item_ids: "set[str]") -> List[dict]:
+        """A project's media (#152): the items made in one of its chats, plus the items filed in it, newest first."""
+        if not session_ids and not item_ids:
+            return []
+        return self.select(match=lambda m: m.get("session_id") in session_ids or m.get("id") in item_ids)
+
+    def select(self, *, kind: Optional[str] = None, session_id: Optional[str] = None,
+               before: Optional[float] = None, match: Any = None) -> List[dict]:
+        """Every item that passes the filters, newest first (no limit)."""
+        items: List[dict] = []
         if not self.root.is_dir():
             return items
         for d in self.root.iterdir():
@@ -138,9 +149,11 @@ class MediaLibrary:
                 continue
             if before is not None and meta.get("created", 0) >= before:
                 continue
+            if match is not None and not match(meta):
+                continue
             items.append(meta)
         items.sort(key=lambda m: m.get("created", 0), reverse=True)
-        return items[: max(1, min(limit, 500))]
+        return items
 
     def get(self, item_id: str) -> Optional[dict]:
         return self._read_meta(self._dir(item_id))

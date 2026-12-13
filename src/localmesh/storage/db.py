@@ -16,7 +16,9 @@ from localmesh.runtime.downloader import default_localmesh_dir
 
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 #: 1: sessions.pinned/archived, FTS5 indexes over messages and titles (backfilled once)
-#: 2: projects (#152, 0.10.0): the projects table and sessions.project_id (NULL = no project), message_context
+#: 2: projects (#152, 0.10.0): the projects table and sessions.project_id (NULL = no project), message_context;
+#:    then (step 4) sessions.variant_of and project_items. Every version-2 step is checked on every open (the no-FTS5
+#:    path sets user_version back to 0), so new tables and columns join version 2 without a new number.
 _SCHEMA_VERSION = 2
 #: the version from which the FTS indexes exist and hold every row (no backfill needed)
 _FTS_VERSION = 1
@@ -94,6 +96,10 @@ def default_db_path() -> Path:
 
 #: put a chat being created into a project (#152), only if the project is live: one that was deleted or archived
 #: meanwhile gives a chat with no project (never a dead link, never a chat hidden in an archived project)
+#: the message id of a filed Canvas item (its ref is "<message id>:<artifact index>")
+_CANVAS_MSG = "CAST(substr(ref, 1, instr(ref, ':') - 1) AS INTEGER)"
+#: what a project can hold explicitly (project_items.kind)
+PROJECT_ITEM_KINDS = ("media", "canvas", "agent")
 _SET_LIVE_PROJECT = ("UPDATE sessions SET project_id = ? WHERE session_id = ?"
                      " AND EXISTS (SELECT 1 FROM projects WHERE project_id = ? AND archived = 0)")
 
@@ -164,6 +170,14 @@ class SessionStore:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column" not in str(exc).lower():
                             raise
+                if "variant_of" not in columns:
+                    # version 2 (#152, step 4): the chat this one is a variant of (its session_id), NULL otherwise.
+                    # Deleting the original keeps the variant: the link is only read, never followed by a delete.
+                    try:
+                        conn.execute("ALTER TABLE sessions ADD COLUMN variant_of TEXT")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
                 if "project_id" not in columns:
                     # version 2 (#152): the chat's project, NULL = no project. Every existing chat stays NULL, no
                     # row is rewritten. Checked on every open, not only below version 2: the no-FTS5 path sets
@@ -228,6 +242,28 @@ class SessionStore:
                     )"""
                 )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_psources_project ON project_sources (project_id)")
+                # version 2 (#152, step 4): what is filed in a project explicitly. Media and Canvas made in a
+                # project chat are derived (library session_id, the messages' artifacts) and get no row here; an
+                # item filed from elsewhere ("Add to project"), and agent results, do. `data_json`: what the item
+                # needs to be shown after a restart (an agent run's summary, changed files and diff). Rows are
+                # deleted by hand with their project, message or library item (foreign keys are off).
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS project_items (
+                        item_ref     TEXT PRIMARY KEY,
+                        project_id   TEXT NOT NULL,
+                        kind         TEXT NOT NULL,
+                        ref          TEXT NOT NULL,
+                        title        TEXT NOT NULL DEFAULT '',
+                        variant_of   TEXT,
+                        data_json    TEXT NOT NULL DEFAULT '{}',
+                        created_at   TEXT NOT NULL
+                    )"""
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_pitems_project ON project_items (project_id, kind)")
+                conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_pitems_unique ON project_items (project_id, kind, ref)"
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_pitems_ref ON project_items (kind, ref)")
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if self._fts5_available(conn):
                     self._ensure_fts(conn, backfill=version < _FTS_VERSION)
@@ -379,6 +415,7 @@ class SessionStore:
         """Delete these messages and their saved context (foreign keys are off: nothing cascades)."""
         rows = [(i,) for i in ids]
         conn.executemany("DELETE FROM message_context WHERE message_id = ?", rows)
+        conn.executemany(f"DELETE FROM project_items WHERE kind = 'canvas' AND {_CANVAS_MSG} = ?", rows)
         conn.executemany("DELETE FROM messages WHERE id = ?", rows)
 
     def can_replace_last(self, session_id: str, prompt: str) -> bool:
@@ -529,7 +566,7 @@ class SessionStore:
             rows = conn.execute(
                 f"""
                 SELECT s.session_id, s.title, s.profile, s.compacted_turns, s.updated_at, s.pinned, s.archived,
-                       s.model_pref, s.project_id,
+                       s.model_pref, s.project_id, s.variant_of,
                        (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count
                 FROM sessions s
                 WHERE {' AND '.join(where)}
@@ -875,6 +912,11 @@ class SessionStore:
                     (project_id,),
                 )
                 conn.execute(
+                    f"DELETE FROM project_items WHERE kind = 'canvas' AND {_CANVAS_MSG} IN (SELECT m.id FROM"
+                    " messages m JOIN sessions s ON s.session_id = m.session_id WHERE s.project_id = ?)",
+                    (project_id,),
+                )
+                conn.execute(
                     "DELETE FROM messages WHERE session_id IN (SELECT session_id FROM sessions WHERE project_id = ?)",
                     (project_id,),
                 )
@@ -882,6 +924,7 @@ class SessionStore:
             else:
                 conn.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM project_sources WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM project_items WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
         for sid in deleted:
             target_dir = self.uploads_dir / self._safe_session_key(sid)
@@ -957,14 +1000,21 @@ class SessionStore:
             if not s_row:
                 return None
             m_rows = conn.execute(
-                "SELECT role, content, telemetry_json, artifacts_json, created_at FROM messages WHERE session_id = ? ORDER BY id ASC",
+                "SELECT id, role, content, telemetry_json, artifacts_json, created_at FROM messages WHERE session_id = ?"
+                " ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
+            original = None
+            if s_row["variant_of"]:
+                original = conn.execute(
+                    "SELECT title FROM sessions WHERE session_id = ?", (s_row["variant_of"],)
+                ).fetchone()
 
         messages = []
         for m in m_rows:
             messages.append(
                 {
+                    "id": m["id"],
                     "role": m["role"],
                     "content": m["content"],
                     "telemetry": json.loads(m["telemetry_json"] or "{}"),
@@ -974,7 +1024,231 @@ class SessionStore:
             )
         result = dict(s_row)
         result["messages"] = messages
+        # the original of a variant: its title, or None when it was deleted (the variant stays, D9)
+        result["variant_of_title"] = original[0] if original else None
         return result
+
+    # ---- variants and project items (#152, step 4) ----
+
+    def create_variant(self, session_id: str, *, up_to_message_id: Optional[int] = None,
+                       title: Optional[str] = None) -> Optional[dict]:
+        """Copy a chat (up to and including `up_to_message_id`, or all of it) into a new chat in the same project,
+        with `variant_of` set to the original. Messages keep their text, telemetry and Canvas artifacts; their saved
+        context is copied with them. One transaction. None if the chat does not exist; ValueError when the
+        message is not one of this chat's. The caller copies the attachments (copy_session_files)."""
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            src = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            if src is None:
+                return None
+            q = "SELECT * FROM messages WHERE session_id = ?"
+            params: list = [session_id]
+            if up_to_message_id is not None:
+                if conn.execute("SELECT 1 FROM messages WHERE id = ? AND session_id = ?",
+                                (up_to_message_id, session_id)).fetchone() is None:
+                    raise ValueError("That message is not in this chat.")
+                q += " AND id <= ?"
+                params.append(int(up_to_message_id))
+            msgs = conn.execute(q + " ORDER BY id", params).fetchall()
+            while True:
+                new_id = "v_" + secrets.token_hex(8)
+                if conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (new_id,)).fetchone() is None:
+                    break
+            new_title = clean_title(title or "")[:64] or f"{src['title']} (variant)"[:64]
+            # the project only if it is still there (a dangling link stays behind: the variant has no project)
+            pid = src["project_id"]
+            if pid and conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (pid,)).fetchone() is None:
+                pid = None
+            conn.execute(
+                "INSERT INTO sessions (session_id, title, profile, compacted_turns, compacted_summary, created_at,"
+                " updated_at, model_pref, project_id, variant_of) VALUES (?, ?, ?, 0, '', ?, ?, ?, ?, ?)",
+                (new_id, new_title, src["profile"], now, now, src["model_pref"], pid, session_id),
+            )
+            for m in msgs:
+                mid = conn.execute(
+                    "INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (new_id, m["role"], m["content"], m["telemetry_json"], m["artifacts_json"], m["created_at"]),
+                ).lastrowid
+                conn.execute(
+                    "INSERT INTO message_context (message_id, ord, kind, status, cite_n, ref, label, chunk_index,"
+                    " excerpt, content_hash, detail, tokens) SELECT ?, ord, kind, status, cite_n, ref, label,"
+                    " chunk_index, excerpt, content_hash, detail, tokens FROM message_context WHERE message_id = ?",
+                    (mid, m["id"]),
+                )
+            row = conn.execute(
+                "SELECT session_id, title, profile, updated_at, pinned, archived, model_pref, project_id, variant_of"
+                " FROM sessions WHERE session_id = ?", (new_id,)
+            ).fetchone()
+        out = dict(row)
+        out["message_count"] = len(msgs)
+        return out
+
+    def copy_session_files(self, src_session: str, dst_session: str) -> int:
+        """Copy a chat's attachments to another chat (a variant keeps what its original was given)."""
+        src = self.uploads_dir / self._safe_session_key(src_session)
+        if not src.is_dir():
+            return 0
+        dst = self.uploads_dir / self._safe_session_key(dst_session)
+        dst.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for f in src.iterdir():
+            if f.is_file():
+                shutil.copyfile(f, dst / f.name)
+                n += 1
+        return n
+
+    def project_session_ids(self, project_id: str) -> list[str]:
+        """The chats of a project (archived ones included: their media still belong to it)."""
+        with self._connect() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT session_id FROM sessions WHERE project_id = ?", (project_id,)).fetchall()]
+
+    def sessions_projects(self, session_ids: Iterable[str]) -> dict[str, str]:
+        """session_id -> project_id for those of these chats that are in a live project."""
+        ids = list(dict.fromkeys(s for s in session_ids if s))
+        out: dict[str, str] = {}
+        with self._connect() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows = conn.execute(
+                    "SELECT s.session_id, s.project_id FROM sessions s JOIN projects p ON p.project_id = s.project_id"
+                    f" WHERE s.session_id IN ({','.join('?' * len(chunk))})", chunk
+                ).fetchall()
+                out.update({r[0]: r[1] for r in rows})
+        return out
+
+    def project_canvas(self, project_id: str) -> list[dict]:
+        """The Canvas work derived from the project's chats: one entry per artifact of their messages, newest
+        first (ref "<message id>:<index>"; the content stays in the chat)."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT m.id, m.session_id, m.artifacts_json, m.created_at, s.title AS session_title FROM messages m"
+                " JOIN sessions s ON s.session_id = m.session_id WHERE s.project_id = ? AND m.artifacts_json != '[]'"
+                " ORDER BY m.id DESC", (project_id,)
+            ).fetchall()
+        return self._canvas_entries(rows)
+
+    @staticmethod
+    def _canvas_entries(rows: Iterable[sqlite3.Row]) -> list[dict]:
+        out = []
+        for r in rows:
+            try:
+                arts = json.loads(r["artifacts_json"] or "[]")
+            except ValueError:
+                continue
+            for idx, a in enumerate(arts if isinstance(arts, list) else []):
+                if not isinstance(a, dict):
+                    continue
+                out.append({
+                    "kind": "canvas", "ref": f"{r['id']}:{idx}", "title": str(a.get("title") or a.get("filename") or ""),
+                    "artifact_kind": str(a.get("kind") or ""), "session_id": r["session_id"],
+                    "session_title": r["session_title"], "created_at": r["created_at"],
+                })
+        return out
+
+    def canvas_by_refs(self, refs: Iterable[str]) -> dict[str, dict]:
+        """The Canvas entries of these refs ("<message id>:<index>") that still exist."""
+        wanted = {r for r in refs if r}
+        mids = sorted({int(r.split(":", 1)[0]) for r in wanted if r.split(":", 1)[0].isdigit()})
+        if not mids:
+            return {}
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT m.id, m.session_id, m.artifacts_json, m.created_at, s.title AS session_title FROM messages m"
+                f" JOIN sessions s ON s.session_id = m.session_id WHERE m.id IN ({','.join('?' * len(mids))})", mids
+            ).fetchall()
+        return {e["ref"]: e for e in self._canvas_entries(rows) if e["ref"] in wanted}
+
+    def list_project_items(self, project_id: str, kind: Optional[str] = None) -> list[dict]:
+        """The items filed in a project explicitly, newest first (data_json decoded as `data`)."""
+        q = "SELECT * FROM project_items WHERE project_id = ?"
+        params: list = [project_id]
+        if kind:
+            q += " AND kind = ?"
+            params.append(kind)
+        with self._connect() as conn:
+            rows = conn.execute(q + " ORDER BY created_at DESC, item_ref DESC", params).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            try:
+                d["data"] = json.loads(d.pop("data_json") or "{}")
+            except ValueError:
+                d["data"] = {}
+            out.append(d)
+        return out
+
+    def add_project_item(self, project_id: str, kind: str, ref: str, *, title: str = "",
+                         variant_of: Optional[str] = None, data: Optional[dict] = None) -> dict:
+        """File an item in a project; filing the same (kind, ref) again updates its title and data and keeps its
+        item_ref. ProjectNotFound for a project that does not exist."""
+        if kind not in PROJECT_ITEM_KINDS:
+            raise ValueError(f"Unknown item kind {kind!r}.")
+        now = self._now()
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone() is None:
+                raise ProjectNotFound(project_id)
+            row = conn.execute("SELECT item_ref FROM project_items WHERE project_id = ? AND kind = ? AND ref = ?",
+                               (project_id, kind, ref)).fetchone()
+            payload = json.dumps(data or {}, ensure_ascii=False)
+            if row:
+                item_ref = row[0]
+                conn.execute("UPDATE project_items SET title = ?, data_json = ? WHERE item_ref = ?",
+                             (title[:200], payload, item_ref))
+            else:
+                item_ref = "pi_" + secrets.token_hex(8)
+                conn.execute(
+                    "INSERT INTO project_items (item_ref, project_id, kind, ref, title, variant_of, data_json,"
+                    " created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (item_ref, project_id, kind, ref, title[:200], variant_of, payload, now),
+                )
+            conn.execute("UPDATE projects SET updated_at = ? WHERE project_id = ?", (now, project_id))
+        return next(i for i in self.list_project_items(project_id, kind) if i["item_ref"] == item_ref)
+
+    def update_project_item_data(self, kind: str, ref: str, data: dict) -> int:
+        """Merge `data` into every filing of (kind, ref) (an agent run applied or discarded after it was filed)."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute("SELECT item_ref, data_json FROM project_items WHERE kind = ? AND ref = ?",
+                                (kind, ref)).fetchall()
+            for r in rows:
+                try:
+                    cur = json.loads(r[1] or "{}")
+                except ValueError:
+                    cur = {}
+                cur.update(data)
+                conn.execute("UPDATE project_items SET data_json = ? WHERE item_ref = ?",
+                             (json.dumps(cur, ensure_ascii=False), r[0]))
+        return len(rows)
+
+    def delete_project_item(self, project_id: str, item_ref: str) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM project_items WHERE project_id = ? AND item_ref = ?", (project_id, item_ref))
+            return cur.rowcount > 0
+
+    def delete_items_for_ref(self, kind: str, ref: str) -> int:
+        """Unfile (kind, ref) from every project: its library item or run is gone."""
+        with self._connect() as conn:
+            return conn.execute("DELETE FROM project_items WHERE kind = ? AND ref = ?", (kind, ref)).rowcount
+
+    def projects_for_refs(self, kind: str, refs: Iterable[str]) -> dict[str, list[str]]:
+        """ref -> the live projects it is filed in explicitly."""
+        ids = list(dict.fromkeys(r for r in refs if r))
+        out: dict[str, list[str]] = {}
+        with self._connect() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows = conn.execute(
+                    "SELECT i.ref, i.project_id FROM project_items i JOIN projects p ON p.project_id = i.project_id"
+                    f" WHERE i.kind = ? AND i.ref IN ({','.join('?' * len(chunk))}) ORDER BY i.created_at",
+                    [kind, *chunk],
+                ).fetchall()
+                for r in rows:
+                    out.setdefault(r[0], []).append(r[1])
+        return out
 
     @property
     def uploads_dir(self) -> Path:
@@ -1017,9 +1291,16 @@ class SessionStore:
         return True
 
     def delete_session(self, session_id: str) -> None:
+        """Delete a chat, its messages, their saved context and the Canvas items filed from them. Its variants
+        stay (their variant_of points at a chat that no longer exists, and reads as such)."""
         with self._connect() as conn:
             conn.execute(
                 "DELETE FROM message_context WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)",
+                (session_id,),
+            )
+            conn.execute(
+                f"DELETE FROM project_items WHERE kind = 'canvas' AND {_CANVAS_MSG} IN"
+                " (SELECT id FROM messages WHERE session_id = ?)",
                 (session_id,),
             )
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))

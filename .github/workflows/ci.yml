@@ -99,7 +99,7 @@ jobs:
           for i in $(seq 1 60); do curl -sf http://127.0.0.1:8765/health && break; sleep 1; done
 
       - name: UI smoke test (EN + IT, chat, canvas, control center, mobile)
-        run: python scripts/ui_smoke.py http://127.0.0.1:8765 "" ui-shots
+        run: LOCALMESH_SMOKE_LIBRARY="$HOME/.localmesh/library" python scripts/ui_smoke.py http://127.0.0.1:8765 "" ui-shots
 
       - name: Galaxy Z Fold 8 / Fold 8 Ultra layout audit
         run: python scripts/ui_viewports.py --check http://127.0.0.1:8765 ui-shots/fold8
@@ -116,7 +116,7 @@ jobs:
 
       - name: UI smoke test with token login + security self-test
         run: |
-          python scripts/ui_smoke.py http://127.0.0.1:8766 ci-token-123 ui-shots/token
+          LOCALMESH_SMOKE_LIBRARY="$HOME/.localmesh/library" python scripts/ui_smoke.py http://127.0.0.1:8766 ci-token-123 ui-shots/token
           python scripts/security_check.py --url http://127.0.0.1:8766 --expect-auth --token ci-token-123
 
       - name: Upload screenshots and server logs

@@ -220,7 +220,7 @@ with sync_playwright() as p:
     more.focus()
     page.keyboard.press("Enter")
     page.wait_for_timeout(200)
-    check(page.locator(".session-menu[role=menu] [role=menuitem]").count() == 5, "chat ⋯ menu opens with 5 actions (with Move to project…)")
+    check(page.locator(".session-menu[role=menu] [role=menuitem]").count() == 6, "chat ⋯ menu opens with 6 actions (with Move to project… and Make a variant)")
     page.keyboard.press("ArrowDown")
     focused = page.evaluate("document.activeElement.textContent.trim()")
     check(focused in ("Pin", "Unpin"), f"arrow keys move through the menu ({focused!r})")
@@ -579,20 +579,20 @@ with sync_playwright() as p:
 
     # Sources (#153, step 5): the tab, an upload that is read, a scanned PDF that is not (with Replace / Remove),
     # the Link folder dialog (Esc gives the focus back), and the tab at 411 px (no overflow, 44 px targets)
-    page.locator("#phTabSources").click()
-    page.wait_for_selector("#phPanelSources:not([hidden]) .src-upload", timeout=5000)
-    check(page.get_attribute("#phTabSources", "aria-selected") == "true" and page.locator("#phPanelChats").is_hidden(),
+    page.locator("#phTab-sources").click()
+    page.wait_for_selector(".ph-panel-sources .src-upload", timeout=5000)
+    check(page.get_attribute("#phTab-sources", "aria-selected") == "true" and page.locator(".ph-panel-chat").count() == 0,
           "Sources tab: selected, the chats panel hidden")
-    page.focus("#phTabSources")
+    page.focus("#phTab-sources")
     page.keyboard.press("ArrowLeft")
-    check(page.evaluate("document.activeElement.id") == "phTabChats" and page.get_attribute("#phTabChats", "aria-selected") == "true",
+    check(page.evaluate("document.activeElement.id") == "phTab-results" and page.get_attribute("#phTab-results", "aria-selected") == "true",
           "project tabs: the arrow keys move between them")
     page.keyboard.press("ArrowRight")
-    page.wait_for_selector("#phPanelSources:not([hidden]) .src-upload", timeout=5000)
-    page.locator("#phPanelSources .src-file").set_input_files(
+    page.wait_for_selector(".ph-panel-sources .src-upload", timeout=5000)
+    page.locator(".ph-panel-sources .src-file").set_input_files(
         files=[{"name": "note-cucina.md", "mimeType": "text/markdown", "buffer": "Il piano di lavoro e in quarzo.".encode()}])
     try:
-        page.wait_for_selector('#phPanelSources .src-row.src-ready', timeout=10000)
+        page.wait_for_selector('.ph-panel-sources .src-row.src-ready', timeout=10000)
         check(True, "Sources: an uploaded file is listed as Ready")
     except Exception as exc:  # noqa: BLE001
         check(False, f"Sources: an uploaded file is listed as Ready ({exc})")
@@ -610,10 +610,10 @@ with sync_playwright() as p:
     except ImportError:
         pass
     if scanned:
-        page.locator("#phPanelSources .src-file").set_input_files(
+        page.locator(".ph-panel-sources .src-file").set_input_files(
             files=[{"name": "planimetria.pdf", "mimeType": "application/pdf", "buffer": scanned}])
         try:
-            page.wait_for_selector('#phPanelSources .src-row.src-unreadable [data-action="replace"]', timeout=10000)
+            page.wait_for_selector('.ph-panel-sources .src-row.src-unreadable [data-action="replace"]', timeout=10000)
             check(True, "Sources: a scanned PDF is Unreadable, with Replace and Remove")
         except Exception as exc:  # noqa: BLE001
             check(False, f"Sources: a scanned PDF is Unreadable ({exc})")
@@ -621,13 +621,13 @@ with sync_playwright() as p:
         # Replace with a file over the limit: refused here, before sending; the old source stays and nothing is
         # announced as replaced
         too_big = b"a" * (int(page.evaluate(api_json, f"/api/projects/{pid}/sources").get("max_upload_bytes", 0)) + 1)
-        page.locator('#phPanelSources .src-row.src-unreadable .src-row-actions input[type="file"]').set_input_files(
+        page.locator('.ph-panel-sources .src-row.src-unreadable .src-row-actions input[type="file"]').set_input_files(
             files=[{"name": "troppo.txt", "mimeType": "text/plain", "buffer": too_big}])
         page.wait_for_timeout(600)
         toasts = page.locator("#toastWrap .toast").all_inner_texts()
         check(any("troppo.txt" in x and "MB" in x for x in toasts), f"Sources: a file over the limit is named, not sent ({toasts[-1:]})")
         check("replaced" not in page.inner_text("#liveRegion").lower()
-              and page.locator("#phPanelSources .src-row.src-unreadable").count() == 1,
+              and page.locator(".ph-panel-sources .src-row.src-unreadable").count() == 1,
               "Sources: a failed Replace keeps the old source and announces nothing")
     # numbers follow the UI language, not the page's lang attribute
     nums = page.evaluate("""async () => { const m = await import('/assets/project-sources.js');
@@ -643,8 +643,8 @@ with sync_playwright() as p:
     srcs = page.evaluate(api_json, f"/api/projects/{pid}/sources")
     states = sorted(x["state"] for x in srcs.get("sources", []))
     check(states == (["ready", "unreadable"] if scanned else ["ready"]), f"Sources: the server agrees ({states})")
-    check(page.locator("#phTabSources .ph-tab-count").inner_text().strip() == str(len(states)), "Sources: the tab shows the count")
-    link_btn = page.locator("#phPanelSources .src-link")
+    check(page.locator("#phTab-sources .ph-tab-n").inner_text().strip() == str(len(states)), "Sources: the tab shows the count")
+    link_btn = page.locator(".ph-panel-sources .src-link")
     link_btn.click()
     page.wait_for_selector(".pdlg-link-folder", timeout=3000)
     page.wait_for_timeout(100)
@@ -658,14 +658,14 @@ with sync_playwright() as p:
     page.set_viewport_size({"width": 411, "height": 880})
     page.wait_for_timeout(400)
     over = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
-    small = page.evaluate("""[...document.querySelectorAll('#phPanelSources button, .ph-tab')]
+    small = page.evaluate("""[...document.querySelectorAll('.ph-panel-sources button, .ph-tab')]
         .filter((b) => b.getClientRects().length).map((b) => b.getBoundingClientRect())
         .filter((r) => r.height < 44 || r.width < 44).length""")
     check(not over and small == 0, f"Sources at 411 px: no horizontal overflow, 44 px targets ({over}, {small} small)")
     page.screenshot(path=f"{SHOTS}/project-sources-411.png")
     page.set_viewport_size({"width": 1280, "height": 860})
     page.wait_for_timeout(300)
-    page.locator("#phTabChats").click()
+    page.locator("#phTab-chat").click()
 
     # move a chat in from its ⋯ menu: it leaves "Chats without a project" and is listed in the project
     page.locator(f'#sessionList .session-item[data-sid="{move_sid}"] .session-more').click()
@@ -765,6 +765,107 @@ with sync_playwright() as p:
           and page.evaluate("(async () => { const m = await import('/assets/state.js');"
                             " return m.state.newChatProject === null; })()"),
           "archiving a project takes the composer chip off it")
+
+    # Items (#152, step 4): the project home's Media tab, "Add to project" in the Library viewer, unfiling, and a
+    # chat's "Make a variant". The library item is seeded on disk (LOCALMESH_SMOKE_LIBRARY: the server's library
+    # folder, e.g. ~/.localmesh/library of the CI runner); without it only the tabs are checked.
+    api_send = """async ([method, url, body]) => {
+        const r = await fetch(url, {method, headers: {'Content-Type': 'application/json',
+            Authorization: 'Bearer ' + (localStorage.getItem('localmesh_token') || '')},
+            body: body === null ? undefined : JSON.stringify(body)});
+        return r.ok ? r.json() : {status: r.status};
+    }"""
+    seed_dir = os.environ.get("LOCALMESH_SMOKE_LIBRARY", "")
+    lib_id = ""
+    if seed_dir:
+        import json as _json
+        import time as _time
+        import uuid as _uuid
+
+        lib_id = f"image_smoke{_uuid.uuid4().hex[:10]}"
+        d = os.path.join(seed_dir, lib_id)
+        os.makedirs(d, exist_ok=True)
+        png = bytes.fromhex("89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+                            "1f15c4890000000d49444154789c6360f8cfc0f01f0005000201e2b2a1a20000000049454e44ae426082")
+        with open(os.path.join(d, "image.png"), "wb") as f:
+            f.write(png)
+        with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+            _json.dump({"id": lib_id, "kind": "image", "prompt": "smoke boat", "created": _time.time(),
+                        "session_id": None, "files": ["image.png"], "bytes": len(png), "extra": {}}, f)
+    media_pid = page.evaluate(api_send, ["POST", "/api/projects", {"name": "Smoke media"}]).get("project", {}).get("project_id", "")
+    page.evaluate("window.dispatchEvent(new Event('lm:projects-changed'))")
+    page.wait_for_selector(f'#sessionList .proj-row[data-pid="{media_pid}"] .proj-open', timeout=8000)
+    page.locator(f'#sessionList .proj-row[data-pid="{media_pid}"] .proj-open').click()
+    page.wait_for_selector(".app-shell.view-project .ph-tabs[role=tablist]", timeout=8000)
+    check(page.locator(".ph-tab[role=tab]").count() == 3, "the project home has the Chat, Media and Results tabs")
+    page.locator('.ph-tab[data-tab="chat"]').focus()
+    page.keyboard.press("ArrowRight")
+    page.wait_for_timeout(200)
+    check(page.evaluate("document.activeElement.dataset.tab") == "media"
+          and page.get_attribute('.ph-tab[data-tab="media"]', "aria-selected") == "true",
+          "arrow keys move to the Media tab and select it")
+    page.wait_for_selector(".ph-panel-media .ph-empty", timeout=8000)
+    check(True, "an empty project's Media tab says how media get there")
+    if lib_id:
+        page.locator(".hub-nav-btn[data-hub=library]").click()
+        page.wait_for_selector(f'.hub-card[data-id="{lib_id}"] .hub-thumb', timeout=8000)
+        page.locator(f'.hub-card[data-id="{lib_id}"] .hub-thumb').click()
+        page.wait_for_selector(".hub-lightbox .hub-lb-project", timeout=5000)
+        page.locator(".hub-lightbox .hub-lb-project").click()
+        page.wait_for_selector(f'.hub-lb-proj[data-pid="{media_pid}"]', timeout=5000)
+        check(page.get_attribute(".hub-lightbox .hub-lb-project", "aria-expanded") == "true",
+              "the viewer's Add to project opens the list of projects")
+        page.locator(f'.hub-lb-proj[data-pid="{media_pid}"]').click()
+        try:
+            page.wait_for_function("(id) => document.querySelector('.hub-lb-project')?.textContent.includes('Smoke media')",
+                                   arg=lib_id, timeout=5000)
+            check(True, "after Add to project the viewer says where the item is")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"after Add to project the viewer says where the item is ({exc})")
+        filed = page.evaluate(api_json, f"/api/projects/{media_pid}/items?kind=media").get("items", [])
+        check([i.get("ref") for i in filed] == [lib_id], "Add to project files the library item in the project")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+        check(page.locator(".hub-lightbox").count() == 0, "Esc closes the viewer")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+        page.locator(f'#sessionList .proj-row[data-pid="{media_pid}"] .proj-open').click()
+        page.wait_for_selector(".app-shell.view-project .ph-tabs", timeout=8000)
+        page.locator('.ph-tab[data-tab="media"]').click()
+        try:
+            page.wait_for_selector(".ph-panel-media .ph-media-tile", timeout=8000)
+            check(page.locator('.ph-tab[data-tab="media"] .ph-tab-n').inner_text().strip() == "1",
+                  "the Media tab lists the filed item, with its count")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"the Media tab lists the filed item ({exc})")
+        page.locator(".ph-panel-media .ph-unfile").click()
+        try:
+            page.wait_for_selector(".ph-panel-media .ph-empty", timeout=8000)
+            check(page.evaluate("document.activeElement.dataset.tab") == "media",
+                  "Remove from the project empties the tab and the focus stays on the tab")
+        except Exception as exc:  # noqa: BLE001
+            check(False, f"Remove from the project ({exc})")
+    else:
+        print("SKIP Add to project (set LOCALMESH_SMOKE_LIBRARY to the server's library folder)")
+    page.locator('.ph-tab[data-tab="results"]').click()
+    page.wait_for_selector(".ph-panel-results .ph-newrun", timeout=5000)
+    check(True, "the Results tab offers a new code agent run")
+    # a chat's "Make a variant": a copy linked to the original, opened
+    page.locator(f'#sessionList .session-item[data-sid="{move_sid}"] .session-more').click()
+    page.locator('.session-menu-item[data-action="copy"]').click()
+    vsid = ""
+    for _ in range(40):
+        vsid = page.evaluate(state_sid) or ""
+        if vsid.startswith("v_"):
+            break
+        page.wait_for_timeout(200)
+    try:
+        page.wait_for_selector(".app-shell.has-messages", timeout=5000)
+        check(page.evaluate(api_json, f"/api/sessions/{vsid}").get("variant_of") == move_sid,
+              "Make a variant opens a copy linked to the original")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"Make a variant opens a copy linked to the original ({exc})")
+    page.evaluate(api_send, ["DELETE", f"/api/projects/{media_pid}", None])
 
     # Pro: "Compact context" in the + menu's Tools, reachable by keyboard; no Node.js: the 3D tile stays, disabled
     pro_ctx = browser.new_context(viewport={"width": 1280, "height": 860})

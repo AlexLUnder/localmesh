@@ -155,7 +155,7 @@ with sync_playwright() as p:
             path = f"{OUT}/{name}--{state}.png"
             page.screenshot(path=path)
             shots[state] = page.evaluate(AUDIT_JS)
-            if state in {"1-empty", "2-answer", "7-projects", "8-project"}:
+            if state in {"1-empty", "2-answer", "7-projects", "8-project", "8b-project-media", "8c-project-results"}:
                 shots[state]["obscured"] = page.evaluate(OBSCURED_JS)
 
         snap("1-empty")
@@ -205,6 +205,15 @@ with sync_playwright() as p:
         page.wait_for_selector(".app-shell.view-project .ph-list .session-item", timeout=8000)
         page.wait_for_timeout(300)
         snap("8-project")
+        # step 4: the Media and Results tabs (empty states, the New run button)
+        page.evaluate("document.querySelector('.ph-tab[data-tab=media]').click()")
+        page.wait_for_selector(".ph-panel-media .ph-empty, .ph-panel-media .ph-media-tile", timeout=8000)
+        snap("8b-project-media")
+        page.evaluate("document.querySelector('.ph-tab[data-tab=results]').click()")
+        page.wait_for_selector(".ph-panel-results .ph-newrun", timeout=8000)
+        page.wait_for_timeout(300)
+        snap("8c-project-results")
+        page.evaluate("document.querySelector('.ph-tab[data-tab=chat]').click()")
         page.evaluate("document.querySelector('#sessionList .side-section-add').click()")
         page.wait_for_selector(".pdlg", timeout=5000)
         page.wait_for_timeout(300)
@@ -237,9 +246,11 @@ for vp, data in report.items():
             problems.append(f"{vp}/{state}: off-screen {a['offscreen'][:3]}")
         if a.get("squashed"):
             problems.append(f"{vp}/{state}: squashed {a['squashed'][:3]}")
-        if state in {"1-empty", "2-answer", "3-canvas", "7-projects", "8-project", "9-new-project"} and a["smallTargets"]:
+        if state in {"1-empty", "2-answer", "3-canvas", "7-projects", "8-project", "8b-project-media", "8c-project-results",
+                     "9-new-project"} and a["smallTargets"]:
             problems.append(f"{vp}/{state}: small targets {a['smallTargets'][:3]}")
-        if state in {"1-empty", "2-answer", "7-projects", "8-project"} and a.get("touch"):
+        if state in {"1-empty", "2-answer", "7-projects", "8-project", "8b-project-media", "8c-project-results"} \
+                and a.get("touch"):
             problems.append(f"{vp}/{state}: touch targets {a['touch'][:3]}")
         if a.get("obscured"):
             problems.append(f"{vp}/{state}: focus obscured {a['obscured'][:3]}")

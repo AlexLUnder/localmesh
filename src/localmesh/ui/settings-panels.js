@@ -1,4 +1,4 @@
-// Settings panels: project agent, knowledge base, custom models, device links, speed dashboard, benchmark.
+// Settings panels: code agent, knowledge base, custom models, device links, speed dashboard, benchmark.
 // Split out of app.js; app.js hands over the few helpers these panels share with the rest of the page.
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { t } from "/assets/i18n.js";
@@ -17,8 +17,12 @@ const applySystemData = (...a) => app.applySystemData(...a);
 const pullModelInUI = (...a) => app.pullModelInUI(...a);
 const useKbToggle = document.getElementById("useKbToggle");
 
-// ---- Project agent panel: start a run, follow its steps, review the diff, apply or discard ----
+// ---- Code agent panel (renamed from "Project agent", D9): start a run, follow its steps, review the diff, apply or
+// discard. A run can be filed in a project (#152): chosen before the start (filed when it stops), or afterwards with
+// "File in the project"; the project keeps the result (summary, changed files, diff) across restarts.
 let agentRunId = null;
+let agentRun = null;
+let agentWantProject = null; // a project picked before the list of projects arrived (Results → New run)
 let agentPoll = null;
 function agentStepText(e) {
   if (e.kind === "start") return t("Started");
@@ -32,7 +36,42 @@ function agentStepText(e) {
   if (e.kind === "finish") return t("Finished") + ": " + e.summary;
   return e.reason || e.message || e.kind;
 }
+async function fillAgentProjects() {
+  const sel = document.getElementById("agentProject");
+  if (!sel) return;
+  const keep = agentWantProject ?? sel.value;
+  try {
+    const res = await apiFetch("/api/projects");
+    if (!res.ok) return;
+    const projects = (await res.json()).projects || [];
+    sel.innerHTML = "";
+    const none = document.createElement("option");
+    none.value = "";
+    none.textContent = t("No project");
+    sel.appendChild(none);
+    projects.forEach((p) => {
+      const o = document.createElement("option");
+      o.value = p.project_id;
+      o.textContent = p.name;
+      sel.appendChild(o);
+    });
+    sel.value = projects.some((p) => p.project_id === keep) ? keep : "";
+    agentWantProject = null;
+  } catch (_) { /* the select keeps "No project" */ }
+  if (agentRun) renderAgentRun(agentRun);
+}
+/** Open the panel with this project picked (a project's Results tab → New run). */
+export function setAgentProject(pid) {
+  agentWantProject = pid || "";
+  const sel = document.getElementById("agentProject");
+  if (sel && [...sel.options].some((o) => o.value === agentWantProject)) {
+    sel.value = agentWantProject;
+    agentWantProject = null;
+  }
+  fillAgentProjects();
+}
 function renderAgentRun(run) {
+  agentRun = run;
   const steps = document.getElementById("agentSteps");
   const status = document.getElementById("agentStatus");
   const result = document.getElementById("agentResult");
@@ -63,6 +102,11 @@ function renderAgentRun(run) {
     document.getElementById("agentSummary").textContent = t("Applied to your folder.");
     document.getElementById("agentDiff").textContent = "";
   }
+  const fileBtn = document.getElementById("agentFileBtn");
+  if (fileBtn) {
+    const pick = document.getElementById("agentProject")?.value || "";
+    fileBtn.hidden = !(reviewable || run.status === "applied") || Boolean(run.project_id) || !pick;
+  }
 }
 async function pollAgentRun() {
   if (!agentRunId) return;
@@ -78,7 +122,8 @@ async function pollAgentRun() {
 }
 export function initAgentPanel() {
   const form = document.getElementById("agentForm");
-  if (!form || form.dataset.wired) return;
+  if (!form) return;
+  if (form.dataset.wired) { fillAgentProjects(); return; } // projects may have changed since
   form.dataset.wired = "1";
   const post = (url, body) => apiFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   form.addEventListener("submit", async (ev) => {
@@ -86,13 +131,26 @@ export function initAgentPanel() {
     const folder = document.getElementById("agentFolder").value.trim();
     const task = document.getElementById("agentTask").value.trim();
     if (!folder || !task) return;
-    const res = await post("/api/agent/runs", { folder, task });
+    const project = document.getElementById("agentProject")?.value || "";
+    const res = await post("/api/agent/runs", project ? { folder, task, project_id: project } : { folder, task });
     const data = await res.json();
     if (!res.ok) return showToast(data.detail || `HTTP ${res.status}`);
     agentRunId = data.id;
     clearTimeout(agentPoll);
     renderAgentRun(data);
     pollAgentRun();
+  });
+  document.getElementById("agentProject")?.addEventListener("change", () => { if (agentRun) renderAgentRun(agentRun); });
+  document.getElementById("agentFileBtn")?.addEventListener("click", async () => {
+    const sel = document.getElementById("agentProject");
+    const pid = sel?.value;
+    if (!agentRunId || !pid) return;
+    const res = await post(`/api/projects/${encodeURIComponent(pid)}/items`, { kind: "agent", ref: agentRunId });
+    if (!res.ok) return showToast(`${t("Could not file the result:")} ${await errorMessage(res)}`);
+    agentRun = { ...agentRun, project_id: pid };
+    renderAgentRun(agentRun);
+    showToast(`${t("Result filed in")} ${sel.options[sel.selectedIndex]?.textContent || ""}`);
+    window.dispatchEvent(new CustomEvent("lm:project-items-changed", { detail: { projectId: pid } }));
   });
   document.getElementById("agentCancelBtn").addEventListener("click", () => agentRunId && post(`/api/agent/runs/${agentRunId}/cancel`));
   document.getElementById("agentApplyBtn").addEventListener("click", async () => {
@@ -120,6 +178,7 @@ export function initAgentPanel() {
       agentRunId = null;
     }
   });
+  fillAgentProjects();
   // reopen the latest run after a reload
   apiFetch("/api/agent/runs").then(async (res) => {
     if (!res.ok) return;

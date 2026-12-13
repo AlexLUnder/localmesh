@@ -91,19 +91,20 @@ def test_a_v1_database_opens_with_every_chat_and_no_project(tmp_path) -> None:
     with sqlite3.connect(db) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
         cols = [r[1] for r in conn.execute("PRAGMA table_info(sessions)")]
-        assert cols[-1] == "project_id" and cols.count("project_id") == 1
+        assert cols[-2:] == ["variant_of", "project_id"] and cols.count("project_id") == 1
         after = conn.execute("SELECT * FROM sessions ORDER BY session_id").fetchall()
-        assert [row[:-1] for row in after] == before  # every old value untouched
-        assert all(row[-1] is None for row in after)
+        assert [row[:-2] for row in after] == before  # every old value untouched
+        assert all(row[-1] is None and row[-2] is None for row in after)
         assert conn.execute("SELECT * FROM messages ORDER BY id").fetchall() == messages
         assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM sessions_fts WHERE session_id = 'marker'").fetchone()[0] == 1
-        # step 1's tables, step 3's message_context (empty: no answer was given yet) and step 5's project_sources
-        # (empty); the later steps add theirs
+        # step 1's tables, step 3's message_context, step 4's project_items and step 5's project_sources (empty:
+        # nothing was given, filed or linked yet); the later steps add theirs
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert not tables & {"project_items", "memory_items"}
+        assert not tables & {"memory_items"}
         assert conn.execute("SELECT COUNT(*) FROM project_sources").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM message_context").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM project_items").fetchone()[0] == 0
 
     assert {r["session_id"] for r in store.list_sessions(10)} == {"c1", "c3"}
     assert {r["session_id"] for r in store.list_sessions(10, archived=True)} == {"c2"}
