@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import secrets
 import shutil
 import sqlite3
 from datetime import datetime, timezone
@@ -15,7 +16,14 @@ from localmesh.runtime.downloader import default_localmesh_dir
 
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 #: 1: sessions.pinned/archived, FTS5 indexes over messages and titles (backfilled once)
-_SCHEMA_VERSION = 1
+#: 2: projects (#152, 0.10.0): the projects table and sessions.project_id (NULL = no project)
+_SCHEMA_VERSION = 2
+#: the version from which the FTS indexes exist and hold every row (no backfill needed)
+_FTS_VERSION = 1
+#: the project colours (the five swatches of the New project sheet)
+PROJECT_COLORS = ("em", "cy", "am", "vi", "ro")
+PROJECT_NAME_MAX = 80
+PROJECT_INSTRUCTIONS_MAX = 8000
 _SEARCH_TERM_RE = re.compile(r"\w+", re.UNICODE)
 #: snippet markers: private-use characters no chat text contains, turned into <mark> after HTML escaping
 MARK_OPEN = "\ue000"
@@ -66,6 +74,16 @@ _ZERO_WIDTH_RE = re.compile("[\u200b-\u200d\ufeff]")
 def clean_title(title: str) -> str:
     """A chat title as stored: no zero-width characters, whitespace collapsed, at most 64 characters."""
     return " ".join(_ZERO_WIDTH_RE.sub("", title).split())[:64]
+
+
+def clean_project_name(name: str) -> str:
+    """A project name as stored: no zero-width characters, whitespace collapsed (the length is checked by the
+    caller: a name is never cut silently)."""
+    return " ".join(_ZERO_WIDTH_RE.sub("", name).split())
+
+
+class ProjectNotFound(LookupError):
+    """A project id that does not exist."""
 
 
 def default_db_path() -> Path:
@@ -140,13 +158,37 @@ class SessionStore:
                     except sqlite3.OperationalError as exc:
                         if "duplicate column" not in str(exc).lower():
                             raise
+                if "project_id" not in columns:
+                    # version 2 (#152): the chat's project, NULL = no project. Every existing chat stays NULL, no
+                    # row is rewritten. Checked on every open, not only below version 2: the no-FTS5 path sets
+                    # user_version back to 0, so this step must be safe to run again.
+                    try:
+                        conn.execute("ALTER TABLE sessions ADD COLUMN project_id TEXT")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions (archived, pinned, updated_at, session_id)"
                 )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_project ON sessions (project_id, archived, pinned, updated_at)"
+                )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id)")
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS projects (
+                        project_id   TEXT PRIMARY KEY,
+                        name         TEXT NOT NULL,
+                        color        TEXT NOT NULL DEFAULT 'em',
+                        instructions TEXT NOT NULL DEFAULT '',
+                        pinned       INTEGER NOT NULL DEFAULT 0,
+                        archived     INTEGER NOT NULL DEFAULT 0,
+                        created_at   TEXT NOT NULL,
+                        updated_at   TEXT NOT NULL
+                    )"""
+                )
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if self._fts5_available(conn):
-                    self._ensure_fts(conn, backfill=version < _SCHEMA_VERSION)
+                    self._ensure_fts(conn, backfill=version < _FTS_VERSION)
                     self.fts_enabled = True
                     if version < _SCHEMA_VERSION:
                         conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
@@ -377,13 +419,24 @@ class SessionStore:
         return f"{int(row.get('pinned') or 0)}|{row['updated_at']}|{row['session_id']}"
 
     def list_sessions(
-        self, limit: int = 20, *, before: Optional[str] = None, archived: bool = False
+        self,
+        limit: int = 20,
+        *,
+        before: Optional[str] = None,
+        archived: bool = False,
+        project: Union[str, None, _Unset] = UNSET,
     ) -> list[dict]:
         """One page of chats, pinned first then the most recently updated. `before` is the `next_cursor` of the
         previous page ("pinned|updated_at|session_id"); a bare updated_at is accepted and means older unpinned
-        chats."""
+        chats. `project`: only that project's chats, None for the chats with no project (left out: every chat)."""
         where = ["s.archived = ?"]
         params: list = [1 if archived else 0]
+        if project is None:
+            # a link to a project that no longer exists counts as no project (as search already does)
+            where.append("(s.project_id IS NULL OR s.project_id NOT IN (SELECT project_id FROM projects))")
+        elif not isinstance(project, _Unset):
+            where.append("s.project_id = ?")
+            params.append(project)
         if before:
             parts = before.split("|", 2)
             if len(parts) == 3:
@@ -403,7 +456,8 @@ class SessionStore:
             rows = conn.execute(
                 f"""
                 SELECT s.session_id, s.title, s.profile, s.compacted_turns, s.updated_at, s.pinned, s.archived,
-                       s.model_pref, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count
+                       s.model_pref, s.project_id,
+                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count
                 FROM sessions s
                 WHERE {' AND '.join(where)}
                 ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id DESC
@@ -414,10 +468,15 @@ class SessionStore:
         return [dict(r) for r in rows]
 
     def list_sessions_page(
-        self, limit: int = 50, *, before: Optional[str] = None, archived: bool = False
+        self,
+        limit: int = 50,
+        *,
+        before: Optional[str] = None,
+        archived: bool = False,
+        project: Union[str, None, _Unset] = UNSET,
     ) -> tuple[list[dict], Optional[str]]:
         """A page and the cursor of the next one (None on the last page)."""
-        rows = self.list_sessions(limit + 1, before=before, archived=archived)
+        rows = self.list_sessions(limit + 1, before=before, archived=archived, project=project)
         more = len(rows) > limit
         rows = rows[:limit]
         return rows, (self._cursor(rows[-1]) if more and rows else None)
@@ -430,10 +489,12 @@ class SessionStore:
         pinned: Optional[bool] = None,
         archived: Optional[bool] = None,
         model_pref: Union[str, None, _Unset] = UNSET,
+        project_id: Union[str, None, _Unset] = UNSET,
     ) -> Optional[dict]:
-        """Rename, pin or archive a chat, or set its model (None: Auto); only the fields given change. Returns the
-        updated row, None if the chat does not exist. The order of the list does not move: updated_at is left
-        alone."""
+        """Rename, pin or archive a chat, set its model (None: Auto) or move it into a project (None: no project);
+        only the fields given change. Returns the updated row, None if the chat does not exist; raises
+        ProjectNotFound for a project that does not exist (nothing changes). The order of the list does not move:
+        updated_at is left alone."""
         sets: list[str] = []
         params: list = []
         if title is not None:
@@ -450,12 +511,21 @@ class SessionStore:
         if not isinstance(model_pref, _Unset):
             sets.append("model_pref = ?")
             params.append(model_pref)
+        if not isinstance(project_id, _Unset):
+            sets.append("project_id = ?")
+            params.append(project_id)
         with self._connect() as conn:
+            if project_id is not None and not isinstance(project_id, _Unset):
+                # check and move in one write transaction (BEGIN IMMEDIATE: sqlite3 would only open it at the
+                # UPDATE), so a project deleted meanwhile is never linked to
+                conn.execute("BEGIN IMMEDIATE")
+                if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone() is None:
+                    raise ProjectNotFound(project_id)
             if sets:
                 conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE session_id = ?", (*params, session_id))
             row = conn.execute(
-                "SELECT session_id, title, profile, compacted_turns, updated_at, pinned, archived, model_pref"
-                " FROM sessions WHERE session_id = ?",
+                "SELECT session_id, title, profile, compacted_turns, updated_at, pinned, archived, model_pref,"
+                " project_id FROM sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -496,7 +566,7 @@ class SessionStore:
                            ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY score, id) AS rn
                     FROM hits
                 )
-                SELECT r.id, r.session_id, s.title, s.updated_at, s.pinned, s.archived
+                SELECT r.id, r.session_id, s.title, s.updated_at, s.pinned, s.archived, s.project_id
                 FROM ranked r JOIN sessions s ON s.session_id = r.session_id
                 WHERE r.rn = 1
                 ORDER BY r.score, r.id
@@ -518,7 +588,7 @@ class SessionStore:
             msg_rows = [{**dict(r), "snippet": snippets.get(int(r["id"]), "")} for r in best]
             title_rows = conn.execute(
                 f"""
-                SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived,
+                SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived, s.project_id,
                        highlight(sessions_fts, 1, '{MARK_OPEN}', '{MARK_CLOSE}') AS title_marked
                 FROM sessions_fts
                 JOIN sessions s ON s.session_id = sessions_fts.session_id
@@ -540,6 +610,7 @@ class SessionStore:
                     "updated_at": r["updated_at"],
                     "pinned": r["pinned"],
                     "archived": r["archived"],
+                    "project_id": r["project_id"],
                 }
             for r in title_rows:
                 hit = results.get(r["session_id"])
@@ -556,7 +627,9 @@ class SessionStore:
                         "updated_at": r["updated_at"],
                         "pinned": r["pinned"],
                         "archived": r["archived"],
+                        "project_id": r["project_id"],
                     }
+            self._add_project_names(conn, results.values())
             for hit in results.values():
                 if hit["message_id"] is not None:
                     hit["message_index"] = conn.execute(
@@ -575,7 +648,7 @@ class SessionStore:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived,
+                SELECT s.session_id, s.title, s.updated_at, s.pinned, s.archived, s.project_id,
                        (SELECT m.id FROM messages m WHERE m.session_id = s.session_id
                         AND m.content LIKE ? ESCAPE '\\' ORDER BY m.id LIMIT 1) AS message_id
                 FROM sessions s
@@ -607,7 +680,135 @@ class SessionStore:
                         hit["snippet"] = content[:120]
                     hit["message_index"] = index
                 out.append(hit)
+            self._add_project_names(conn, out)
         return out
+
+    @staticmethod
+    def _add_project_names(conn: sqlite3.Connection, hits: Iterable[dict]) -> None:
+        """`project_name` on each search hit (None for a chat with no project, or one whose project is gone)."""
+        hits = list(hits)
+        ids = sorted({h["project_id"] for h in hits if h.get("project_id")})
+        names: dict[str, str] = {}
+        if ids:
+            rows = conn.execute(
+                f"SELECT project_id, name FROM projects WHERE project_id IN ({','.join('?' * len(ids))})", ids
+            ).fetchall()
+            names = {r[0]: r[1] for r in rows}
+        for h in hits:
+            pid = h.get("project_id")
+            h["project_name"] = names.get(pid) if pid else None
+            if pid and pid not in names:
+                h["project_id"] = None  # a dangling link reads as no project
+
+    # ---- projects (#152) ----
+
+    _PROJECT_COLUMNS = "p.project_id, p.name, p.color, p.instructions, p.pinned, p.archived, p.created_at, p.updated_at"
+
+    def _project_row(self, conn: sqlite3.Connection, project_id: str) -> Optional[dict]:
+        row = conn.execute(
+            f"""SELECT {self._PROJECT_COLUMNS},
+                       (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.project_id) AS chat_count
+                FROM projects p WHERE p.project_id = ?""",
+            (project_id,),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def create_project(self, name: str, *, color: str = "em", instructions: str = "") -> dict:
+        """A new project ("p_" + 16 hex). The caller validates the name, colour and instructions."""
+        now = self._now()
+        with self._connect() as conn:
+            while True:
+                project_id = "p_" + secrets.token_hex(8)
+                if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone() is None:
+                    break
+            conn.execute(
+                "INSERT INTO projects (project_id, name, color, instructions, pinned, archived, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?, 0, 0, ?, ?)",
+                (project_id, name, color, instructions, now, now),
+            )
+            row = self._project_row(conn, project_id)
+        assert row is not None
+        return row
+
+    def list_projects(self, *, archived: bool = False, q: str = "") -> list[dict]:
+        """Projects, pinned first then the most recently updated; `q` keeps those whose name contains it."""
+        where = ["p.archived = ?"]
+        params: list = [1 if archived else 0]
+        needle = q.strip()
+        if needle:
+            where.append("p.name LIKE ? ESCAPE '\\'")
+            params.append("%" + needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"""SELECT {self._PROJECT_COLUMNS},
+                           (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.project_id) AS chat_count
+                    FROM projects p WHERE {' AND '.join(where)}
+                    ORDER BY p.pinned DESC, p.updated_at DESC, p.project_id DESC""",
+                params,
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_project(self, project_id: str) -> Optional[dict]:
+        with self._connect() as conn:
+            return self._project_row(conn, project_id)
+
+    def update_project(
+        self,
+        project_id: str,
+        *,
+        name: Optional[str] = None,
+        color: Optional[str] = None,
+        instructions: Optional[str] = None,
+        pinned: Optional[bool] = None,
+        archived: Optional[bool] = None,
+    ) -> Optional[dict]:
+        """Rename, recolour, pin or archive a project, or change its instructions; only the fields given change.
+        None if the project does not exist. A rename or new instructions move updated_at; pin and archive do not
+        (the order of the list stays)."""
+        sets: list[str] = []
+        params: list = []
+        for column, value in (("name", name), ("color", color), ("instructions", instructions)):
+            if value is not None:
+                sets.append(f"{column} = ?")
+                params.append(value)
+        touched = bool(sets)
+        for column, flag in (("pinned", pinned), ("archived", archived)):
+            if flag is not None:
+                sets.append(f"{column} = ?")
+                params.append(1 if flag else 0)
+        if touched:
+            sets.append("updated_at = ?")
+            params.append(self._now())
+        with self._connect() as conn:
+            if sets:
+                conn.execute(f"UPDATE projects SET {', '.join(sets)} WHERE project_id = ?", (*params, project_id))
+            return self._project_row(conn, project_id)
+
+    def delete_project(self, project_id: str, *, delete_chats: bool = False) -> Optional[list[str]]:
+        """Delete a project. Its chats go back to no project, or are deleted with it when `delete_chats`; one
+        transaction either way. Returns the ids of the chats deleted ([] when they are kept), None if the project
+        does not exist."""
+        deleted: list[str] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")  # the check, the list of chats and the deletes see the same rows
+            if conn.execute("SELECT 1 FROM projects WHERE project_id = ?", (project_id,)).fetchone() is None:
+                return None
+            if delete_chats:
+                deleted = [r[0] for r in conn.execute(
+                    "SELECT session_id FROM sessions WHERE project_id = ?", (project_id,)).fetchall()]
+                conn.execute(
+                    "DELETE FROM messages WHERE session_id IN (SELECT session_id FROM sessions WHERE project_id = ?)",
+                    (project_id,),
+                )
+                conn.execute("DELETE FROM sessions WHERE project_id = ?", (project_id,))
+            else:
+                conn.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
+        for sid in deleted:
+            target_dir = self.uploads_dir / self._safe_session_key(sid)
+            if target_dir.exists():
+                shutil.rmtree(target_dir, ignore_errors=True)
+        return deleted
 
     def session_exists(self, session_id: str) -> bool:
         with self._connect() as conn:
