@@ -5,6 +5,7 @@ import { apiFetch } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
 import { trapFocus } from "/assets/layout.js";
+import { LiveUtterance, VoiceMeter } from "/assets/voice-live.js";
 
 const HOLD_MS = 350; // a press shorter than this is a tap: recording stays on until the next tap
 const MIN_AUDIO_MS = 350;
@@ -29,6 +30,7 @@ export function initVoice(helpers) {
       <p id="voiceReply" class="voice-reply"></p>
     </div>
     <footer class="voice-foot">
+      <section id="voiceDebug" class="voice-debug" hidden></section>
       <div id="voiceStatus" class="voice-status"></div>
       <button id="voiceTalkBtn" class="voice-talk" type="button">${icon("mic", 30)}</button>
       <label class="voice-handsfree"><span class="switch-pill"><input type="checkbox" id="voiceHandsFree" /><span class="switch-track"></span></span>
@@ -54,6 +56,46 @@ export function initVoice(helpers) {
   let playing = new Set();
   let chain = Promise.resolve();
   let wakeLock = null;
+
+  // -- measurements (#157): every turn is timed; ?debug=voice shows them here -------------------------------
+  const meter = new VoiceMeter();
+  const debugOn = new URLSearchParams(location.search).getAll("debug").join(",").split(",").includes("voice");
+  const fmtMs = (v) => (v === null || v === undefined ? "–" : v >= 1000 ? `${(v / 1000).toFixed(1)} s` : `${v} ms`);
+  function renderDebug() {
+    const box = $("voiceDebug");
+    if (!debugOn || !box) return;
+    box.hidden = false;
+    box.setAttribute("aria-label", t("Voice measurements"));
+    const last = meter.turns[meter.turns.length - 1];
+    const n = last ? meter.numbers(last) : {};
+    const s = meter.summary();
+    const row = (label, value) => `<div><dt>${label}</dt><dd>${value}</dd></div>`;
+    box.innerHTML = `<h3 class="voice-debug-title">${t("Voice measurements")}</h3>
+      <p class="voice-debug-sub">${t("From the end of speech, last turn")}</p>
+      <dl class="voice-debug-grid">
+        ${row(t("Heard"), fmtMs(n.heard_ms))}
+        ${row(t("First token"), fmtMs(n.first_token_ms))}
+        ${row(t("First sentence"), fmtMs(n.first_sentence_ms))}
+        ${row(t("Audible"), fmtMs(n.first_audible_ms))}
+      </dl>
+      <p class="voice-debug-sub">${t("All turns")} (${s.turns})</p>
+      <dl class="voice-debug-grid">
+        ${row(t("Median"), fmtMs(s.median))}
+        ${row("p95", fmtMs(s.p95))}
+        ${row(t("Barge-ins"), String(s.bargeIns))}
+        ${row(t("False barge-ins"), String(s.falseBargeIns))}
+        ${row(t("Chunks retried"), String(s.retried))}
+        ${row(t("Chunks lost"), String(s.lost))}
+      </dl>`;
+  }
+  meter.onChange(renderDebug);
+  /** What only the page can measure goes to the node's /api/voice/stats (numbers only). */
+  function reportTurn(mt) {
+    if (!mt || mt.reported || !mt.id) return;
+    mt.reported = true;
+    apiFetch("/api/voice/stats", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(meter.report(mt)) }).catch(() => {});
+  }
 
   const STATUS = {
     idle: "Hold the button and talk",
@@ -111,7 +153,7 @@ export function initVoice(helpers) {
     const top = [...values].sort((a, b) => a - b)[Math.floor(values.length * 0.95)] || 1;
     return { step: 10, values: values.map((v) => Math.min(1, v / top)) };
   }
-  function enqueue(b64, myTurn, span, ev = null) {
+  function enqueue(b64, myTurn, span, ev = null, useful = false) {
     myTurn.pending += 1;
     chain = chain.then(async () => {
       if (turn !== myTurn) return;
@@ -127,6 +169,7 @@ export function initVoice(helpers) {
         playing.add(src);
         if (state !== "speaking") setState("speaking");
         const startIn = Math.max(0, (at - ctx.currentTime) * 1000);
+        if (useful && myTurn.mt) meter.audible(myTurn.mt, performance.now() + startIn); // the first useful sentence
         if (span) setTimeout(() => { if (turn === myTurn) span.classList.add("said"); }, startIn);
         // the face changes before the words and moves its mouth with them; a filler ("Mmh, fammi pensare.") has no
         // mouth shapes, only its loudness, so a face that speaks with the audio still moves the lips for it
@@ -145,16 +188,26 @@ export function initVoice(helpers) {
 
   // -- one spoken turn ------------------------------------------------------------------------------
   function interrupt() {
-    if (turn) { turn.ac.abort(); turn = null; }
+    if (turn) {
+      turn.ac.abort();
+      if (turn.mt) { // talked over or closed: what was measured so far still counts
+        if (!turn.mt.outcome) meter.finish(turn.mt, "cancelled");
+        reportTurn(turn.mt);
+      }
+      turn = null;
+    }
     stopPlayback();
   }
-  async function sendTurn(form, url = "/api/voice/turn", sent = null) {
+  /** form: the request body; mt: the turn's measurements (VoiceMeter), if any; json: the body is JSON. */
+  async function sendTurn(form, url = "/api/voice/turn", sent = null, mt = null, json = false) {
     // sent: { sid, projectId } as the request left (the chip it carried), for the done event to settle
-    const myTurn = { ac: new AbortController(), done: false, pending: 0, sent };
+    const myTurn = { ac: new AbortController(), done: false, pending: 0, sent, mt };
     turn = myTurn;
     setState("sending");
     try {
-      const res = await apiFetch(url, { method: "POST", body: form, signal: myTurn.ac.signal });
+      const opts = { method: "POST", body: form, signal: myTurn.ac.signal };
+      if (json) opts.headers = { "Content-Type": "application/json" };
+      const res = await apiFetch(url, opts);
       if (!res.ok || !res.body) throw new Error(`HTTP ${res.status}`);
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -173,6 +226,7 @@ export function initVoice(helpers) {
     } catch (err) {
       if (turn === myTurn) {
         turn = null;
+        if (mt) meter.finish(mt, "error");
         setState("idle");
         helpers.showToast(t("Voice turn failed:") + " " + (err.message || err));
       }
@@ -182,7 +236,14 @@ export function initVoice(helpers) {
     maybeIdle(myTurn);
   }
   function handle(ev, myTurn) {
+    const mt = myTurn.mt;
+    if (ev.type === "audio_lost") {
+      // never silent (#157): part of the audio did not reach the node, the answer may miss words
+      helpers.showToast(t("Part of what you said did not reach the node: the answer may miss some words."));
+      return;
+    }
     if (ev.type === "transcript") {
+      if (mt) meter.heard(mt);
       youEl.textContent = ev.text;
       youEl.hidden = false;
       replyEl.textContent = "";
@@ -190,22 +251,35 @@ export function initVoice(helpers) {
     } else if (ev.type === "filler") {
       enqueue(ev.audio, myTurn, null);
     } else if (ev.type === "sentence") {
+      if (mt) meter.sentence(mt);
       const span = document.createElement("span");
       span.textContent = ev.text + " ";
       if (!ev.audio) span.classList.add("said");
       replyEl.appendChild(span);
       replyEl.scrollIntoView({ block: "end" });
-      if (ev.audio) enqueue(ev.audio, myTurn, span, ev);
+      if (ev.audio) enqueue(ev.audio, myTurn, span, ev, true);
     } else if (ev.type === "done") {
+      if (mt) {
+        if (!mt.id && ev.measure?.turn) mt.id = ev.measure.turn; // a push-to-talk turn: the node named it
+        meter.finish(mt, "answered", ev.measure || null);
+        // reported once its sentences are scheduled, so the time the first one is heard is known
+        chain = chain.then(() => { reportTurn(mt); meter.changed(); });
+      }
       if (ev.voice_failed) helpers.showToast(t("The voice is not available: the answer is shown as text."));
       // a character talks in its own chat, not the open one; ev.project_id: the project the chat really is in (#152)
       if (!character) helpers.onTurnDone(ev.compaction, myTurn.sent, { saved: ev.saved, projectId: ev.project_id || null });
     } else if (ev.type === "error") {
+      if (mt) {
+        if (!mt.id && ev.measure?.turn) mt.id = ev.measure.turn;
+        meter.finish(mt, ev.code === "no_speech" ? "no_speech" : "error", ev.measure || null);
+        reportTurn(mt);
+      }
       turn = null;
       stopPlayback();
       if (ev.code === "no_speech") setState("idle", t("I did not hear anything. Try again."));
       else { setState("idle"); helpers.showToast(t("Voice turn failed:") + " " + (ev.detail || "")); }
     } else if (ev.type === "cancelled") {
+      if (mt) meter.finish(mt, "cancelled");
       turn = null;
       setState("idle");
     }
@@ -236,6 +310,8 @@ export function initVoice(helpers) {
     recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
     recorder.onstop = () => {
       const ms = performance.now() - recStart;
+      const mt = meter.start(false);
+      meter.speechEnded(mt); // push-to-talk: the speech ends when the button is released
       const type = recorder.mimeType || "audio/webm";
       const blob = new Blob(chunks, { type });
       recorder = null;
@@ -247,7 +323,8 @@ export function initVoice(helpers) {
       form.append("session_id", sent.sid);
       if (sent.projectId) form.append("project_id", sent.projectId);
       if (character) { form.append("character", character.id); if (face) form.append("face", "1"); }
-      sendTurn(form, undefined, sent);
+      mt.endSent = performance.now();
+      sendTurn(form, undefined, sent, mt);
     };
     recStart = performance.now();
     recorder.start();
@@ -283,7 +360,7 @@ export function initVoice(helpers) {
   // speaks; at a short pause the server already transcribes and starts the answer, which the end releases.
   const VAD = { frameMs: 20, startMs: 80, pauseMs: 260, endMs: 700, preRollMs: 300, minMs: 400, bargeMs: 280 };
   const hf = { on: false, ctx: null, node: null, src: null, floor: 0.004, speaking: false, voicedMs: 0, silentMs: 0,
-    utter: null, sent: [], buf: [], pre: [], frames: 0, paused: false, bargeVoiced: 0 };
+    utter: null, pre: [], paused: false };
   let hfRate = 16000;
 
   function hfFloat16k(input, inRate) {
@@ -315,47 +392,48 @@ export function initVoice(helpers) {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return (await res.json()).id;
   }
-  function hfFlush(force) {
-    const u = hf.utter;
-    if (!u || !u.id || (!force && hf.buf.length < 10)) return; // ~200 ms of 20 ms frames
-    const frames = hf.buf.splice(0);
-    if (!frames.length) return;
-    const total = frames.reduce((n, f) => n + f.length, 0);
-    const pcm = new Int16Array(total);
-    let o = 0;
-    for (const f of frames) { pcm.set(f, o); o += f.length; }
-    u.chain = u.chain.then(() => hfSend(`/api/voice/live/${u.id}/audio`, pcm.buffer)).catch(() => {});
-  }
   function hfStartSpeech() {
+    // a barge-in: speech while the answer is being prepared or played (it stops it)
+    const bargeIn = state === "speaking" || state === "thinking" || state === "sending";
     hf.speaking = true;
     hf.paused = false;
     interrupt(); // talking over the answer stops it
-    const u = { id: null, chain: null, started: performance.now() };
-    hf.utter = u;
-    u.chain = hfBeginUtterance(u).then((id) => { u.id = id; }).catch((err) => {
-      hf.utter = null;
-      helpers.showToast(t("Voice turn failed:") + " " + (err.message || err));
+    const u = { sent: null, mt: meter.start(bargeIn), live: null };
+    u.live = new LiveUtterance({ send: (path, body) => hfSend(path, body), begin: () => hfBeginUtterance(u) });
+    u.live.chain.then(() => {
+      if (!u.live.beginError) return;
+      if (hf.utter === u) hf.utter = null; // nothing more goes to an utterance the node never started
+      helpers.showToast(t("Voice turn failed:") + " " + (u.live.beginError.message || u.live.beginError));
     });
-    hf.buf = hf.pre.splice(0); // the pre-roll: the first syllable is not cut
+    hf.utter = u;
+    for (const f of hf.pre.splice(0)) u.live.push(f); // the pre-roll: the first syllable is not cut
     setState("recording");
   }
   function hfPause() {
     const u = hf.utter;
     if (!u) return;
     hf.paused = true;
-    hfFlush(true);
-    u.chain = u.chain.then(() => u.id && hfSend(`/api/voice/live/${u.id}/pause`, "")).catch(() => {});
+    u.live.pause();
   }
   function hfEnd() {
     const u = hf.utter;
     hf.speaking = false;
     hf.utter = null;
     if (!u) return;
-    if (performance.now() - u.started < VAD.minMs + VAD.endMs) { setState("idle", t("Listening… talk whenever you want")); return; }
-    hfFlush(true);
-    u.chain.then(() => {
-      if (!u.id) return;
-      sendTurn(null, `/api/voice/live/${u.id}/end`, u.sent);
+    meter.speechEnded(u.mt, hf.silentMs);
+    const tooShort = performance.now() - u.live.started < VAD.minMs + VAD.endMs;
+    if (tooShort) setState("idle", t("Listening… talk whenever you want"));
+    // the utterance sends its last buffered audio itself before it ends (#157): nothing said is dropped
+    u.live.end().then((r) => {
+      if (!r.id) return; // it never started on the node: already said
+      meter.sent(u.mt, r);
+      if (tooShort) { // not sent as a turn; a barge-in that was only a noise still counts as a false one
+        meter.finish(u.mt, "too_short");
+        if (u.mt.bargeIn) reportTurn(u.mt);
+        return;
+      }
+      sendTurn(JSON.stringify({ chunks: r.chunks, lost: r.lost, retried: r.retried }), `/api/voice/live/${r.id}/end`,
+        u.sent, u.mt, true);
     });
   }
   function hfFrame(f32) {
@@ -375,7 +453,7 @@ export function initVoice(helpers) {
       if (hf.voicedMs >= (busy ? VAD.bargeMs : VAD.startMs)) hfStartSpeech();
       return;
     }
-    hf.buf.push(pcm);
+    hf.utter?.live.push(pcm);
     if (voiced) {
       if (hf.paused) hf.paused = false; // went on talking: the server drops what it started at the pause
       hf.silentMs = 0;
@@ -384,7 +462,6 @@ export function initVoice(helpers) {
       if (!hf.paused && hf.silentMs >= VAD.pauseMs) hfPause();
       if (hf.silentMs >= VAD.endMs) { hfEnd(); return; }
     }
-    hfFlush(false);
   }
   async function hfStart() {
     if (hf.on) return;
@@ -408,7 +485,7 @@ export function initVoice(helpers) {
     const node = new AudioWorkletNode(ctxIn, "lm-frames");
     node.port.onmessage = (e) => { if (hf.on) hfFrame(hfFloat16k(e.data, hfRate)); };
     src.connect(node);
-    Object.assign(hf, { on: true, ctx: ctxIn, node, src, speaking: false, utter: null, buf: [], pre: [], voicedMs: 0, silentMs: 0 });
+    Object.assign(hf, { on: true, ctx: ctxIn, node, src, speaking: false, utter: null, pre: [], voicedMs: 0, silentMs: 0 });
     panel.dataset.handsfree = "1";
     audioCtx();
     setState("idle", t("Listening… talk whenever you want"));
@@ -567,6 +644,7 @@ export function initVoice(helpers) {
     youEl.hidden = true;
     replyEl.textContent = "";
     setState("idle");
+    renderDebug();
     panel.classList.add("open");
     navigator.wakeLock?.request("screen").then((l) => { wakeLock = l; }).catch(() => {});
     // a dialog: Tab stays inside, and the focus goes back to what opened it

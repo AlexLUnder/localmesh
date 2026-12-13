@@ -530,6 +530,7 @@ _ALLOWED_UI_ASSETS = {
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
+    "voice-live.js": "application/javascript; charset=utf-8",
     "state.js": "application/javascript; charset=utf-8",
     "library-media.js": "application/javascript; charset=utf-8",
     "composer.js": "application/javascript; charset=utf-8",

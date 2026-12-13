@@ -20,6 +20,7 @@ import re
 import threading
 import time
 import uuid
+from collections import deque
 from typing import Any, Iterator, Optional
 
 from fastapi import HTTPException, Request
@@ -115,6 +116,133 @@ def _wav_samples(wav: bytes) -> tuple[list[int], int]:
 LIVE_IDLE_S = 60.0
 LIVE_MAX_BYTES = 16000 * 2 * 120  # two minutes of 16 kHz 16-bit mono
 LIVE_RATE = 16000
+#: at the end of an utterance, how long the server waits for chunks the page says it sent but that have not
+#: arrived yet (a retry still on its way); after this they count as lost, and the page and the log say so
+LIVE_END_WAIT_S = 2.0
+#: how many recent turns /api/voice/stats keeps (numbers only: never audio or words)
+VOICE_STATS_KEEP = 100
+#: a turn whose page never reports how it sounded is logged anyway after this long
+VOICE_REPORT_WAIT_S = 30.0
+
+#: what a turn's record may hold: timings, counts and flags. Nothing the person said or heard.
+_STAT_INTS = ("audio_ms", "transcript_ms", "first_token_ms", "first_sentence_ms", "total_ms", "chunks",
+              "chunks_duplicate", "chunks_out_of_order", "chunks_lost", "chunks_retried", "upload_ms", "heard_ms",
+              "first_audible_ms")
+_STAT_FLAGS = ("barge_in", "false_barge_in")
+_STAT_WORDS = {"mode": {"hands-free", "push"}, "outcome": {"answered", "no_speech", "error", "cancelled", "too_short",
+                                                             "left"},
+               "early": {"answer", "transcript", "none"}}
+#: what the page may add to a turn after it played (it measures from the end of speech, the server cannot)
+_CLIENT_FIELDS = ("upload_ms", "heard_ms", "first_audible_ms", "chunks_retried", "chunks_lost", "barge_in",
+                  "false_barge_in", "outcome")
+
+
+def _percentile(values: list[int], q: float) -> Optional[int]:
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, max(0, round(q * (len(ordered) - 1))))]
+
+
+class VoiceStats:
+    """Per-turn voice measurements (#157): latency to the first useful sentence, barge-ins, lost audio.
+
+    Only numbers, flags and fixed words go in: a value that is not in the whitelist above is dropped, so no
+    transcript, answer or audio can end up here or in the log line written once per turn."""
+
+    def __init__(self, keep: int = VOICE_STATS_KEEP, report_wait_s: float = VOICE_REPORT_WAIT_S) -> None:
+        self.turns: deque[dict[str, Any]] = deque(maxlen=keep)
+        self.lock = threading.Lock()
+        self.report_wait_s = report_wait_s
+
+    @staticmethod
+    def clean(fields: dict[str, Any], allowed: Optional[tuple[str, ...]] = None) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in fields.items():
+            if allowed is not None and key not in allowed:
+                continue
+            if key in _STAT_INTS and isinstance(value, (int, float)) and not isinstance(value, bool):
+                out[key] = max(0, min(int(value), 3_600_000))
+            elif key in _STAT_FLAGS and isinstance(value, bool):
+                out[key] = value
+            elif key in _STAT_WORDS and value in _STAT_WORDS[key]:
+                out[key] = value
+        return out
+
+    def find(self, tid: str) -> Optional[dict[str, Any]]:
+        return next((r for r in self.turns if r["id"] == tid), None)
+
+    def record(self, tid: str, fields: dict[str, Any], *, wait_report: bool = True) -> dict[str, Any]:
+        """A finished turn as the server saw it; logged when the page reports (or after a while without it)."""
+        rec = {"id": tid, "at": round(time.time(), 3), **self.clean(fields), "reported": False, "logged": False}
+        with self.lock:
+            self.turns.append(rec)
+        if wait_report and self.report_wait_s > 0:
+            timer = threading.Timer(self.report_wait_s, self.log, args=(tid,))
+            timer.daemon = True
+            timer.start()
+        elif not wait_report:
+            self.log(tid)
+        return rec
+
+    def report(self, tid: str, fields: dict[str, Any]) -> Optional[dict[str, Any]]:
+        """What the page measured (from the end of speech to the first audible sentence, barge-ins, retries)."""
+        extra = self.clean(fields, _CLIENT_FIELDS)
+        with self.lock:
+            rec = self.find(tid)
+            if rec is None:
+                return None
+            if "chunks_lost" in extra:  # the page and the server may each have seen part of it: keep the larger
+                extra["chunks_lost"] = max(extra["chunks_lost"], rec.get("chunks_lost", 0))
+            rec.update(extra)
+            rec["reported"] = True
+        self.log(tid)
+        return rec
+
+    def log(self, tid: str) -> None:
+        """One line per turn, written once."""
+        with self.lock:
+            rec = self.find(tid)
+            if rec is None or rec["logged"]:
+                return
+            rec["logged"] = True
+            parts = [f"{k}={rec[k]}" for k in ("mode", "outcome", "early", "first_audible_ms", "heard_ms", "upload_ms",
+                                                "transcript_ms", "first_token_ms", "first_sentence_ms", "total_ms",
+                                                "audio_ms", "chunks", "chunks_retried", "chunks_lost",
+                                                "chunks_duplicate", "chunks_out_of_order", "barge_in",
+                                                "false_barge_in") if k in rec]
+            lost = rec.get("chunks_lost", 0)
+        line = "voice turn %s: %s" % (tid, " ".join(parts))
+        if lost:
+            _log.warning(line)
+        else:
+            _log.info(line)
+
+    def snapshot(self, limit: int = 30) -> dict[str, Any]:
+        with self.lock:
+            turns = [{k: v for k, v in r.items() if k != "logged"} for r in self.turns]
+        answered = [r for r in turns if r.get("outcome") == "answered"]
+        # what the page heard when it reported it (the real measure), else when the server sent the first sentence;
+        # never the two mixed in one median
+        by_page = any("first_audible_ms" in r for r in answered)
+        key = "first_audible_ms" if by_page else "first_sentence_ms"
+        useful_ms = [r[key] for r in answered if isinstance(r.get(key), int)]
+        return {
+            "turns": turns[-limit:][::-1],
+            "summary": {
+                "turns": len(turns),
+                "answered": len(answered),
+                "first_useful_sentence_ms": {"median": _percentile(useful_ms, 0.5), "p95": _percentile(useful_ms, 0.95),
+                                             "samples": len(useful_ms),
+                                             "measured_by": "page" if by_page else "server"},
+                "barge_ins": sum(1 for r in turns if r.get("barge_in")),
+                "false_barge_ins": sum(1 for r in turns if r.get("false_barge_in")),
+                "chunks": sum(r.get("chunks", 0) for r in turns),
+                "chunks_retried": sum(r.get("chunks_retried", 0) for r in turns),
+                "chunks_lost": sum(r.get("chunks_lost", 0) for r in turns),
+                "turns_with_lost_audio": sum(1 for r in turns if r.get("chunks_lost")),
+            },
+        }
 
 
 #: what Whisper "hears" in silence or noise: credits of the subtitled videos it was trained on. Such a transcript
@@ -157,9 +285,18 @@ class _Utterance:
                  project_id: Optional[str] = None) -> None:
         self.lang, self.session_id, self.face, self.character = lang, session_id, face, character
         self.project_id = project_id  # the project a chat this utterance creates is born in (#152)
+        #: the audio in order: the chunks 0..next_seq-1 without a gap. A chunk that comes early (out of order) waits
+        #: in `ahead` until the ones before it arrive; a chunk seen before (a retry) is ignored (#157).
         self.pcm = bytearray()
+        self.next_seq = 0
+        self.ahead: dict[int, bytes] = {}
+        self.duplicates = 0
+        self.out_of_order = 0
+        self.arrived = threading.Condition()
         self.touched = time.monotonic()
         self.lock = threading.Lock()
+        #: when the answer started at the pause got its first token (time.perf_counter), for the turn's timings
+        self.marks: dict[str, float] = {}
         self.spec_len = -1  # audio length the running/finished early transcription covers
         self.spec_done = threading.Event()
         self.spec_text: Optional[str] = None
@@ -172,12 +309,43 @@ class _Utterance:
         #: called when an early answer that already reached its end is dropped (it was saved: take it back)
         self.on_dropped_finished = None
 
+    def add_chunk(self, seq: Optional[int], chunk: bytes) -> bool:
+        """Put a chunk in its place. True when it is new audio; False for a chunk already received (a retry whose
+        first try did arrive). Call with `lock` held."""
+        chunk = chunk[: len(chunk) - (len(chunk) % 2)]
+        if seq is None:  # an older page without sequence numbers: in the order the chunks come
+            seq = self.next_seq + len(self.ahead)
+        if seq < self.next_seq or seq in self.ahead:
+            self.duplicates += 1
+            return False
+        if seq > self.next_seq:
+            self.out_of_order += 1
+            self.ahead[seq] = chunk
+            return True
+        self.pcm += chunk
+        self.next_seq += 1
+        while self.next_seq in self.ahead:  # the gap is filled: what waited behind it follows
+            self.pcm += self.ahead.pop(self.next_seq)
+            self.next_seq += 1
+        return True
+
+    def missing(self, expected: int) -> list[int]:
+        """The sequence numbers below `expected` that have not arrived. Call with `lock` held."""
+        return [n for n in range(self.next_seq, expected) if n not in self.ahead]
+
+    def close_gaps(self) -> None:
+        """At the end: what arrived after a lost chunk is kept, in order (the hole is reported, not hidden)."""
+        for n in sorted(self.ahead):
+            self.pcm += self.ahead.pop(n)
+            self.next_seq = n + 1
+
     def drop_answer(self) -> None:
         if self.answer_abort is not None:
             self.answer_abort.set()
             if self.answer_finished is not None and self.answer_finished.is_set() and self.on_dropped_finished:
                 self.on_dropped_finished()
         self.answer, self.answer_len, self.answer_abort, self.answer_finished = None, -1, None, None
+        self.marks.clear()  # its first token does not time the answer that replaces it
 
 
 def _stt_prompt(lang: str, name: str) -> str:
@@ -270,7 +438,8 @@ def register(app, ctx) -> None:
 
     def _turn(text: str, audio: Optional[tuple[str, str, str, bytes]], lang: str, session_id: Optional[str],
               face: bool = False, abort: Optional[threading.Event] = None, character: Optional[str] = None,
-              project_id: Optional[str] = None) -> Iterator[str]:
+              project_id: Optional[str] = None, marks: Optional[dict[str, float]] = None) -> Iterator[str]:
+        """`marks`: filled with time.perf_counter() of the first token, for the turn's measurements (#157)."""
         def line(**event: Any) -> str:
             return json.dumps(event, ensure_ascii=False) + "\n"
 
@@ -379,6 +548,8 @@ def register(app, ctx) -> None:
                 if event == "token":
                     if not got_tokens:
                         timing["first_token_ms"] = ms()
+                        if marks is not None:
+                            marks.setdefault("first_token", time.perf_counter())
                     got_tokens = True
                     filler_at = None  # the answer is being written: its first sentence is about to be spoken
                     pieces = sentences.feed(str(data.get("text") or ""))
@@ -433,6 +604,69 @@ def register(app, ctx) -> None:
 
     live: dict[str, _Utterance] = {}
     live_lock = threading.Lock()
+    stats = VoiceStats()
+    app.state.voice_stats = stats
+
+    def _measured(rows: Iterator[str], tid: str, t0: float, marks: dict[str, float],
+                  fields: dict[str, Any]) -> Iterator[str]:
+        """Pass a turn's rows through, timing them from `t0` (the end of the utterance reaching the server) and
+        recording the turn once it ends. The `done` row carries the numbers, for the page's ?debug=voice view."""
+        since = lambda at: round((at - t0) * 1000)  # noqa: E731
+        rec: dict[str, Any] = fields  # the stream fills in the chunk counts as it starts
+        recorded = False
+        try:
+            for row in rows:
+                kind = row[10:40].split('"', 1)[0] if row.startswith('{"type": "') else ""
+                if kind == "transcript" and "transcript_ms" not in rec:
+                    rec["transcript_ms"] = since(time.perf_counter())
+                elif kind == "sentence" and "first_sentence_ms" not in rec:
+                    rec["first_sentence_ms"] = since(time.perf_counter())
+                elif kind in {"done", "error", "cancelled"}:
+                    now = time.perf_counter()
+                    rec["total_ms"] = since(now)
+                    if "first_token" in marks:
+                        rec["first_token_ms"] = max(0, since(marks["first_token"]))
+                    if kind == "done":
+                        rec["outcome"] = "answered"
+                    else:
+                        rec["outcome"] = "no_speech" if '"code": "no_speech"' in row else kind if kind == "cancelled" \
+                            else "error"
+                    event = json.loads(row)
+                    event["measure"] = {"turn": tid, **VoiceStats.clean(rec)}
+                    row = json.dumps(event, ensure_ascii=False) + "\n"
+                    stats.record(tid, rec)  # before the page sees the end, so its report finds the turn
+                    recorded = True
+                yield row
+        finally:
+            if not recorded:  # the page went away (or talked over the answer) before the end
+                rec.setdefault("total_ms", since(time.perf_counter()))
+                if "first_token" in marks:
+                    rec.setdefault("first_token_ms", max(0, since(marks["first_token"])))
+                stats.record(tid, {**rec, "outcome": "left"})
+
+    @app.get("/api/voice/stats")
+    def voice_stats_get(request: Request, limit: int = 30) -> dict:
+        """Recent voice turns, measured (#157): timings, barge-ins, lost or retried audio. Numbers only, never
+        what was said; for the owner (this machine or a token)."""
+        ctx._require_admin(request)
+        return stats.snapshot(max(1, min(limit, VOICE_STATS_KEEP)))
+
+    @app.post("/api/voice/stats")
+    def voice_stats_report(body: dict) -> dict:
+        """The page adds what only it can measure: end of speech to the first audible sentence, barge-ins, retries.
+        A barge-in that never became a turn (too short to send) is recorded here too, by its utterance id."""
+        tid = str(body.get("turn") or "")[:32]
+        if not tid:
+            raise HTTPException(status_code=400, detail="Missing 'turn'.")
+        if stats.report(tid, body) is None:
+            with live_lock:
+                utt = live.pop(tid, None)
+            if utt is None:
+                raise HTTPException(status_code=404, detail="Unknown turn.")
+            # an utterance dropped by the page (too short after a barge-in): it only counts
+            stats.record(tid, {"mode": "hands-free", "outcome": "too_short", **VoiceStats.clean(body, _CLIENT_FIELDS)},
+                         wait_report=False)
+        return {"ok": True}
 
     def _live_get(uid: str) -> _Utterance:
         now = time.monotonic()
@@ -479,7 +713,7 @@ def register(app, ctx) -> None:
             def answer() -> None:
                 try:
                     for row in _turn(text, None, utt.lang, utt.session_id, utt.face, abort=abort, character=utt.character,
-                                     project_id=utt.project_id):
+                                     project_id=utt.project_id, marks=utt.marks):
                         if '"type": "done"' in row[:30]:
                             finished.set()  # the turn is saved from here on
                         held.put(row)
@@ -514,16 +748,24 @@ def register(app, ctx) -> None:
         return {"id": uid, "rate": LIVE_RATE}
 
     @app.post("/api/voice/live/{uid}/audio")
-    async def live_audio(uid: str, request: Request) -> dict:
+    async def live_audio(uid: str, request: Request, seq: Optional[int] = None) -> dict:
+        """One chunk of the utterance. `seq` (0, 1, 2, ...) puts it in its place even when it comes late, and makes a
+        retry harmless: a chunk received twice is kept once (#157)."""
+        if seq is not None and not 0 <= seq < 100_000:
+            raise HTTPException(status_code=400, detail="Invalid 'seq'.")
         utt = _live_get(uid)
         chunk = await request.body()
         with utt.lock:
-            if len(utt.pcm) + len(chunk) > LIVE_MAX_BYTES:
+            held = len(utt.pcm) + sum(len(c) for c in utt.ahead.values())
+            if held + len(chunk) > LIVE_MAX_BYTES:
                 raise HTTPException(status_code=413, detail="The utterance is too long.")
-            if chunk:
+            new = utt.add_chunk(seq, chunk)
+            if new and chunk:
                 utt.drop_answer()  # the person went on talking: that early answer was for half a sentence
-            utt.pcm += chunk[: len(chunk) - (len(chunk) % 2)]
-        return {"bytes": len(utt.pcm)}
+            size = len(utt.pcm)
+        with utt.arrived:
+            utt.arrived.notify_all()
+        return {"bytes": size, "seq": seq, "duplicate": not new}
 
     @app.post("/api/voice/live/{uid}/pause")
     def live_pause(uid: str) -> dict:
@@ -533,13 +775,54 @@ def register(app, ctx) -> None:
         return {"ok": True}
 
     @app.post("/api/voice/live/{uid}/end")
-    def live_end(uid: str) -> StreamingResponse:
+    async def live_end(uid: str, request: Request) -> StreamingResponse:
+        """The end of the utterance. The body may say how many chunks the page sent (`chunks`) and which it gave up
+        on (`lost`): the server waits a moment for any still on the way, then answers over all the audio in order,
+        and says so when some never arrived (#157)."""
+        t0 = time.perf_counter()
+        try:
+            info = json.loads(await request.body() or b"{}")
+        except ValueError:
+            info = {}
+        info = info if isinstance(info, dict) else {}
         utt = _live_get(uid)
-        with live_lock:
-            live.pop(uid, None)
+        expected = info.get("chunks")
+        expected = expected if isinstance(expected, int) and 0 <= expected < 100_000 else None
+        given_up = {n for n in info.get("lost") or [] if isinstance(n, int)} if isinstance(info.get("lost"), list) else set()
+
+        def gather() -> list[int]:
+            """Wait (briefly) for chunks the page sent that are still on their way; the ones that never come are lost."""
+            if expected is None:  # an older page: nothing to compare with
+                with utt.lock:
+                    utt.close_gaps()
+                return []
+            deadline = time.monotonic() + LIVE_END_WAIT_S
+            while True:
+                with utt.lock:
+                    missing = utt.missing(expected)
+                if not [n for n in missing if n not in given_up] or time.monotonic() >= deadline:
+                    break
+                with utt.arrived:
+                    utt.arrived.wait(min(0.1, max(0.0, deadline - time.monotonic())))
+            with utt.lock:
+                lost = utt.missing(expected)
+                utt.close_gaps()
+            return lost
 
         def stream() -> Iterator[str]:
-            t0 = time.perf_counter()
+            try:
+                lost = gather()  # the utterance takes chunks until here: a late one still finds it
+            finally:
+                with live_lock:
+                    live.pop(uid, None)
+            fields["chunks_lost"] = len(lost)
+            with utt.lock:
+                fields["chunks_duplicate"], fields["chunks_out_of_order"] = utt.duplicates, utt.out_of_order
+                fields["audio_ms"] = round(len(utt.pcm) / (LIVE_RATE * 2) * 1000)
+            if lost:  # never silent: the page tells the person, the log keeps it
+                _log.warning("voice utterance %s: %d of %d audio chunks never arrived (%s)", uid, len(lost),
+                             expected, ",".join(map(str, lost[:20])))
+                yield json.dumps({"type": "audio_lost", "chunks": len(lost), "of": expected}) + "\n"
             with utt.lock:
                 ready = utt.spec_len == len(utt.pcm)
                 pcm = bytes(utt.pcm)
@@ -550,6 +833,7 @@ def register(app, ctx) -> None:
                 if held is None:
                     utt.drop_answer()  # never two answers for one question
             if held is not None:  # the answer started at the pause: release it
+                fields["early"] = "answer"
                 while True:
                     row = held.get()
                     if row is None:
@@ -570,8 +854,9 @@ def register(app, ctx) -> None:
                     yield json.dumps({"type": "error", "detail": f"Transcription failed: {exc}"}) + "\n"
                     return
             waited = round((time.perf_counter() - t0) * 1000)
+            fields["early"] = "transcript" if ready else "none"
             for row in _turn(text, None, utt.lang, utt.session_id, utt.face, character=utt.character,
-                             project_id=utt.project_id):
+                             project_id=utt.project_id, marks=marks):
                 if '"type": "transcript"' in row[:40]:
                     event = json.loads(row)
                     event["ms"] = waited
@@ -579,7 +864,9 @@ def register(app, ctx) -> None:
                     row = json.dumps(event, ensure_ascii=False) + "\n"
                 yield row
 
-        return StreamingResponse(stream(), media_type="application/x-ndjson",
+        fields: dict[str, Any] = {"mode": "hands-free", "chunks": expected if expected is not None else utt.next_seq}
+        marks = utt.marks  # the answer started at the pause writes its first token here
+        return StreamingResponse(_measured(stream(), uid, t0, marks, fields), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
 
     @app.get("/api/characters")
@@ -607,6 +894,7 @@ def register(app, ctx) -> None:
 
     @app.post("/api/voice/turn")
     async def voice_turn(request: Request) -> StreamingResponse:
+        t0 = time.perf_counter()
         ctype = request.headers.get("content-type", "")
         body = await request.body()
         if len(body) > 25 * 1024 * 1024:
@@ -629,9 +917,11 @@ def register(app, ctx) -> None:
         lang = (fields.get("lang") or "en").lower()[:2]
         face = (fields.get("face") or "").lower() in {"1", "true", "yes"}  # a client with a face: expressions + mouth
         character = (fields.get("character") or "").strip() or None
+        marks: dict[str, float] = {}
+        rows = _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face, character=character,
+                     project_id=_project_field(fields.get("project_id")), marks=marks)
         return StreamingResponse(
-            _turn(text, audio, lang, (fields.get("session_id") or "").strip() or None, face, character=character,
-                  project_id=_project_field(fields.get("project_id"))),
+            _measured(rows, uuid.uuid4().hex[:16], t0, marks, {"mode": "push"}),
             media_type="application/x-ndjson",
             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
         )
