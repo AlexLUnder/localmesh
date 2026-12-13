@@ -10,9 +10,10 @@
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
-import { isDesktop, onLayoutChange, trapFocus } from "/assets/layout.js";
+import { announce, isDesktop, onLayoutChange, trapFocus } from "/assets/layout.js";
 
-const CITE_RE = /\[(\d{1,3})\]/g;
+// a [n] on its own: not inside a word ("matrix[1]"), not a markdown link "[1](...)"
+const CITE_RE = /(?<![\w\]])\[(\d{1,3})\](?!\()/g;
 // where a [n] is never turned into a button: code, links, controls, thinking, Canvas cards
 const SKIP = "pre, code, kbd, a, button, .think-body, .code-wrap, .artifact-card, .md-table-wrap thead";
 
@@ -223,6 +224,9 @@ export function initCitations({ appShell, getProjectId, openSources, closeCanvas
   // ---- the saved context of an answer ----
   function loadSaved(entry) {
     const key = `${entry.sid}:${entry.messageId}`;
+    const hit = saved.get(key);
+    // the saved excerpts never change, but whether the file changed since does: read again after a short while
+    if (hit && Date.now() - hit.at > 15000) saved.delete(key);
     if (!saved.has(key)) {
       const p = apiFetch(`/api/sessions/${encodeURIComponent(entry.sid)}/messages/${encodeURIComponent(entry.messageId)}/context`)
         .then(async (r) => {
@@ -230,9 +234,9 @@ export function initCitations({ appShell, getProjectId, openSources, closeCanvas
           return r.json();
         });
       p.catch(() => saved.delete(key)); // a failure is tried again next time
-      saved.set(key, p);
+      saved.set(key, { p, at: Date.now() });
     }
-    return saved.get(key);
+    return saved.get(key).p;
   }
 
   function setHead(kind, titleText, subText) {
@@ -293,9 +297,9 @@ export function initCitations({ appShell, getProjectId, openSources, closeCanvas
     next.setAttribute("aria-label", t("Next source"));
     next.disabled = idx < 0 || idx >= cites.length - 1;
     const pos = el("p", "cite-pos");
-    pos.setAttribute("aria-live", "polite");
     const strong = el("strong", "", t(`Source ${idx + 1} of ${cites.length}`));
     pos.append(strong, document.createTextNode(` · ${cited ? t("cited in the answer") : t("not cited in the answer")}`));
+    announce(pos.textContent); // the one polite live region (design: Accessibility)
     prev.addEventListener("click", () => { if (idx > 0) stepTo(entry, cites[idx - 1].n, prev); });
     next.addEventListener("click", () => { if (idx < cites.length - 1) stepTo(entry, cites[idx + 1].n, next); });
     nav.append(prev, pos, next);
@@ -473,12 +477,14 @@ export function initCitations({ appShell, getProjectId, openSources, closeCanvas
     }
     frag.appendChild(list);
 
-    const foot = el("p", `ctx-privacy${data.web_search ? " ctx-privacy-out" : ""}`);
-    foot.innerHTML = icon("shield", 16);
-    foot.appendChild(el("span", "", data.web_search
-      ? t("The question was sent to the web search, an external service.")
-      : t("The model saw only this. No data left your nodes.")));
-    frag.appendChild(foot);
+    if (data.web_search != null) { // not recorded (older answers): say nothing rather than guess
+      const foot = el("p", `ctx-privacy${data.web_search ? " ctx-privacy-out" : ""}`);
+      foot.innerHTML = icon("shield", 16);
+      foot.appendChild(el("span", "", data.web_search
+        ? t("The question was sent to the web search, an external service.")
+        : t("The model saw only this. No data left your nodes.")));
+      frag.appendChild(foot);
+    }
     body.replaceChildren(frag);
     body.scrollTop = 0;
   }
