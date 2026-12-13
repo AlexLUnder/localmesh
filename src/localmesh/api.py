@@ -12,6 +12,7 @@ import os
 import platform
 from contextlib import asynccontextmanager
 import ipaddress
+import hashlib
 import json
 from pathlib import Path
 import queue
@@ -238,6 +239,9 @@ class StreamRunRequest(BaseModel):
     #: the chat's own model (#149): an id from /api/system "chat_models", null for Auto. Left out: the one saved
     #: with the chat. Used for this request only (never the node default); stored with the turn when given.
     model_pref: Optional[str] = Field(default=None, max_length=200)
+    #: the project a new chat is created in (#152): used only when this turn creates the chat. An existing chat
+    #: keeps its own project (moved with PATCH /api/sessions/{id}).
+    project_id: Optional[str] = Field(default=None, max_length=64)
 
 
 class RoutePreviewRequest(BaseModel):
@@ -494,6 +498,37 @@ class _GpuSwitchError(RuntimeError):
     """The GPU could not change hands because the previous holder did not let go (not the new model's fault)."""
 
 
+#: the most of a project's instructions put in the prompt (#152): the store already refuses longer ones, this
+#: keeps a row written another way from taking the model's whole context
+PROJECT_INSTRUCTIONS_PROMPT_MAX = PROJECT_INSTRUCTIONS_MAX
+
+
+def project_instructions_context(project: Optional[dict]) -> tuple[str, Optional[dict]]:
+    """The prompt block for a project's instructions and its `message_context` row (#152): ("", None) for a chat
+    with no project or a project with no instructions. Longer instructions are cut at the cap, on a word, and the
+    row says `truncated`."""
+    text = str((project or {}).get("instructions") or "").strip()
+    if not project or not text:
+        return "", None
+    status = "ok"
+    if len(text) > PROJECT_INSTRUCTIONS_PROMPT_MAX:
+        cut = text[:PROJECT_INSTRUCTIONS_PROMPT_MAX]
+        space = cut.rfind(" ")
+        text = (cut[:space] if space > PROJECT_INSTRUCTIONS_PROMPT_MAX // 2 else cut).rstrip()
+        status = "truncated"
+    block = f"Project instructions (\"{project.get('name') or ''}\"), follow them in every answer:\n{text}"
+    row = {
+        "kind": "instructions",
+        "status": status,
+        "ref": str(project.get("project_id") or ""),
+        "label": str(project.get("name") or ""),
+        "excerpt": text,
+        "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+        "tokens": estimate_tokens(block),
+    }
+    return block, row
+
+
 def iter_pipeline_sse(
     pipeline: CollaborationPipeline,
     req: StreamRunRequest,
@@ -510,6 +545,7 @@ def iter_pipeline_sse(
     guidance: Optional[str] = None,
     answer_filter: Optional[Callable[[str], str]] = None,
     model_scope: Optional[Callable[[], Any]] = None,
+    project: Optional[dict] = None,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
 
@@ -518,11 +554,18 @@ def iter_pipeline_sse(
 
     `guidance` is put before the request for the model only (e.g. the voice mode's "answer for speech"): the
     saved chat and the memory keep the person's own words. `answer_filter` cleans the answer before it is saved
-    and returned (e.g. the voice mode's expression tags)."""
+    and returned (e.g. the voice mode's expression tags).
+
+    `project` (#152): the chat's project as read for this turn; its instructions go before the work-mode guidance
+    (after `guidance`) and are saved with the answer as a `message_context` row."""
     work_profile = get_work_profile(req.profile)
     explicit_roles = resolve_explicit_roles(req.roles, req.profile)
 
     base_prompt = f"{work_profile.guidance}\n\n{req.prompt}" if work_profile.guidance else req.prompt
+    instructions_block, instructions_row = project_instructions_context(project)
+    context_rows: list[dict] = [instructions_row] if instructions_row else []
+    if instructions_block:
+        base_prompt = f"{instructions_block}\n\n{base_prompt}"
     if guidance:
         base_prompt = f"{guidance}\n\n{base_prompt}"
     if req.web_search:
@@ -711,6 +754,8 @@ def iter_pipeline_sse(
                         telemetry=telemetry_payload,
                         artifacts=ui_artifacts_dicts,
                         replace_last=req.regenerate,
+                        project_id=(project or {}).get("project_id"),
+                        context=context_rows,
                         **save_pref,
                     )
                     saved = True
@@ -2803,6 +2848,11 @@ def create_app(
         def _model_scope() -> "_ChatModelScope":
             return _ChatModelScope(pref or None, persist=persist, cancel=cancel_ev)
 
+        # the chat's project, read for this turn (#152): a chat moved out stops getting the instructions on its next
+        # turn, and a Regenerate gets the instructions as they are now
+        project = (store.project_for_turn(req.session_id, (req.project_id or "").strip() or None)
+                   if store is not None and req.session_id else None)
+
         def _guarded() -> Iterator[str]:
             """A run that fails before its worker starts (bad role, web search, KB) must not stay "running" and
             keep the job counter up forever (that blocked rewind and the external-model reservation)."""
@@ -2824,6 +2874,7 @@ def create_app(
                     guidance=guidance,
                     answer_filter=answer_filter,
                     model_scope=_model_scope,
+                    project=project,
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"

@@ -16,7 +16,7 @@ from localmesh.runtime.downloader import default_localmesh_dir
 
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 #: 1: sessions.pinned/archived, FTS5 indexes over messages and titles (backfilled once)
-#: 2: projects (#152, 0.10.0): the projects table and sessions.project_id (NULL = no project)
+#: 2: projects (#152, 0.10.0): the projects table and sessions.project_id (NULL = no project), message_context
 _SCHEMA_VERSION = 2
 #: the version from which the FTS indexes exist and hold every row (no backfill needed)
 _FTS_VERSION = 1
@@ -186,6 +186,25 @@ class SessionStore:
                         updated_at   TEXT NOT NULL
                     )"""
                 )
+                # version 2 (#152/#153): what the model was given for each answer (Context used); its rows are
+                # deleted with their message by hand (foreign keys are off in this database)
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS message_context (
+                        message_id   INTEGER NOT NULL,
+                        ord          INTEGER NOT NULL,
+                        kind         TEXT NOT NULL,
+                        status       TEXT NOT NULL DEFAULT 'ok',
+                        cite_n       INTEGER,
+                        ref          TEXT NOT NULL DEFAULT '',
+                        label        TEXT NOT NULL DEFAULT '',
+                        chunk_index  INTEGER,
+                        excerpt      TEXT NOT NULL DEFAULT '',
+                        content_hash TEXT,
+                        detail       TEXT NOT NULL DEFAULT '',
+                        tokens       INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (message_id, ord)
+                    )"""
+                )
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if self._fts5_available(conn):
                     self._ensure_fts(conn, backfill=version < _FTS_VERSION)
@@ -327,6 +346,13 @@ class SessionStore:
             return None
         return [rows[0][0], rows[1][0]]
 
+    @staticmethod
+    def _delete_messages(conn: sqlite3.Connection, ids: Iterable[int]) -> None:
+        """Delete these messages and their saved context (foreign keys are off: nothing cascades)."""
+        rows = [(i,) for i in ids]
+        conn.executemany("DELETE FROM message_context WHERE message_id = ?", rows)
+        conn.executemany("DELETE FROM messages WHERE id = ?", rows)
+
     def can_replace_last(self, session_id: str, prompt: str) -> bool:
         with self._connect() as conn:
             return self._replaceable_exchange(conn, session_id, prompt) is not None
@@ -339,7 +365,7 @@ class SessionStore:
         with self._connect() as conn:
             to_delete, _ = self._last_exchange(conn, session_id)
             if to_delete:
-                conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in to_delete])
+                self._delete_messages(conn, to_delete)
             return len(to_delete)
 
     def save_turn(
@@ -356,6 +382,8 @@ class SessionStore:
         artifacts: Optional[list[dict]] = None,
         replace_last: bool = False,
         model_pref: Union[str, None, _Unset] = UNSET,
+        project_id: Optional[str] = None,
+        context: Optional[list[dict]] = None,
     ) -> bool:
         """Save one exchange in a single transaction: either the whole turn is stored or nothing changes.
 
@@ -366,6 +394,10 @@ class SessionStore:
 
         `model_pref` (given): stored when this turn creates the chat (a brand-new chat whose model was chosen before
         its first message exists only from here); an existing chat's choice is left alone.
+
+        `project_id`: the project a chat this turn creates is born in (ignored for an existing chat, and for a
+        project that no longer exists). `context`: the `message_context` rows of the answer (what the model was
+        given), written in the same transaction; `message_id` and `ord` are filled in here.
 
         Returns whether an exchange was replaced."""
         now = self._now()
@@ -381,7 +413,7 @@ class SessionStore:
                     ).fetchone()
                     earlier = json.loads(old[1] or "{}").get("previous_answers") or []
                     telemetry["previous_answers"] = (list(earlier) + [old[0]])[-5:]
-                    conn.executemany("DELETE FROM messages WHERE id = ?", [(i,) for i in ids])
+                    self._delete_messages(conn, ids)
                     replaced = True
                 existing = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 if existing:
@@ -401,15 +433,32 @@ class SessionStore:
                     # only for the chat this turn creates: later changes go through update_session (PATCH), so a
                     # stale device or a turn still running cannot overwrite a newer choice
                     conn.execute("UPDATE sessions SET model_pref = ? WHERE session_id = ?", (model_pref, session_id))
-                conn.executemany(
-                    "INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?)",
-                    [
-                        (session_id, "user", user, "{}", "[]", now),
-                        (session_id, "assistant", assistant, json.dumps(telemetry, ensure_ascii=False),
-                         json.dumps(artifacts or [], ensure_ascii=False), now),
-                    ],
-                )
+                if not existing and project_id:
+                    conn.execute(
+                        "UPDATE sessions SET project_id = ? WHERE session_id = ?"
+                        " AND EXISTS (SELECT 1 FROM projects WHERE project_id = ?)",
+                        (project_id, session_id, project_id),
+                    )
+                insert = ("INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
+                          " VALUES (?, ?, ?, ?, ?, ?)")
+                conn.execute(insert, (session_id, "user", user, "{}", "[]", now))
+                answer_id = conn.execute(
+                    insert,
+                    (session_id, "assistant", assistant, json.dumps(telemetry, ensure_ascii=False),
+                     json.dumps(artifacts or [], ensure_ascii=False), now),
+                ).lastrowid
+                if context:
+                    conn.executemany(
+                        "INSERT INTO message_context (message_id, ord, kind, status, cite_n, ref, label, chunk_index,"
+                        " excerpt, content_hash, detail, tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        [
+                            (answer_id, ord_, str(row["kind"]), str(row.get("status") or "ok"), row.get("cite_n"),
+                             str(row.get("ref") or ""), str(row.get("label") or ""), row.get("chunk_index"),
+                             str(row.get("excerpt") or ""), row.get("content_hash"), str(row.get("detail") or ""),
+                             int(row.get("tokens") or 0))
+                            for ord_, row in enumerate(context)
+                        ],
+                    )
         finally:
             conn.close()
         return replaced
@@ -797,6 +846,11 @@ class SessionStore:
                 deleted = [r[0] for r in conn.execute(
                     "SELECT session_id FROM sessions WHERE project_id = ?", (project_id,)).fetchall()]
                 conn.execute(
+                    "DELETE FROM message_context WHERE message_id IN (SELECT m.id FROM messages m JOIN sessions s"
+                    " ON s.session_id = m.session_id WHERE s.project_id = ?)",
+                    (project_id,),
+                )
+                conn.execute(
                     "DELETE FROM messages WHERE session_id IN (SELECT session_id FROM sessions WHERE project_id = ?)",
                     (project_id,),
                 )
@@ -832,6 +886,31 @@ class SessionStore:
         with self._connect() as conn:
             row = conn.execute("SELECT model_pref FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
         return row[0] if row and row[0] else None
+
+    def project_for_turn(self, session_id: Optional[str], project_id: Optional[str] = None) -> Optional[dict]:
+        """The project whose instructions a turn of this chat gets, read now (a Regenerate sees the current
+        ones): the chat's own project, or for a chat that does not exist yet the one it is being created in
+        (`project_id`). None for a chat with no project, or a project that no longer exists."""
+        with self._connect() as conn:
+            pid: Optional[str] = project_id
+            if session_id:
+                row = conn.execute("SELECT project_id FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                if row is not None:
+                    pid = row[0]
+            if not pid:
+                return None
+            proj = conn.execute(
+                "SELECT project_id, name, instructions FROM projects WHERE project_id = ?", (pid,)
+            ).fetchone()
+        return dict(proj) if proj else None
+
+    def get_message_context(self, message_id: int) -> list[dict]:
+        """The saved context rows of one answer, in order."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM message_context WHERE message_id = ? ORDER BY ord", (message_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     def get_session(self, session_id: str) -> Optional[dict]:
         with self._connect() as conn:
@@ -902,6 +981,10 @@ class SessionStore:
 
     def delete_session(self, session_id: str) -> None:
         with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM message_context WHERE message_id IN (SELECT id FROM messages WHERE session_id = ?)",
+                (session_id,),
+            )
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
         safe_sid = self._safe_session_key(session_id)
