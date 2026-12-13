@@ -812,6 +812,8 @@ def test_stopped_images_keep_the_ones_already_made(nodes, wire) -> None:
     t.start()
     assert second.wait(5)
     fw: MediaForwarder = entry.state.ctx.forwarder
+    # the peer may start rendering before the entry has recorded the forwarded job: wait for the record
+    assert _until(lambda: bool(fw.jobs))
     jid = next(iter(fw.jobs))
     assert c.post(f"/api/jobs/image/{jid}/cancel").status_code == 200
     gate.set()
