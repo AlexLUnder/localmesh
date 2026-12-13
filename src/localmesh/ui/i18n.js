@@ -15,6 +15,26 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-13: paginated Library, media on demand, protect from rotation (#140)
+  "Filter by kind": "Filtra per tipo",
+  "Load more": "Carica altri",
+  "Could not load the library.": "Impossibile caricare la libreria.",
+  "The library is over its limit. Protected items are never removed; the oldest unprotected items are removed when the next new result is saved. Delete or unprotect items to free space.":
+    "La libreria ha superato il limite. Gli elementi protetti non vengono mai rimossi; quelli non protetti più vecchi vengono rimossi al salvataggio del prossimo nuovo risultato. Elimina o togli la protezione a qualche elemento per liberare spazio.",
+  "No longer protected. The library is over its limit: this item may be removed when the next new result is saved.":
+    "Non più protetto. La libreria ha superato il limite: questo elemento potrebbe essere rimosso al salvataggio del prossimo nuovo risultato.",
+  "Open": "Apri",
+  "Could not delete the item:": "Impossibile eliminare l'elemento:",
+  "Protected from rotation": "Protetto dalla rotazione",
+  "Protect": "Proteggi",
+  "Unprotect": "Togli protezione",
+  "A protected item is never removed to make room": "Un elemento protetto non viene mai rimosso per fare spazio",
+  "Protected: it will not be removed to make room": "Protetto: non verrà rimosso per fare spazio",
+  "No longer protected": "Non più protetto",
+  "Could not change the protection:": "Impossibile cambiare la protezione:",
+  "Play video": "Riproduci video",
+  "Play audio": "Riproduci audio",
+  "Could not load the file. Try again": "Impossibile caricare il file. Riprova",
   // ---- 2026-12-13: visible destinations (#134): nothing leaves the user's devices without saying so
   "Local dictation is not available on this node (no speech server).":
     "La dettatura locale non è disponibile su questo nodo (nessun server vocale).",
@@ -665,6 +685,8 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  [/^(\S+ [KMGT]?B) of (\S+ [KMGT]?B) · (\d+) items?$/, (m, a, b, n) => `${a.replace(".", ",")} di ${b.replace(".", ",")} · ${n} ${n === "1" ? "elemento" : "elementi"}`],
+  [/^(\d+) protected$/, (m, n) => `${n} ${n === "1" ? "protetto" : "protetti"}`],
   [/^Canvas \((\d+)\)$/, "Tela ($1)"],
   [/^Context: (\S+) \/ (\S+) tokens · (\d+)%$/, "Contesto: $1 / $2 token · $3%"],
   [/^Setup All \((\d+)\)$/, "Scarica tutti ($1)"],

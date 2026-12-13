@@ -14,6 +14,7 @@ from typing import Any, Optional
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, StrictBool
 
 from localmesh import media_chat
 from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest
@@ -21,6 +22,11 @@ from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
+
+
+class LibraryPatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    protected: StrictBool
 
 
 def register(app, ctx) -> None:
@@ -189,6 +195,11 @@ def register(app, ctx) -> None:
         _mark_chats(items)
         return {"items": items, "next_before": items[-1]["created"] if len(items) >= max(1, limit) else None}
 
+    @app.get("/api/library/usage")
+    def library_usage() -> dict:
+        """Space used against the rotation limits (the Library shows it; over_limit: only protected items left)."""
+        return ctx.library.usage()
+
     @app.get("/api/library/{item_id}")
     def library_get(item_id: str) -> dict:
         try:
@@ -208,6 +219,29 @@ def register(app, ctx) -> None:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return FileResponse(path, media_type=ctx._lib_media_type(name),
                             headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.get("/api/library/{item_id}/thumb")
+    def library_thumb(item_id: str) -> Response:
+        """A small WebP made once per image; 404 for kinds without one (or without Pillow): the UI uses an icon or
+        the original."""
+        try:
+            path = ctx.library.thumb_path(item_id)
+        except ctx.LibraryError:
+            path = None
+        if path is None:
+            raise HTTPException(status_code=404, detail="No thumbnail for this item.")
+        return FileResponse(path, media_type="image/webp", headers={"Cache-Control": "private, max-age=86400"})
+
+    @app.patch("/api/library/{item_id}")
+    def library_patch(item_id: str, body: LibraryPatchRequest, request: Request = None) -> dict:
+        """{protected: bool}: a protected item is never removed by rotation."""
+        ctx._require_admin(request)
+        try:
+            meta = ctx.library.set_protected(item_id, body.protected)
+        except ctx.LibraryError as exc:
+            raise HTTPException(status_code=404, detail="No such item.") from exc
+        _mark_chats([meta])
+        return meta
 
     @app.delete("/api/library/{item_id}")
     def library_delete(item_id: str, request: Request = None) -> dict:

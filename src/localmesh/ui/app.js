@@ -6,6 +6,7 @@ import { hydrateIcons, icon } from "/assets/icons.js";
 import { ONDEVICE_MODELS, OnDeviceEngine } from "/assets/ondevice.js";
 import { renderMeshTopology, renderRadialGauge, renderSparkline } from "/assets/visuals.js";
 import { initHub } from "/assets/hub.js";
+import { createUrlPool, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 import {
   bindSettingsPanels, initAgentPanel, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
   initPrivacySettings, loadKnowledgeBase,
@@ -15,6 +16,13 @@ import { bindDictation } from "/assets/dictation.js";
 import { initPalette } from "/assets/palette.js";
 import { initVoice } from "/assets/voice.js";
 import { state } from "/assets/state.js";
+
+// object URLs of the restored chat's media: revoked when another chat opens (releaseChatMedia)
+const chatMediaPool = createUrlPool();
+function releaseChatMedia() {
+  chatMediaPool.release();
+  resetLazy(null);
+}
 
 // the settings panels (settings-panels.js) use these helpers of the page; function declarations are hoisted
 bindSettingsPanels({ showToast, num, applySystemData, pullModelInUI });
@@ -1771,6 +1779,7 @@ async function restoreSession(sid) {
   renderAttachments();
   canvas.clear();
 
+  releaseChatMedia();
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   state.chatTranscript = (data.messages || []).map((m) => ({ role: m.role, content: m.content }));
   setEmptyState(data.messages.length ? "none" : "block");
@@ -1832,6 +1841,7 @@ async function restoreLibraryItems(sid) {
     const res = await apiFetch(`/api/library?session_id=${encodeURIComponent(sid)}&limit=100`);
     if (res.ok) items = (await res.json()).items || [];
   } catch (_) { return; }
+  if (state.sessionId !== sid) return; // another chat opened meanwhile
   // each image, video or part goes back where it was made among the chat's messages (not all at the bottom)
   const msgs = [...feedInner.querySelectorAll(".msg[data-ts]")];
   const placed = new Set();
@@ -1857,29 +1867,18 @@ function renderLibraryItem(item) {
   el.innerHTML = `<div class="msg-label"><span>LocalMesh · ${escapeHtml(label)}</span></div><div class="answer"><div class="lib-prompt"></div><div class="lib-media"></div></div>`;
   el.querySelector(".lib-prompt").textContent = item.prompt || "";
   const box = el.querySelector(".lib-media");
-  const fileUrl = (name) => `/api/library/${encodeURIComponent(item.id)}/files/${encodeURIComponent(name)}`;
-  const load = async (name) => URL.createObjectURL(await (await apiFetch(fileUrl(name))).blob());
+  // nothing is read until it is needed: images when they scroll into view, audio and video when played
   if (item.kind === "image" && item.files.includes("image.png")) {
     const img = document.createElement("img");
     img.className = "gen-image";
     img.alt = item.prompt || "";
-    load("image.png").then((u) => (img.src = u)).catch(() => {});
+    lazyImage(img, item, chatMediaPool, { thumb: false });
     box.appendChild(img);
   } else if (item.kind === "video" && item.files.includes("video.mp4")) {
-    const v = document.createElement("video");
-    v.controls = true;
-    v.playsInline = true;
-    v.className = "gen-video";
-    load("video.mp4").then((u) => (v.src = u)).catch(() => {});
-    box.appendChild(v);
+    box.appendChild(onDemandMedia("video", item, "video.mp4", chatMediaPool, { className: "gen-video" }));
   } else if (item.kind === "music" && item.files.some((f) => f.startsWith("song."))) {
     const name = item.files.find((f) => f.startsWith("song."));
-    const a = document.createElement("audio");
-    a.controls = true;
-    a.preload = "none";
-    a.className = "gen-audio";
-    load(name).then((u) => (a.src = u)).catch(() => {});
-    box.appendChild(a);
+    box.appendChild(onDemandMedia("audio", item, name, chatMediaPool, { className: "gen-audio" }));
     if (item.extra && item.extra.notice) {
       const note = document.createElement("div");
       note.className = "step-notice";
@@ -1902,7 +1901,7 @@ function renderLibraryItem(item) {
       b.textContent = `${t("Download")} ${name}`;
       b.addEventListener("click", async () => {
         const a = document.createElement("a");
-        a.href = await load(name);
+        a.href = needsAuth() ? await chatMediaPool.fetch(libFileUrl(item, name)) : libFileUrl(item, name);
         a.download = name;
         a.click();
       });
@@ -1931,6 +1930,7 @@ async function startNewChat(notify = true) {
   renderAttachments();
   canvas.clear();
   updateContextMeter({ used_chars: 0 });
+  releaseChatMedia();
   feedInner.querySelectorAll(".msg").forEach((m) => m.remove());
   setEmptyState("block");
   appShell.classList.remove("mobile-drawer-open");
