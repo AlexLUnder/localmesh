@@ -101,7 +101,7 @@ def test_a_v1_database_opens_with_every_chat_and_no_project(tmp_path) -> None:
         # step 1's tables, step 3's message_context, step 4's project_items and step 5's project_sources (empty:
         # nothing was given, filed or linked yet); the later steps add theirs
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert not tables & {"memory_items"}
+        assert conn.execute("SELECT COUNT(*) FROM memory_items").fetchone()[0] == 0  # step 8: empty, memory off
         assert conn.execute("SELECT COUNT(*) FROM project_sources").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM message_context").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM project_items").fetchone()[0] == 0
