@@ -21,7 +21,7 @@ import threading
 import time
 from urllib.parse import urlparse
 import uuid
-from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Union
+from typing import Any, AsyncIterator, Callable, Iterator, Literal, Optional, Sequence, Union
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
@@ -67,7 +67,7 @@ from localmesh.storage.db import (
     clean_project_name,
     clean_title,
 )
-from localmesh.storage.knowledge import KnowledgeBase
+from localmesh.storage.knowledge import KnowledgeBase, KnowledgeContext
 from localmesh.storage.project_sources import ProjectSources
 
 
@@ -558,6 +558,91 @@ def project_instructions_context(project: Optional[dict]) -> tuple[str, Optional
     return block, row
 
 
+def knowledge_context(
+    kb: Optional[KnowledgeBase],
+    prompt: str,
+    *,
+    project: Optional[dict],
+    use_kb: bool,
+    kb_scope: Optional[set[str]] = None,
+    kb_unreadable: Sequence[tuple[str, str]] = (),
+) -> Optional[KnowledgeContext]:
+    """The knowledge-base part of a turn (#153), or None when the turn does not consult it. A project chat searches
+    only its project's readable sources (whether or not the Knowledge base switch is on; nothing when it has none
+    and none is unreadable); a chat with no project searches the global KB when `use_kb` is on, as before. A
+    retrieval that fails never fails the turn: it is the `unreachable` outcome, said to the model."""
+    if project is not None:
+        if not kb_scope and not kb_unreadable:
+            return None
+    elif not use_kb:
+        return None
+    in_project = project is not None
+    if kb is None:
+        return KnowledgeContext.unreachable_ctx("kb_unavailable", unreadable=kb_unreadable, project=in_project)
+    try:
+        if in_project:
+            return kb.format_context(prompt, top_k=4, scope=set(kb_scope or ()), unreadable=kb_unreadable,
+                                     searched=len(kb_scope or ()))
+        return kb.format_context(prompt, top_k=4)
+    except Exception as exc:
+        _log.warning("the knowledge base search failed: %s", type(exc).__name__)
+        return KnowledgeContext.unreachable_ctx("index_error", unreadable=kb_unreadable, project=in_project)
+
+
+def knowledge_context_rows(kctx: Optional[KnowledgeContext]) -> list[dict]:
+    """The `message_context` rows of a turn's knowledge-base part (#153): one row with the outcome (`detail` says
+    why, which sources were unreadable, how many were searched), then one row per numbered excerpt, with the text
+    the model saw (capped at CONTEXT_EXCERPT_MAX) and the sha256 of the whole chunk. No absolute path is stored."""
+    if kctx is None:
+        return []
+    excerpt_rows = [
+        {
+            "kind": "kb",
+            "status": "ok",
+            "cite_n": e.n,
+            "ref": e.ref,
+            "label": e.label,
+            "chunk_index": e.chunk_index,
+            "excerpt": e.text[:CONTEXT_EXCERPT_MAX],
+            "content_hash": e.content_hash,  # covers the whole chunk, not only the stored part
+            "detail": json.dumps({k: v for k, v in (("name", e.name), ("page", e.page), ("sheet", e.sheet),
+                                                     ("file_sha256", e.file_sha256)) if v is not None},
+                                 ensure_ascii=False),
+            "tokens": estimate_tokens(e.text),
+        }
+        for e in kctx.excerpts
+    ]
+    summary = {
+        "scope": "project" if kctx.project else "global",
+        "excerpts": len(kctx.excerpts),
+        **({"reason": kctx.reason} if kctx.reason else {}),
+        **({"where": kctx.where} if kctx.where else {}),
+        **({"searched": kctx.searched} if kctx.searched is not None else {}),
+        **({"unreadable": [{"name": n, "reason": r} for n, r in kctx.unreadable]} if kctx.unreadable else {}),
+    }
+    status_row = {
+        "kind": "kb",
+        "status": kctx.status,
+        "label": "project" if kctx.project else "global",
+        "detail": json.dumps(summary, ensure_ascii=False),
+        "tokens": max(0, estimate_tokens(kctx.text) - sum(estimate_tokens(e.text) for e in kctx.excerpts)),
+    }
+    return [status_row, *excerpt_rows]
+
+
+def knowledge_context_event(kctx: Optional[KnowledgeContext]) -> Optional[dict]:
+    """What the chat's `done` event says about the knowledge base (#153): the outcome and the excerpts given."""
+    if kctx is None:
+        return None
+    out: dict[str, Any] = {"status": kctx.status, "scope": "project" if kctx.project else "global",
+                           "excerpts": len(kctx.excerpts), "citations": kctx.citations()}
+    if kctx.reason:
+        out["reason"] = kctx.reason
+    if kctx.unreadable:
+        out["unreadable"] = [n for n, _r in kctx.unreadable]
+    return out
+
+
 def iter_pipeline_sse(
     pipeline: CollaborationPipeline,
     req: StreamRunRequest,
@@ -576,6 +661,7 @@ def iter_pipeline_sse(
     model_scope: Optional[Callable[[], Any]] = None,
     project: Optional[dict] = None,
     kb_scope: Optional[set[str]] = None,
+    kb_unreadable: Sequence[tuple[str, str]] = (),
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
 
@@ -591,7 +677,9 @@ def iter_pipeline_sse(
 
     `kb_scope` (#153): the KB keys of the project's readable sources. A project chat searches only those (whether or
     not the Knowledge base switch is on, and nothing when it has none); a chat with no project searches the global
-    KB when `use_kb` is on, as before."""
+    KB when `use_kb` is on, as before. `kb_unreadable`: (name, reason) of the project's unreadable sources. The KB
+    part is numbered for citations and says its outcome (knowledge_context); it is saved with the answer as
+    `message_context` rows, in the turn's transaction."""
     work_profile = get_work_profile(req.profile)
     explicit_roles = resolve_explicit_roles(req.roles, req.profile)
 
@@ -605,14 +693,12 @@ def iter_pipeline_sse(
     if req.web_search:
         # results, "no results" or "the search failed": each is said plainly, never an empty context
         base_prompt = f"{base_prompt}\n\n{web_search_context(req.prompt, max_results=5)}"
-    kb_ctx = ""
-    if project is not None:
-        if kb is not None and kb_scope:
-            kb_ctx = kb.format_context(req.prompt, top_k=4, scope=kb_scope)
-    elif req.use_kb and kb is not None:
-        kb_ctx = kb.format_context(req.prompt, top_k=4)
-    if kb_ctx:
-        base_prompt = f"{base_prompt}\n\n{kb_ctx}"
+    kb_ctx = knowledge_context(kb, req.prompt, project=project, use_kb=req.use_kb, kb_scope=kb_scope,
+                               kb_unreadable=kb_unreadable)
+    if kb_ctx is not None:
+        base_prompt = f"{base_prompt}\n\n{kb_ctx.text}"
+        context_rows.extend(knowledge_context_rows(kb_ctx))
+    kb_event = knowledge_context_event(kb_ctx)
     # Regenerate: the old exchange leaves the context for this run only; it comes back if the run does not finish
     dropped_turn = (memory.pop_last_turn(req.session_id, req.prompt)
                     if req.regenerate and memory is not None and req.session_id else None)
@@ -779,6 +865,7 @@ def iter_pipeline_sse(
             saved: Optional[bool] = None
             save_error = ""
             replaced: Optional[bool] = None
+            saved_ids: dict[str, int] = {}
             if store is not None and req.session_id:
                 try:
                     replaced = store.save_turn(
@@ -794,6 +881,7 @@ def iter_pipeline_sse(
                         replace_last=req.regenerate,
                         project_id=(project or {}).get("project_id"),
                         context=context_rows,
+                        saved_ids=saved_ids,
                         **save_pref,
                     )
                     saved = True
@@ -821,6 +909,8 @@ def iter_pipeline_sse(
                     "saved": saved,
                     "save_error": save_error,
                     "replaced": replaced,
+                    "context": kb_event,
+                    "message_id": saved_ids.get("answer_id"),
                 }
             )
             event_queue.put(
@@ -838,6 +928,10 @@ def iter_pipeline_sse(
                         "save_error": save_error,
                         "replaced": replaced,
                         "project_id": chat_project,
+                        # the saved answer (its Context used: GET /api/sessions/{sid}/messages/{id}/context) and
+                        # what the knowledge base gave it (#153): None when the turn did not consult it
+                        "message_id": saved_ids.get("answer_id"),
+                        "context": kb_event,
                         "model": telemetry_payload.get("model"),
                         # the chat's model as this run read it (the web app's chip follows another device's change)
                         "model_pref": scope.pref if scope is not None else None,
@@ -2503,6 +2597,31 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
 
+    @app.get("/api/sessions/{session_id}/messages/{message_id}/context")
+    def get_message_context(session_id: str, message_id: int) -> dict:
+        """What the model was given for one answer (#153): the `message_context` rows saved with it, in order (project
+        instructions, the knowledge-base outcome, the numbered excerpts). Read as saved, never rebuilt, so it stays
+        true after a restart and after the sources change. `detail` is returned parsed when it holds JSON."""
+        if store is None:
+            raise HTTPException(status_code=404, detail="Session storage unavailable.")
+        rows = store.get_message_context(message_id, session_id)
+        if rows is None:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        out = []
+        for row in rows:
+            row = dict(row)
+            raw = str(row.get("detail") or "")
+            if raw.startswith("{"):
+                try:
+                    row["detail"] = json.loads(raw)
+                except ValueError:
+                    pass
+            out.append(row)
+        kb_row = next((r for r in out if r["kind"] == "kb" and r.get("cite_n") is None), None)
+        return {"session_id": session_id, "message_id": message_id, "rows": out,
+                "kb_status": kb_row["status"] if kb_row else None,
+                "excerpts": sum(1 for r in out if r["kind"] == "kb" and r.get("cite_n") is not None)}
+
     @app.get("/api/sessions/{session_id}")
     def get_session(session_id: str) -> dict:
         if store is None:
@@ -2951,6 +3070,8 @@ def create_app(
                     project=project,
                     kb_scope=(project_sources.scope(project["project_id"])
                               if project is not None and project_sources is not None else None),
+                    kb_unreadable=(project_sources.unreadable(project["project_id"])
+                                   if project is not None and project_sources is not None else ()),
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"

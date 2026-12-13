@@ -463,6 +463,7 @@ class SessionStore:
         model_pref: Union[str, None, _Unset] = UNSET,
         project_id: Optional[str] = None,
         context: Optional[list[dict]] = None,
+        saved_ids: Optional[dict[str, int]] = None,
     ) -> bool:
         """Save one exchange in a single transaction: either the whole turn is stored or nothing changes.
 
@@ -476,7 +477,10 @@ class SessionStore:
 
         `project_id`: the project a chat this turn creates is born in (ignored for an existing chat, and for a
         project that no longer exists or is archived). `context`: the `message_context` rows of the answer (what the model was
-        given), written in the same transaction; `message_id` and `ord` are filled in here.
+        given), written in the same transaction; `message_id` and `ord` are filled in here. A context that cannot be
+        written fails the whole turn (nothing is stored), as any other part of it would.
+
+        `saved_ids` (given): filled with `user_id` and `answer_id` once the turn is committed.
 
         Returns whether an exchange was replaced."""
         now = self._now()
@@ -516,7 +520,7 @@ class SessionStore:
                     conn.execute(_SET_LIVE_PROJECT, (project_id, session_id, project_id))
                 insert = ("INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
                           " VALUES (?, ?, ?, ?, ?, ?)")
-                conn.execute(insert, (session_id, "user", user, "{}", "[]", now))
+                user_id = conn.execute(insert, (session_id, "user", user, "{}", "[]", now)).lastrowid
                 answer_id = conn.execute(
                     insert,
                     (session_id, "assistant", assistant, json.dumps(telemetry, ensure_ascii=False),
@@ -536,6 +540,8 @@ class SessionStore:
                     )
         finally:
             conn.close()
+        if saved_ids is not None:
+            saved_ids.update(user_id=int(user_id or 0), answer_id=int(answer_id or 0))
         return replaced
 
     @staticmethod
@@ -998,9 +1004,14 @@ class SessionStore:
             ).fetchone()
         return dict(proj) if proj else None
 
-    def get_message_context(self, message_id: int) -> list[dict]:
-        """The saved context rows of one answer, in order."""
+    def get_message_context(self, message_id: int, session_id: Optional[str] = None) -> Optional[list[dict]]:
+        """The saved context rows of one answer, in order. With `session_id`: None when that chat has no such
+        message (a context is only read through its own chat)."""
         with self._connect() as conn:
+            if session_id is not None and conn.execute(
+                "SELECT 1 FROM messages WHERE id = ? AND session_id = ?", (message_id, session_id)
+            ).fetchone() is None:
+                return None
             rows = conn.execute(
                 "SELECT * FROM message_context WHERE message_id = ? ORDER BY ord", (message_id,)
             ).fetchall()
