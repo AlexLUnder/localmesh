@@ -1,4 +1,4 @@
-import { apiFetch, errorMessage, getToken } from "/assets/api.js";
+import { apiFetch, errorMessage, getToken, submitJob } from "/assets/api.js";
 import { SUPPORTED_LANGS, currentLang, setLang, startI18n, t } from "/assets/i18n.js";
 import { createOnboarding } from "/assets/onboarding.js";
 import { ARTIFACT_ICONS, CanvasController, copyText, escapeHtml, renderMarkdown } from "/assets/canvas.js";
@@ -407,11 +407,8 @@ async function sendImagePrompt(text) {
   const answer = botEl.querySelector(".answer");
   const t0 = performance.now();
   try {
-    const res = await apiFetch("/v1/images/generations", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ prompt: text, size: "1280x768", session_id: state.sessionId }),
-    });
+    // with a resubmit key: a reconnect gets the first request's image instead of drawing a second one
+    const res = await submitJob("/v1/images/generations", { prompt: text, size: "1280x768", session_id: state.sessionId });
     if (!res.ok) {
       let msg = `HTTP ${res.status}`;
       try { msg = (await res.json()).error?.message || msg; } catch (_) {}

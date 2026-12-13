@@ -22,7 +22,8 @@ from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
-from localmesh.storage.jobs import job_state, kind_status, snapshot_from_row
+from localmesh.storage.jobs import (JobFinished, LoggedJob, StopMixin, job_state, kind_status, snapshot_from_row,
+                                    stop_status)
 
 
 class LibraryPatchRequest(BaseModel):
@@ -93,15 +94,38 @@ def register(app, ctx) -> None:
     cad_dir = (ctx.db_path.parent / "cad") if ctx.db_path is not None else (default_localmesh_dir() / "cad")
     _CAD_FILES = {"part.scad": "text/plain; charset=utf-8", "part.stl": "model/stl", "part.3mf": "model/3mf"}
 
-    class _LoggedCadJob(cad_mod.CadJob):
-        """A part job whose state changes are written to the job log (see storage/jobs.py)."""
+    class _LoggedCadJob(StopMixin, cad_mod.CadJob):
+        """A part job whose state changes are written to the job log (see storage/jobs.py), with the Stop states."""
+
+        _kind = "part"
+
+        def _stop_status_value(self) -> Any:
+            return self.__dict__.get("status")
+
+        def _stop_value(self) -> Optional[dict]:
+            return self.__dict__.get("stop")
+
+        def _set_stop(self, rec: dict) -> None:
+            self.stop = rec
+
+        def _store_stop(self, rec: dict) -> None:
+            object.__setattr__(self, "stop", rec)
 
         def __setattr__(self, name: str, value: Any) -> None:
             super().__setattr__(name, value)
-            if name in ("status", "error", "library_id") and self.__dict__.get("_logged"):
+            if name == "status":
+                self._stop_resolved(job_state("part", value))
+                if value == "failed":
+                    ctx.job_log.drop_keys(self.id)  # a failed part does not hold its resubmit key
+            if name in ("status", "error", "library_id", "stop") and self.__dict__.get("_logged"):
                 lib = self.__dict__.get("library_id")
+                stop = self.__dict__.get("stop") or {}
                 ctx.job_log.update(self.id, state=job_state("part", self.status), phase=str(self.status),
-                                   error=self.__dict__.get("error") or "", result={"library_ids": [lib]} if lib else {})
+                                   error=self.__dict__.get("error") or "", result={"library_ids": [lib]} if lib else {},
+                                   stop_state=str(stop.get("state") or ""), stop_reason=str(stop.get("reason") or ""))
+
+        def snapshot(self, *a: Any, **kw: Any) -> dict:
+            return {**super().snapshot(*a, **kw), "stop": self.__dict__.get("stop")}
 
     def _cad_from_log(job_id: str) -> Optional[dict]:
         row = ctx.job_log.get(job_id)
@@ -123,8 +147,17 @@ def register(app, ctx) -> None:
             raise HTTPException(status_code=502, detail=f"OpenSCAD not installed: {exc}") from exc
         return {**cad_mod.cad_status(ctx.resolved_bin_dir), "path": str(path)}
 
+    def _cad_lookup(job_id: str) -> Optional[dict]:
+        job = cad_jobs.get(job_id)
+        return job.snapshot() if job is not None else _cad_from_log(job_id)
+
     @app.post("/api/cad/jobs")
-    def cad_start(req: CadJobRequest) -> dict:
+    def cad_start(req: CadJobRequest, request: Request) -> dict:
+        """A part. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
+        return ctx._idempotent("part", ctx._idem_key(request, req.model_extra), _cad_lookup, lambda: _cad_start(req),
+                               ctx._body_hash(req))
+
+    def _cad_start(req: CadJobRequest) -> dict:
         if not req.prompt.strip() and not (req.code or "").strip():
             raise HTTPException(status_code=400, detail="Describe the part, or send OpenSCAD code to render.")
         if not cad_mod.find_openscad(ctx.resolved_bin_dir):
@@ -192,11 +225,21 @@ def register(app, ctx) -> None:
                 return old
         return _cad_get(job_id).snapshot(with_code=True)
 
-    ctx.job_submitters["part"] = lambda stored: cad_start(CadJobRequest(**stored))
+    def _cad_submit(stored: dict) -> Any:
+        req = CadJobRequest(**stored)
+        return ctx._idempotent("part", ctx._idem_key(None, req.model_extra), _cad_lookup, lambda: _cad_start(req),
+                               ctx._body_hash(req))
+
+    ctx.job_submitters["part"] = _cad_submit
 
     @app.post("/api/cad/jobs/{job_id}/cancel")
     def cad_cancel(job_id: str) -> dict:
         job = _cad_get(job_id)
+        if isinstance(job, StopMixin):
+            try:
+                job.request_stop()
+            except JobFinished as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
         job.cancel_event.set()
         return job.snapshot()
 
@@ -291,27 +334,29 @@ def register(app, ctx) -> None:
         for j in ctx.image_jobs.values():
             out.append({"id": j["id"], "kind": "image", "status": j["status"], "title": j["prompt"][:120],
                         "created_at": j["created_at"], "progress": round(100 * j["done"] / max(1, j["n"])),
-                        "session_id": j.get("session_id"), "error": j.get("error")})
+                        "session_id": j.get("session_id"), "error": j.get("error"), "stop": j.get("stop")})
         for j in ctx.video_jobs.values():
             snap = ctx._video_snapshot(j)
             status = {"queued": "queued", "in_progress": "running", "completed": "completed"}.get(snap["status"], snap["status"])
             out.append({"id": snap["id"], "kind": "video", "status": status, "title": snap["prompt"][:120],
                         "created_at": snap["created_at"], "progress": snap.get("progress", 0),
                         "session_id": snap.get("session_id"), "library_id": snap.get("library_id"),
-                        "error": (snap.get("error") or {}).get("message") if snap.get("error") else None})
+                        "error": (snap.get("error") or {}).get("message") if snap.get("error") else None,
+                        "stop": snap.get("stop")})
         for j in ctx.music_jobs.values():
             status = {"writing": "running", "in_progress": "running"}.get(j["status"], j["status"])
             out.append({"id": j["id"], "kind": "music", "status": status,
                         "title": (j.get("title") or j.get("prompt") or "music")[:120], "created_at": j["created_at"],
                         "progress": None, "session_id": j.get("session_id"), "library_id": j.get("library_id"),
-                        "error": (j.get("error") or {}).get("message") if j.get("error") else None})
+                        "error": (j.get("error") or {}).get("message") if j.get("error") else None,
+                        "stop": j.get("stop")})
         for j in cad_jobs.values():
             snap = j.snapshot()
             status = {"done": "completed", "pending": "queued"}.get(snap.get("status"), snap.get("status"))
             out.append({"id": snap["id"], "kind": "part", "status": status, "title": (j.request or "part")[:120],
                         "created_at": int(getattr(j, "started", 0) or 0) or None, "progress": None,
                         "session_id": getattr(j, "session_id", None), "library_id": getattr(j, "library_id", None),
-                        "error": snap.get("error")})
+                        "error": snap.get("error"), "stop": snap.get("stop")})
         for r in agent_runs.values():
             out.append({"id": r.id, "kind": "agent", "status": {"done": "completed"}.get(r.status, r.status),
                         "title": (getattr(r, "task", "") or "")[:120], "created_at": int(getattr(r, "started", 0) or 0),
@@ -321,13 +366,17 @@ def register(app, ctx) -> None:
                 if run.get("status") == "running":
                     out.append({"id": sid, "kind": "chat", "status": "running", "title": str(run.get("prompt") or "")[:120],
                                 "created_at": int(run.get("started_at") or 0), "progress": None, "session_id": sid,
-                                "error": None})
+                                "error": None, "stop": run.get("stop")})
+        for x in out:  # Stop: requested, stopped (confirmed), or failed with the reason
+            if x.get("stop"):
+                x["status"] = stop_status(x["status"], x["stop"])
         # jobs of earlier runs from the job log: interrupted by a restart (with Retry), or finished before it
         seen = {x["id"] for x in out}
         out.extend(snapshot_from_row(r) for r in ctx.job_log.earlier(30) if r["id"] not in seen)
-        _mark_chats([x for x in out if x["status"] not in {"running", "queued", "pending"}])  # a new chat's first answer
+        active = {"running", "queued", "pending", "stop_requested", "stop_failed"}
+        _mark_chats([x for x in out if x["status"] not in active])  # a new chat's first answer
         out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
-        running = sum(1 for x in out if x["status"] in {"running", "queued", "pending"})
+        running = sum(1 for x in out if x["status"] in active)
         gpu = ctx.gov.status() if ctx.gov is not None else None
         rec = ctx.job_log.last_reconcile
         recovery = {"interrupted": len(rec.get("interrupted") or []), "left_running": rec.get("left_running") or [],
@@ -367,7 +416,8 @@ def register(app, ctx) -> None:
             ctx._retrying.on = True  # the request is already in its chat: the route does not add it again
             try:
                 try:
-                    res = submit(dict(row.get("request") or {}))
+                    # the retry's own resubmit key: a second press can never start a second job
+                    res = submit({**(row.get("request") or {}), "idempotency_key": f"retry:{job_id}"})
                 except ValidationError as exc:
                     raise HTTPException(status_code=400, detail=f"The stored request is no longer valid: {exc}") from exc
                 if isinstance(res, Response):  # the route refused it (e.g. the service is no longer set up)
@@ -393,40 +443,42 @@ def register(app, ctx) -> None:
         """One Stop for every kind of job in Activity: an image waits no longer for its turn (the ones already made
         stay), a video stops (also mid-render), a part, an agent run or an answer being written stops."""
         if kind == "image":
-            job = ctx.image_jobs.get(job_id)
-            if job is None:
-                raise HTTPException(status_code=404, detail="No such image job.")
-            job.setdefault("_cancel", threading.Event()).set()
-        elif kind == "video":
+            return ctx._stop_job("image", ctx.image_jobs.get(job_id), job_id)
+        if kind == "video":
             job = ctx.video_jobs.get(job_id)
-            if job is None:
-                raise HTTPException(status_code=404, detail="No such video job.")
-            job.setdefault("_cancel", threading.Event()).set()
-            if job.get("_rendering"):
+
+            def tell_video() -> Any:
                 vt = ctx._video_tenant()
-                if vt is not None:
-                    vt.cancel()
-        elif kind == "music":
-            job = ctx.music_jobs.get(job_id)
-            if job is None:
-                raise HTTPException(status_code=404, detail="No such music job.")
-            job["_cancel"].set()
-            if job.get("status") == "in_progress":
+                return vt.cancel() if vt is not None and job is not None and job.get("_rendering") else None
+            return ctx._stop_job("video", job, job_id, tell_video)
+        if kind == "music":
+            mjob = ctx.music_jobs.get(job_id)
+
+            def tell_music() -> Any:
                 mt = ctx._music_tenant()
-                if mt is not None:
-                    mt.cancel()
-        elif kind == "part":
-            return cad_cancel(job_id)
-        elif kind == "agent":
+                return mt.cancel() if mt is not None and mjob is not None and mjob.get("status") == "in_progress" else None
+            return ctx._stop_job("music", mjob, job_id, tell_music)
+        if kind == "part":
+            snap = cad_cancel(job_id)
+            stop = snap.get("stop") or {}
+            return {"status": stop.get("state") or "stop_requested", "kind": kind, "id": job_id, "stop": stop or None}
+        if kind == "agent":
             return agent_cancel(job_id, request)
-        elif kind == "chat":
+        if kind == "chat":
             ev = ctx.active_cancels.get(job_id)
             if ev is None:
                 raise HTTPException(status_code=404, detail="No answer is being written for this chat.")
+            with ctx.active_runs_lock:
+                run = ctx.active_runs.get(job_id)
+            stop = None
+            if isinstance(run, LoggedJob):
+                try:
+                    stop = run.request_stop()
+                except JobFinished as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from None
             ev.set()
-        else:
-            raise HTTPException(status_code=400, detail="kind must be image, video, music, part, agent or chat.")
-        return {"status": "cancelling", "kind": kind, "id": job_id}
+            return {"status": "stop_requested", "kind": kind, "id": job_id, "stop": stop}
+        raise HTTPException(status_code=400, detail="kind must be image, video, music, part, agent or chat.")
 
     def _agent_get(run_id: str) -> "AgentRun":
         run = agent_runs.get(run_id)

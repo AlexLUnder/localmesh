@@ -877,12 +877,16 @@ class VideoTenant:
             raise RuntimeError(f"{self.what} worker HTTP {r.status_code}: {detail}")
         return r.content
 
-    def cancel(self) -> None:
-        """Stop the clip being rendered (the worker ends it at the next denoising step)."""
+    def cancel(self) -> Optional[str]:
+        """Stop the clip being rendered (the worker ends it at the next denoising step). None when the worker took
+        the request, else why not (the stop is then reported as failed, not assumed)."""
         try:
-            httpx.post(f"{self.url}/cancel", timeout=probe_timeout(self.url, 5.0))
-        except httpx.HTTPError:
-            pass
+            r = httpx.post(f"{self.url}/cancel", timeout=probe_timeout(self.url, 5.0))
+        except httpx.HTTPError as exc:
+            return f"The {self.what} worker did not answer the stop ({type(exc).__name__})."
+        if r.status_code != 200:
+            return f"The {self.what} worker refused the stop (HTTP {r.status_code})."
+        return None
 
     def progress(self) -> float:
         return float(self._health().get("progress") or 0.0)

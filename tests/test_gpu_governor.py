@@ -666,7 +666,7 @@ def test_one_stop_for_images_videos_and_answers(tmp_path) -> None:
     time.sleep(0.2)
     jobs = client.get("/api/jobs").json()["jobs"]
     assert any(j["id"] == vid and j["status"] in {"queued", "running"} for j in jobs)
-    assert client.post(f"/api/jobs/video/{vid}/cancel").json()["status"] == "cancelling"
+    assert client.post(f"/api/jobs/video/{vid}/cancel").json()["status"] == "stop_requested"
     for _ in range(100):
         if client.get(f"/v1/videos/{vid}").json()["status"] == "cancelled":
             break

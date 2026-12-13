@@ -16,7 +16,7 @@ import time
 import uuid
 from typing import Any, Optional
 
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -217,8 +217,19 @@ def register(app, ctx) -> None:
                 "prompt": meta.get("prompt"), "file": name, "library_id": music_id, "error": None,
                 **{k: ex.get(k) for k in ("title", "caption", "lyrics", "language", "duration", "notice")}}
 
+    def _lookup(music_id: str) -> Optional[dict]:
+        job = jobs.get(music_id)
+        if job is not None:
+            return _snapshot(job)
+        return _from_library(music_id) or ctx._job_from_log(music_id, "music")
+
     @app.post("/api/music")
-    def create_music(req: MusicRequest) -> Any:
+    def create_music(req: MusicRequest, request: Request) -> Any:
+        """A song. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
+        return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup, lambda: _create_music(req),
+                               ctx._body_hash(req))
+
+    def _create_music(req: MusicRequest) -> Any:
         mt = ctx._music_tenant()
         if mt is None:
             raise HTTPException(status_code=404, detail="Music is not set up on this node (serve --gpu-governor with "
@@ -245,7 +256,12 @@ def register(app, ctx) -> None:
         threading.Thread(target=_run_in_chat, args=(job, req), daemon=True, name="music-job").start()
         return _snapshot(job)
 
-    ctx.job_submitters["music"] = lambda stored: create_music(MusicRequest(**stored))
+    def _submit(stored: dict) -> Any:
+        req = MusicRequest(**stored)
+        return ctx._idempotent("music", ctx._idem_key(None, req.model_extra), _lookup, lambda: _create_music(req),
+                               ctx._body_hash(req))
+
+    ctx.job_submitters["music"] = _submit
 
     @app.get("/api/music")
     def list_music() -> dict:
@@ -281,12 +297,11 @@ def register(app, ctx) -> None:
 
     @app.post("/api/music/{music_id}/cancel")
     def cancel_music(music_id: str) -> dict:
+        """Stop: answered with the stop state ("stop_requested", or "stop_failed" when the worker refused)."""
         job = jobs.get(music_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="No such song job.")
-        job["_cancel"].set()
-        if job["status"] == "in_progress":
+
+        def tell_worker() -> Any:  # as in Activity: a song being composed is stopped on the worker too
             mt = ctx._music_tenant()
-            if mt is not None:
-                mt.cancel()
-        return {"cancelling": True}
+            return mt.cancel() if mt is not None and job is not None and job.get("status") == "in_progress" else None
+        out = ctx._stop_job("music", job, music_id, tell_worker)
+        return {**out, "cancelling": out["status"] == "stop_requested"}

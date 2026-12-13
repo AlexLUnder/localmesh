@@ -19,6 +19,9 @@ from typing import Any, Optional
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 
 
+#: how long a resubmitted image request waits for the first one before answering "still running"
+REPLAY_WAIT_S = 60.0
+
 #: the 720p pixel budget the model is trained and measured at (704x1280); sides are multiples of 32
 VIDEO_PIXELS = 704 * 1280
 
@@ -162,10 +165,22 @@ def register(app, ctx) -> None:
 
     ctx._job_from_log = _from_job_log
 
+    def _video_lookup(video_id: str) -> Optional[dict]:
+        job = ctx.video_jobs.get(video_id)
+        if job is not None:
+            return ctx._video_snapshot(job)
+        return ctx._video_from_library(video_id) or _from_job_log(video_id, "video")
+
     @app.post("/v1/videos")
-    def create_video(req: VideoRequest) -> Any:
+    def create_video(req: VideoRequest, request: Request) -> Any:
         """A clip from a prompt (and optionally a first image), rendered when LocalMesh gives video the GPU.
-        Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content."""
+        Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content.
+        An Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
+        key = ctx._idem_key(request, req.model_extra)
+        return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req),
+                               ctx._body_hash(req))
+
+    def _create_video(req: VideoRequest) -> Any:
         if ctx._video_tenant() is None:
             return JSONResponse(status_code=404, content=openai_error(
                 "Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
@@ -349,10 +364,71 @@ def register(app, ctx) -> None:
             return JSONResponse(status_code=499, content=openai_error("The image was cancelled.", status=499))
         return {"created": int(time.time()), "data": data, "size": f"{width}x{height}", "output_format": "png"}
 
+    def _start_images_once(req: ImagesRequest, key: Optional[str]) -> tuple[Optional[str], Any]:
+        """(the job an earlier submit with this key started, None) or (None, what _start_images gave)."""
+        if not key:
+            return None, _start_images(req)
+        body_hash = ctx._body_hash(req)
+        with ctx.idem_lock:
+            prev = ctx._key_conflict("image", key, body_hash)
+            if prev is not None:
+                return prev, None
+            started = _start_images(req)
+            if isinstance(started, tuple):
+                ctx.job_log.claim_key("image", key, started[0]["id"], body_hash)
+            return None, started
+
+    def _image_replay(job_id: str, req: ImagesRequest) -> Any:
+        """A second submit with the same key: the first job's images (waiting for it while it still runs)."""
+        job = ctx.image_jobs.get(job_id)
+        deadline = time.monotonic() + REPLAY_WAIT_S  # a reconnect waits a little, not the whole render
+        while job is not None and job.get("status") == "running" and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if job is not None:
+            state, ids, error = job.get("status"), list(job.get("library_ids") or []), job.get("error")
+        else:
+            row = ctx.job_log.get(job_id)
+            if row is None:
+                return JSONResponse(status_code=404, content=openai_error("That request is no longer known.", status=404))
+            state, ids, error = row["state"], (row.get("result") or {}).get("library_ids") or [], row.get("error")
+        if state == "running":
+            return JSONResponse(status_code=409, content={**openai_error(
+                f"The first request is still running (job {job_id}): its images will be in the library.", status=409),
+                "localmesh_job_id": job_id})
+        if state == "interrupted":
+            return JSONResponse(status_code=409, content=openai_error(
+                "This request was interrupted by a restart: use Retry in Activity.", status=409))
+        data = []
+        for lib_id in ids:
+            try:
+                png = ctx.library.file_path(lib_id, "image.png").read_bytes()
+            except (ctx.LibraryError, OSError):
+                continue
+            b64 = base64.b64encode(png).decode("ascii")
+            item: dict[str, Any] = {"revised_prompt": None, "localmesh_library_id": lib_id}
+            if (req.response_format or "b64_json") == "url":
+                item["url"] = f"data:image/png;base64,{b64}"
+            else:
+                item["b64_json"] = b64
+            data.append(item)
+        if not data:
+            if state == "cancelled":
+                return JSONResponse(status_code=499, content=openai_error("The image was cancelled.", status=499))
+            return JSONResponse(status_code=502, content=openai_error(str(error or "No image was made."), status=502))
+        try:
+            w, h = fit_size(req.size)
+        except MediaError:
+            w, h = 0, 0
+        return {"created": int(time.time()), "data": data, "size": f"{w}x{h}", "output_format": "png",
+                "localmesh_job_id": job_id, "idempotent_replay": True}
+
     @app.post("/v1/images/generations")
-    def images_generations(req: ImagesRequest) -> Any:
-        """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min)."""
-        started = _start_images(req)
+    def images_generations(req: ImagesRequest, request: Request) -> Any:
+        """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min). The same
+        Idempotency-Key sent again (a reconnect) answers with the first request's images, never a second render."""
+        prev, started = _start_images_once(req, ctx._idem_key(request, req.model_extra))
+        if prev is not None:
+            return _image_replay(prev, req)
         if not isinstance(started, tuple):
             return started
         job, width, height, steps = started
@@ -361,7 +437,9 @@ def register(app, ctx) -> None:
     def _submit_images(stored: dict) -> Any:
         """Retry: the same request through the same steps, rendered in the background (nobody waits on HTTP)."""
         req = ImagesRequest(**stored)
-        started = _start_images(req)
+        prev, started = _start_images_once(req, ctx._idem_key(None, req.model_extra))
+        if prev is not None:
+            return {"id": prev, "idempotent_replay": True}
         if not isinstance(started, tuple):
             return started
         job, width, height, steps = started
@@ -370,7 +448,9 @@ def register(app, ctx) -> None:
         return {k: v for k, v in job.items() if not k.startswith("_")}
 
     def _submit_video(stored: dict) -> Any:
-        return create_video(VideoRequest(**stored))
+        req = VideoRequest(**stored)
+        return ctx._idempotent("video", ctx._idem_key(None, req.model_extra), _video_lookup, lambda: _create_video(req),
+                               ctx._body_hash(req))
 
     ctx.job_submitters.update(image=_submit_images, video=_submit_video)
 

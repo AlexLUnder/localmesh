@@ -15,6 +15,15 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-13: resubmit keys and Stop requested / stopped / failed (#146)
+  "Stop requested": "Arresto richiesto",
+  "Stop requested…": "Arresto richiesto…",
+  "Stopped": "Fermato",
+  "Stop failed": "Arresto non riuscito",
+  "Stop failed:": "Arresto non riuscito:",
+  "The job is still starting: try Stop again in a moment.": "Il lavoro sta ancora partendo: premi di nuovo Stop tra un momento.",
+  "The job finished before it could stop.": "Il lavoro è finito prima di potersi fermare.",
+  "The job ended with an error before it could stop.": "Il lavoro è terminato con un errore prima di potersi fermare.",
   // ---- 2026-12-13: job log, interrupted jobs and Retry (#145)
   "Interrupted": "Interrotto",
   "Retried": "Riprovato",
@@ -792,6 +801,10 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  // Stop: no confirmation in time, a worker that refused or did not answer (#146)
+  [/^No confirmation from the worker after (\d+) s: the job is still running\.$/, "Nessuna conferma dal worker dopo $1 s: il lavoro è ancora in corso."],
+  [/^The (video|music) worker refused the stop \(HTTP (\d+)\)\.$/, (m, w, c) => `Il worker ${w === "video" ? "video" : "musicale"} ha rifiutato l'arresto (HTTP ${c}).`],
+  [/^The (video|music) worker did not answer the stop \((\w+)\)\.$/, (m, w, e) => `Il worker ${w === "video" ? "video" : "musicale"} non ha risposto all'arresto (${e}).`],
   [/^Canvas, (\d+) results$/, "Tela, $1 risultati"],
   [/^(\d+) files$/, "$1 file"],
   [/^(\d+) models ready$/, "$1 modelli pronti"],
