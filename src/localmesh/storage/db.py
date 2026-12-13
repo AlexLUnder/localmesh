@@ -18,7 +18,8 @@ _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]")
 #: 1: sessions.pinned/archived, FTS5 indexes over messages and titles (backfilled once)
 #: 2: projects (#152, 0.10.0): the projects table and sessions.project_id (NULL = no project), message_context;
 #:    then (step 4) sessions.variant_of and project_items. Every version-2 step is checked on every open (the no-FTS5
-#:    path sets user_version back to 0), so new tables and columns join version 2 without a new number.
+#:    path sets user_version back to 0), so new tables and columns join version 2 without a new number; step 8
+#:    adds memory_items, memory_proposals and memory_settings the same way.
 _SCHEMA_VERSION = 2
 #: the version from which the FTS indexes exist and hold every row (no backfill needed)
 _FTS_VERSION = 1
@@ -278,6 +279,38 @@ class SessionStore:
                     "CREATE UNIQUE INDEX IF NOT EXISTS idx_pitems_unique ON project_items (project_id, kind, ref)"
                 )
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_pitems_ref ON project_items (kind, ref)")
+                # version 2 (#152, step 8): personal memory (storage/memory.py). Off by default: the switch lives in
+                # memory_settings and no row there means off. The model's proposals: a pending one keeps its text,
+                # a dismissed one keeps only the hash of its text (so "No" is never asked again).
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS memory_items (
+                        memory_id    TEXT PRIMARY KEY,
+                        text         TEXT NOT NULL,
+                        project_id   TEXT,
+                        origin       TEXT NOT NULL DEFAULT '',
+                        created_at   TEXT NOT NULL,
+                        updated_at   TEXT NOT NULL
+                    )"""
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_memory_project ON memory_items (project_id)")
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS memory_proposals (
+                        proposal_id  TEXT PRIMARY KEY,
+                        text_key     TEXT NOT NULL,
+                        text         TEXT NOT NULL DEFAULT '',
+                        project_id   TEXT,
+                        origin       TEXT NOT NULL DEFAULT '',
+                        status       TEXT NOT NULL DEFAULT 'pending',
+                        created_at   TEXT NOT NULL
+                    )"""
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_memprop_key ON memory_proposals (text_key)")
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS memory_settings (
+                        key          TEXT PRIMARY KEY,
+                        value        TEXT NOT NULL
+                    )"""
+                )
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if self._fts5_available(conn):
                     self._ensure_fts(conn, backfill=version < _FTS_VERSION)
@@ -945,6 +978,9 @@ class SessionStore:
                 conn.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM project_sources WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM project_items WHERE project_id = ?", (project_id,))
+            # its project-scoped memory goes with it (#152), and the proposals made there
+            conn.execute("DELETE FROM memory_items WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM memory_proposals WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
         for sid in deleted:
             target_dir = self.uploads_dir / self._safe_session_key(sid)
@@ -1420,6 +1456,9 @@ class SessionStore:
             )
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            # a memory proposal still waiting for an answer quotes this chat: it goes with it (#152). Saved
+            # memory items stay (the person kept them); their origin now reads as a deleted chat.
+            conn.execute("DELETE FROM memory_proposals WHERE origin = ? AND status = 'pending'", (session_id,))
         safe_sid = self._safe_session_key(session_id)
         target_dir = self.uploads_dir / safe_sid
         if target_dir.exists():

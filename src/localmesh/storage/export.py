@@ -323,6 +323,12 @@ class Exporter:
             mids = [m["id"] for m in messages]
             context = _in_rows(conn, "message_context", "message_id", mids, "message_id, ord")
             conn.execute("COMMIT")
+            # a memory item's words travel only with the memory itself: when it is not chosen, or the item is not in
+            # this archive (deleted since, or another scope), the answer's row keeps only that an item was used
+            kept = {str(m.get("memory_id")) for m in memory}
+            for c in context:
+                if c.get("kind") == "memory" and str(c.get("ref") or "") not in kept:
+                    c.update(excerpt="", content_hash="", label="")
         finally:
             conn.close()
         agent = [i for i in items if i["kind"] == "agent"]

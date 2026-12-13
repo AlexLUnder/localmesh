@@ -68,6 +68,14 @@ from localmesh.storage.db import (
     clean_title,
 )
 from localmesh.storage.knowledge import KnowledgeBase, KnowledgeContext
+from localmesh.storage.memory import (
+    MEMORY_TEXT_MAX,
+    MemoryFull,
+    MemoryStore,
+    clean_memory_text,
+    extract_proposal,
+    memory_context,
+)
 from localmesh.storage.project_sources import ProjectSources
 
 
@@ -313,6 +321,36 @@ class ProjectUpdateRequest(BaseModel):
     archived: Optional[bool] = None
 
 
+class MemoryCreateRequest(BaseModel):
+    """POST /api/memory (#152): an item typed by the person; `project_id` null = every chat."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(max_length=4000)  # cleaned, then held to MEMORY_TEXT_MAX (422 past it, never cut)
+    project_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class MemoryUpdateRequest(BaseModel):
+    """PATCH /api/memory/{id}: only the fields given change (`project_id` null = every chat)."""
+
+    model_config = ConfigDict(extra="forbid")
+    text: Optional[str] = Field(default=None, max_length=4000)
+    project_id: Optional[str] = Field(default=None, max_length=64)
+
+
+class MemorySettingsRequest(BaseModel):
+    """PUT /api/memory/settings: the "Use personal memory" switch."""
+
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+
+
+class MemoryAcceptRequest(BaseModel):
+    """POST /api/memory/proposals/{id}/accept: in the proposal's project (default) or in every chat."""
+
+    model_config = ConfigDict(extra="forbid")
+    scope: Optional[Literal["project", "all"]] = None
+
+
 class VariantRequest(BaseModel):
     """POST /api/sessions/{id}/variant (#152): copy the chat (up to this message, else all of it)."""
 
@@ -485,6 +523,7 @@ _ALLOWED_UI_ASSETS = {
     "projects.js": "application/javascript; charset=utf-8",
     "project-sources.js": "application/javascript; charset=utf-8",
     "export-dialog.js": "application/javascript; charset=utf-8",
+    "memory.js": "application/javascript; charset=utf-8",
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
@@ -666,6 +705,8 @@ def iter_pipeline_sse(
     project: Optional[dict] = None,
     kb_scope: Optional[set[str]] = None,
     kb_unreadable: Sequence[tuple[str, str]] = (),
+    personal_memory: Optional[MemoryStore] = None,
+    memory_proposals: bool = True,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
 
@@ -683,13 +724,33 @@ def iter_pipeline_sse(
     not the Knowledge base switch is on, and nothing when it has none); a chat with no project searches the global
     KB when `use_kb` is on, as before. `kb_unreadable`: (name, reason) of the project's unreadable sources. The KB
     part is numbered for citations and says its outcome (knowledge_context); it is saved with the answer as
-    `message_context` rows, in the turn's transaction."""
+    `message_context` rows, in the turn's transaction.
+
+    `personal_memory` (#152, step 8): read only when its switch is on (off by default: then nothing is injected,
+    nothing is proposed, nothing is stripped). The items this chat may see (every chat's, plus its own project's)
+    go after the project instructions and before the work-mode guidance, capped, and are saved as `message_context`
+    rows of kind `memory`. `memory_proposals`: the model may append a `[[ricorda: …]]` line to the answer it is
+    writing anyway (no extra model call); it is stripped before the answer is saved and kept as a pending proposal
+    that only the person can accept (off in voice mode, where the line would be spoken)."""
     work_profile = get_work_profile(req.profile)
     explicit_roles = resolve_explicit_roles(req.roles, req.profile)
 
     base_prompt = f"{work_profile.guidance}\n\n{req.prompt}" if work_profile.guidance else req.prompt
     instructions_block, instructions_row = project_instructions_context(project)
     context_rows: list[dict] = [instructions_row] if instructions_row else []
+    memory_on = False
+    if personal_memory is not None:
+        try:
+            memory_on = personal_memory.enabled()
+            mem_items = personal_memory.items_for_chat((project or {}).get("project_id")) if memory_on else []
+        except Exception:
+            _log.warning("could not read the personal memory: the turn goes on without it", exc_info=True)
+            memory_on, mem_items = False, []
+        if memory_on:
+            memory_block, memory_rows = memory_context(mem_items, proposals=memory_proposals)
+            context_rows.extend(memory_rows)
+            if memory_block:
+                base_prompt = f"{memory_block}\n\n{base_prompt}"
     if instructions_block:
         base_prompt = f"{instructions_block}\n\n{base_prompt}"
     if guidance:
@@ -825,6 +886,10 @@ def iter_pipeline_sse(
                 return
 
             final_answer = answer_filter(res.final_answer) if answer_filter else res.final_answer
+            proposal_text: Optional[str] = None
+            if memory_on:
+                # the proposal line is never shown nor saved, whatever it holds
+                final_answer, proposal_text = extract_proposal(final_answer)
             if memory is not None and req.session_id:
                 memory.record_turn(req.session_id, req.prompt, final_answer)
             finished.set()
@@ -894,6 +959,17 @@ def iter_pipeline_sse(
                 except Exception as exc:
                     _log.exception("could not save the chat turn to the session store")
                     saved, save_error = False, f"{type(exc).__name__}: {exc}"[:300]
+            # a memory proposal (#152): kept pending, saved as an item only if the person accepts it
+            memory_proposal: Optional[dict] = None
+            if proposal_text and memory_proposals and personal_memory is not None and saved is not False:
+                try:
+                    found = personal_memory.propose(proposal_text, project_id=(project or {}).get("project_id"),
+                                                    origin=req.session_id or "")
+                    if found is not None:
+                        memory_proposal = {k: found.get(k) for k in ("proposal_id", "text", "project_id",
+                                                                      "project_name")}
+                except Exception:
+                    _log.warning("could not keep a memory proposal", exc_info=True)
             # the project the chat is really in now (#152): the page's breadcrumb follows it, never the chip it sent
             chat_project: Optional[str] = None
             if saved and store is not None and req.session_id:
@@ -915,6 +991,7 @@ def iter_pipeline_sse(
                     "replaced": replaced,
                     "context": kb_event,
                     "message_id": saved_ids.get("answer_id"),
+                    "memory_proposal": memory_proposal,
                 }
             )
             event_queue.put(
@@ -936,6 +1013,8 @@ def iter_pipeline_sse(
                         # what the knowledge base gave it (#153): None when the turn did not consult it
                         "message_id": saved_ids.get("answer_id"),
                         "context": kb_event,
+                        # a proposal to remember (#152): null unless memory is on and the model made a new one
+                        "memory_proposal": memory_proposal,
                         "model": telemetry_payload.get("model"),
                         # the chat's model as this run read it (the web app's chip follows another device's change)
                         "model_pref": scope.pref if scope is not None else None,
@@ -1682,6 +1761,8 @@ def create_app(
                            embed_ready=(embedder.available if embedder is not None else None))
     except Exception:
         kb = None
+    # personal memory (#152, step 8): rows in sessions.db, off until the owner turns it on
+    personal_memory: Optional[MemoryStore] = MemoryStore(store.db_path) if store is not None else None
     # a project's uploaded files and linked KB folders (#153)
     project_sources: Optional[ProjectSources] = None
     if store is not None and kb is not None:
@@ -2601,6 +2682,104 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
 
+    # ---- personal memory (#152, step 8): off by default. Reading it has the chats' access (the main token or a
+    # full-scope device token); every write (the switch included) is owner-only (D9), like export and restore.
+
+    def _memory_store() -> MemoryStore:
+        if personal_memory is None:
+            raise HTTPException(status_code=404, detail="Session storage unavailable.")
+        return personal_memory
+
+    def _memory_text(raw: str) -> str:
+        text = clean_memory_text(raw)
+        if not text:
+            raise HTTPException(status_code=422, detail="The memory item cannot be empty.")
+        if len(text) > MEMORY_TEXT_MAX:
+            raise HTTPException(status_code=422, detail=f"A memory item is at most {MEMORY_TEXT_MAX} characters.")
+        return text
+
+    def _memory_payload(mem: MemoryStore) -> dict:
+        return {"enabled": mem.enabled(), "items": mem.list_items(), "proposals": mem.list_proposals(),
+                "text_max": MEMORY_TEXT_MAX}
+
+    @app.get("/api/memory")
+    def get_memory() -> dict:
+        """The switch, every item (newest first, with its project and the chat it came from) and the proposals
+        waiting for an answer. Listed even when the switch is off: the person can always read and delete."""
+        if personal_memory is None:
+            return {"enabled": False, "items": [], "proposals": [], "text_max": MEMORY_TEXT_MAX}
+        return _memory_payload(personal_memory)
+
+    @app.put("/api/memory/settings")
+    def set_memory_settings(req: MemorySettingsRequest, request: Request) -> dict:
+        _require_owner(request)
+        mem = _memory_store()
+        mem.set_enabled(req.enabled)
+        return {"status": "ok", "enabled": mem.enabled()}
+
+    @app.post("/api/memory")
+    def create_memory_item(req: MemoryCreateRequest, request: Request) -> dict:
+        _require_owner(request)
+        mem = _memory_store()
+        try:
+            item = mem.add_item(_memory_text(req.text), project_id=(req.project_id or "").strip() or None)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Project not found.") from None
+        except MemoryFull as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        return {"status": "ok", "item": item}
+
+    @app.patch("/api/memory/{memory_id}")
+    def update_memory_item(memory_id: str, req: MemoryUpdateRequest, request: Request) -> dict:
+        _require_owner(request)
+        mem = _memory_store()
+        extra: dict[str, Any] = {}
+        if "project_id" in req.model_fields_set:
+            extra["project_id"] = (req.project_id or "").strip() or None
+        try:
+            item = mem.update_item(memory_id, text=_memory_text(req.text) if req.text is not None else None, **extra)
+        except LookupError:
+            raise HTTPException(status_code=404, detail="Project not found.") from None
+        if item is None:
+            raise HTTPException(status_code=404, detail="Memory item not found.")
+        return {"status": "ok", "item": item}
+
+    @app.delete("/api/memory/{memory_id}")
+    def delete_memory_item(memory_id: str, request: Request) -> dict:
+        """Gone from the next prompt (the prompt reads the table on every turn) and from future exports."""
+        _require_owner(request)
+        if not _memory_store().delete_item(memory_id):
+            raise HTTPException(status_code=404, detail="Memory item not found.")
+        return {"status": "ok"}
+
+    @app.delete("/api/memory")
+    def delete_all_memory(request: Request, confirm: str = "") -> dict:
+        """Every item and every pending proposal: only with `?confirm=all` (a plain DELETE deletes nothing)."""
+        _require_owner(request)
+        if confirm != "all":
+            raise HTTPException(status_code=400, detail="Deleting the whole memory needs confirm=all.")
+        return {"status": "ok", "deleted": _memory_store().delete_all()}
+
+    @app.post("/api/memory/proposals/{proposal_id}/accept")
+    def accept_memory_proposal(proposal_id: str, request: Request,
+                               req: Optional[MemoryAcceptRequest] = None) -> dict:
+        _require_owner(request)
+        try:
+            item = _memory_store().accept_proposal(proposal_id, scope=req.scope if req is not None else None)
+        except MemoryFull as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
+        if item is None:
+            raise HTTPException(status_code=404, detail="Proposal not found (already answered?).")
+        return {"status": "ok", "item": item}
+
+    @app.post("/api/memory/proposals/{proposal_id}/dismiss")
+    def dismiss_memory_proposal(proposal_id: str, request: Request) -> dict:
+        """"No": never asked again about the same text."""
+        _require_owner(request)
+        if not _memory_store().dismiss_proposal(proposal_id):
+            raise HTTPException(status_code=404, detail="Proposal not found (already answered?).")
+        return {"status": "ok"}
+
     @app.get("/api/sessions/{session_id}/messages/{message_id}/context")
     def get_message_context(session_id: str, message_id: int) -> dict:
         """What the model was given for one answer (#153): the `message_context` rows saved with it, in order (project
@@ -3079,6 +3258,8 @@ def create_app(
                               if project is not None and project_sources is not None else None),
                     kb_unreadable=(project_sources.unreadable(project["project_id"])
                                    if project is not None and project_sources is not None else ()),
+                    personal_memory=personal_memory,
+                    memory_proposals=guidance is None,  # not in voice mode: the line would be spoken
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"

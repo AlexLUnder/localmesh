@@ -281,7 +281,8 @@ def test_key_scan_warns_and_owner_token_is_redacted(tmp_path, monkeypatch) -> No
     hits = [f for f in plan["findings"] if f["where"] == "message"]
     assert any(f["session_id"] == "chat_a2" and f["hint"] == "sk-" and f["title"] == "Lista lavori idraulico" for f in hits)
     assert plan["chats"]["sessions"] == 2 and plan["uploaded_files"]["count"] == 1 and plan["media"]["count"] == 1
-    assert plan["results"]["agent"] == 1 and plan["memory"]["available"] is False
+    # step 8's table exists (empty: memory is off by default)
+    assert plan["results"]["agent"] == 1 and plan["memory"]["available"] is True and plan["memory"]["count"] == 0
     assert plan["folder_copies"]["files"] == 1 and plan["folder_copies"]["folders"][0]["name"] == "Cucina"
     assert str(home) not in json.dumps(plan)
     _st, blob = _export(client, f"project:{ids['a']}")
@@ -297,7 +298,7 @@ def test_key_scan_warns_and_owner_token_is_redacted(tmp_path, monkeypatch) -> No
 def test_memory_is_exported_only_when_chosen(tmp_path, monkeypatch) -> None:
     client, ctx, home = _setup(tmp_path, monkeypatch)
     ids = _fill(client, ctx, home)
-    with sqlite3.connect(ctx.store.db_path) as conn:  # step 8's table, if it exists on this node
+    with sqlite3.connect(ctx.store.db_path) as conn:  # step 8's table (created by the migration)
         conn.execute("""CREATE TABLE IF NOT EXISTS memory_items (memory_id TEXT PRIMARY KEY, text TEXT NOT NULL,
                         project_id TEXT, origin TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL,
                         updated_at TEXT NOT NULL)""")
@@ -308,6 +309,30 @@ def test_memory_is_exported_only_when_chosen(tmp_path, monkeypatch) -> None:
     _st, blob = _export(client, f"project:{ids['a']}", {"memory": True})
     raw = _all_bytes(blob)
     assert b"MEMORY-A" in raw and b"MEMORY-B" not in raw
+    # a deleted item is gone from future exports (#152, step 8)
+    assert client.delete("/api/memory/m1").status_code == 200
+    _st, blob = _export(client, f"project:{ids['a']}", {"memory": True})
+    assert b"MEMORY-A" not in _all_bytes(blob)
+
+
+def test_memory_words_in_answers_follow_the_memory_option(tmp_path, monkeypatch) -> None:
+    """An answer's Context used row of kind memory carries the item's words: they are in the archive only when
+    the memory is chosen (and the item is still there)."""
+    client, ctx, home = _setup(tmp_path, monkeypatch)
+    ids = _fill(client, ctx, home)
+    assert client.put("/api/memory/settings", json={"enabled": True}).status_code == 200
+    r = client.post("/api/memory", json={"text": "SECRET-MEMORY-CANARY", "project_id": None})
+    assert r.status_code == 200, r.text
+    resp = client.post("/api/run/stream", json={"prompt": "ciao", "session_id": "chat_a1"})
+    assert resp.status_code == 200
+    with sqlite3.connect(ctx.store.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM message_context WHERE kind = 'memory' AND excerpt LIKE '%CANARY%'").fetchone()[0]
+    _st, blob = _export(client, "all")
+    assert b"SECRET-MEMORY-CANARY" not in _all_bytes(blob)
+    _st, blob = _export(client, "all", {"memory": True})
+    assert b"SECRET-MEMORY-CANARY" in _all_bytes(blob)
+    _st, blob = _export(client, f"project:{ids['a']}", {"memory": True})  # a global item is not a project's
+    assert b"SECRET-MEMORY-CANARY" not in _all_bytes(blob)
 
 
 def test_export_is_owner_only_and_checks_its_input(tmp_path, monkeypatch) -> None:
