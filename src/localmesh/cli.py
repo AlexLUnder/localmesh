@@ -951,6 +951,7 @@ def bench_models_cmd(
 
     Loads the models itself, so stop `localmesh serve` first (or use the "Measure models" button of a
     running server, which queues the measurement with normal requests)."""
+    from localmesh.benchmark.keys import BenchKeys
     from localmesh.benchmark.model_bench import BenchStore, bench_candidates, bench_model
     from localmesh.runtime.downloader import default_bin_dir, default_models_dir
     from localmesh.runtime.external import external_for, parse_external_specs
@@ -972,18 +973,25 @@ def bench_models_cmd(
         console.print("[yellow]No downloaded or externally served model to measure.[/yellow]")
         raise typer.Exit(code=1)
     store = BenchStore()
+    store.keys = BenchKeys(models_dir=mdir, bin_dir=bin_dir or default_bin_dir(), external=ext,
+                           cache_path=store.path.parent / "weights_ids.json")
     table = Table(title="Model benchmark on this machine")
-    for col in ("Model", "Code tasks", "Write tok/s", "First token ms", "Read tok/s", "Found the fact", "Load s", "Notes"):
+    for col in ("Model", "Code tasks", "Write tok/s", "First token ms", "Read tok/s", "Found the fact", "Load s",
+                "Measured on", "Notes"):
         table.add_column(col)
     with ModelPoolManager(backend, profile) as pool:
         for model in todo:
             console.print(f"Measuring [cyan]{model.id}[/cyan] ...")
-            res = bench_model(pool, model, on_progress=lambda text: console.print(f"  {text}", style="dim"))
+            console.print("  weights id (hashed once, then cached)", style="dim")
+            key = store.key_for(model, compute=True)
+            res = bench_model(pool, model, key=key, on_progress=lambda text: console.print(f"  {text}", style="dim"))
             store.save(res)
             pool.unload_all()
             table.add_row(
                 model.id, f"{res.tasks_passed}/{res.tasks_total}", f"{res.write_tok_s:g}", f"{res.ttft_ms:g}",
                 f"{res.read_tok_s:g}", {True: "yes", False: "no", None: "-"}[res.needle_ok], f"{res.load_ms / 1000:.1f}",
+                (f"{key.weights_id.removeprefix('parts:')[:12]} · {key.engine_id} · test v{key.test_version}"
+                 if key is not None else "-"),
                 res.error or (("failed: " + ", ".join(res.failed_tasks)) if res.failed_tasks else res.settings),
             )
     backend.close()

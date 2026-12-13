@@ -2212,6 +2212,13 @@ html.kb-open .mobile-nav { display: none !important; }
 .gpu-busy-note .btn-ghost { min-height: 40px; }
 /* model benchmark: measured numbers under each specialist + the button that starts a measurement */
 .spec-bench { font-size: var(--fs-2xs); color: var(--muted); margin-top: 2px; }
+.spec-bench-old { font-size: var(--fs-2xs); color: var(--warn); margin-top: 2px; }
+/* what a benchmark result was measured on (#160): short in the summary, every value in full when opened */
+.bench-key { font-size: var(--fs-2xs); color: var(--muted); margin-top: 2px; min-width: 0; }
+.bench-key > summary { cursor: pointer; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.bench-key dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 8px; margin: 4px 0 0; }
+.bench-key dt { color: var(--muted); }
+.bench-key dd { margin: 0; color: var(--text); overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
 .bench-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .bench-row .btn-ghost { min-height: 40px; }
 .bench-status { font-size: var(--fs-sm); color: var(--muted); overflow-wrap: anywhere; }

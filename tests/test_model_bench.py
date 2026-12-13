@@ -192,15 +192,19 @@ def _profile():
 def test_bench_model_scores_speeds_and_store_roundtrip(tmp_path: Path) -> None:
     coder = ModelRegistry.load_default().select_best_model(SpecialistRole.CODER, _profile())
     progress: list[str] = []
-    res = bench_model(ModelPoolManager(_Solver(fail=("expr", "lcs")), _profile()), coder, on_progress=progress.append)
+    from localmesh.benchmark.keys import BenchKeys
+
+    keys = BenchKeys(models_dir=None, bin_dir=None, cache_path=tmp_path / "w.json", mock=True)
+    res = bench_model(ModelPoolManager(_Solver(fail=("expr", "lcs")), _profile()), coder, on_progress=progress.append,
+                      key=keys.key_for(coder, compute=True))
     assert (res.tasks_passed, res.tasks_total, sorted(res.failed_tasks)) == (8, 10, ["expr", "lcs"])
     assert res.write_tok_s == 120.0 and res.ttft_ms == 400.0 and res.read_tok_s == 5000.0 and res.needle_ok is True
     assert res.error == "" and progress[0].endswith("task 1/10") and progress[-1].endswith("long read")
-    store = BenchStore(tmp_path / "bench.json")
+    store = BenchStore(tmp_path / "bench.json", keys=keys)
     store.save(res)
     store.save(ModelBenchResult(model_id="other", filename="other.gguf", tasks_passed=1, tasks_total=10))
-    back = BenchStore(tmp_path / "bench.json")
-    assert back.get(coder).tasks_passed == 8 and set(back.all()) == {coder.filename, "other.gguf"}
+    back = BenchStore(tmp_path / "bench.json", keys=keys)
+    assert back.get(coder).tasks_passed == 8 and set(back.all()) == {res.key.store_key, "other.gguf"}
 
 
 def test_a_failing_model_is_reported_not_raised() -> None:
@@ -224,7 +228,8 @@ def test_api_runs_a_measurement_in_the_background_and_shows_it_on_the_specialist
 
     app = api_mod.create_app(mock=True, db_path=tmp_path / "db.sqlite")
     client = TestClient(app)
-    assert client.get("/api/bench").json() == {"job": {"running": False, "progress": "", "done": 0, "total": 0, "error": ""}, "results": {}}
+    assert client.get("/api/bench").json() == {"job": {"running": False, "progress": "", "done": 0, "total": 0, "error": ""},
+                                               "results": {}, "history": [], "test_version": 1}
     coder = next(s for s in client.get("/api/system").json()["specialists"] if s["role"] == "coder")
     assert coder["bench"] is None
     r = client.post("/api/bench/run", json={"model_ids": [coder["model_id"]]})
@@ -237,8 +242,13 @@ def test_api_runs_a_measurement_in_the_background_and_shows_it_on_the_specialist
     assert data["job"]["done"] == 1 and data["job"]["error"] == ""
     res = data["results"][coder["filename"]]
     assert res["tasks_total"] == 10 and res["model_id"] == coder["model_id"]
+    # every result says what it was measured on (#160)
+    assert res["key_status"] == "current" and res["used_for_selection"] is True and res["test_version"] == 1
+    assert res["engine_build"] == "mock" and res["node"] and res["weights_id"].endswith(coder["filename"])
+    assert [h["store_key"] for h in data["history"]] == [res["store_key"]]
     coder = next(s for s in client.get("/api/system").json()["specialists"] if s["role"] == "coder")
-    assert coder["bench"]["tasks_total"] == 10
+    assert coder["bench"]["tasks_total"] == 10 and coder["bench"]["key_status"] == "current"
+    assert coder["bench"]["engine_id"].startswith("llama.cpp mock")
     assert client.post("/api/bench/run", json={"model_ids": ["no-such-model"]}).status_code == 400
 
 
