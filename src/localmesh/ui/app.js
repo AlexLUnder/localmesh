@@ -257,8 +257,17 @@ function setToolsPopoverOpen(open) {
 const TOOL_TOGGLES = [webSearchToggle, useKbToggle, imageModeToggle, videoModeToggle, musicModeToggle, cadModeToggle, deepThinkToggle, onDeviceToggle].filter(Boolean);
 function syncToolsMenu() {
   syncCompactMenuItem();
+  const inProject = Boolean(projects?.chatProject?.());
   toolsPopover?.querySelectorAll("[data-toggle]").forEach((item) => {
     const input = document.getElementById(item.dataset.toggle);
+    if (input === useKbToggle) {
+      // a project chat always searches its project's sources, and only them: the switch does not apply there
+      if (item.dataset.title0 === undefined) item.dataset.title0 = item.getAttribute("title") || "";
+      item.setAttribute("aria-disabled", inProject ? "true" : "false");
+      item.title = inProject ? t(PROJECT_SOURCES_HINT) : t(item.dataset.title0);
+      item.setAttribute("aria-checked", inProject || (input && input.checked) ? "true" : "false");
+      return;
+    }
     item.setAttribute("aria-checked", input && input.checked ? "true" : "false");
   });
   // the Create group disappears when the node can make nothing
@@ -298,12 +307,25 @@ const MODE_CHIPS = [
   { el: deepThinkToggle, label: "Deep thinking", ico: "brain" },
   { el: onDeviceToggle, label: "On this device", ico: "smartphone" },
 ];
+const PROJECT_SOURCES_HINT = "In a project chat the project's sources are always searched, and only them.";
 function renderActiveModeChips() {
   syncToolsMenu();
   if (!activeModeChips) return;
   const hadFocus = activeModeChips.contains(document.activeElement);
+  const inProject = Boolean(projects?.chatProject?.());
   activeModeChips.innerHTML = "";
   MODE_CHIPS.forEach(({ el, label, ico, ext }) => {
+    if (el && el === useKbToggle && inProject) {
+      // in place of the Knowledge base chip: what a project chat searches, with nothing to switch off
+      const chip = document.createElement("span");
+      chip.className = "mode-chip mode-chip-fixed";
+      chip.dataset.mode = "projectSources";
+      chip.title = t(PROJECT_SOURCES_HINT);
+      chip.innerHTML = `${icon(ico, 14)}<span></span>`;
+      chip.querySelector("span").textContent = t("Project sources (always on)");
+      activeModeChips.appendChild(chip);
+      return;
+    }
     if (!el || !el.checked) return;
     const chip = document.createElement("span");
     chip.className = ext ? "mode-chip ext" : "mode-chip";
@@ -2246,6 +2268,7 @@ projects = initProjects({
   focusPrompt: () => promptInput.focus(),
   renderTopbar: () => renderTopbar(),
   getSessionList: () => sessionList,
+  onChatProject: () => renderActiveModeChips(),
 });
 document.getElementById("railProjectsBtn")?.addEventListener("click", () => projects.openList());
 

@@ -67,6 +67,7 @@ from localmesh.storage.db import (
     clean_title,
 )
 from localmesh.storage.knowledge import KnowledgeBase
+from localmesh.storage.project_sources import ProjectSources
 
 
 class ChatMessage(BaseModel):
@@ -461,6 +462,7 @@ _ALLOWED_UI_ASSETS = {
     "palette.js": "application/javascript; charset=utf-8",
     "sessions.js": "application/javascript; charset=utf-8",
     "projects.js": "application/javascript; charset=utf-8",
+    "project-sources.js": "application/javascript; charset=utf-8",
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
@@ -552,6 +554,7 @@ def iter_pipeline_sse(
     answer_filter: Optional[Callable[[str], str]] = None,
     model_scope: Optional[Callable[[], Any]] = None,
     project: Optional[dict] = None,
+    kb_scope: Optional[set[str]] = None,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
 
@@ -563,7 +566,11 @@ def iter_pipeline_sse(
     and returned (e.g. the voice mode's expression tags).
 
     `project` (#152): the chat's project as read for this turn; its instructions go before the work-mode guidance
-    (after `guidance`) and are saved with the answer as a `message_context` row."""
+    (after `guidance`) and are saved with the answer as a `message_context` row.
+
+    `kb_scope` (#153): the KB keys of the project's readable sources. A project chat searches only those (whether or
+    not the Knowledge base switch is on, and nothing when it has none); a chat with no project searches the global
+    KB when `use_kb` is on, as before."""
     work_profile = get_work_profile(req.profile)
     explicit_roles = resolve_explicit_roles(req.roles, req.profile)
 
@@ -577,10 +584,14 @@ def iter_pipeline_sse(
     if req.web_search:
         # results, "no results" or "the search failed": each is said plainly, never an empty context
         base_prompt = f"{base_prompt}\n\n{web_search_context(req.prompt, max_results=5)}"
-    if req.use_kb and kb is not None:
+    kb_ctx = ""
+    if project is not None:
+        if kb is not None and kb_scope:
+            kb_ctx = kb.format_context(req.prompt, top_k=4, scope=kb_scope)
+    elif req.use_kb and kb is not None:
         kb_ctx = kb.format_context(req.prompt, top_k=4)
-        if kb_ctx:
-            base_prompt = f"{base_prompt}\n\n{kb_ctx}"
+    if kb_ctx:
+        base_prompt = f"{base_prompt}\n\n{kb_ctx}"
     # Regenerate: the old exchange leaves the context for this run only; it comes back if the run does not finish
     dropped_turn = (memory.pop_last_turn(req.session_id, req.prompt)
                     if req.regenerate and memory is not None and req.session_id else None)
@@ -1552,6 +1563,11 @@ def create_app(
                            embed_ready=(embedder.available if embedder is not None else None))
     except Exception:
         kb = None
+    # a project's uploaded files and linked KB folders (#153)
+    project_sources: Optional[ProjectSources] = None
+    if store is not None and kb is not None:
+        project_sources = ProjectSources(store, kb, ((db_path.parent if db_path is not None else default_localmesh_dir())
+                                                     / "projects"))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -2413,6 +2429,8 @@ def create_app(
         row = _project_store().get_project(project_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Project not found.")
+        if project_sources is not None:
+            row["sources"] = project_sources.summary(project_id)  # a count per state (#153)
         return {"project": row}
 
     @app.patch("/api/projects/{project_id}")
@@ -2439,6 +2457,8 @@ def create_app(
         deleted = _project_store().delete_project(project_id, delete_chats=chats == "delete")
         if deleted is None:
             raise HTTPException(status_code=404, detail="Project not found.")
+        if project_sources is not None:
+            project_sources.drop_project(project_id)  # its uploads and their chunks (the rows went with the project)
         for sid in deleted:
             memory.clear(sid)
         return {"status": "ok", "project_id": project_id, "deleted_sessions": deleted}
@@ -2889,6 +2909,8 @@ def create_app(
                     answer_filter=answer_filter,
                     model_scope=_model_scope,
                     project=project,
+                    kb_scope=(project_sources.scope(project["project_id"])
+                              if project is not None and project_sources is not None else None),
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
@@ -4187,7 +4209,8 @@ def create_app(
     # route groups kept in their own modules; registered last, when every helper they use exists
     from types import SimpleNamespace as _NS
 
-    from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_music, routes_tools, routes_voice
+    from localmesh import (routes_media, routes_mesh, routes_ollama, routes_openai, routes_music, routes_sources,
+                           routes_tools, routes_voice)
 
     _ctx = _NS(**locals(), request_origin=request_origin, origin_denied=origin_denied)
     app.state.ctx = _ctx  # the shared helpers of the route modules (tests swap services on it)
@@ -4198,6 +4221,7 @@ def create_app(
     routes_media.register(app, _ctx)
     routes_voice.register(app, _ctx)
     routes_music.register(app, _ctx)
+    routes_sources.register(app, _ctx)
     # forwarded jobs a stopped LocalMesh left running: their node still renders them, so they are followed again
     forwarder.resume(list(job_log.last_reconcile.get("forwarded") or []))
 

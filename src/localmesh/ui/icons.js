@@ -59,6 +59,9 @@ const PATHS = {
   archive: `<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>`,
   loader: `<path d="M21 12a9 9 0 1 1-6.219-8.56"/>`,
   broom: `<path d="m19 9-7 7-4-4 7-7"/><path d="M12 16 5 21l-2-2 5-7"/><path d="M16 3l5 5"/>`,
+  upload: `<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/>`,
+  alert: `<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>`,
+  "file-x": `<path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="m14.5 12.5-5 5"/><path d="m9.5 12.5 5 5"/>`,
 };
 
 export function icon(name, size = 15, extraClass = "") {

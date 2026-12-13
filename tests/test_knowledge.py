@@ -43,7 +43,7 @@ def test_knowledge_base_indexes_folder_and_ranks_bm25(tmp_path: Path) -> None:
 
 
 def test_knowledge_base_api_routes(tmp_path: Path) -> None:
-    docs = tmp_path / "folder"
+    docs = tmp_path.parent / f"{tmp_path.name}-folder"  # outside the LocalMesh home (sessions.db lives in tmp_path)
     docs.mkdir()
     (docs / "guide.md").write_text("Zero-cost local inference with GGUF quantization.", encoding="utf-8")
 

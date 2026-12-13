@@ -211,6 +211,23 @@ class SessionStore:
                         PRIMARY KEY (message_id, ord)
                     )"""
                 )
+                # version 2 (#153): a project's sources (uploaded files and linked KB folders) and their state;
+                # deleted with their project by hand (foreign keys are off)
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS project_sources (
+                        source_ref   TEXT PRIMARY KEY,
+                        project_id   TEXT NOT NULL,
+                        kind         TEXT NOT NULL,
+                        kb_key       TEXT NOT NULL,
+                        display_name TEXT NOT NULL,
+                        sha256       TEXT,
+                        bytes        INTEGER,
+                        state        TEXT NOT NULL DEFAULT 'pending',
+                        state_detail TEXT NOT NULL DEFAULT '',
+                        added_at     TEXT NOT NULL
+                    )"""
+                )
+                conn.execute("CREATE INDEX IF NOT EXISTS idx_psources_project ON project_sources (project_id)")
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if self._fts5_available(conn):
                     self._ensure_fts(conn, backfill=version < _FTS_VERSION)
@@ -864,6 +881,7 @@ class SessionStore:
                 conn.execute("DELETE FROM sessions WHERE project_id = ?", (project_id,))
             else:
                 conn.execute("UPDATE sessions SET project_id = NULL WHERE project_id = ?", (project_id,))
+            conn.execute("DELETE FROM project_sources WHERE project_id = ?", (project_id,))
             conn.execute("DELETE FROM projects WHERE project_id = ?", (project_id,))
         for sid in deleted:
             target_dir = self.uploads_dir / self._safe_session_key(sid)
