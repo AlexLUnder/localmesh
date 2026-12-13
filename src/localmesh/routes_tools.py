@@ -951,6 +951,9 @@ def register(app, ctx) -> None:
         if run.status == "running":
             raise HTTPException(status_code=409, detail="Cancel the run first.")
         with agent_file_lock:  # waits for a filing in progress
+            if run.status in ("applied", "discarded", "pending", "running"):
+                # checked under the lock: an Apply that just finished is never turned into "discarded"
+                raise HTTPException(status_code=409, detail=f"This run is {run.status}: nothing to discard.")
             _file_agent_run(run)
             run.workspace.discard()
             run.status = "discarded"

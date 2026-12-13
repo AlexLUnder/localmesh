@@ -388,7 +388,7 @@ def test_a_variant_whose_copy_fails_leaves_nothing_and_a_retry_makes_one(tmp_pat
         raise OSError(errno.EIO, "disk I/O error")
 
     monkeypatch.setattr(store, "_insert_variant", broken_insert)
-    assert client.post("/api/sessions/s1/variant", json={}).status_code == 507
+    assert client.post("/api/sessions/s1/variant", json={}).status_code == 500  # not a full disk: no 507
     assert _variant_rows(store, "s1") == [] and _upload_dirs(store) == before
     monkeypatch.undo()
     # the rename failing after the rows: the rows go too
@@ -521,3 +521,38 @@ def test_apply_waits_for_a_filing_in_progress(tmp_path: Path, monkeypatch) -> No
     assert applied["r"].status_code == 200, applied["r"].text
     kept = client.get(f"/api/projects/{pid}/items", params={"kind": "agent"}).json()["items"]
     assert len(kept) == 1 and "a = agent" in kept[0]["data"]["diff"] and kept[0]["data"]["status"] == "applied"
+
+
+def test_discard_after_apply_never_rewrites_the_filed_result(tmp_path: Path) -> None:
+    folder = _project_folder(tmp_path)
+    client = TestClient(create_app(mock=True, db_path=tmp_path / "db.sqlite", workspaces_dir=tmp_path / "ws",
+                                   agent_chat=_agent_chat()))
+    pid = client.post("/api/projects", json={"name": "Script"}).json()["project"]["project_id"]
+    run_id = client.post("/api/agent/runs", json={"folder": str(folder), "task": "change a", "project_id": pid}).json()["id"]
+    _until(lambda: client.get(f"/api/projects/{pid}/items", params={"kind": "agent"}).json()["items"] or None)
+    assert client.post(f"/api/agent/runs/{run_id}/apply").status_code == 200
+    assert client.post(f"/api/agent/runs/{run_id}/discard").status_code == 409
+    kept = client.get(f"/api/projects/{pid}/items", params={"kind": "agent"}).json()["items"]
+    assert kept[0]["data"]["status"] == "applied"
+
+
+def test_a_cut_variant_keeps_a_file_rewritten_later_that_its_turns_mention(tmp_path: Path) -> None:
+    import os
+    import time
+
+    from localmesh.storage.db import SessionStore
+
+    store = SessionStore(tmp_path / "sessions.db")
+    store.save_turn("s", "Guarda report.csv", "Visto.", title="t")
+    first = store.get_session("s")
+    cut = [m for m in first["messages"] if m["role"] == "assistant"][-1]["id"]
+    up = store.uploads_dir / store._safe_session_key("s")
+    up.mkdir(parents=True, exist_ok=True)
+    (up / "report.csv").write_text("v2", encoding="utf-8")
+    (up / "later.csv").write_text("x", encoding="utf-8")
+    future = time.time() + 120  # both written after the cut
+    for f in ("report.csv", "later.csv"):
+        os.utime(up / f, (future, future))
+    row = store.create_variant("s", up_to_message_id=cut)
+    got = sorted(p.name for p in (store.uploads_dir / store._safe_session_key(row["session_id"])).iterdir())
+    assert got == ["report.csv"]

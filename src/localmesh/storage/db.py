@@ -1064,7 +1064,10 @@ class SessionStore:
                 if m is None:
                     raise ValueError("That message is not in this chat.")
                 cut_at = m[0]
-        files = self._variant_files(session_id, cut_at)
+                # names the kept turns mention: a file rewritten later (same name, newer mtime) still belongs
+                mentioned = " ".join(r[0] for r in conn.execute(
+                    "SELECT content FROM messages WHERE session_id = ? AND id <= ?", (session_id, up_to_message_id)))
+        files = self._variant_files(session_id, cut_at, mentioned if cut_at else "")
         total = sum(size for _, size in files)
         if max_bytes is None:
             max_bytes = VARIANT_MAX_BYTES
@@ -1100,7 +1103,7 @@ class SessionStore:
                 raise
         return out
 
-    def _variant_files(self, session_id: str, cut_at: Optional[str]) -> list[tuple[Path, int]]:
+    def _variant_files(self, session_id: str, cut_at: Optional[str], mentioned: str = "") -> list[tuple[Path, int]]:
         """The attachments a variant copies: all of them, or, for a cut chat, those attached up to the cut message
         (its time, to the second; attachments come before the turn that saves the message)."""
         src = self.uploads_dir / self._safe_session_key(session_id)
@@ -1117,7 +1120,7 @@ class SessionStore:
             if not f.is_file():
                 continue
             st = f.stat()
-            if limit is not None and st.st_mtime >= limit:
+            if limit is not None and st.st_mtime >= limit and f.name not in mentioned:
                 continue
             out.append((f, st.st_size))
         return out

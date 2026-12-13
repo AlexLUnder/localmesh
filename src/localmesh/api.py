@@ -2495,8 +2495,10 @@ def create_app(
             raise HTTPException(status_code=413, detail=str(exc)) from None
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
-        except OSError as exc:  # a full disk while copying: nothing was kept (create_variant is all or nothing)
-            raise HTTPException(status_code=507, detail=f"Could not copy the chat's attached files: {exc.strerror or exc}") from None
+        except OSError as exc:  # nothing was kept (create_variant is all or nothing); 507 only for a full disk
+            import errno as _errno
+            code = 507 if exc.errno in (_errno.ENOSPC, getattr(_errno, "EDQUOT", -1)) else 500
+            raise HTTPException(status_code=code, detail=f"Could not copy the chat's attached files: {exc.strerror or exc}") from None
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
@@ -4145,7 +4147,8 @@ def create_app(
             n += sweep_old_dirs((db_path.parent / "cad") if db_path is not None else (default_localmesh_dir() / "cad"),
                                 max_age_s=86400)
             n += len(library.prune())
-            if store is not None:  # filings left behind by rotation before it unfiled them
+            if store is not None and library.root.is_dir():  # filings left behind by rotation (a missing
+                # library folder, e.g. a restore of the database alone, never unfiles everything)
                 t0 = store._now()  # before listing: anything filed from now on is kept
                 n += store.unfile_missing("media", library.all_ids(), before=t0)
             if n:
