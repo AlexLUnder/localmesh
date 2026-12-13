@@ -117,6 +117,16 @@ function renderContextMeter() {
   document.getElementById("ctxMeterText").textContent = `${pct}%`;
   ctxMeterEl.title = `Context: ${fmtTokens(used)} / ${fmtTokens(max)} tokens · ${pct}%`;
   ctxPctEl.textContent = `${pct}%`;
+  syncCompactMenuItem();
+}
+// "Compact context" in the + menu's Tools: in Pro, or whenever the conversation memory is past half
+function syncCompactMenuItem() {
+  const item = document.getElementById("compactMenuBtn");
+  if (!item) return;
+  const { used, max } = ctxMeterState;
+  const pct = max ? Math.min(100, Math.round((used / max) * 100)) : 0;
+  item.hidden = !(document.body.dataset.ux === "pro" || pct >= 50);
+  document.getElementById("compactMenuPct").textContent = max && used ? `${pct}%` : "";
 }
 function updateContextMeter(info) {
   ctxMeterState.used = Number(info?.used_chars) || 0;
@@ -223,6 +233,7 @@ function setToolsPopoverOpen(open) {
 }
 const TOOL_TOGGLES = [webSearchToggle, useKbToggle, imageModeToggle, videoModeToggle, musicModeToggle, cadModeToggle, deepThinkToggle, onDeviceToggle].filter(Boolean);
 function syncToolsMenu() {
+  syncCompactMenuItem();
   toolsPopover?.querySelectorAll("[data-toggle]").forEach((item) => {
     const input = document.getElementById(item.dataset.toggle);
     item.setAttribute("aria-checked", input && input.checked ? "true" : "false");
@@ -231,10 +242,19 @@ function syncToolsMenu() {
   const createWrap = document.getElementById("toolsGroupCreateWrap");
   if (createWrap) createWrap.hidden = ![...createWrap.querySelectorAll(".tool-tile")].some((b) => b.style.display !== "none");
 }
+document.getElementById("compactMenuBtn")?.addEventListener("click", () => {
+  toolsMenu?.close(false);
+  promptInput.focus();
+  compactBtn.click(); // the existing compact action
+});
 toolsPopover?.querySelectorAll("[data-toggle]").forEach((item) => {
   item.addEventListener("click", () => {
     const input = document.getElementById(item.dataset.toggle);
     if (!input) return;
+    if (item.getAttribute("aria-disabled") === "true") {
+      showToast(item.title);
+      return;
+    }
     input.checked = !input.checked;
     input.dispatchEvent(new Event("change", { bubbles: true }));
     // choosing what to create is the last step: close and go back to writing; toggles stay open to combine
@@ -338,8 +358,16 @@ async function loadCadStatus() {
     if (!res.ok) return;
     const st = await res.json();
     const label = document.getElementById("cadModeLabel");
-    if (label) label.style.display = st.available || st.node ? "" : "none";
-    if (!(st.available || st.node) && cadModeToggle?.checked) {
+    const usable = Boolean(st.available || st.node);
+    // without Node.js the tile stays, disabled, and says what is missing
+    if (label) {
+      if (!label.dataset.titleOk) label.dataset.titleOk = label.title;
+      label.setAttribute("aria-disabled", usable ? "false" : "true");
+      label.title = usable ? label.dataset.titleOk : t(st.hint || "Install Node.js (nodejs.org) to render parts.");
+      const hint = document.getElementById("cadModeHint");
+      if (hint) hint.hidden = usable;
+    }
+    if (!usable && cadModeToggle?.checked) {
       cadModeToggle.checked = false;
       renderActiveModeChips();
     }
@@ -480,6 +508,7 @@ const canvas = new CanvasController(
 function setUxMode(mode, notify = false) {
   const ux = mode === "pro" ? "pro" : "casual";
   document.body.dataset.ux = ux;
+  syncCompactMenuItem();
   localStorage.setItem("lm_ux", ux);
   if (uxCasualBtn) uxCasualBtn.classList.toggle("active", ux === "casual");
   if (uxProBtn) uxProBtn.classList.toggle("active", ux === "pro");
@@ -1897,10 +1926,8 @@ const sessionList = initSessionList({
     if (s.session_id === state.sessionId && guardRunActive()) return;
     if (!window.confirm(t(`Delete the chat "${s.title}"? This cannot be undone.`))) return;
     await apiFetch(`/api/sessions/${encodeURIComponent(s.session_id)}`, { method: "DELETE" });
-    if (s.session_id === state.sessionId) {
-      drafts.clear(); // the deleted chat's draft goes with it
-      startNewChat(false);
-    }
+    drafts.forget(s.session_id); // the deleted chat's draft goes with it (open or not); the box is emptied first
+    if (s.session_id === state.sessionId) startNewChat(false);
     await loadSessions();
     showToast("Chat deleted");
   },
@@ -1926,14 +1953,14 @@ function highlightMessage(index) {
   setTimeout(() => el.classList.remove("msg-hit"), 2600);
 }
 
-async function restoreSession(sid) {
+async function restoreSession(sid, { keepTyped = false } = {}) {
   if (sid !== state.sessionId && guardRunActive()) return;
   const res = await apiFetch(`/api/sessions/${encodeURIComponent(sid)}`);
   if (!res.ok) return res.status === 404 ? "missing" : undefined;
   const data = await res.json();
   state.sessionId = data.session_id;
   if (drafts.sessionId !== state.sessionId) hideResend();
-  drafts.switchTo(state.sessionId);
+  drafts.switchTo(state.sessionId, { keepTyped });
   updateContextMeter(data.compaction || { used_chars: 0 });
   profileSelect.value = data.profile || "general";
   renderWorkModeChip();
@@ -2233,7 +2260,7 @@ async function uploadFileObj(file) {
     }
     const upData = await res.json();
     const stored = upData.stored_name || uploadName;
-    state.attachedFiles = state.attachedFiles.filter((f) => f.name !== uploadName && f.name !== stored);
+    state.attachedFiles = state.attachedFiles.filter((f) => f.name !== uploadName && f.name !== stored && f.stored !== stored);
     state.attachedFiles.push({ name: uploadName, size: file.size, stored });
     renderAttachments();
     if (upData.ui_artifact) canvas.register([upData.ui_artifact], true);
@@ -2812,7 +2839,7 @@ async function sendChatPrompt(text, regenerate, previous) {
       shimmerBar.style.display = "none";
       ribbonRow.innerHTML = `${icon("stop", 13)}<span>Request failed</span>`;
       answerEl.innerHTML = `<div class="err-box">Error: ${escapeHtml(msg)}</div>`;
-      offerResend(text, msg, [userEl, botEl]); // 409 (another turn running), 5xx...: the prompt is not lost
+      offerResend(text, msg, [userEl, botEl], { status: response.status }); // the prompt is not lost
       return;
     }
 
@@ -3024,7 +3051,7 @@ async function sendChatPrompt(text, regenerate, previous) {
         localStorage.removeItem("lm_active_run_sid");
         shimmerBar.style.display = "none";
         answerEl.innerHTML = `<div class="err-box">Connection interrupted: ${escapeHtml(String(err))}. Reopen the chat from History to check if it finished.</div>`;
-        if (!regenerate) offerResend(text, String(err.message || err), [userEl, botEl]);
+        if (!regenerate) offerResend(text, String(err.message || err), [userEl, botEl], { network: true });
       }
     }
   } finally {
@@ -3045,6 +3072,9 @@ composer.addEventListener("submit", (e) => {
   promptInput.value = "";
   promptInput.style.height = "auto";
   drafts.clear();
+  // the same prompt sent again after a failure replaces the failed exchange, as Resend does
+  if (pendingResend && pendingResend.sid === state.sessionId && pendingResend.text.trim() === val.trim()) dropFailedExchange(pendingResend);
+  hideResend();
   sendPrompt(val);
 });
 function autosizePrompt() {
@@ -3061,35 +3091,83 @@ function hideResend() {
   pendingResend = null;
   if (resendBar) resendBar.hidden = true;
 }
-function offerResend(text, reason, els) {
+function offerResend(text, reason, els, { status = 0, network = false } = {}) {
   if (!text.trim()) return;
   if (!promptInput.value.trim()) {
     promptInput.value = text; // not lost: back in the box (and in the chat's draft)
     promptInput.dispatchEvent(new Event("input"));
   }
-  pendingResend = { text, els, sid: state.sessionId };
+  // a request the server refused as invalid (400, 422...) would fail the same way again: only 409 (another turn was
+  // running), 5xx, a failed stream and network errors are offered again
+  if (status >= 400 && status < 500 && status !== 409) return;
+  pendingResend = { text, els, sid: state.sessionId, network };
   if (resendText) resendText.textContent = `${t("Not sent:")} ${reason || t("connection error")}`;
   if (resendBar) resendBar.hidden = false;
 }
-document.getElementById("resendBtn")?.addEventListener("click", () => {
+function dropFailedExchange(p) {
+  p.els.forEach((el) => el.remove());
+  const last = state.chatTranscript[state.chatTranscript.length - 1];
+  if (last && last.role === "user" && last.content === p.text) state.chatTranscript.pop();
+}
+/** After a dropped connection the server may have finished (and saved) the turn anyway: "saved", "running" or "". */
+async function failedTurnOnServer(p) {
+  try {
+    const st = await apiFetch(`/api/run/status/${encodeURIComponent(p.sid)}`);
+    if (st.ok && (await st.json()).status === "running") return "running";
+    const res = await apiFetch(`/api/sessions/${encodeURIComponent(p.sid)}`);
+    if (!res.ok) return "";
+    const msgs = (await res.json()).messages || [];
+    const n = msgs.length;
+    return n >= 2 && msgs[n - 2].role === "user" && msgs[n - 2].content === p.text && msgs[n - 1].role === "assistant" ? "saved" : "";
+  } catch (_) {
+    return "";
+  }
+}
+document.getElementById("resendBtn")?.addEventListener("click", async () => {
   const p = pendingResend;
   if (!p || isRunActive()) return;
   hideResend(); // one click, one send
   if (p.sid !== state.sessionId) return;
-  // the failed exchange goes away: the resent one takes its place
-  p.els.forEach((el) => el.remove());
-  const last = state.chatTranscript[state.chatTranscript.length - 1];
-  if (last && last.role === "user" && last.content === p.text) state.chatTranscript.pop();
-  if (promptInput.value === p.text) {
-    promptInput.value = "";
-    autosizePrompt();
-    drafts.clear();
+  const clearBox = () => {
+    if (promptInput.value === p.text) {
+      promptInput.value = "";
+      autosizePrompt();
+      drafts.clear();
+    }
+  };
+  if (p.network) {
+    const found = await failedTurnOnServer(p);
+    if (p.sid !== state.sessionId || isRunActive()) return;
+    if (found) {
+      // the turn reached the server after all: show it instead of sending it twice
+      clearBox();
+      if (found === "running") {
+        try { localStorage.setItem("lm_active_run_sid", p.sid); } catch (_) {}
+        dropFailedExchange(p);
+        resumePendingRunIfAny();
+      } else {
+        await restoreSession(p.sid);
+        showToast(t("The answer was saved after all"));
+      }
+      promptInput.focus();
+      return;
+    }
   }
+  // the failed exchange goes away: the resent one takes its place
+  dropFailedExchange(p);
+  clearBox();
+  promptInput.focus();
   sendChatPrompt(p.text, false, []);
 });
 
 // per-chat drafts: what is typed in a chat comes back when that chat is opened again
-const drafts = createDrafts(promptInput, state.sessionId, { onRestore: autosizePrompt });
+const drafts = createDrafts(promptInput, state.sessionId, {
+  onRestore: autosizePrompt,
+  // a draft typed in a brand-new chat: remember the chat, so a reload comes back to it (and its draft)
+  onType: (sid, text) => {
+    if (text.trim() && sid === state.sessionId && !state.chatTranscript.length && lastSession() !== sid) rememberSession(sid);
+  },
+});
 // Esc closes the topmost overlay (modal, then mobile drawer)
 document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
@@ -3429,7 +3507,15 @@ loadSessions().then(async () => {
   const pending = (() => { try { return localStorage.getItem("lm_active_run_sid"); } catch (_) { return null; } })();
   const last = lastSession();
   if (!pending && last) {
-    try { await restoreSession(last); } catch (_) {}
+    // text typed while the last chat was still loading stays in the box
+    try {
+      const out = await restoreSession(last, { keepTyped: true });
+      // a brand-new chat with only a draft is not on the server yet: come back to it with its draft
+      if (out === "missing" && drafts.has(last) && !isRunActive()) {
+        state.sessionId = last;
+        drafts.switchTo(last, { keepTyped: true });
+      }
+    } catch (_) {}
   }
   resumePendingRunIfAny();
 });

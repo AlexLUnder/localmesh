@@ -42,6 +42,11 @@ const IT = {
   "Not sent:": "Non inviato:",
   "connection error": "errore di connessione",
   "Resend": "Invia di nuovo",
+  "Compact context": "Compatta il contesto",
+  "Summarize earlier turns to free conversation memory": "Riassumi i turni precedenti per liberare memoria della conversazione",
+  "Needs Node.js": "Serve Node.js",
+  "Install Node.js (nodejs.org) to render parts.": "Installa Node.js (nodejs.org) per generare i pezzi.",
+  "The answer was saved after all": "La risposta era stata salvata comunque",
   "CSV, PDF, Excel, code, images": "CSV, PDF, Excel, codice, immagini",
   "Deep thinking allows longer reasoning chains (off = Fast mode)":
     "Il ragionamento profondo consente catene di ragionamento più lunghe (spento = modalità veloce)",

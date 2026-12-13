@@ -952,6 +952,10 @@ details.think-block summary {
 }
 .tool-tile .ui-ico { color: var(--accent); }
 .tool-tile:hover { border-color: var(--border-bright); }
+.tool-tile[aria-disabled="true"] { opacity: 0.6; cursor: not-allowed; }
+.tool-tile[aria-disabled="true"]:hover { border-color: var(--border); }
+.tool-tile-hint { font-size: var(--fs-2xs); font-weight: 600; color: var(--muted); }
+.tool-row[hidden] { display: none; }
 .tool-tile[aria-checked="true"] {
   border-color: var(--accent);
   background: color-mix(in srgb, var(--accent) 16%, transparent);

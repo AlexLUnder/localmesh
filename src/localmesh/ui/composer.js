@@ -41,7 +41,12 @@ export function bindMenu(btn, menu, { onOpen, onClose } = {}) {
     else open(e.detail === 0);
   });
   btn.addEventListener("keydown", (e) => {
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    // opened with a pointer, the focus stayed on the button: Esc closes from here too
+    if (e.key === "Escape" && isOpen()) {
+      e.preventDefault();
+      e.stopPropagation();
+      close(true);
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       open(false);
       focusAt(e.key === "ArrowDown" ? 0 : -1);
@@ -106,9 +111,11 @@ function pruneDrafts() {
 
 /**
  * Per-chat drafts for one textarea. `switchTo(sid)` saves the text under the chat it was typed in and shows the
- * draft of `sid`; `clear()` forgets the open chat's draft (after a send).
+ * draft of `sid` (with `keepTyped`, text already in the box stays and moves to `sid`: what was typed while the page
+ * was still opening the last chat); `clear()` forgets the open chat's draft (after a send); `forget(sid)` drops a
+ * deleted chat's draft without saving the box first; `has(sid)` tells whether a chat has one.
  */
-export function createDrafts(input, initialSid, { delay = 400, onRestore } = {}) {
+export function createDrafts(input, initialSid, { delay = 400, onRestore, onType } = {}) {
   let sid = initialSid;
   let timer = null;
   const flush = () => {
@@ -117,18 +124,39 @@ export function createDrafts(input, initialSid, { delay = 400, onRestore } = {})
     if (sid) writeDraft(sid, input.value);
   };
   input.addEventListener("input", () => {
+    onType?.(sid, input.value);
     clearTimeout(timer);
     timer = setTimeout(flush, delay);
   });
   window.addEventListener("pagehide", flush);
   return {
     flush,
-    switchTo(next) {
+    switchTo(next, { keepTyped = false } = {}) {
       if (next === sid) return;
       flush();
+      const typed = input.value;
+      if (keepTyped && typed.trim()) {
+        if (sid) writeDraft(sid, "");
+        sid = next;
+        writeDraft(sid, typed);
+        return;
+      }
       sid = next;
       input.value = readDraft(sid);
       onRestore?.();
+    },
+    forget(target) {
+      if (!target) return;
+      if (target === sid) {
+        clearTimeout(timer);
+        timer = null;
+        input.value = "";
+        onRestore?.();
+      }
+      writeDraft(target, "");
+    },
+    has(target) {
+      return Boolean(target && readDraft(target).trim());
     },
     clear() {
       clearTimeout(timer);

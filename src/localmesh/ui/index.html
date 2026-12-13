@@ -188,7 +188,7 @@
                   <span data-ico="music" data-ico-size="18"></span><span>Music</span>
                 </button>
                 <button id="cadModeLabel" class="tool-tile" type="button" role="menuitemradio" aria-checked="false" data-toggle="cadModeToggle" title="Design a 3D-printable part (OpenSCAD, checked and exported as STL/3MF)">
-                  <span data-ico="cube" data-ico-size="18"></span><span>3D part</span>
+                  <span data-ico="cube" data-ico-size="18"></span><span>3D part</span><span id="cadModeHint" class="tool-tile-hint" hidden>Needs Node.js</span>
                 </button>
               </div>
             </div>
@@ -204,6 +204,11 @@
                 <span class="tool-row-left"><span data-ico="smartphone" data-ico-size="16"></span><span>On this device</span></span>
                 <span class="tool-row-hint">offline</span>
                 <span class="switch-track" aria-hidden="true"></span>
+              </button>
+              <button id="compactMenuBtn" class="tool-row" type="button" role="menuitem" hidden
+                title="Summarize earlier turns to free conversation memory">
+                <span class="tool-row-left"><span data-ico="minimize" data-ico-size="16"></span><span>Compact context</span></span>
+                <span id="compactMenuPct" class="tool-row-hint" data-no-i18n></span>
               </button>
             </div>
           </div>

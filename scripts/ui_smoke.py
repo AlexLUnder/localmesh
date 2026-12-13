@@ -277,6 +277,105 @@ with sync_playwright() as p:
     check(has_draft is None, "sending clears the chat's draft")
     page.screenshot(path=f"{SHOTS}/composer.png")
 
+    # review fixes on #172: Esc on + after a pointer open, focus after Resend, no Resend for 422, Enter re-send
+    # replaces the failed exchange, a dropped connection whose turn was saved is shown (not sent twice)
+    page.locator("#toolsMenuBtn").click()
+    page.keyboard.press("Escape")
+    check(page.get_attribute("#toolsMenuBtn", "aria-expanded") == "false", "Esc closes a + menu opened with a pointer")
+    page.route("**/api/run/stream", lambda route: route.fulfill(status=422, content_type="application/json",
+                                                               body='{"detail": "prompt: field required"}'))
+    page.fill("#promptInput", "invalid request")
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(800)
+    check(page.locator("#composerResend[hidden]").count() == 1 and page.input_value("#promptInput") == "invalid request",
+          "a 422 keeps the prompt but offers no Resend")
+    page.unroute("**/api/run/stream")
+    page.route("**/api/run/stream", lambda route: route.fulfill(status=409, content_type="application/json",
+                                                               body='{"detail": "An answer is already being generated."}'))
+    page.fill("#promptInput", "enter again please")
+    page.keyboard.press("Enter")
+    page.wait_for_selector("#composerResend:not([hidden])", timeout=5000)
+    page.unroute("**/api/run/stream")
+    page.focus("#promptInput")
+    page.keyboard.press("Enter")  # the kept prompt, sent again with Enter
+    page.wait_for_timeout(300)
+    page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
+    sent = page.locator(".msg.user .user-text", has_text="enter again please").count()
+    check(sent == 1, f"Enter after a failure replaces the failed exchange ({sent})")
+
+    page.locator("#newChatBtn").click()
+    page.wait_for_timeout(300)
+    page.route("**/api/run/stream", lambda route: route.abort())
+    page.fill("#promptInput", "saved while offline")
+    page.keyboard.press("Enter")
+    try:
+        page.wait_for_selector("#composerResend:not([hidden])", timeout=15000)
+        page.unroute("**/api/run/stream")
+        sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+        page.evaluate("""async (sid) => { const { apiFetch } = await import('/assets/api.js');
+            const r = await apiFetch('/api/run/stream', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ prompt: 'saved while offline', session_id: sid }) });
+            await r.text(); }""", sid)
+        page.locator("#resendBtn").click()
+        page.wait_for_timeout(1500)
+        check(page.evaluate("document.activeElement.id") == "promptInput", "Resend gives the focus back to the input")
+        sent = page.locator(".msg.user .user-text", has_text="saved while offline").count()
+        check(sent == 1 and page.locator("#composerResend[hidden]").count() == 1,
+              f"Resend after a dropped connection shows the saved turn instead of sending twice ({sent})")
+    except Exception as exc:  # noqa: BLE001
+        page.unroute("**/api/run/stream")
+        check(False, f"Resend after a dropped connection ({exc})")
+
+    # drafts of deleted chats go (open or not); a draft in a brand-new chat survives a reload
+    other = page.locator("#sessionList .session-item").nth(1)
+    other_sid = other.get_attribute("data-sid")
+    page.evaluate("(sid) => localStorage.setItem('lm_draft:' + sid, JSON.stringify({ text: 'orphan', at: Date.now() }))", other_sid)
+    other.locator(".session-more").click()
+    page.locator(".session-menu-item", has_text="Delete").click()
+    page.wait_for_selector(f'#sessionList .session-item[data-sid="{other_sid}"]', state="detached", timeout=8000)
+    check(page.evaluate(f"localStorage.getItem('lm_draft:{other_sid}')") is None, "deleting a chat that is not open drops its draft")
+    open_sid = page.evaluate("(async () => (await import('/assets/state.js')).state.sessionId)()")
+    page.fill("#promptInput", "draft of a chat about to go")
+    page.wait_for_timeout(600)
+    page.locator(f'#sessionList .session-item[data-sid="{open_sid}"] .session-more').click()
+    page.locator(".session-menu-item", has_text="Delete").click()
+    page.wait_for_timeout(1000)
+    check(page.evaluate(f"localStorage.getItem('lm_draft:{open_sid}')") is None and page.input_value("#promptInput") == "",
+          "deleting the open chat drops its draft and empties the box")
+    page.locator("#newChatBtn").click()
+    page.fill("#promptInput", "typed in a brand-new chat")
+    page.wait_for_timeout(700)
+    page.reload(wait_until="networkidle")
+    try:
+        page.wait_for_function("document.getElementById('promptInput').value === 'typed in a brand-new chat'", timeout=6000)
+        check(True, "a draft in a brand-new chat survives a reload")
+    except Exception as exc:  # noqa: BLE001
+        check(False, f"a draft in a brand-new chat survives a reload ({exc})")
+    page.fill("#promptInput", "")
+    page.wait_for_timeout(600)
+
+    # Pro: "Compact context" in the + menu's Tools, reachable by keyboard; no Node.js: the 3D tile stays, disabled
+    pro_ctx = browser.new_context(viewport={"width": 1280, "height": 860})
+    pro_ctx.add_init_script("localStorage.setItem('lm_ux', 'pro')")
+    pro = pro_ctx.new_page()
+    pro.on("pageerror", lambda e: errors.append(f"pro pageerror: {e}"))
+    pro.route("**/api/cad/status", lambda route: route.fulfill(status=200, content_type="application/json",
+              body='{"available": false, "node": false, "engine": false, "hint": "Install Node.js (nodejs.org) to render parts."}'))
+    pro.goto(BASE + "/", wait_until="networkidle")
+    pro.wait_for_timeout(800)
+    pro.locator("#toolsMenuBtn").focus()
+    pro.keyboard.press("Enter")
+    pro.keyboard.press("End")
+    check(pro.evaluate("document.activeElement.id") == "compactMenuBtn", "Pro: Compact context is the last + menu item (keyboard)")
+    with pro.expect_request("**/api/session/compact", timeout=5000):
+        pro.keyboard.press("Enter")
+    check(True, "Compact context runs the compact action")
+    pro.locator("#toolsMenuBtn").click()
+    tile = pro.locator("#cadModeLabel")
+    check(tile.is_visible() and tile.get_attribute("aria-disabled") == "true" and pro.locator("#cadModeHint").is_visible(),
+          "without Node.js the 3D tile stays visible, disabled, with a hint")
+    pro_ctx.close()
+
     # Switching chats while idle works; modal + KB tab + Esc
     page.locator("#statusPillBtn").click()
     page.wait_for_timeout(300)
@@ -339,9 +438,11 @@ with sync_playwright() as p:
     it_ctx.close()
 
     # 401s before the token is entered are expected network logs, not script errors
-    # (the 409 is the Resend check's own simulated failure)
-    real_errors = [e for e in errors if "favicon" not in e and "cdn.jsdelivr" not in e and "401 (Unauthorized)" not in e
-                   and "409 (Conflict)" not in e]
+    # the 409 / 422 / aborted stream are the Resend checks' own simulated failures; the 404 is a brand-new chat
+    # (only a draft, not on the server yet) being looked up after a reload
+    expected = ("favicon", "cdn.jsdelivr", "401 (Unauthorized)", "409 (Conflict)", "422 (Unprocessable Entity)",
+                "net::ERR_FAILED", "404 (Not Found)")
+    real_errors = [e for e in errors if not any(x in e for x in expected)]
     check(not real_errors, "no JS errors" + ("" if not real_errors else ": " + " | ".join(real_errors[:6])))
     browser.close()
 
