@@ -370,13 +370,15 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
   }
 
   /** A project's home: a new chat inside it, with its chats listed above the composer. */
-  async function openProject(pid, { focus = true } = {}) {
+  /** `tab`: the home's tab to show ("sources": "See sources" in a chat's unreadable notice, #153). */
+  async function openProject(pid, { focus = true, tab = null } = {}) {
     const p = byId(pid);
     if ((await newChat({ projectId: pid })) === false) return;
     setView("project", pid);
     if (!p) await refresh();
     homeChats = { pid, items: homeChats.pid === pid ? homeChats.items : [], loading: true, error: "" };
-    if (homeItems.pid !== pid) homeTab = "chat";
+    if (tab) homeTab = tab;
+    else if (homeItems.pid !== pid) homeTab = "chat";
     renderHome();
     sources.load(pid);
     loadHomeItems(pid);
