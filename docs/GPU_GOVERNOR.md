@@ -66,6 +66,30 @@ curl -s -X DELETE http://node:8000/api/gpu/leases/9f2c... -H "Authorization: Bea
 - A running chat, image or video is never cut: the lease starts when it ends. While the lease is held,
   chats wait for the card (the web app shows that the GPU is in use).
 - Tokens: the owner token, or a device token with scope `api` (`localmesh devices scope <id> --scope api`).
+- While a lease holds the card, the shared lock file (`LOCALMESH_GPU_LOCK`) names it
+  (`localmesh-lease-<id>`), so the node's own guards (a chat model turn guard) see the card is taken. It is
+  written only when no lock exists (another program's lock is never overwritten), taken once it is free,
+  removed only while it still names that lease, and a stale one left by a crash is removed at start.
+
+## Lending the card from the web app
+
+Settings › This computer (next to Free VRAM) and Activity have **Free the GPU for other apps**: the owner names
+the program (default "other app") and picks 30 min, 1 h, 2 h or "until I take it back". The confirmation names
+the chat model that stops. A running LocalMesh job is never cut: the lend waits for it, and the web app says
+so. While lent, the web app shows a countdown, **Extend** (+30 min) and **Take it back now**; chats and media
+jobs that wait say "GPU lent to <program>, back at HH:MM". The lease renews itself on the server, so closing
+the browser does not drop it; "until I take it back" stops by itself after 8 hours. Owner only (403 otherwise):
+
+| Route | |
+|---|---|
+| `GET /api/gpu/lend` | state (`idle`, `waiting`, `lent`), program, `ends_at`, what LocalMesh jobs wait |
+| `POST /api/gpu/lend` | `{"program": "Blender", "duration": "30m" \| "1h" \| "2h" \| "until"}`, 202 |
+| `POST /api/gpu/lend/extend` | `{"minutes": 30}` |
+| `DELETE /api/gpu/lend` | take it back now (also cancels a lend still waiting) |
+| `GET/PUT /api/gpu/settings` | `{"idle_release_min": 30}`: release the card after N minutes without chats (`null`: never, the default) |
+
+The idle release stops the chat model when it has had no chat for N minutes, so other programs find the card
+free; the next chat brings it back (about a minute). It is kept in `gpu_settings.json` next to the database.
 
 ## MCP
 

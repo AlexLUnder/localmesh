@@ -26,6 +26,7 @@ import { openExportDialog } from "/assets/export-dialog.js";
 import { loadMemoryPanel, showMemoryProposal } from "/assets/memory.js";
 import { initCitations } from "/assets/citations.js";
 import { openRestoreDialog } from "/assets/restore-dialog.js";
+import { createGpuLend, lentWaitText } from "/assets/gpu-lend.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -810,6 +811,7 @@ function switchModalTab(tabName) {
   if (tabName === "kb") loadKnowledgeBase();
   if (tabName === "agent") initAgentPanel();
   if (tabName === "memory") loadMemoryPanel();
+  if (tabName === "diag") diagLend.refresh();
 }
 
 statusPillBtn.addEventListener("click", () => openModal("models"));
@@ -2135,6 +2137,11 @@ contextPresetSelect.addEventListener("change", async () => {
   showToast(`Context window updated: ${preset}`);
 });
 
+// Lend the GPU to another app (#197): next to Free VRAM, which only unloads LocalMesh's own models
+const diagLend = createGpuLend({ openDialog, toast: showToast, settings: true });
+unloadVramBtn.after(diagLend.button);
+document.getElementById("gpuLendDiag").appendChild(diagLend.box);
+
 unloadVramBtn.addEventListener("click", async () => {
   await apiFetch("/api/pool/unload", { method: "POST" });
   await loadDiagnostics();
@@ -3332,7 +3339,8 @@ async function sendChatPrompt(text, regenerate, previous) {
 
         if (eventType === "step_start") {
           const stepLabel = String(payload.model_id || "");
-          ribbonText.textContent = stepLabel.includes("waiting for the GPU")
+          ribbonText.textContent = lentWaitText(stepLabel)
+            || (stepLabel.includes("waiting for the GPU")
             ? t("Waiting for the GPU: another job is using it, the answer starts as soon as it is free...")
             : stepLabel.includes("· queued (")
               ? t("Waiting in line: the model is answering another request...")
@@ -3340,7 +3348,7 @@ async function sendChatPrompt(text, regenerate, previous) {
               ? t("Testing the app in a browser...")
               : stepLabel.endsWith("· fixing the app")
                 ? t("The app crashed in the test: fixing it...")
-                : ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`;
+                : ROLE_FRIENDLY[payload.role] || `Step ${payload.index}/${payload.total}...`);
           if (chips[payload.index]) {
             // same step restarted elsewhere (mesh peer failed -> local model): relabel, don't add a chip
             activeStepLabel = `${payload.role} (${payload.model_id})`;
@@ -3816,6 +3824,7 @@ document.getElementById("paletteBtn")?.addEventListener("click", () => {
 
 // Activity (jobs) and Library (everything made), in a panel over the chat
 const hub = initHub({
+  openDialog,
   openChat: async (sid) => {
     if ((await restoreSession(sid)) === "missing") showToast(t("The chat of this item no longer exists"));
   },

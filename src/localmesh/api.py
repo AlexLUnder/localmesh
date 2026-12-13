@@ -515,6 +515,7 @@ _ALLOWED_UI_ASSETS = {
     "icons.js": "application/javascript; charset=utf-8",
     "ondevice.js": "application/javascript; charset=utf-8",
     "hub.js": "application/javascript; charset=utf-8",
+    "gpu-lend.js": "application/javascript; charset=utf-8",
     "settings-panels.js": "application/javascript; charset=utf-8",
     "media-jobs.js": "application/javascript; charset=utf-8",
     "dictation.js": "application/javascript; charset=utf-8",
