@@ -121,6 +121,7 @@ def _ui_index_path() -> Path:
 _ALLOWED_UI_ASSETS = {
     "styles.css": "text/css; charset=utf-8",
     "app.js": "application/javascript; charset=utf-8",
+    "chat-stream.js": "application/javascript; charset=utf-8",
     "api.js": "application/javascript; charset=utf-8",
     "i18n.js": "application/javascript; charset=utf-8",
     "onboarding.js": "application/javascript; charset=utf-8",
