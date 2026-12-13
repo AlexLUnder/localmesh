@@ -15,6 +15,50 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // export (#154)
+  "Data": "Dati",
+  "Every project and chat as one .zip, with a manifest and SHA-256 fingerprints. Tokens and keys are never in it.": "Tutti i progetti e le chat in un unico .zip, con manifest e impronte SHA-256. Token e chiavi non ci sono mai.",
+  "Export everything…": "Esporta tutto…",
+  "Export everything": "Esporta tutto",
+  "Export…": "Esporta…",
+  "saved citations": "citazioni salvate",
+  "always included": "sempre incluse",
+  "instructions": "istruzioni",
+  "Instructions": "Istruzioni",
+  "Chats and instructions": "Chat e istruzioni",
+  "Uploaded files": "File caricati",
+  "1 item": "1 elemento",
+  "1 agent result": "1 risultato dell'agente",
+  "Diffs may contain code from the linked folder.": "Le differenze possono contenere codice della cartella collegata.",
+  "Copy of the linked folder": "Copia della cartella collegata",
+  "When off, only names and fingerprints are kept.": "Se spenta salvo solo nomi e impronte.",
+  "Project memory": "Memoria del progetto",
+  "Personal memory": "Memoria personale",
+  "a chat": "una chat",
+  "1 item seems to contain a key": "1 elemento sembra contenere una chiave",
+  "It stays as it is, but check before sharing.": "Resta com'è, ma controlla prima di condividere.",
+  "A .zip archive with a manifest and SHA-256 fingerprints": "Archivio .zip con manifest e impronte SHA-256",
+  "About": "Circa",
+  "Never in the archive:": "Mai nell'archivio:",
+  "access tokens, device keys, API keys, mesh node tokens, MCP server settings.": "token di accesso, chiavi dei dispositivi, chiavi API, token dei nodi della rete, impostazioni dei server MCP.",
+  "Show": "Mostra",
+  "Hide": "Nascondi",
+  "Agent result": "Risultato dell'agente",
+  "Create archive": "Crea archivio",
+  "Starting the export": "Avvio dell'esportazione",
+  "You can close this window: Activity shows the export.": "Puoi chiudere questa finestra: Attività mostra l'esportazione.",
+  "Archive ready": "Archivio pronto",
+  "Try again": "Riprova",
+  "Could not start the export:": "Impossibile avviare l'esportazione:",
+  "The export failed:": "Esportazione non riuscita:",
+  "The export was stopped: no archive was kept.": "Esportazione fermata: nessun archivio è stato tenuto.",
+  "Archive downloaded": "Archivio scaricato",
+  "Could not download the archive:": "Impossibile scaricare l'archivio:",
+  "Could not prepare the export:": "Impossibile preparare l'esportazione:",
+  "Reading the data": "Lettura dei dati",
+  "Writing the archive": "Scrittura dell'archivio",
+  "Checking the archive": "Controllo dell'archivio",
+  "Start the export again from its dialog.": "Avvia di nuovo l'esportazione dalla sua finestra.",
   // project sources (#153)
   "Sources": "Fonti",
   "Project sections": "Sezioni del progetto",
@@ -1028,6 +1072,11 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  // export (#154)
+  [/^(\d[\d.,]*) items$/, "$1 elementi"],
+  [/^(\d[\d.,]*) agent results$/, "$1 risultati dell'agente"],
+  [/^1 message in «(.+)» seems to contain a key$/, "1 messaggio in «$1» sembra contenere una chiave"],
+  [/^(\d[\d.,]*) items seem to contain a key$/, "$1 elementi sembrano contenere una chiave"],
   // project sources (#153)
   [/^(\d[\d.,]*) sources$/, "$1 fonti"],
   [/^(\d[\d.,]*) ready$/, (m, n) => `${n} ${n === "1" ? "pronta" : "pronte"}`],

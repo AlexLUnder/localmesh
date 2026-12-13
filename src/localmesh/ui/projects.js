@@ -12,6 +12,7 @@
 //   Media and Canvas work made in a project chat are derived on the server (they follow the chat); items made
 //   elsewhere are filed with "Add to project" in the Library viewer; Results lists the Canvas work and the code agent
 //   runs filed in the project (kept across restarts). "Make a variant" copies a chat into its project.
+// * Step 9 (#154): "Export…" in a project's ⋯ menu and "Export" in its header (desktop) open export-dialog.js.
 import { apiFetch, errorMessage, getToken } from "/assets/api.js";
 import { libFileUrl, libThumbUrl } from "/assets/library-media.js";
 import { t } from "/assets/i18n.js";
@@ -20,6 +21,7 @@ import { icon } from "/assets/icons.js";
 import { state } from "/assets/state.js";
 import { announce, trapFocus } from "/assets/layout.js";
 import { createProjectSources } from "/assets/project-sources.js";
+import { openExportDialog } from "/assets/export-dialog.js";
 
 /** The colours a project can have (storage/db.py PROJECT_COLORS), with their names for screen readers. */
 export const PROJECT_COLORS = [
@@ -705,6 +707,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     const head = document.createElement("header");
     head.className = "ph-head";
     head.innerHTML = `${tile(p, "proj-tile-lg")}<div class="ph-head-text"><h1 tabindex="-1" data-no-i18n></h1><p class="ph-sub"></p></div>
+      <button class="btn-ghost ph-export" type="button">${icon("download", 16)}<span></span></button>
       <button class="btn-ghost btn-icon ph-more" type="button" aria-haspopup="menu" aria-expanded="false">${icon("more", 18)}</button>`;
     head.querySelector("h1").textContent = p.name;
     const sub = [chatCount(p.chat_count), updatedLabel(p.updated_at)].filter(Boolean);
@@ -714,6 +717,9 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     more.setAttribute("aria-label", `${t("Project options")}: ${p.name}`);
     more.title = t("Project options");
     more.addEventListener("click", (e) => { e.stopPropagation(); projectMenu(more, p); });
+    const exp = head.querySelector(".ph-export");
+    exp.querySelector("span").textContent = t("Export");
+    exp.addEventListener("click", () => exportProject(p, exp));
     homeEl.appendChild(head);
 
     const focusTab = keepFocus?.getAttribute?.("role") === "tab" ? keepFocus.dataset.tab : null;
@@ -1115,6 +1121,11 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     return true;
   }
 
+  /** The export dialog of one project (#154). */
+  function exportProject(p, returnTo) {
+    return openExportDialog({ scope: `project:${p.project_id}`, name: p.name, returnTo, openDialog, toast, openSession });
+  }
+
   function projectMenu(btn, p) {
     popupMenu(btn, [
       { id: "rename", ico: "edit", label: t("Rename"), run: () => newProjectDialog({ project: p, returnTo: btn }), keepFocus: true },
@@ -1122,6 +1133,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
         run: () => patchProject(p, { pinned: !p.pinned }, p.pinned ? t("Project unpinned") : t("Project pinned")) },
       { id: "archive", ico: "archive", label: p.archived ? t("Unarchive") : t("Archive"),
         run: () => (p.archived ? patchProject(p, { archived: false }, t("Project moved back to the list")) : archiveProject(p)) },
+      { id: "export", ico: "download", label: t("Export…"), run: () => exportProject(p, btn), keepFocus: true },
       { divider: true },
       { id: "delete", ico: "trash", label: t("Delete…"), danger: true, run: () => deleteDialog(p, btn), keepFocus: true },
     ]);
@@ -1377,7 +1389,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
 
   return {
     refresh, renderNav, openList, openProject, moveChat, newProjectDialog, makeVariant,
-    onNewChat, onChatOpened, onEmptyState, pendingProject, settled, confirm,
+    onNewChat, onChatOpened, onEmptyState, pendingProject, settled, confirm, exportProject,
     topbarTitle, renderChip, renderCrumb, byId, chatProject,
   };
 }

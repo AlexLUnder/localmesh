@@ -11,3 +11,4 @@ CPU
 RAM
 VRAM:
 tok/s
+SHA-256

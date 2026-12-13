@@ -566,6 +566,10 @@ def register(app, ctx) -> None:
             out.append({"id": r.id, "kind": "agent", "status": {"done": "completed"}.get(r.status, r.status),
                         "title": (getattr(r, "task", "") or "")[:120], "created_at": int(getattr(r, "started", 0) or 0),
                         "progress": None, "error": getattr(r, "error", None) or None})
+        for j in getattr(ctx, "export_jobs", {}).values():  # archives being made (#154)
+            out.append({"id": j["id"], "kind": "export", "status": j["status"], "title": j.get("title") or "",
+                        "created_at": j.get("created_at"), "progress": None, "error": j.get("error"),
+                        "stop": j.get("stop")})
         with ctx.active_runs_lock:  # answers being written, from any device: they can be stopped here too
             for sid, run in ctx.active_runs.items():
                 if run.get("status") == "running":
@@ -578,7 +582,8 @@ def register(app, ctx) -> None:
                 x["status"] = stop_status(x["status"], x["stop"])
         # timed phases: the current one, what it waits for, how long; an estimate only from measured runs
         clocks: dict[str, Any] = {j["id"]: j for j in (*ctx.image_jobs.values(), *ctx.video_jobs.values(),
-                                                        *ctx.music_jobs.values()) if isinstance(j, LoggedJob)}
+                                                        *ctx.music_jobs.values(),
+                                                        *getattr(ctx, "export_jobs", {}).values()) if isinstance(j, LoggedJob)}
         clocks.update({j.id: j for j in cad_jobs.values() if hasattr(j, "_phases")})
         estimates: dict[tuple[str, str], Any] = {}
         for x in out:
@@ -697,6 +702,9 @@ def register(app, ctx) -> None:
             return {"status": stop.get("state") or "stop_requested", "kind": kind, "id": job_id, "stop": stop or None}
         if kind == "agent":
             return agent_cancel(job_id, request)
+        if kind == "export":
+            ctx._require_owner(request)
+            return ctx._stop_job("export", getattr(ctx, "export_jobs", {}).get(job_id), job_id)
         if kind == "chat":
             ev = ctx.active_cancels.get(job_id)
             if ev is None:
@@ -711,7 +719,7 @@ def register(app, ctx) -> None:
                     raise HTTPException(status_code=409, detail=str(exc)) from None
             ev.set()
             return {"status": "stop_requested", "kind": kind, "id": job_id, "stop": stop}
-        raise HTTPException(status_code=400, detail="kind must be image, video, music, part, agent or chat.")
+        raise HTTPException(status_code=400, detail="kind must be image, video, music, part, agent, export or chat.")
 
     _JOB_EXTRA = {"image": ("width", "height", "steps"), "video": ("seconds", "size"),
                   "music": ("title", "caption", "lyrics", "language", "duration", "notice"), "part": ("report", "summary")}
