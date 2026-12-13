@@ -112,6 +112,8 @@ jobs:
 
       - name: Photo to clip (own server with a fake video worker; Fold cover, opened, desktop)
         run: python scripts/ui_clip.py --check ui-shots/clip
+      - name: Music studio (own server with a fake music worker; lyrics editor, A/B takes, parameters; Fold and desktop)
+        run: python scripts/ui_music_studio.py --check ui-shots/music-studio
 
       - name: Security self-test (no token on loopback)
         run: python scripts/security_check.py --url http://127.0.0.1:8765
