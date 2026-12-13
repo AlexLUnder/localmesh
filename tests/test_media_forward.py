@@ -842,7 +842,7 @@ def test_unfinished_copy_folders_are_removed_at_start(nodes) -> None:
 def test_unique_ids_for_peer_names_that_differ_only_in_dropped_characters() -> None:
     import re
 
-    js = (Path(__file__).resolve().parents[1] / "src" / "localmesh" / "ui" / "settings-panels.js").read_text()
+    js = (Path(__file__).resolve().parents[1] / "src" / "localmesh" / "ui" / "settings-panels.js").read_text(encoding="utf-8")
     assert re.search(r"fwd-\$\{kind\}-\$\{peerName\.replace\([^)]*\)\}-\$\{nameHash\(peerName\)\}", js)
 
 
