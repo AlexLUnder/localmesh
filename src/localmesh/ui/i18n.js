@@ -154,6 +154,7 @@ const IT = {
   "No files changed": "Nessun file modificato",
   "Applied to your folder.": "Applicato alla tua cartella.",
   "Copy the changed files into your folder?": "Copiare i file modificati nella tua cartella?",
+  "Not applied: these files changed in your folder after the agent started:": "Non applicato: questi file sono cambiati nella tua cartella dopo l'avvio dell'agente:",
   "Changes applied": "Modifiche applicate",
   // ---- Shell, sidebar, top bar
   "LocalMesh — Local AI Workspace": "LocalMesh — Spazio AI locale",

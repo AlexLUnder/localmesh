@@ -2,7 +2,9 @@
 
 The agent never touches the user's folder directly. It works on a copy in ~/.localmesh/workspaces/<id>/repo;
 when it finishes, LocalMesh shows the diff against the original and the owner applies it (copies the changed
-files back) or throws it away.
+files back) or throws it away. The diff and Apply are both measured against a snapshot of the original taken
+when the copy was made, so Apply writes exactly what the reviewed diff shows: files the agent did not touch are
+never written, and a file the user changed meanwhile stops the apply as a conflict instead of being overwritten.
 
 Commands run in the bubblewrap sandbox (runtime/code_exec._bwrap_command): no network, read-only system,
 $HOME hidden, only the copy writable. Heavy dependency folders (.venv, node_modules) are not copied: the
@@ -13,6 +15,7 @@ code first, so tests import the edited code rather than an editable install of t
 from __future__ import annotations
 
 import difflib
+import hashlib
 import os
 import shutil
 import subprocess
@@ -35,6 +38,15 @@ class WorkspaceError(ValueError):
     pass
 
 
+class ApplyConflict(WorkspaceError):
+    """Files the agent changed were also changed in the original folder after the copy was made."""
+
+    def __init__(self, paths: list[str]) -> None:
+        self.paths = paths
+        super().__init__("These files changed in your folder after the agent's copy was made: " + ", ".join(paths)
+                         + ". Nothing was applied.")
+
+
 def default_workspaces_dir() -> Path:
     return default_localmesh_dir() / "workspaces"
 
@@ -54,11 +66,48 @@ def _ignore(_dir: str, names: list[str]) -> list[str]:
     return [n for n in names if n in SKIP_DIRS]
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _files(root: Path) -> list[Path]:
+    """Regular files under root, outside SKIP_DIRS (symlinks are copied as links and never applied)."""
+    out: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+        for f in sorted(filenames):
+            p = Path(dirpath) / f
+            if not p.is_symlink() and p.is_file():
+                out.append(p)
+    return out
+
+
+def _snapshot(root: Path) -> dict[str, str]:
+    """relative path -> sha256 of every file the copy starts from."""
+    return {p.relative_to(root).as_posix(): _sha256(p) for p in _files(root)}
+
+
+def _write_back(src: Path, dst: Path) -> None:
+    """Replace dst with src in one step (temp file + rename), so a failure never leaves half a file."""
+    tmp = dst.with_name(f".{dst.name}.localmesh-apply")
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 class Workspace:
-    def __init__(self, source: Path, root: Path) -> None:
+    def __init__(self, source: Path, root: Path, snapshot: Optional[dict[str, str]] = None) -> None:
         self.source = source
         self.root = root
         self.repo = root / "repo"
+        # the copy as it was made (hashed from the copy, so it matches what the agent started from)
+        self.snapshot = snapshot if snapshot is not None else _snapshot(self.repo)
 
     @classmethod
     def create(cls, source: Path, run_id: str, base: Optional[Path] = None) -> "Workspace":
@@ -76,7 +125,7 @@ class Workspace:
         root = (base or default_workspaces_dir()) / run_id
         root.mkdir(parents=True, exist_ok=False)
         shutil.copytree(source, root / "repo", ignore=_ignore, symlinks=True)
-        return cls(source, root)
+        return cls(source, root, _snapshot(root / "repo"))
 
     # -- paths ---------------------------------------------------------------------------------
     def resolve(self, rel: str) -> Path:
@@ -170,40 +219,110 @@ class Workspace:
 
     # -- result --------------------------------------------------------------------------------
     def changed_files(self) -> list[tuple[str, str]]:
-        """(relative path, 'modified' | 'added') for text files that differ from the original."""
+        """(relative path, 'modified' | 'added' | 'deleted') for files the agent changed since the copy was made.
+
+        Measured against the snapshot, not the original as it is now: edits the user makes in the original
+        meanwhile are not the agent's and never show up here (nor get applied)."""
         out: list[tuple[str, str]] = []
-        for dirpath, dirnames, filenames in os.walk(self.repo):
-            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
-            for f in sorted(filenames):
-                p = Path(dirpath) / f
-                if p.is_symlink():
-                    continue
-                rel = p.relative_to(self.repo).as_posix()
-                orig = self.source / rel
-                if not orig.exists():
-                    out.append((rel, "added"))
-                elif orig.is_file() and orig.read_bytes() != p.read_bytes():
-                    out.append((rel, "modified"))
-        return out
+        seen: set[str] = set()
+        for p in _files(self.repo):
+            rel = p.relative_to(self.repo).as_posix()
+            seen.add(rel)
+            if rel not in self.snapshot:
+                out.append((rel, "added"))
+            elif _sha256(p) != self.snapshot[rel]:
+                out.append((rel, "modified"))
+        out += [(rel, "deleted") for rel in sorted(self.snapshot) if rel not in seen]
+        return sorted(out)
+
+    def _conflict(self, rel: str, kind: str) -> bool:
+        """True if the original's current state of rel would be lost by applying the agent's change."""
+        orig = self.source / rel
+        if orig.is_symlink() or (orig.exists() and not orig.is_file()):
+            return True
+        current = _sha256(orig) if orig.exists() else None
+        if kind == "added":
+            # someone created the same file meanwhile: fine only if it is already what the agent wrote
+            return current is not None and current != _sha256(self.repo / rel)
+        if kind == "deleted":
+            return current is not None and current != self.snapshot[rel]
+        if current is not None and current == _sha256(self.repo / rel):
+            return False  # the user already made the very same change
+        return current != self.snapshot[rel]
+
+    def conflicts(self) -> list[str]:
+        return [rel for rel, kind in self.changed_files() if self._conflict(rel, kind)]
 
     def diff(self, max_chars: int = 200_000) -> str:
         parts: list[str] = []
         for rel, kind in self.changed_files():
-            new = (self.repo / rel).read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-            old = [] if kind == "added" else (self.source / rel).read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-            parts.append("".join(difflib.unified_diff(old, new, f"a/{rel}" if old else "/dev/null", f"b/{rel}")))
+            new = [] if kind == "deleted" else (self.repo / rel).read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            orig = self.source / rel
+            old = (orig.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                   if kind != "added" and orig.is_file() else [])
+            if self._conflict(rel, kind):
+                parts.append(f"# {rel} changed in your folder after the agent's copy was made: Apply will refuse it.\n")
+            parts.append("".join(difflib.unified_diff(old, new, f"a/{rel}" if old else "/dev/null",
+                                                      f"b/{rel}" if new else "/dev/null")))
         text = "".join(parts)
         return text if len(text) <= max_chars else text[:max_chars] + "\n... (diff cut)"
 
     def apply(self) -> list[str]:
-        """Copy the changed and added files back into the original project."""
-        applied = []
-        for rel, _kind in self.changed_files():
-            dst = self.source / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(self.repo / rel, dst)
-            applied.append(rel)
+        """Write the agent's changes (the reviewed diff, nothing else) into the original project.
+
+        Refuses with ApplyConflict, writing nothing, if any of those files changed in the original since the
+        copy. If a write fails, the files already written are put back as they were and the error is raised."""
+        changes = self.changed_files()
+        bad = [rel for rel, kind in changes if self._conflict(rel, kind)]
+        if bad:
+            raise ApplyConflict(bad)
+        backups: list[tuple[Path, Optional[bytes]]] = []  # (original path, its bytes before, None if absent)
+        made_dirs: list[Path] = []
+        applied: list[str] = []
+        rel = ""
+        try:
+            for rel, kind in changes:
+                dst = self.source / rel
+                # re-check right before writing: the user may have saved the file since the check above
+                if self._conflict(rel, kind):
+                    raise ApplyConflict([rel])
+                before = dst.read_bytes() if dst.exists() else None
+                backups.append((dst, before))
+                if kind == "deleted":
+                    if before is not None:
+                        dst.unlink()
+                else:
+                    missing = [d for d in (dst.parent, *dst.parent.parents) if not d.exists()]
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    made_dirs += missing
+                    _write_back(self.repo / rel, dst)
+                applied.append(rel)
+        except Exception as exc:
+            restore_errors = self._restore(backups, made_dirs)
+            if isinstance(exc, ApplyConflict) and not restore_errors:
+                raise
+            note = ("the files already written were restored." if not restore_errors
+                    else "could not restore: " + ", ".join(restore_errors))
+            raise WorkspaceError(f"Applying stopped at {rel} ({exc}); {note}") from exc
         return applied
+
+    @staticmethod
+    def _restore(backups: list[tuple[Path, Optional[bytes]]], made_dirs: list[Path]) -> list[str]:
+        failed: list[str] = []
+        for dst, before in reversed(backups):
+            try:
+                if before is None:
+                    dst.unlink(missing_ok=True)
+                else:
+                    dst.write_bytes(before)
+            except OSError:
+                failed.append(str(dst))
+        for d in sorted(made_dirs, key=lambda p: len(p.parts), reverse=True):
+            try:
+                d.rmdir()
+            except OSError:
+                pass
+        return failed
 
     def discard(self) -> None:
         shutil.rmtree(self.root, ignore_errors=True)
