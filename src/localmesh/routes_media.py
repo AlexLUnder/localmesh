@@ -283,7 +283,7 @@ def register(app, ctx) -> None:
             if raw.startswith("data:") and "," in raw:
                 raw = raw.split(",", 1)[1]  # a data URL as the browser gives it
             try:
-                return base64.b64decode(raw, validate=True), None
+                return base64.b64decode("".join(raw.split()), validate=True), None  # line-wrapped Base64 too
             except (ValueError, TypeError):
                 raise CropError("input_reference_base64 is not valid Base64.") from None
         if req.input_reference_library_id:
@@ -316,6 +316,8 @@ def register(app, ctx) -> None:
             data, source_library_id = _reference_bytes(req)
             if data is None and req.crop is not None:
                 raise CropError("A crop needs a photo.")
+            if data is None and aspect == "source":
+                raise CropError("The photo's own format needs a photo.")
             if data is not None and len(data) > 12 * 1024 * 1024:
                 raise CropError("The photo is larger than 12 MB.")
             frame: Optional[bytes] = data

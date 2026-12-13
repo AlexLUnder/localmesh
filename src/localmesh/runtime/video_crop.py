@@ -11,7 +11,9 @@ from __future__ import annotations
 import hashlib
 import io
 import math
+import os
 import re
+import secrets
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,7 +34,7 @@ DEFAULT_STEPS = 30
 #: a crop narrower than this (in source pixels) is refused: the clip would be an upscaled smear
 MIN_CROP_PX = 64
 #: a photo larger than this is refused before decoding (decompression bombs)
-MAX_SOURCE_PIXELS = 60_000_000
+MAX_SOURCE_PIXELS = 25_000_000  # ~100 MB decoded as RGBA: decoded in the request pool, several at once
 #: how far a crop's ratio may be from the chosen format's (rounding to whole pixels on small photos)
 RATIO_TOLERANCE = 0.03
 
@@ -189,13 +191,15 @@ class ReferenceStore:
         ref = hashlib.sha256(data).hexdigest()[:32]
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / f"{ref}.img"
-        if path.is_file():
-            path.touch()  # used again: kept longer
-        else:
-            tmp = self.root / f".{ref}.tmp"
-            tmp.write_bytes(data)
-            tmp.replace(path)
-            self._prune()
+        try:
+            os.utime(path)  # used again: kept longer (never creates an empty file if pruning just took it)
+            return ref
+        except FileNotFoundError:
+            pass
+        tmp = self.root / f".{ref}.{secrets.token_hex(4)}.tmp"  # two puts of one photo never share a temp file
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+        self._prune()
         return ref
 
     def get(self, ref: Any) -> bytes:

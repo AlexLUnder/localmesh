@@ -254,6 +254,8 @@ def test_a_photo_sent_inline_is_kept_so_the_clip_can_be_retried(tmp_path) -> Non
     ({"seconds": "many"}, 400),
     ({"seed": -1}, 400),
     ({"aspect": "x" * 100}, 400),
+    ({"aspect": "source"}, 400),  # the photo's own format without a photo (was a 500)
+    ({"aspect": "original"}, 400),
 ])
 def test_bad_input_is_refused_with_4xx_and_nothing_is_queued(tmp_path, extra, status) -> None:
     video = FakeVideo()
@@ -308,3 +310,39 @@ def test_retry_of_an_interrupted_clip_sends_the_same_photo_crop_and_seed(tmp_pat
     for k in ("width", "height", "steps", "seed", "num_frames", "image_base64"):
         assert again[k] == first[k], k
     assert snap["settings"]["source_library_id"] == "image_boat0001" and snap["settings"]["quality"] == "final"
+
+
+def test_line_wrapped_base64_is_accepted(tmp_path) -> None:
+    video = FakeVideo()
+    app = _app(tmp_path, video)
+    client = TestClient(app)
+    wrapped = base64.encodebytes(_png(900, 1600, "tb")).decode()  # newlines every 76 characters
+    r = client.post("/v1/videos", json={"prompt": "zoom", "seconds": "1", "aspect": "16:9",
+                                        "input_reference_base64": wrapped})
+    assert r.status_code == 200, r.text
+
+
+def test_the_reference_store_never_leaves_an_empty_file_and_parallel_puts_work(tmp_path) -> None:
+    import threading
+
+    from localmesh.runtime.video_crop import ReferenceStore
+
+    store = ReferenceStore(tmp_path / "refs", max_files=5)
+    data = _png(64, 64)
+    errors: list[Exception] = []
+
+    def put() -> None:
+        try:
+            store.put(data)
+        except Exception as exc:  # pragma: no cover - the failure being tested
+            errors.append(exc)
+
+    threads = [threading.Thread(target=put) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    ref = store.put(data)
+    assert store.get(ref) == data
+    assert not list((tmp_path / "refs").glob("*.tmp"))
