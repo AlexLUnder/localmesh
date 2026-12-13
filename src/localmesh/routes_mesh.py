@@ -5,7 +5,10 @@
 import uuid
 from urllib.parse import urlparse
 
+from typing import Optional
+
 from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
 
 from localmesh.api import (  # noqa: F401  (api is loaded: create_app calls register)
     AddMeshPeerRequest, BlenderRunRequest, DeviceAddRequest, MeshPreferenceRequest, PairConfirmRequest, PairJoinRequest,
@@ -20,6 +23,15 @@ from localmesh.runtime.backend import LlamaServerBackend
 from localmesh.runtime.blender_exec import find_blender_binary, run_blender_script
 from localmesh.runtime.downloader import find_rpc_server, install_llama_server
 from localmesh.updater import apply_app_update, check_app_update
+
+
+class MediaForwardRequest(BaseModel):
+    """PUT /api/mesh/forward: one media kind (images, video, music, parts) on one peer: off, on or prefer."""
+
+    model_config = ConfigDict(extra="forbid")
+    peer: str = Field(min_length=1, max_length=80)
+    kind: str = Field(min_length=1, max_length=20)
+    mode: str = Field(min_length=1, max_length=10)
 
 
 def register(app, ctx) -> None:
@@ -145,6 +157,33 @@ def register(app, ctx) -> None:
             _log.exception("could not save the mesh state")
         health_res = coord.probe_peer(peer_obj)
         return {"status": "ok", "peer": health_res.model_dump()}
+
+    def _forward_state(request: Optional[Request]) -> dict:
+        try:
+            ctx._require_owner(request)
+            can_edit = True
+        except HTTPException:
+            can_edit = False
+        return {"rules": ctx.forwarder.rules(), "kinds": ["images", "video", "music", "parts"],
+                "modes": ["off", "on", "prefer"], "can_edit": can_edit}
+
+    @app.get("/api/mesh/forward")
+    def mesh_forward_rules(request: Request) -> dict:
+        """Which media kinds this node sends to which GPU node (#151): off unless the owner allowed it."""
+        return _forward_state(request)
+
+    @app.put("/api/mesh/forward")
+    def mesh_forward_set(req: MediaForwardRequest, request: Request) -> dict:
+        """Allow ("on": there or refused; "prefer": there, else here) or stop ("off") forwarding one media kind
+        to one peer. Owner only; one node per kind (allowing it here moves it from another peer)."""
+        ctx._require_owner(request)
+        try:
+            ctx.forwarder.set_rule(req.peer.strip(), req.kind.strip(), req.mode.strip())
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return _forward_state(request)
 
     @app.post("/api/mesh/preference")
     def mesh_set_preference(req: MeshPreferenceRequest, request: Request = None) -> dict:

@@ -18,6 +18,7 @@ from localmesh.storage.jobs import kind_status
 from typing import Any, Optional
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 from localmesh.storage.jobs import LoggedJob
+from localmesh.mesh import forward as fwd_mod
 
 
 #: how long a resubmitted image request waits for the first one before answering "still running"
@@ -167,6 +168,9 @@ def register(app, ctx) -> None:
     ctx._job_from_log = _from_job_log
 
     def _video_lookup(video_id: str) -> Optional[dict]:
+        fj = ctx.forwarder.get(video_id, "video")  # made on another node (#151)
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
         job = ctx.video_jobs.get(video_id)
         if job is not None:
             return ctx._video_snapshot(job)
@@ -178,10 +182,33 @@ def register(app, ctx) -> None:
         Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content.
         An Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
         key = ctx._idem_key(request, req.model_extra)
-        return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req),
+        hop = fwd_mod.is_hop(request)
+        return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req, hop=hop),
                                ctx._body_hash(req))
 
-    def _create_video(req: VideoRequest) -> Any:
+    def _create_video(req: VideoRequest, hop: bool = False) -> Any:
+        negative = (req.model_extra or {}).get("negative_prompt")
+        session_id = (req.model_extra or {}).get("session_id")
+        # an allowed GPU node makes it (#151): the request as asked goes there; its own limits apply
+        stored = {"prompt": req.prompt, "seconds": req.seconds, "size": req.size, "quality": req.quality,
+                  "seed": req.seed, "session_id": session_id}
+        if isinstance(negative, str) and negative.strip():
+            stored["negative_prompt"] = negative.strip()[:2000]
+        fj, refused, notice = fwd_mod.route(
+            ctx.forwarder, "video", hop=hop, fields={**req.model_dump(), "negative_prompt": stored.get("negative_prompt")},
+            session_id=session_id, prompt=req.prompt, stored=stored, retryable=not req.input_reference_base64,
+            not_retryable_reason="The first image is not kept: start it again from the chat."
+            if req.input_reference_base64 else "", in_retry=ctx._in_retry())
+        if refused is not None:
+            return refused
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
+        out = _create_video_here(req)
+        if notice and isinstance(out, dict):
+            out["localmesh_route_notice"] = notice  # "there, else here": made here, and the answer says so
+        return out
+
+    def _create_video_here(req: VideoRequest) -> Any:
         if ctx._video_tenant() is None:
             return JSONResponse(status_code=404, content=openai_error(
                 "Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
@@ -238,6 +265,9 @@ def register(app, ctx) -> None:
 
     @app.get("/v1/videos/{video_id}")
     def get_video(video_id: str) -> Any:
+        fj = ctx.forwarder.get(video_id, "video")
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
         job = ctx.video_jobs.get(video_id)
         if job is None:
             old = ctx._video_from_library(video_id) or _from_job_log(video_id, "video")
@@ -432,21 +462,89 @@ def register(app, ctx) -> None:
         return {"created": int(time.time()), "data": data, "size": f"{w}x{h}", "output_format": "png",
                 "localmesh_job_id": job_id, "idempotent_replay": True}
 
+    def _forward_images(req: ImagesRequest, key: Optional[str], hop: bool, wait: bool = True) -> tuple[Any, Optional[str]]:
+        """Images on an allowed GPU node (#151): (the answer, None), or (None, notice) to make them here."""
+        d = ctx.forwarder.decide("image", hop=hop, fetch=True)
+        if d.action == "local":
+            return None, d.notice
+        if d.action == "refuse":
+            return ctx.forwarder.refusal_response(d), None
+        session_id = (req.model_extra or {}).get("session_id")
+        stored = {"prompt": req.prompt, "n": req.n, "size": req.size, "quality": req.quality, "seed": req.seed,
+                  "steps": req.steps, "guidance_scale": req.guidance_scale, "session_id": session_id}
+        body_hash = ctx._body_hash(req)
+        replay = False
+        with ctx.idem_lock:
+            prev = ctx._key_conflict("image", key, body_hash) if key else None
+            if prev is None:
+                fj, resp = ctx.forwarder.start(
+                    "image", d, req.model_dump(), session_id=session_id, prompt=req.prompt, stored=stored,
+                    retryable=not req.reference_images_base64,
+                    not_retryable_reason="The reference images are not kept: start it again from the chat."
+                    if req.reference_images_base64 else "", in_retry=ctx._in_retry())
+                if isinstance(resp, fwd_mod.Decision):
+                    return None, resp.notice
+                if resp is not None:
+                    return resp, None
+                if key:
+                    ctx.job_log.claim_key("image", key, fj.id, body_hash)
+                job_id = fj.id
+            else:
+                job_id, replay = prev, True
+        if not wait:
+            return {"id": job_id, "idempotent_replay": replay, "forwarded": True}, None
+        fj = ctx.forwarder.get(job_id, "image")
+        if fj is not None:
+            fj.done.wait(900.0)  # as long as a local image may wait for its GPU turn
+        out = _image_replay(job_id, req)
+        if isinstance(out, dict):
+            out["idempotent_replay"] = replay
+            if fj is not None:
+                out["localmesh_node"] = fj.peer
+        return out, None
+
+    def _images_in_background(req: ImagesRequest, key: Optional[str]) -> Any:
+        """The job, answered at once and drawn in the background: what a node forwarding images here uses
+        (X-LocalMesh-Async: 1), and Retry. Followed with GET /api/jobs/image/{id}."""
+        prev, started = _start_images_once(req, key)
+        if prev is not None:
+            row = ctx.job_log.get(prev) or {}
+            return {"id": prev, "idempotent_replay": True, "status": row.get("state")}
+        if not isinstance(started, tuple):
+            return started
+        job, width, height, steps = started
+        threading.Thread(target=_render_images, args=(job, req, width, height, steps), daemon=True,
+                         name="image-background").start()
+        return {k: v for k, v in job.items() if not k.startswith("_")}
+
     @app.post("/v1/images/generations")
     def images_generations(req: ImagesRequest, request: Request) -> Any:
         """OpenAI image generation on the FLUX worker. Waits while the GPU changes hands (up to 15 min). The same
-        Idempotency-Key sent again (a reconnect) answers with the first request's images, never a second render."""
-        prev, started = _start_images_once(req, ctx._idem_key(request, req.model_extra))
+        Idempotency-Key sent again (a reconnect) answers with the first request's images, never a second render.
+        With an allowed GPU node for images (#151) they are made there and copied here."""
+        key = ctx._idem_key(request, req.model_extra)
+        if request.headers.get("x-localmesh-async") == "1":
+            return _images_in_background(req, key)
+        forwarded, notice = _forward_images(req, key, fwd_mod.is_hop(request))
+        if forwarded is not None:
+            return forwarded
+        prev, started = _start_images_once(req, key)
         if prev is not None:
             return _image_replay(prev, req)
         if not isinstance(started, tuple):
             return started
         job, width, height, steps = started
-        return _render_images(job, req, width, height, steps)
+        out = _render_images(job, req, width, height, steps)
+        if notice and isinstance(out, dict):
+            out["localmesh_route_notice"] = notice  # "there, else here": made here, and the answer says so
+        return out
 
     def _submit_images(stored: dict) -> Any:
         """Retry: the same request through the same steps, rendered in the background (nobody waits on HTTP)."""
         req = ImagesRequest(**stored)
+        forwarded, _notice = _forward_images(req, ctx._idem_key(None, req.model_extra), False, wait=False)
+        if forwarded is not None:
+            return forwarded
         prev, started = _start_images_once(req, ctx._idem_key(None, req.model_extra))
         if prev is not None:
             return {"id": prev, "idempotent_replay": True}

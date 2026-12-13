@@ -865,11 +865,19 @@ def _scope_allows(scope: str, method: str, path: str) -> bool:
         return True  # the model APIs: every scope
     if scope == "api":  # the model APIs: OpenAI (/v1), the image worker (/flux), Ollama's chat endpoints, GPU leases
         return path.startswith("/flux/") or path in _OLLAMA_PATHS or path == "/api/gpu" or path.startswith("/api/gpu/leases")
-    if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs
-        return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender",
-                                             "/api/node/capabilities"}) or (
-            method == "POST" and path == "/api/tools/blender/run")
+    if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs, and the
+        # media jobs it forwards here (#151): start them, follow them, stop them, fetch their files
+        return (method == "GET" and (path in {"/api/system", "/api/diagnostics", "/api/tools/blender",
+                                              "/api/node/capabilities"} or bool(_PEER_FORWARD_GET.match(path)))) or (
+            method == "POST" and (path == "/api/tools/blender/run" or bool(_PEER_FORWARD_POST.match(path))))
     return False
+
+
+#: what a peer-scope token may call for forwarded media jobs (#151)
+_PEER_FORWARD_GET = re.compile(r"^/api/(jobs/(image|video|music|part)/[\w-]{1,80}|library/[\w-]{4,64}"
+                               r"(/files/[\w.-]{1,64})?|music/[\w-]{1,80}(/content)?|cad/jobs/[\w-]{1,80}"
+                               r"(/files/[\w.-]{1,64})?)$", re.ASCII)
+_PEER_FORWARD_POST = re.compile(r"^/api/(music|cad/jobs|jobs/(image|video|music|part)/[\w-]{1,80}/cancel)$", re.ASCII)
 
 
 def is_request_authorized(request: Request, expected_token: Optional[str], devices=None) -> bool:
@@ -1458,6 +1466,7 @@ def create_app(
             if lan_responder is not None:
                 lan_responder.stop()
             state["pool"].close()
+            forwarder.close()
             job_log.close()  # this instance's jobs count as gone for the next start
 
     app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
@@ -2456,6 +2465,9 @@ def create_app(
         "media_local": "Images, video, music and parts are made on this node.",
         "media_worker": "Images are made by the image worker on {peer}.",
         "on_device": "Runs in this browser, on your device.",
+        "media_forward": "Made on {peer} (allowed in Settings → Network and devices); the result is copied here.",
+        "media_forward_limited": "Made on {peer}, an older LocalMesh: progress and Stop are limited; the result "
+                                 "is copied here.",
     }
 
     def _peer_model_label(peer: MeshPeer, role: SpecialistRole) -> str:
@@ -2470,10 +2482,17 @@ def create_app(
         return role.value
 
     def _media_route(kind: str) -> dict[str, Any]:
+        fwd = forwarder.preview(kind)  # a rule for this kind (#151): made on the allowed GPU node, or refused
+        if fwd is not None and not fwd.get("fallback"):
+            return fwd
         caps = app.state.ctx.node_capabilities()  # routes_mesh sets it (GET /api/node/capabilities, cached)
         fn = (caps.get("functions") or {}).get({"image": "images", "part": "parts"}.get(kind, kind)) or {}
         out = {"where": "local", "node": _node_name(), "model": fn.get("model"), "reason": "media_local",
                "function_state": fn.get("state", "off"), "missing": fn.get("missing")}
+        if fwd is not None:  # "there, else here" and there cannot be used now: here, and the line says why
+            out.update(reason="media_forward_fallback", fallback=True, notice=fwd.get("notice"),
+                       forward_peer=fwd.get("forward_peer"), node_state=fwd.get("node_state"))
+            return out
         worker = app.state.ctx.images
         if kind == "image" and worker is not None:
             # the image worker may be another computer (serve --image-worker http://gpu-box:8100): name it
@@ -2529,7 +2548,7 @@ def create_app(
                 if last["where"] == "peer":
                     out["node_state"] = peer_catalogue.state_of(str(last["node"]))
         why = _ROUTE_WHY.get(out.get("reason") or "", "")
-        out["message"] = out["refusal"] or why.format(peer=out.get("node") or "")
+        out["message"] = out["refusal"] or out.get("notice") or why.format(peer=out.get("node") or "")
         return out
 
     def _forced_refusal(req: StreamRunRequest) -> Optional[str]:
@@ -3904,6 +3923,16 @@ def create_app(
     def _music_tenant():
         return gov.tenants.get("music") if gov is not None else None
 
+    # -- media jobs forwarded to an allowed GPU node (#151, D8; see mesh/forward.py) ----------------------
+    from localmesh.mesh.forward import MediaForwarder
+
+    def _save_mesh_rules() -> None:
+        mesh_coord.save_state(mesh_state_path)
+
+    forwarder = MediaForwarder(coord=mesh_coord, catalogue=peer_catalogue, job_log=job_log, library=library,
+                               store_getter=lambda: app.state.ctx.store, save_rules=_save_mesh_rules,
+                               node_name=_node_name)
+
     # route groups kept in their own modules; registered last, when every helper they use exists
     from types import SimpleNamespace as _NS
 
@@ -3918,5 +3947,7 @@ def create_app(
     routes_media.register(app, _ctx)
     routes_voice.register(app, _ctx)
     routes_music.register(app, _ctx)
+    # forwarded jobs a stopped LocalMesh left running: their node still renders them, so they are followed again
+    forwarder.resume(list(job_log.last_reconcile.get("forwarded") or []))
 
     return app

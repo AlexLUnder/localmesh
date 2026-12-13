@@ -165,6 +165,8 @@ def build_node_capabilities(ctx: Any) -> dict[str, Any]:
             "documents_in": ["txt", "md", "csv", "pdf", "xlsx", "json", "yaml", "html", "py", "js", "ts", "sql", "log"],
         },
         "limits": limits,
+        # GET /api/jobs/{kind}/{id} and background images: another node can forward media jobs here (#151)
+        "features": ["job_status"],
         "checked_at": time.time(),
     }
 

@@ -110,6 +110,15 @@ def _clean_limits(raw: Any) -> dict[str, Any]:
     return out
 
 
+#: what a node may do for another beyond the plain routes: "job_status" = GET /api/jobs/{kind}/{id} and images
+#: started in the background (media forwarding, #151). A node without it is forwarded to as "limited".
+KNOWN_FEATURES = ("job_status",)
+
+
+def _clean_features(raw: Any) -> list[str]:
+    return [f for f in KNOWN_FEATURES if isinstance(raw, list) and f in raw]
+
+
 class _BodyTooSlowOrLarge(httpx.HTTPError):
     """A peer answer that drips past the deadline or grows past the byte cap."""
 
@@ -136,6 +145,11 @@ class PeerCatalogue:
         self._entries: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._refreshing = False
+
+    @staticmethod
+    def http_factory(timeout_s: float) -> httpx.Client:
+        """The HTTP client of a fetch (tests route it to a second app)."""
+        return httpx.Client(timeout=timeout_s)
 
     # -- reading (never blocks on the network) -------------------------------------------------------
     def _peers(self) -> list[MeshPeer]:
@@ -185,6 +199,26 @@ class PeerCatalogue:
         peer = next((p for p in self._peers() if p.name == name), None)
         entry = self._cached(peer) if peer is not None else None
         return {k: v for k, v in entry.items() if not k.startswith("_")} if entry is not None else None
+
+    def fetch_one(self, name: str) -> Optional[dict[str, Any]]:
+        """Fetch one peer now and keep its entry (a send that must not trust an old "offline")."""
+        peer = next((p for p in self._peers() if p.name == name), None)
+        if peer is None:
+            return None
+        entry = self._fetch_safe(peer)
+        with self._lock:
+            self._entries[peer.name] = entry
+        return {k: v for k, v in entry.items() if not k.startswith("_")}
+
+    def mark(self, name: str, state: str, error: str = "") -> None:
+        """What a send just found (e.g. the peer did not answer): the route preview says the same from now on."""
+        peer = next((p for p in self._peers() if p.name == name), None)
+        if peer is None or state not in PEER_STATES:
+            return
+        with self._lock:
+            old = self._entries.get(peer.name) or {}
+            self._entries[peer.name] = {**old, "name": peer.name, "engine": peer.engine, "_fp": _peer_fingerprint(peer),
+                                        "state": state, "checked_at": time.time(), "error": _short(error, 120)}
 
     # -- fetching (background thread, or tests) -------------------------------------------------------
     def forget(self, name: Optional[str] = None) -> None:
@@ -287,7 +321,7 @@ class PeerCatalogue:
                      "context": None, "vision": False} for i in ids[:16]]
 
         try:
-            with httpx.Client(timeout=self.timeout_s) as http:
+            with type(self).http_factory(self.timeout_s) as http:
                 if peer.engine == "openai":
                     status, body = self._get(http, f"{peer.base_url}/v1/models", headers, deadline)
                     if status in (401, 403):
@@ -309,6 +343,7 @@ class PeerCatalogue:
                         "node_name": _short(data.get("node_name"), 40) or None,
                         "functions": _clean_functions(data.get("functions")),
                         "limits": _clean_limits(data.get("limits")),
+                        "features": _clean_features(data.get("features")),
                     }
                     if common["protocol"] != PROTOCOL_VERSION:
                         return done("incompatible", **common,

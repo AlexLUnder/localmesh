@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from localmesh import media_chat
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.media import evict_finished
+from localmesh.mesh import forward as fwd_mod
 from localmesh.storage.jobs import LoggedJob
 
 _log = logging.getLogger("localmesh.music")
@@ -233,6 +234,9 @@ def register(app, ctx) -> None:
                 **{k: ex.get(k) for k in ("title", "caption", "lyrics", "language", "duration", "notice")}}
 
     def _lookup(music_id: str) -> Optional[dict]:
+        fj = ctx.forwarder.get(music_id, "music")  # made on another node (#151)
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
         job = jobs.get(music_id)
         if job is not None:
             return _snapshot(job)
@@ -241,10 +245,31 @@ def register(app, ctx) -> None:
     @app.post("/api/music")
     def create_music(req: MusicRequest, request: Request) -> Any:
         """A song. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
-        return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup, lambda: _create_music(req),
-                               ctx._body_hash(req))
+        hop = fwd_mod.is_hop(request)
+        return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup,
+                               lambda: _create_music(req, hop=hop), ctx._body_hash(req))
 
-    def _create_music(req: MusicRequest) -> Any:
+    def _create_music(req: MusicRequest, hop: bool = False) -> Any:
+        if not req.prompt.strip() and not (req.caption or "").strip():
+            raise HTTPException(status_code=400, detail="Describe the music you want.")
+        session_id = req.session_id or (req.model_extra or {}).get("session_id")
+        stored = req.model_dump(include={"prompt", "caption", "lyrics", "instrumental", "language", "duration", "bpm",
+                                         "seed"}, exclude_none=True)
+        stored["session_id"] = session_id
+        # an allowed GPU node composes it (#151): the request goes there, the song comes back here
+        fj, refused, notice = fwd_mod.route(ctx.forwarder, "music", hop=hop, fields=req.model_dump(),
+                                            session_id=session_id, prompt=req.prompt.strip() or req.caption or "",
+                                            stored=stored, in_retry=ctx._in_retry())
+        if refused is not None:
+            return refused
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
+        out = _create_music_here(req)
+        if notice and isinstance(out, dict):
+            out["localmesh_route_notice"] = notice  # "there, else here": made here, and the answer says so
+        return out
+
+    def _create_music_here(req: MusicRequest) -> Any:
         mt = ctx._music_tenant()
         if mt is None:
             raise HTTPException(status_code=404, detail="Music is not set up on this node (serve --gpu-governor with "
@@ -284,6 +309,9 @@ def register(app, ctx) -> None:
 
     @app.get("/api/music/{music_id}")
     def get_music(music_id: str) -> dict:
+        fj = ctx.forwarder.get(music_id, "music")
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
         job = jobs.get(music_id)
         if job is not None:
             return _snapshot(job)
@@ -313,6 +341,14 @@ def register(app, ctx) -> None:
     @app.post("/api/music/{music_id}/cancel")
     def cancel_music(music_id: str) -> dict:
         """Stop: answered with the stop state ("stop_requested", or "stop_failed" when the worker refused)."""
+        if ctx.forwarder.get(music_id, "music") is not None:
+            from localmesh.storage.jobs import JobFinished
+
+            try:
+                out = ctx.forwarder.stop(music_id)
+            except JobFinished as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            return {**out, "cancelling": out["status"] == "stop_requested"}
         job = jobs.get(music_id)
 
         def tell_worker() -> Any:  # as in Activity: a song being composed is stopped on the worker too

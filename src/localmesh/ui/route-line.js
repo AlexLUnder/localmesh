@@ -13,6 +13,12 @@ const REFUSAL_TEXT = {
   forced_unauthorized: (n) => t(`${n} refuses this node's access: nothing will be sent`),
   forced_missing: (n) => t(`${n} is no longer configured: nothing will be sent`),
   forced_incompatible: (n) => t(`${n} runs an incompatible version: nothing will be sent`),
+  // media forwarded to an allowed GPU node (#151): the same words when that node cannot be used
+  forward_offline: (n) => t(`${n} is offline: nothing will be sent`),
+  forward_unauthorized: (n) => t(`${n} refuses this node's access: nothing will be sent`),
+  forward_missing: (n) => t(`${n} is no longer configured: nothing will be sent`),
+  forward_incompatible: (n) => t(`${n} runs an incompatible version: nothing will be sent`),
+  forward_unable: (n) => t(`${n} cannot make this: nothing will be sent`),
 };
 
 /** el: the line's element; getInputs(): the send's inputs ({ mode, profile, roles, ... }). */
@@ -67,6 +73,10 @@ export function createRouteLine(el, getInputs) {
     if (!r.mesh) return hide(); // one node: where else could it run
     const parts = [{ text: `${t("On")} ${r.node || ""}`.trim(), cls: "route-node", noI18n: true }];
     if (r.model) parts.push({ text: r.model, cls: "route-model", noI18n: true });
+    // an older LocalMesh takes forwarded media through its own routes: progress and Stop are limited
+    if (r.limited && r.where === "peer") parts.push({ text: t("older version"), cls: "route-limited" });
+    // "there, else here" and there cannot be used now: made here, and the line says why
+    if (r.fallback && r.forward_peer) parts.push({ text: t(`${r.forward_peer} unavailable, made here`), cls: "route-limited" });
     // the router model picks the specialists at send time: the model shown is the keyword router's guess
     if (r.estimated_plan) parts.push({ text: t("estimate"), cls: "route-estimate" });
     if (r.node_state === "busy" || r.function_state === "busy") parts.push({ text: t("busy, it will wait") });

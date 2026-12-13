@@ -9,7 +9,7 @@ import { initHub } from "/assets/hub.js";
 import { createUrlPool, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 import {
   bindSettingsPanels, initAgentPanel, initBenchButton, initCustomModels, initDevices, initMetricsDashboard,
-  initPrivacySettings, loadKnowledgeBase, peerCatalogueHtml, renderSelfCaps,
+  initPrivacySettings, loadKnowledgeBase, peerCatalogueHtml, renderSelfCaps, forwardControlsHtml, bindForwardControls,
 } from "/assets/settings-panels.js";
 import { createRouteLine } from "/assets/route-line.js";
 import { bindMediaJobs, sendCadPrompt, sendMusicPrompt, sendVideoPrompt, speakOnServer } from "/assets/media-jobs.js";
@@ -424,7 +424,14 @@ async function sendImagePrompt(text) {
     const src = `data:image/png;base64,${b64}`;
     const secs = ((performance.now() - t0) / 1000).toFixed(0);
     answer.innerHTML = `<img class="gen-image" alt="${escapeHtml(text)}" src="${src}" />
-      <div class="gen-image-meta">${escapeHtml(data.size || "")} · ${secs} s · <a href="${src}" download="localmesh-image.png">${escapeHtml(t("Download"))}</a></div>`;
+      <div class="gen-image-meta"><span data-no-i18n>${escapeHtml(data.size || "")}</span> · ${secs} s${data.localmesh_node ? ` · ${escapeHtml(t("On"))} <span data-no-i18n>${escapeHtml(data.localmesh_node)}</span>` : ""} · <a href="${src}" download="localmesh-image.png">${escapeHtml(t("Download"))}</a></div>`;
+    if (data.localmesh_route_notice) {
+      // "there, else here" fell back to this node (#151): said with the image
+      const note = document.createElement("div");
+      note.className = "step-notice";
+      note.textContent = t(data.localmesh_route_notice);
+      answer.prepend(note);
+    }
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Image not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
   } finally {
@@ -1511,8 +1518,11 @@ async function loadMeshInfo() {
   const box = document.getElementById("meshList");
   const topoEl = document.getElementById("meshTopology");
   try {
-    const [res, catRes] = await Promise.all([apiFetch("/api/mesh"), apiFetch("/api/mesh/catalogue").catch(() => null)]);
+    const [res, catRes, fwdRes] = await Promise.all([apiFetch("/api/mesh"), apiFetch("/api/mesh/catalogue").catch(() => null),
+      apiFetch("/api/mesh/forward").catch(() => null)]);
     const data = await res.json();
+    // media forwarding rules (#151): null on older nodes, so the controls are not shown there
+    const forward = fwdRes && fwdRes.ok ? await fwdRes.json().catch(() => null) : null;
     // the capability catalogue: from the node's cache, so it never waits for a peer (null on older nodes)
     const catalogue = catRes && catRes.ok ? await catRes.json().catch(() => null) : null;
     const catOf = (name) => (catalogue?.peers || []).find((p) => p.name === name) || null;
@@ -1609,6 +1619,7 @@ async function loadMeshInfo() {
           <strong>${escapeHtml(p.name)}</strong> <span style="font-size:var(--fs-2xs);color:var(--accent);">[${escapeHtml(p.engine || "localmesh")}]</span>
           <div class="hint">${escapeHtml(p.url)}${warm}${jobs}</div>
           ${peerCatalogueHtml(catOf(p.name))}
+          ${(p.engine || "localmesh") === "localmesh" ? forwardControlsHtml(p.name, forward) : ""}
         </div>
         <div style="display:flex;align-items:center;gap:8px;">
           <span style="color:${p.online ? "var(--ok)" : "var(--err)"};font-weight:700;font-size:0.78rem;">
@@ -1619,6 +1630,7 @@ async function loadMeshInfo() {
       </div>`;
       })
       .join("");
+    bindForwardControls(box, () => { loadMeshInfo(); routeLineApi?.refreshNow(); });
     box.querySelectorAll(".btn-remove-peer").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const pname = btn.dataset.peerName;
