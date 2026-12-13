@@ -60,13 +60,20 @@ owner goes under "For the owner" below, and work moves to the next issue.
 | #150 | Route preview before sending; offline forced node handled | done (PR #180) |
 | #151 | Forward media jobs to an allowed GPU node, result findable from the entry node | done (PR #181) |
 
-## Next: 0.10.0 (milestone 5), projects
+## Released: 0.10.0 (milestone 5), projects
 
 | Issue | Change | Status |
 |---|---|---|
-| #152 | Projects: instructions, chats, attachments, sources, media, agent results | steps 1-5 done (PRs #184-#186, #188, #189); step 8 (memory) to do |
-| #153 | Cited sources with openable excerpts; Context used panel | sources done (#188); step 6 (context capture) in progress |
-| #154 | Export archive with manifest and hashes; restore tested on a second install | step 9 (export) in progress |
+| #152 | Projects: instructions, chats, attachments, sources, media, agent results, personal memory | done (PRs #184-#186, #188, #189, #195) |
+| #153 | Cited sources with openable excerpts; Context used panel | done (#188, #192, #194) |
+| #154 | Export archive with manifest and hashes; restore tested on a second install | done (#193, #196) |
+
+Follow-ups, not blocking: export writes the archive in one pass in memory and could stream; a one-time download
+ticket would avoid the token in the browser's download request; the uploads-folder key is lossy (`x.y` and `x_y`
+share a folder), which restore now works around, and a root fix needs a migration; citations could index
+`(source, chunk_index)` and refine focus at the edges; a restored chat could show where it came from; the
+`[[remember: ...]]` marker is visible while the answer streams; a no-hit question on a tiny source can still
+report "ok" because common words match.
 
 ## For the owner
 
@@ -92,6 +99,9 @@ Things only the owner can do; work does not wait for them.
   renamed.
 - Projects on the phone: the project home tabs (Chat, Media, Results, Sources), "Add to project" in the Library
   viewer, "Make a variant" from a chat's ⋯ menu.
+- 0.10.0 on the phone: the citation chips [1] and the excerpt sheet, the "Context used" panel, Settings → Memory
+  (turn it on, accept or decline a proposal, delete), Export and Restore in Settings → Data and from a project's
+  menu, Fold closed and opened.
 - Clean installs on a real macOS and Windows machine from the one-liners (1.0 criterion).
 - Usability sessions with people who have never seen the app (1.0 criterion).
 
@@ -99,7 +109,7 @@ Things only the owner can do; work does not wait for them.
 
 | Milestone | Issues |
 |---|---|
-| 0.11.0 | #155-#157 |
+| 0.11.0 | #155-#157, #197 (lend the GPU to other apps from the UI) |
 | 1.0.0 | #158-#160 |
 
 ## Log
@@ -141,3 +151,14 @@ Things only the owner can do; work does not wait for them.
   toasts under the top bar on touch layouts, new `scripts/ui_touch.py` in CI). The two project PRs met in one tab
   bar (Chat, Media, Results, Sources). Verified on the GPU node: a project chat answered from an uploaded source,
   a variant linked to its original (test project deleted with its chats). Backups `pre-0.10.0c-*` on both nodes.
+
+- 2026-12-13: 0.10.0 finished: context capture (#192), export (#193), citations (#194), personal memory (#195) and
+  restore (#196). Independent reviews found, and the PRs fixed before merge: prompt injection through fake [n]
+  headers in excerpts; export mixing two chats that share an uploads folder; a path scrub that also matched longer
+  names; memory proposals matched anywhere in an answer; deleted memory left in context rows and exports. Restore
+  needed two rounds: chats colliding on an uploads folder (also when the ids differ only in case, as on Windows),
+  library rotation deleting existing media, crafted archives giving 500s, Windows reserved names, stale staging
+  and a long write lock. Verified: on the GPU node a project chat cited its source [1] and the export checksums
+  matched; on the entry node a project with a source and a memory item was exported and restored on a fresh
+  second install (project, source indexed, memory equal; a second restore adds nothing; no token or home path in
+  the archive; test data deleted). Backups `pre-0.10.0c/d/e-*`.

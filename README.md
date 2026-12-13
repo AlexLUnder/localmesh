@@ -14,6 +14,24 @@ in Settings), and downloads of models and the engine.
 
 ---
 
+## Highlights (v0.10.0)
+
+Projects ([1.0 plan](docs/PLAN_1.0.md), milestone 5).
+
+- **Projects keep work together.** A project has its own instructions, chats, attachments, sources, media and
+  agent results. Its home has four tabs: Chat, Media, Results and Sources. "Add to project" works from the
+  Library, and "Make a variant" starts a linked copy of a chat.
+- **Answers cite their sources.** A project's files and folders are indexed and searched only inside that project.
+  An answer marks its sources as [1], [2] and opens the exact excerpt. The "Context used" panel lists what reached
+  the model for each answer: the instructions, the excerpts and the memory.
+- **Personal memory, off until you turn it on.** The assistant proposes a fact to remember and you accept or decline
+  it. Every item can be read, edited and deleted, globally or per project, in Settings. The memory goes with the chat
+  to peer nodes, and the settings say so.
+- **Export and restore.** One archive holds a project, or everything: a manifest, a SHA-256 for every file,
+  attachments, and optionally media and memory. Your token and home folder are never in it. A restore checks the
+  archive, shows what it would add and what conflicts, then writes. It never overwrites a file, never pushes
+  existing media out of a full library, and gives a chat a new id rather than share another chat's folder.
+
 ## Highlights (v0.9.0)
 
 One mesh ([1.0 plan](docs/PLAN_1.0.md), milestone 4).
