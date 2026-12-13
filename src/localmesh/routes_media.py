@@ -83,6 +83,89 @@ def register(app, ctx) -> None:
             raise HTTPException(status_code=404, detail="Unknown or expired lease.")
         return {"released": True}
 
+    # -- lend the card to another app from the web app (#197): owner only, it stops the chat model ---------
+    def _lend(request: Optional[Request]) -> Any:
+        ctx._require_owner(request)
+        if ctx.gpu_lend is None:
+            raise HTTPException(status_code=404, detail="Lending the GPU needs the GPU governor (serve --gpu-governor).")
+        return ctx.gpu_lend
+
+    def _lend_payload() -> dict:
+        out = {"available": True, **ctx.gpu_lend.status()}
+        out["stops"] = ctx.gov.default if ctx.gov is not None else None
+        out["stops_label"] = (getattr(ctx.gov.tenants.get(ctx.gov.default), "name", None) or ctx.gov.default) \
+            if ctx.gov is not None else None
+        return out
+
+    @app.get("/api/gpu/lend")
+    def gpu_lend_status(request: Request) -> dict:
+        """Who has the card lent, when it comes back, and which LocalMesh jobs wait for it."""
+        ctx._require_owner(request)
+        if ctx.gpu_lend is None:
+            return {"available": False}
+        return _lend_payload()
+
+    @app.post("/api/gpu/lend")
+    def gpu_lend_start(body: dict, request: Request) -> Any:
+        """Lend the card for 30m, 1h, 2h or "until" (taken back by hand, at most 8 h). Returns at once: the lease
+        waits in the background for a LocalMesh job that is running (never cut)."""
+        from localmesh.runtime.gpu_governor import GpuBusy
+
+        lend = _lend(request)
+        program = body.get("program")
+        if program is not None and not isinstance(program, str):
+            raise HTTPException(status_code=400, detail="program must be text.")
+        try:
+            lend.start(program or "", str(body.get("duration") or ""))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        except GpuBusy as exc:
+            return JSONResponse(status_code=409, content={"detail": str(exc)})
+        _log.info("GPU lent from the web app: %s", body.get("duration"))
+        return JSONResponse(status_code=202, content=_lend_payload())
+
+    @app.post("/api/gpu/lend/extend")
+    def gpu_lend_extend(request: Request, body: Optional[dict] = None) -> dict:
+        lend = _lend(request)
+        try:
+            minutes = float((body or {}).get("minutes") or 30)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="minutes must be a number.") from None
+        if not 1 <= minutes <= 480:
+            raise HTTPException(status_code=400, detail="minutes must be between 1 and 480.")
+        try:
+            lend.extend(minutes * 60)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="The GPU is not lent.") from None
+        return _lend_payload()
+
+    @app.delete("/api/gpu/lend")
+    def gpu_lend_stop(request: Request) -> dict:
+        """Take the card back now: the chat model comes back on the next chat (or the governor's next check)."""
+        _lend(request).stop()
+        return _lend_payload()
+
+    @app.get("/api/gpu/settings")
+    def gpu_settings_get(request: Request) -> dict:
+        ctx._require_owner(request)
+        mins = ctx._load_gpu_settings().get("idle_release_min")
+        return {"available": ctx.gov is not None, "idle_release_min": mins if isinstance(mins, int) and mins > 0 else None}
+
+    @app.put("/api/gpu/settings")
+    def gpu_settings_put(body: dict, request: Request) -> dict:
+        """Release the card after N minutes without chats (null: never, the default)."""
+        ctx._require_owner(request)
+        if ctx.gov is None:
+            raise HTTPException(status_code=404, detail="GPU settings need the GPU governor (serve --gpu-governor).")
+        mins = body.get("idle_release_min")
+        if mins is not None and (isinstance(mins, bool) or not isinstance(mins, int) or not 1 <= mins <= 1440):
+            raise HTTPException(status_code=400, detail="idle_release_min must be null or 1-1440 minutes.")
+        data = ctx._load_gpu_settings()
+        data["idle_release_min"] = mins
+        ctx._save_gpu_settings(data)
+        ctx._apply_gpu_settings(data)
+        return {"available": True, "idle_release_min": mins}
+
     @app.post("/api/gpu/variant")
     def gpu_set_variant(body: dict, request: Request = None) -> dict:
         """Which chat model answers API requests for the main one: "main" or "alt" (e.g. the abliterated variant)."""
