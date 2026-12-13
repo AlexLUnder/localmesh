@@ -8,8 +8,8 @@ INSTALL_DIR="${LOCALMESH_HOME:-$HOME/.localmesh/app}"
 REPO_URL="https://github.com/AlexLUnder/localmesh.git"
 
 echo "========================================="
-echo "  LocalMesh — 100% Local AI Installer"
-echo "  Free • Open Source (MIT) • Zero Cloud"
+echo "  LocalMesh — Local AI Installer"
+echo "  Free • Open Source (MIT) • Runs on your devices"
 echo "========================================="
 
 if ! command -v git >/dev/null 2>&1; then
@@ -18,12 +18,28 @@ if ! command -v git >/dev/null 2>&1; then
 fi
 
 mkdir -p "$(dirname "$INSTALL_DIR")"
+# The newest release, like the in-app updater ("stable"); LOCALMESH_UPDATE_CHANNEL=main follows the development line.
+CHANNEL="${LOCALMESH_UPDATE_CHANNEL:-stable}"
+latest_release() { git -C "$INSTALL_DIR" tag -l 'v*.*.*' --sort=-v:refname | head -n 1; }
 if [ -d "$INSTALL_DIR/.git" ]; then
   echo "[1/3] Updating existing LocalMesh in $INSTALL_DIR..."
-  git -C "$INSTALL_DIR" pull --ff-only
+  if [ "$CHANNEL" = "main" ]; then
+    git -C "$INSTALL_DIR" pull --ff-only origin main
+  else
+    git -C "$INSTALL_DIR" fetch --quiet --tags origin
+    TAG="$(latest_release)"
+    [ -n "$TAG" ] && git -C "$INSTALL_DIR" merge --ff-only "$TAG"
+  fi
 else
   echo "[1/3] Cloning LocalMesh into $INSTALL_DIR..."
-  git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+  git clone --filter=blob:none "$REPO_URL" "$INSTALL_DIR"
+  if [ "$CHANNEL" != "main" ]; then
+    TAG="$(latest_release)"
+    if [ -n "$TAG" ]; then
+      echo "      release $TAG"
+      git -C "$INSTALL_DIR" reset --quiet --hard "$TAG"
+    fi
+  fi
 fi
 
 echo "[2/3] Installing Python environment & dependencies..."
