@@ -238,7 +238,7 @@
   <main class="wrap">
     <section class="hero">
       <div>
-        <div class="pill"><span class="dot"></span> v0.3.0 · 100% Local · Zero Cloud Data</div>
+        <div class="pill"><span class="dot"></span> v0.6.2 · Runs on your devices · Nothing leaves them unless you choose</div>
         <h1><span class="grad">Multi-Specialist Local AI</span> that scales to every device you own.</h1>
         <p>
           LocalMesh profiles your GPU and RAM, orchestrates <strong>Qwen 3.8 27B</strong> and <strong>Gemma 4</strong> specialists with smart VRAM hot-swapping, imports existing Ollama/LM Studio models with <strong>0 GB extra space</strong>, and links your PC, Mac, Linux, and phone into one private AI mesh.
@@ -281,7 +281,7 @@
         <div class="gauges" id="demoMetrics">
           <div class="gbox"><div class="k">VRAM</div><div class="v">17.0 GB</div><div class="s">100% GPU Offload</div></div>
           <div class="gbox"><div class="k">Throughput</div><div class="v">64 tok/s</div><div class="s">Speculative Active</div></div>
-          <div class="gbox"><div class="k">Privacy</div><div class="v">100% Local</div><div class="s">0 Cloud Requests</div></div>
+          <div class="gbox"><div class="k">Privacy</div><div class="v">Your devices</div><div class="s">External services only by choice</div></div>
         </div>
       </div>
     </section>
@@ -433,7 +433,7 @@
     const dMetrics = document.getElementById('demoMetrics');
     dCasual.addEventListener('click', () => {
       dCasual.classList.add('active'); dPro.classList.remove('active');
-      dMetrics.innerHTML = '<div class="gbox"><div class="k">Experience</div><div class="v">Casual</div><div class="s">Clean Everyday Chat</div></div><div class="gbox"><div class="k">Setup</div><div class="v">1-Click</div><div class="s">Zero-Copy Import</div></div><div class="gbox"><div class="k">Privacy</div><div class="v">100% Local</div><div class="s">0 Cloud Requests</div></div>';
+      dMetrics.innerHTML = '<div class="gbox"><div class="k">Experience</div><div class="v">Casual</div><div class="s">Clean Everyday Chat</div></div><div class="gbox"><div class="k">Setup</div><div class="v">1-Click</div><div class="s">Zero-Copy Import</div></div><div class="gbox"><div class="k">Privacy</div><div class="v">Your devices</div><div class="s">External services only by choice</div></div>';
     });
     dPro.addEventListener('click', () => {
       dPro.classList.add('active'); dCasual.classList.remove('active');

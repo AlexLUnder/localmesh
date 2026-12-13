@@ -6,6 +6,29 @@ LocalMesh brings fast, private, frontier-grade local AI to everyday hardware —
 
 ---
 
+## Highlights (v0.6.2)
+
+First release of the [1.0 plan](docs/PLAN_1.0.md): protect the user's work.
+
+- **Agent Apply writes only the reviewed diff.** A file changed in your folder after the agent started is never
+  overwritten: Apply refuses with the list of conflicting files, and a failure halfway restores what was written.
+- **Regenerate never loses an answer.** The old answer stays until the new one is saved; a failed or stopped
+  regeneration keeps it, and it is never applied over a media result or another device's turn.
+- **Chats are saved whole.** A turn is one transaction; a failed save is shown instead of looking saved. Reading a
+  chat from another device no longer drops the images and documents of the conversation in progress, and two
+  devices cannot overwrite each other's turn in one chat.
+- **Media made from a chat stays in it.** A first image, video, song or part in a new chat creates the chat with
+  the request and the result; "Open chat" on an item whose chat was deleted says so.
+- **Knowledge base sources keep their identity.** Two folders with the same name stay apart, removed files really
+  leave the index, and a partial scan deletes nothing.
+- **Honest about where data goes.** Dictation never falls back to the browser's (possibly remote) recognition
+  without asking; web search is labelled as an external service; the home no longer claims "100% local".
+- **No silent failures.** A song that could not get lyrics says it was composed as an instrumental, a failed web
+  search is not "no results", Stop in Activity reports a refusal, running jobs are never evicted, and documents say
+  when sheets, rows or pages were left out.
+- **Release hygiene.** The installers follow the newest release (`LOCALMESH_UPDATE_CHANNEL=main` for the
+  development line), like the in-app updater.
+
 ## Highlights (v0.6.1)
 
 - **Characters.** A folder under `~/.localmesh/characters/` gives the voice mode a persona, its own voices and a
