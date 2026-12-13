@@ -619,6 +619,8 @@ const IT = {
 
   // ---- Toasts & dialogs
   "Response copied": "Risposta copiata",
+  "Regeneration did not finish: the previous answer is kept": "Rigenerazione non completata: la risposta precedente resta",
+  "Answer ready, but it could not be saved in the chat. Copy it if you need it.": "Risposta pronta, ma non è stato possibile salvarla nella chat. Copiala se ti serve.",
   "Code copied to clipboard": "Codice copiato",
   "Copy failed: clipboard unavailable": "Copia non riuscita: appunti non disponibili",
   "Generation stopped": "Generazione interrotta",
