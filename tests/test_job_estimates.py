@@ -286,7 +286,7 @@ const m = await import("./job-estimate.mjs");
 const calls = {json.dumps(calls)};
 console.log(JSON.stringify(calls.map(([fn, arg]) => m[fn](arg))));
 """, encoding="utf-8")
-    out = subprocess.run(["node", str(d / "run.mjs")], capture_output=True, text=True, timeout=30, cwd=d)
+    out = subprocess.run(["node", str(d / "run.mjs")], capture_output=True, text=True, encoding="utf-8", timeout=30, cwd=d)
     assert out.returncode == 0, out.stderr
     return [s.replace("\u00a0", " ").replace("\u2060", "") for s in json.loads(out.stdout)]
 
