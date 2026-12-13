@@ -25,6 +25,7 @@ import { initProjects, openDialog } from "/assets/projects.js";
 import { openExportDialog } from "/assets/export-dialog.js";
 import { loadMemoryPanel, showMemoryProposal } from "/assets/memory.js";
 import { initCitations } from "/assets/citations.js";
+import { openRestoreDialog } from "/assets/restore-dialog.js";
 
 // the composer's route line (#150), created once the composer's controls exist (end of this module)
 let routeLineApi = null;
@@ -2299,6 +2300,11 @@ const citations = initCitations({
   openSources: (pid) => projects.openProject(pid, { tab: "sources" }),
   closeCanvas: () => canvas.close(),
 });
+// Settings → Data (#154): an archive back, a dry run first
+document.getElementById("restoreBtn")?.addEventListener("click", (e) => openRestoreDialog({
+  returnTo: e.currentTarget, openDialog, toast: showToast,
+  onDone: () => projects.refresh(),
+}));
 
 // Sessions: the sidebar list (pages, server search, archive, the ⋯ menu) lives in sessions.js
 const sessionList = initSessionList({
