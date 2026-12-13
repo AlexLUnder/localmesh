@@ -67,6 +67,14 @@ def failed(store: Any, session_id: Any, kind: str, error: Optional[str], *, canc
             {"media": kind, "status": "cancelled" if cancelled else "failed", "error": None if cancelled else reason})
 
 
+def not_copied(store: Any, session_id: Any, kind: str, peer: str, reason: str) -> None:
+    """Made on another node, but its files did not reach this one (#151): said as such, never as a result.
+    Activity offers Retry copy; a successful copy adds the result line."""
+    reason = (reason or "error").strip()[:300]
+    _append(store, session_id, f"{ICONS.get(kind, '')} Made on {peer}, not copied here: {reason}".strip(),
+            {"media": kind, "status": "not_copied", "error": reason, "node": peer})
+
+
 def existing_sessions(store: Any, session_ids: Iterable[Optional[str]]) -> set[str]:
     """Which of these chats still exist (one query), for the library and Activity."""
     ids = {s for s in session_ids if s}

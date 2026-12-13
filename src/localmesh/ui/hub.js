@@ -15,10 +15,10 @@ const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube",
 const KIND_LABEL = { image: "Image", video: "Video", music: "Music", part: "Printable part", agent: "Project agent", chat: "Answer" };
 const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", failed: "Failed", cancelled: "Cancelled",
   discarded: "Discarded", applied: "Applied", interrupted: "Interrupted", stop_requested: "Stop requested",
-  stopped: "Stopped", stop_failed: "Stop failed" };
+  stopped: "Stopped", stop_failed: "Stop failed", not_copied: "Done there, not copied", copying: "Copying" };
 
 // the timed phases of a job (#147)
-const PHASE_LABEL = { prompt: "Writing the prompt", queue: "Waiting for the GPU", gpu_switch: "Switching the GPU",
+const PHASE_LABEL = { forward: "Sending to the GPU node", prompt: "Writing the prompt", queue: "Waiting for the GPU", gpu_switch: "Switching the GPU",
   load: "Loading the model", generate: "Generating", transfer: "Transferring", save: "Saving" };
 
 function secs(n) {
@@ -125,6 +125,14 @@ export function initHub({ openChat, showToast, onOpenChange }) {
       if (j.error) li.querySelector(".hub-job-err").textContent = t(j.error) + (j.status === "interrupted" && !j.retryable && !j.retried_by && j.not_retryable_reason ? " " + t(j.not_retryable_reason) : "");
       if (j.stop?.state === "stop_failed" && j.stop.reason) li.querySelector(".hub-job-stop").textContent = `${t("Stop failed:")} ${t(j.stop.reason)}`;
       if (j.retried_by) li.querySelector(".hub-job-meta").append(` · ${t("Retried")}`);
+      if (j.forwarded?.peer) {
+        // made on another node (#151): where, and whether that node is an older version
+        const node = document.createElement("span");
+        node.className = "hub-job-node";
+        node.dataset.noI18n = "";
+        node.textContent = ` · ${t("On")} ${j.forwarded.peer}${j.forwarded.limited ? ` (${t("older version")})` : ""}`;
+        li.querySelector(".hub-job-meta").append(node);
+      }
       const actions = li.querySelector(".hub-job-actions");
       // Stop comes back after a failed stop; while a stop is requested the job only waits for its confirmation
       const running = j.status === "running" || j.status === "queued" || j.status === "stop_failed";
@@ -148,6 +156,22 @@ export function initHub({ openChat, showToast, onOpenChange }) {
           renderActivity();
         });
         actions.appendChild(stopBtn);
+      }
+      if (j.status === "not_copied" && j.forwarded) {
+        // done on the other node, the copy here failed: copied again on request, never rendered again
+        const copyBtn = button(t("Retry copy"), "download", async () => {
+          copyBtn.disabled = true;
+          try {
+            const res = await apiFetch(`/api/jobs/${encodeURIComponent(j.kind)}/${encodeURIComponent(j.id)}/copy`, { method: "POST" });
+            if (!res.ok) throw new Error(await errorMessage(res));
+            showToast(t("Copying the result"));
+          } catch (err) {
+            copyBtn.disabled = false;
+            showToast(t("Could not copy the result:") + " " + (err.message || err));
+          }
+          setTimeout(renderActivity, 800);
+        });
+        actions.appendChild(copyBtn);
       }
       if (j.retryable && j.session_exists === false) {
         // a deleted chat stays deleted: the server refuses Retry, and the list says why

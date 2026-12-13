@@ -15,6 +15,23 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // media forwarded to an allowed GPU node (#151)
+  "Not here": "Non qui",
+  "Always there": "Sempre lì",
+  "There, else here": "Lì, altrimenti qui",
+  "Send media jobs to this node": "Invia i lavori multimediali a questo nodo",
+  "Off by default. Allowed jobs are made there and their files are copied back here; when it cannot be used the job is refused, unless you choose \"there, else here\".":
+    "Spento di default. I lavori consentiti vengono creati lì e i loro file ricopiati qui; se quel nodo non è utilizzabile il lavoro viene rifiutato, a meno che tu non scelga \"lì, altrimenti qui\".",
+  "Only the owner can change this.": "Solo il proprietario può cambiarlo.",
+  "Saved": "Salvato",
+  "Could not save:": "Impossibile salvare:",
+  "older version": "versione precedente",
+  "Done there, not copied": "Fatto lì, non copiato",
+  "Copying": "Copia in corso",
+  "Sending to the GPU node": "Invio al nodo GPU",
+  "Retry copy": "Riprova la copia",
+  "Copying the result": "Copia del risultato in corso",
+  "Could not copy the result:": "Impossibile copiare il risultato:",
   // route line and capability catalogue (#148, #150)
   "not sent": "non inviato",
   "Your device": "Il tuo dispositivo",
@@ -860,6 +877,13 @@ const IT_PATTERNS = [
   [/^The GPU could not switch models \((.*)\): answered with Auto\.$/s, "La GPU non è riuscita a cambiare modello ($1): ha risposto Auto."],
   [/^(.+) cannot read images: this answer came from the node's default model \(Auto\)\.$/s, "$1 non legge le immagini: ha risposto il modello predefinito del nodo (Auto)."],
   [/^(.+) cannot read images: this step used the node's default model\.$/s, "$1 non legge le immagini: questo passaggio ha usato il modello predefinito del nodo."],
+  [/^(.+) cannot make this: nothing will be sent$/s, "$1 non può crearlo: non verrà inviato nulla"],
+  [/^(.+) unavailable, made here$/s, "$1 non disponibile, creato qui"],
+  [/^(.+) is offline: made on this node instead\.$/s, "$1 non è in linea: creato invece su questo nodo."],
+  [/^(.+) (refuses this node's access|runs an incompatible version|is no longer configured|cannot make it now): made on this node instead\.$/s,
+    "$1 non è utilizzabile: creato invece su questo nodo."],
+  [/^Done on (.+), not copied here: (.+)\. Use Retry copy in Activity\.$/s,
+    "Fatto su $1, non copiato qui: $2. Usa Riprova la copia in Attività."],
   // what a job waits for in the GPU queue (#147)
   [/^another program holds the GPU lock \((.+)\)$/s, "un altro programma tiene il blocco della GPU ($1)"],
   [/^the GPU is switching from (.+) to (.+)$/, "la GPU sta passando da $1 a $2"],

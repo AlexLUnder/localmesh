@@ -140,6 +140,20 @@ function stopNote(job, btn) {
   return st === "stop_requested" ? ` · ${t("Stop requested…")}` : "";
 }
 
+/** Where a job is made when that is not this node (#151): " · On gpu-node". */
+function nodeNote(job) {
+  return job?.forwarded?.peer ? ` · ${t("On")} ${job.forwarded.peer}` : "";
+}
+
+/** "There, else here" fell back to this node: the card says so (the server's own words). */
+function routeNotice(answer, job) {
+  if (!job?.localmesh_route_notice) return;
+  const note = document.createElement("div");
+  note.className = "step-notice";
+  note.textContent = t(job.localmesh_route_notice);
+  answer.prepend(note);
+}
+
 /** What a job waits for in the GPU queue, from the server's timed phases (#147). */
 function queueNote(job, mins) {
   return `${t("Waiting for the GPU")}${job.phase_detail ? ": " + t(job.phase_detail) : ""}` + (mins != null ? ` · ${mins} min` : "");
@@ -187,7 +201,9 @@ export async function sendCadPrompt(text) {
       job = await r.json();
       const last = job.events[job.events.length - 1];
       if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s` + stopNote(job, stopBtn);
+      else if (job.forwarded) ribbonText.textContent = t("Designing the part…") + ` · ${Math.round(job.elapsed_s)} s` + nodeNote(job) + stopNote(job, stopBtn);
     }
+    const partNotice = job.localmesh_route_notice;
     if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "done") throw new Error(job.error || job.status);
     const rep = job.report || {};
@@ -212,6 +228,7 @@ export async function sendCadPrompt(text) {
         setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       } catch (err) { app.showToast(t("Download failed:") + " " + (err.message || err)); }
     }));
+    routeNotice(answer, { localmesh_route_notice: partNotice });
     const stl = await (await cadFile(job.id, "part.stl")).arrayBuffer();
     mountPartViewer(answer.querySelector(".part-view"), parseStl(stl));
   } catch (err) {
@@ -247,6 +264,7 @@ export async function sendVideoPrompt(text) {
     const res = await submitJob("/v1/videos", { prompt: text, seconds: "5", session_id: app.sessionId() });
     if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error?.message || m; } catch (_) {} throw new Error(m); }
     job = await res.json();
+    const videoNotice = job.localmesh_route_notice;
     while (job.status === "queued" || job.status === "in_progress") {
       await new Promise((r) => setTimeout(r, 3000));
       const r = await apiFetch(`/v1/videos/${job.id}`);
@@ -257,7 +275,7 @@ export async function sendVideoPrompt(text) {
         : job.status === "queued" ? t("Video queued…")
         : job.progress > 0 ? `${t("Rendering the video")} · ${job.progress}% · ${mins} min`
         : `${t("Preparing the GPU and loading the video model (a few minutes)…")} · ${mins} min`;
-      ribbonText.textContent += stopNote(job, stopBtn);
+      ribbonText.textContent += nodeNote(job) + stopNote(job, stopBtn);
     }
     if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
@@ -266,6 +284,7 @@ export async function sendVideoPrompt(text) {
     const secs = Math.round((performance.now() - t0) / 1000);
     answer.innerHTML = `<video class="gen-image" controls playsinline loop src="${url}"></video>
       <div class="gen-image-meta">${escapeHtml(job.size)} · ${job.seconds} s · ${t("ready in")} ${Math.floor(secs / 60)} min ${secs % 60} s · <a href="${url}" download="localmesh-video.mp4">${escapeHtml(t("Download"))}</a></div>`;
+    routeNotice(answer, { localmesh_route_notice: videoNotice });
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Video not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
   } finally {
@@ -300,6 +319,7 @@ export async function sendMusicPrompt(text) {
     const res = await submitJob("/api/music", { prompt: text, session_id: app.sessionId() });
     if (!res.ok) throw new Error(await errorMessage(res));
     job = await res.json();
+    const musicNotice = job.localmesh_route_notice;
     while (["queued", "writing", "in_progress"].includes(job.status)) {
       await new Promise((r) => setTimeout(r, 2000));
       const r = await apiFetch(`/api/music/${job.id}`);
@@ -309,7 +329,7 @@ export async function sendMusicPrompt(text) {
       ribbonText.textContent = (job.phase === "queue" ? queueNote(job)
         : job.status === "writing" ? t("Writing the lyrics…")
         : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
-        : t("Composing the music…")) + ` · ${secs} s` + stopNote(job, stopBtn);
+        : t("Composing the music…")) + ` · ${secs} s` + nodeNote(job) + stopNote(job, stopBtn);
     }
     if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
@@ -332,6 +352,7 @@ export async function sendMusicPrompt(text) {
       answer.prepend(note);
     }
     if (!instrumental) answer.querySelector(".song-lyrics pre").textContent = job.lyrics;
+    routeNotice(answer, { localmesh_route_notice: musicNotice });
   } catch (err) {
     answer.innerHTML = `<div class="error-text">${escapeHtml(t("Music not created:"))} ${escapeHtml(err.message || String(err))}</div>`;
   } finally {

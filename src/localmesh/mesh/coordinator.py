@@ -20,6 +20,10 @@ from localmesh.registry.catalog import SpecialistRole
 # (prevents A -> B -> A recursion on diagnostics / tool proxying).
 HOP_HEADER = "X-LocalMesh-Hop"
 
+#: media kinds a node may forward to another (#151) and how: "on" (there or refused), "prefer" (there, else here)
+MEDIA_FORWARD_KINDS = ("images", "video", "music", "parts")
+MEDIA_FORWARD_MODES = ("on", "prefer")
+
 
 def _num(value: object) -> Optional[float]:
     """Coerce untrusted peer telemetry to a finite float (or None)."""
@@ -201,6 +205,9 @@ class MeshCoordinator:
         self.inference_timeout_s = inference_timeout_s
         self._lock = threading.Lock()
         self._recent_dispatches: dict[str, list[float]] = {}
+        #: media kinds forwarded to a GPU node (#151, D8): {"images": {"peer": "gpu-node", "mode": "on"|"prefer"}}.
+        #: Off unless the owner allows it; at most one node per kind
+        self.media_forward: dict[str, dict[str, str]] = {}
 
     #: Re-use a peer's health for this long when choosing where to run a step.
     health_ttl_online_s: float = 8.0
@@ -290,9 +297,13 @@ class MeshCoordinator:
         target = name_or_url.rstrip("/")
         with self._lock:
             before = len(self.peers)
+            removed = {p.name.lower() for p in self.peers if p.name == target or p.base_url == target} | {target.lower()}
             self.peers = [p for p in self.peers if p.name != target and p.base_url != target]
             if self.preferred_node.lower() == target.lower():
                 self.preferred_node = "auto"
+            # a removed node is no longer allowed to make anything (re-adding it does not bring the rules back)
+            self.media_forward = {k: v for k, v in self.media_forward.items()
+                                  if str(v.get("peer", "")).lower() not in removed}
             return len(self.peers) < before
 
     def set_preferred_node(self, node: str) -> str:
@@ -308,6 +319,7 @@ class MeshCoordinator:
             payload = {
                 "preferred_node": self.preferred_node,
                 "peers": [p.model_dump(mode="json") for p in self.peers],
+                "media_forward": {k: dict(v) for k, v in self.media_forward.items()},
             }
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
@@ -350,6 +362,12 @@ class MeshCoordinator:
                     existing_urls.add(peer.base_url)
             if self.preferred_node == "auto" and pref:
                 self.preferred_node = pref
+            raw_fwd = raw.get("media_forward")
+            if isinstance(raw_fwd, dict) and not self.media_forward:
+                for kind, rule in raw_fwd.items():
+                    if (kind in MEDIA_FORWARD_KINDS and isinstance(rule, dict) and isinstance(rule.get("peer"), str)
+                            and rule.get("mode") in MEDIA_FORWARD_MODES):
+                        self.media_forward[kind] = {"peer": rule["peer"][:80], "mode": rule["mode"]}
         return True
 
     def _record_dispatch(self, peer_name: str) -> None:

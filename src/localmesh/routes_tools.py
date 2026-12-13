@@ -20,6 +20,7 @@ from localmesh import media_chat
 from localmesh.api import AgentRunRequest, CadJobRequest, KBIndexRequest, MCPToolCallRequest
 from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
+from localmesh.mesh import forward as fwd_mod
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
 from localmesh.storage.jobs import (JobFinished, LoggedJob, PhaseClock, StopMixin, job_state, kind_status,
@@ -150,18 +151,40 @@ def register(app, ctx) -> None:
         return {**cad_mod.cad_status(ctx.resolved_bin_dir), "path": str(path)}
 
     def _cad_lookup(job_id: str) -> Optional[dict]:
+        fj = ctx.forwarder.get(job_id, "part")  # made on another node (#151)
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
         job = cad_jobs.get(job_id)
         return job.snapshot() if job is not None else _cad_from_log(job_id)
 
     @app.post("/api/cad/jobs")
     def cad_start(req: CadJobRequest, request: Request) -> dict:
         """A part. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
-        return ctx._idempotent("part", ctx._idem_key(request, req.model_extra), _cad_lookup, lambda: _cad_start(req),
-                               ctx._body_hash(req))
+        ctx._drop_session(req, request)
+        hop = fwd_mod.is_hop(request)
+        return ctx._idempotent("part", ctx._idem_key(request, req.model_extra), _cad_lookup,
+                               lambda: _cad_start(req, hop=hop), ctx._body_hash(req))
 
-    def _cad_start(req: CadJobRequest) -> dict:
+    def _cad_start(req: CadJobRequest, hop: bool = False) -> Any:
         if not req.prompt.strip() and not (req.code or "").strip():
             raise HTTPException(status_code=400, detail="Describe the part, or send OpenSCAD code to render.")
+        chat_sid = (req.model_extra or {}).get("session_id")
+        stored = {"prompt": req.prompt, "code": req.code, "check_size": req.check_size, "max_rounds": req.max_rounds,
+                  "session_id": chat_sid}
+        # an allowed GPU node designs it (#151): the request goes there, the files come back here
+        fj, refused, notice = fwd_mod.route(ctx.forwarder, "part", hop=hop, fields=req.model_dump(), session_id=chat_sid,
+                                            prompt=req.prompt.strip() or "OpenSCAD part", stored=stored,
+                                            in_retry=ctx._in_retry())
+        if refused is not None:
+            return refused
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
+        out = _cad_start_here(req)
+        if notice and isinstance(out, dict):
+            out["localmesh_route_notice"] = notice  # "there, else here": made here, and the answer says so
+        return out
+
+    def _cad_start_here(req: CadJobRequest) -> dict:
         if not cad_mod.find_openscad(ctx.resolved_bin_dir):
             st = cad_mod.cad_status(ctx.resolved_bin_dir)
             raise HTTPException(status_code=400, detail=st["hint"] or "OpenSCAD is not installed on this node: "
@@ -182,8 +205,11 @@ def register(app, ctx) -> None:
         stored = {"prompt": req.prompt, "code": req.code, "check_size": req.check_size, "max_rounds": req.max_rounds,
                   "session_id": chat_sid}
         bucket = f"rounds{req.max_rounds}" + ("/code" if req.code else "")
+        origin = ctx.request_origin() or None  # started by another node: only it may follow it (#151)
         ctx.job_log.create(job_id, "part", state="queued", title=(req.prompt.strip() or "OpenSCAD part")[:120],
-                           session_id=chat_sid, request=stored, retryable=True, created_at=job.started, bucket=bucket)
+                           session_id=chat_sid, request=stored, retryable=True, created_at=job.started, bucket=bucket,
+                           origin=origin)
+        job._origin = origin
         job._logged = True
         job._bucket = bucket
         job._phases = PhaseClock(ctx.job_log, job_id)
@@ -203,9 +229,10 @@ def register(app, ctx) -> None:
                 files = {n: job.out_dir / n for n in job.files if (job.out_dir / n).is_file()}
                 stored = ctx._library_add("part", job.request or "OpenSCAD part", files, item_id=f"part_{job_id}",
                                       session_id=getattr(job, "session_id", None),
-                                      extra={"report": job.report, "summary": getattr(job, "summary", "")})
+                                      origin=getattr(job, "_origin", None), extra={"report": job.report, "summary": getattr(job, "summary", "")})
                 job.library_id = stored["id"] if stored else None
             job._phases.end()
+            job._kept = True  # the files are in the library: a node that forwarded it here may fetch them
             if job.status == "done":
                 media_chat.done(ctx.store, chat_sid, "part", job.request or "OpenSCAD part",
                                 [getattr(job, "library_id", None)])
@@ -227,6 +254,9 @@ def register(app, ctx) -> None:
 
     @app.get("/api/cad/jobs/{job_id}")
     def cad_get(job_id: str) -> dict:
+        fj = ctx.forwarder.get(job_id, "part")
+        if fj is not None:
+            return ctx.forwarder.kind_snapshot(fj)
         if job_id not in cad_jobs:
             old = _cad_from_log(job_id)  # a job of an earlier run (interrupted by a restart)
             if old is not None:
@@ -242,6 +272,12 @@ def register(app, ctx) -> None:
 
     @app.post("/api/cad/jobs/{job_id}/cancel")
     def cad_cancel(job_id: str) -> dict:
+        if ctx.forwarder.get(job_id, "part") is not None:
+            try:
+                out = ctx.forwarder.stop(job_id)
+            except JobFinished as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+            return {**ctx.forwarder.kind_snapshot(ctx.forwarder.get(job_id, "part")), "stop": out["stop"]}
         job = _cad_get(job_id)
         if isinstance(job, StopMixin):
             try:
@@ -253,6 +289,16 @@ def register(app, ctx) -> None:
 
     @app.get("/api/cad/jobs/{job_id}/files/{name}")
     def cad_file(job_id: str, name: str) -> Response:
+        fj = ctx.forwarder.get(job_id, "part")
+        if fj is not None:  # made on another node: served from the copy in this node's library
+            if name not in _CAD_FILES or not fj.library_ids:
+                raise HTTPException(status_code=404, detail="No such file for this part.")
+            try:
+                path = ctx.library.file_path(fj.library_ids[0], name)
+            except ctx.LibraryError as exc:
+                raise HTTPException(status_code=404, detail="No such file for this part.") from exc
+            return Response(content=path.read_bytes(), media_type=_CAD_FILES[name],
+                            headers={"Content-Disposition": f'attachment; filename="part.{name.split(".")[1]}"'})
         job = _cad_get(job_id)
         if name not in _CAD_FILES or name not in job.files:
             raise HTTPException(status_code=404, detail="No such file for this part.")
@@ -287,13 +333,20 @@ def register(app, ctx) -> None:
             meta = ctx.library.get(item_id)
         except ctx.LibraryError:
             meta = None
-        if meta is None:
+        if meta is None or ctx.origin_denied(meta.get("origin")):  # another node sees only what it started
             raise HTTPException(status_code=404, detail="No such item.")
         _mark_chats([meta])
         return meta
 
     @app.get("/api/library/{item_id}/files/{name}")
     def library_file(item_id: str, name: str) -> Response:
+        if ctx.request_origin():  # another node fetches only the files of the jobs it started (#151)
+            try:
+                meta = ctx.library.get(item_id)
+            except ctx.LibraryError:
+                meta = None
+            if meta is None or ctx.origin_denied(meta.get("origin")):
+                raise HTTPException(status_code=404, detail="No such item.")
         try:
             path = ctx.library.file_path(item_id, name)
         except ctx.LibraryError as exc:
@@ -375,6 +428,7 @@ def register(app, ctx) -> None:
                     out.append({"id": sid, "kind": "chat", "status": "running", "title": str(run.get("prompt") or "")[:120],
                                 "created_at": int(run.get("started_at") or 0), "progress": None, "session_id": sid,
                                 "error": None, "stop": run.get("stop")})
+        out.extend(ctx.forwarder.activity())  # made on another node (#151): its phases, Stop, copy state
         for x in out:  # Stop: requested, stopped (confirmed), or failed with the reason
             if x.get("stop"):
                 x["status"] = stop_status(x["status"], x["stop"])
@@ -399,7 +453,7 @@ def register(app, ctx) -> None:
         # jobs of earlier runs from the job log: interrupted by a restart (with Retry), or finished before it
         seen = {x["id"] for x in out}
         out.extend(snapshot_from_row(r) for r in ctx.job_log.earlier(30) if r["id"] not in seen)
-        active = {"running", "queued", "pending", "stop_requested", "stop_failed"}
+        active = {"running", "queued", "pending", "stop_requested", "stop_failed", "copying"}
         _mark_chats([x for x in out if x["status"] not in active])  # a new chat's first answer
         out.sort(key=lambda x: x.get("created_at") or 0, reverse=True)
         running = sum(1 for x in out if x["status"] in active)
@@ -467,7 +521,16 @@ def register(app, ctx) -> None:
     @app.post("/api/jobs/{kind}/{job_id}/cancel")
     def job_cancel(kind: str, job_id: str, request: Request = None) -> dict:
         """One Stop for every kind of job in Activity: an image waits no longer for its turn (the ones already made
-        stay), a video stops (also mid-render), a part, an agent run or an answer being written stops."""
+        stay), a video stops (also mid-render), a part, an agent run or an answer being written stops. A job made
+        on another node (#151) is stopped there; "stopped" only once that node's job ended cancelled. Another node
+        stops only the jobs it started here."""
+        if not _peer_may_see(kind, job_id):
+            raise HTTPException(status_code=404, detail=f"No such {kind} job.")
+        if ctx.forwarder.get(job_id, kind) is not None:
+            try:
+                return ctx.forwarder.stop(job_id)
+            except JobFinished as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
         if kind == "image":
             return ctx._stop_job("image", ctx.image_jobs.get(job_id), job_id)
         if kind == "video":
@@ -505,6 +568,104 @@ def register(app, ctx) -> None:
             ev.set()
             return {"status": "stop_requested", "kind": kind, "id": job_id, "stop": stop}
         raise HTTPException(status_code=400, detail="kind must be image, video, music, part, agent or chat.")
+
+    _JOB_EXTRA = {"image": ("width", "height", "steps"), "video": ("seconds", "size"),
+                  "music": ("title", "caption", "lyrics", "language", "duration", "notice"), "part": ("report", "summary")}
+
+    def _peer_may_see(kind: str, job_id: str) -> bool:
+        """Another node (a peer-scope token) sees and stops only the jobs it started here (#151)."""
+        if not ctx.request_origin():
+            return True
+        mem = {"image": ctx.image_jobs, "video": ctx.video_jobs, "music": ctx.music_jobs}.get(kind, {}).get(job_id)
+        if mem is None and kind == "part":
+            mem = cad_jobs.get(job_id)
+        if mem is not None:
+            return not ctx.origin_denied(getattr(mem, "_origin", None))
+        if ctx.forwarder.get(job_id) is not None:
+            return False  # this node's own job, made on another node
+        row = ctx.job_log.get(job_id)
+        return row is not None and not ctx.origin_denied(row.get("origin"))
+
+    @app.get("/api/jobs/{kind}/{job_id}")
+    def job_status(kind: str, job_id: str) -> dict:
+        """One job in one shape, for a node that forwarded it here (#151): state (job log words), the current phase,
+        progress, Stop, error, and its files in the library (id, name, size) once it is over. Peer scope: only the
+        jobs that node started."""
+        if kind not in _JOB_EXTRA:
+            raise HTTPException(status_code=400, detail="kind must be image, video, music or part.")
+        if not _peer_may_see(kind, job_id):
+            raise HTTPException(status_code=404, detail=f"No such {kind} job.")
+        fj = ctx.forwarder.get(job_id, kind)
+        if fj is not None:
+            return {"id": fj.id, "kind": kind, "state": fj.public_status(), "forwarded": fj.view(),
+                    "library_ids": fj.library_ids, "files": [], "error": fj.error or None, "stop": fj.stop,
+                    **{k: v for k, v in fj.phases.view().items() if k in ("phase", "phase_detail")}}
+        state, view, progress, stop, error, ids, extra = "", {}, None, None, "", [], {}
+        mem = {"image": ctx.image_jobs, "video": ctx.video_jobs, "music": ctx.music_jobs}.get(kind, {}).get(job_id)
+        part = cad_jobs.get(job_id) if kind == "part" else None
+        if mem is not None:
+            state = job_state(kind, mem.get("status"))
+            view = mem.phases_view() if isinstance(mem, LoggedJob) else {}
+            stop = mem.get("stop")
+            err = mem.get("error")
+            error = (err.get("message") if isinstance(err, dict) else err) or ""
+            ids = list(mem.get("library_ids") or [])
+            if mem.get("library_id") and mem.get("library_id") not in ids:
+                ids.append(mem.get("library_id"))
+            extra = {k: mem.get(k) for k in _JOB_EXTRA[kind] if mem.get(k) is not None}
+            if kind == "video":
+                progress = ctx._video_snapshot(mem).get("progress")
+            elif kind == "image":
+                progress = round(100 * int(mem.get("done") or 0) / max(1, int(mem.get("n") or 1)))
+        elif part is not None:
+            state = job_state("part", part.status)
+            if state == "completed" and not getattr(part, "_kept", False):
+                state = "running"  # its files are being stored: not over until they can be fetched
+            view = part._phases.view() if hasattr(part, "_phases") else {}
+            stop, error = part.__dict__.get("stop"), part.error or ""
+            lib = getattr(part, "library_id", None)
+            ids = [lib] if lib else []
+        else:
+            row = ctx.job_log.get(job_id)
+            if row is None or row["kind"] != kind:
+                raise HTTPException(status_code=404, detail=f"No such {kind} job.")
+            state, error = row["state"], row.get("error") or ""
+            ids = list((row.get("result") or {}).get("library_ids") or [])
+            if row.get("stop_state"):
+                stop = {"state": row["stop_state"], "reason": row.get("stop_reason") or None}
+        files: list[dict] = []
+        if state in ("completed", "cancelled"):  # a stopped image job keeps the images it made
+            for lib in ids:
+                try:
+                    meta = ctx.library.get(lib)
+                except ctx.LibraryError:
+                    meta = None
+                if not meta:
+                    continue
+                for k in _JOB_EXTRA[kind]:
+                    if (meta.get("extra") or {}).get(k) is not None:
+                        extra.setdefault(k, meta["extra"][k])
+                for name in meta.get("files") or []:
+                    try:
+                        size = ctx.library.file_path(lib, name).stat().st_size
+                    except (ctx.LibraryError, OSError):
+                        continue
+                    files.append({"library_id": lib, "name": name, "bytes": size})
+        return {"id": job_id, "kind": kind, "state": state, "phase": view.get("phase"),
+                "phase_detail": view.get("phase_detail"), "phases": view.get("phases") or [], "progress": progress,
+                "stop": stop, "error": error or None, "library_ids": ids, "files": files, "extra": extra}
+
+    @app.post("/api/jobs/{kind}/{job_id}/copy")
+    def job_retry_copy(kind: str, job_id: str) -> dict:
+        """Retry copy: a job done on another node whose files did not reach this one is copied again (#151)."""
+        if kind not in _JOB_EXTRA:
+            raise HTTPException(status_code=400, detail="kind must be image, video, music or part.")
+        try:
+            return ctx.forwarder.retry_copy(job_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="No such job made on another node.") from None
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from None
 
     def _agent_get(run_id: str) -> "AgentRun":
         run = agent_runs.get(run_id)

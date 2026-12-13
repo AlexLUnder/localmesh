@@ -38,7 +38,7 @@ from typing import Any, Callable, Iterable, Optional
 _log = logging.getLogger("localmesh.jobs")
 
 #: PRAGMA user_version of jobs.db; each version only adds tables or columns
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 #: states that need a live worker; the others are over
 ACTIVE_STATES = frozenset({"queued", "running"})
@@ -57,7 +57,7 @@ STOP_TOO_LATE = "The job finished before it could stop."
 STOP_ERROR_FIRST = "The job ended with an error before it could stop."
 
 #: the timed phases of a job (#147), in their usual order
-PHASES = ("prompt", "queue", "gpu_switch", "load", "generate", "transfer", "save")
+PHASES = ("forward", "prompt", "queue", "gpu_switch", "load", "generate", "transfer", "save")
 #: an estimate needs at least this many measured runs of the same kind and parameters bucket
 ESTIMATE_MIN_RUNS = 3
 #: the newest runs an estimate is drawn from
@@ -66,6 +66,8 @@ ESTIMATE_WINDOW = 20
 #: ran before (a warm run has neither)
 ESTIMATE_LEFT_OUT = ("queue", "gpu_switch", "load")
 
+#: a copy from another node that an earlier run of LocalMesh did not finish (#151): Retry copy starts it again
+STALE_COPY = "LocalMesh stopped while copying the result."
 INTERRUPTED_ERROR = "LocalMesh stopped while this job was running (a restart or a crash)."
 
 #: rows kept: the newest finished jobs, never one that is still active
@@ -382,6 +384,15 @@ class JobLog:
                 if "bucket" not in cols:
                     conn.execute("ALTER TABLE jobs ADD COLUMN bucket TEXT NOT NULL DEFAULT ''")
                 conn.execute("CREATE INDEX IF NOT EXISTS jobs_bucket ON jobs (kind, bucket, state)")
+            if version <= 4:
+                # (<= 4: a jobs.db opened by a pre-release build of #151 is at 4 without "origin"; both checks are cheap)
+                # media jobs forwarded to another node (#151): {peer, remote_id, limited, copy, copy_error, ...}
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+                if "forward" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN forward TEXT NOT NULL DEFAULT ''")
+                # who asked for it when it was not the owner: "peer:<device id>" for a node forwarding it here
+                if "origin" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN origin TEXT NOT NULL DEFAULT ''")
             if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -404,31 +415,34 @@ class JobLog:
     # -- writing -------------------------------------------------------------------------------
     def create(self, job_id: str, kind: str, *, state: str = "queued", phase: str = "", title: str = "",
                session_id: Optional[str] = None, request: Optional[dict] = None, retryable: bool = False,
-               not_retryable_reason: str = "", created_at: Optional[float] = None, bucket: str = "") -> None:
-        """A new job of this instance."""
+               not_retryable_reason: str = "", created_at: Optional[float] = None, bucket: str = "",
+               origin: Optional[str] = None) -> None:
+        """A new job of this instance. `origin`: who asked when it was not the owner ("peer:<device id>")."""
         if self.closed:
             return
         now = self.clock()
         self._write(
             """INSERT OR REPLACE INTO jobs (id, kind, state, phase, node, title, session_id, request, retryable,
-               not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance, bucket)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance, bucket, origin)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (job_id, kind, state, phase, self.node, (title or "")[:200], session_id,
              json.dumps(request or {}, ensure_ascii=False, default=str), int(bool(retryable)), not_retryable_reason,
-             float(created_at or now), now, self.pid, self.started, self.instance, bucket))
+             float(created_at or now), now, self.pid, self.started, self.instance, bucket, origin or ""))
 
     def update(self, job_id: str, **fields: Any) -> None:
         """Changed fields of a job (state, phase, title, error, result, worker_pid, ...)."""
         if self.closed or not fields:
             return
         cols = {"state", "phase", "title", "error", "result", "worker_pid", "worker_started", "retried_by",
-                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket"}
+                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket", "forward"}
         sets, args = [], []
         for k, v in fields.items():
             if k not in cols:
                 continue
             if k == "result":
                 v = json.dumps(v or {}, ensure_ascii=False, default=str)
+            elif k == "forward":
+                v = json.dumps(v, ensure_ascii=False, default=str) if v else ""
             elif k == "title":
                 v = (v or "")[:200]
             elif k == "error":
@@ -574,7 +588,7 @@ class JobLog:
     @staticmethod
     def _row(r: sqlite3.Row) -> dict[str, Any]:
         d = dict(r)
-        for k in ("request", "result"):
+        for k in ("request", "result", "forward"):
             try:
                 d[k] = json.loads(d.get(k) or "{}")
             except ValueError:
@@ -626,6 +640,7 @@ class JobLog:
         """At startup: jobs left queued/running whose LocalMesh is gone become interrupted. Nothing is killed; a
         worker process still alive and `foreign` programs (the GPU lock's other holder, leases) are only reported."""
         interrupted: list[str] = []
+        forwarded: list[str] = []
         left: list[dict[str, Any]] = []
         workers: list[dict[str, Any]] = []
         marks = ",".join("?" * len(ACTIVE_STATES))
@@ -634,7 +649,13 @@ class JobLog:
             if row["owner_instance"] == self.instance:
                 continue
             alive = self.owner_alive(row)
-            if alive is False:
+            if alive is False and row.get("forward"):
+                # made on another node (#151): this instance takes it over and asks that node again instead of
+                # calling it interrupted (the node that renders it did not restart)
+                self._exec("UPDATE jobs SET owner_pid = ?, owner_started = ?, owner_instance = ? WHERE id = ?",
+                           (self.pid, self.started, self.instance, row["id"]))
+                forwarded.append(row["id"])
+            elif alive is False:
                 self.update(row["id"], state="interrupted", error=INTERRUPTED_ERROR)
                 interrupted.append(row["id"])
                 if row.get("worker_pid") and process_alive(row["worker_pid"], row.get("worker_started")):
@@ -644,7 +665,7 @@ class JobLog:
                              "why": "its LocalMesh is still running" if alive else "its owner cannot be checked"})
         self._drop_dead_locks()
         self._prune()
-        self.last_reconcile = {"at": self.clock(), "interrupted": interrupted, "left_running": left,
+        self.last_reconcile = {"at": self.clock(), "interrupted": interrupted, "forwarded": forwarded, "left_running": left,
                                "worker_processes": workers, "foreign": foreign or {}}
         if interrupted:
             _log.info("job log: %d job(s) interrupted by the last stop: %s", len(interrupted), ", ".join(interrupted))
@@ -856,6 +877,7 @@ class LoggedJob(StopMixin, dict):
         self._kind = kind
         self._phases = PhaseClock(log, str(data.get("id") or ""))
         self._bucket = ""  # the parameters bucket estimates compare (set by the route)
+        self._origin: Optional[str] = None  # the node that started it when it was not the owner (#151)
 
     def set_bucket(self, bucket: str) -> None:
         self._bucket = bucket
@@ -924,10 +946,24 @@ def snapshot_from_row(row: dict[str, Any]) -> dict[str, Any]:
     """A log row as an Activity entry (/api/jobs)."""
     lib = (row.get("result") or {}).get("library_ids") or []
     stop = {"state": row["stop_state"], "reason": row.get("stop_reason") or None} if row.get("stop_state") else None
-    return {"id": row["id"], "kind": row["kind"], "status": stop_status(row["state"], stop), "stop": stop,
+    fwd = row.get("forward") or {}
+    status = stop_status(row["state"], stop)
+    if fwd and row["state"] == "completed" and fwd.get("copy") in ("failed", "copying"):
+        # made on the other node, the copy here failed (or an earlier run stopped while copying): never shown as
+        # done (#151); Retry copy is offered
+        status = "not_copied"
+        if fwd.get("copy") == "copying":
+            fwd = {**fwd, "copy": "failed", "copy_error": STALE_COPY}
+    return {"id": row["id"], "kind": row["kind"], "status": status, "stop": stop,
             "title": row.get("title") or "",
             "created_at": int(row.get("created_at") or 0), "progress": None, "session_id": row.get("session_id"),
             "library_id": lib[0] if lib else None, "error": row.get("error") or None, "earlier": True,
             "retryable": bool(row.get("retryable")) and row["state"] == "interrupted" and not row.get("retried_by"),
             "not_retryable_reason": row.get("not_retryable_reason") or None, "retried_by": row.get("retried_by"),
-            "node": row.get("node") or None}
+            "node": (fwd.get("peer") if fwd else None) or row.get("node") or None,
+            "forwarded": forward_view(fwd) if fwd else None}
+
+
+def forward_view(fwd: dict[str, Any]) -> dict[str, Any]:
+    """What Activity shows of a forwarded job: the node, its id there, limited (an older node), the copy state."""
+    return {k: fwd.get(k) for k in ("peer", "remote_id", "limited", "copy", "copy_error")}

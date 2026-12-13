@@ -79,3 +79,20 @@ one line that scrolls sideways; one Create mode at a time, Search and Tools togg
 build the same Create list from the node's capabilities (3D part included).
 
 Rules out: a new visual identity, a component framework, separate phone and desktop apps.
+
+## D8 · 2026-12-13 · Media jobs go to a GPU node only when the owner allows it
+
+Forwarding is off by default. The owner allows it per peer and per media kind (images, video, music, parts) in
+Settings → Network and devices: "always there" or "there, else here"; one node per kind, stored in the mesh config,
+owner-only to change. Nothing is forwarded silently (D4): the route line shows "On gpu-node", and when the allowed
+node is offline, refuses the token, runs an incompatible version or cannot make the kind, the request is refused
+with the preview's own words; it is made here only with "there, else here", and the answer says so.
+
+The entry node owns the record: one job id links the request, the chat, Activity and the library item. It submits
+to the peer's own media route with the peer's token (never its own or another peer's) and an Idempotency-Key
+derived from that id, polls the peer, mirrors phases and Stop, and copies the files into its own library (size
+caps, timeout, content type, sanitized names). A failed copy is "done on gpu-node, not copied" with Retry copy,
+never a success. After a restart it resumes polling instead of marking the job interrupted. A peer without job
+status (an older version) is "limited": only its existing media routes, labelled. On the GPU node a peer-scope
+token sees, stops and downloads only the jobs and library items it started (they record it as their origin), and
+a chat id it sends is ignored. Rules out automatic offloading and results that live only on the GPU node.

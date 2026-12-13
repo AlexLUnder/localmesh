@@ -399,6 +399,65 @@ export function peerCatalogueHtml(entry) {
     ${hint ? `<div class="hint">${escapeHtml(hint)}</div>` : ""}`;
 }
 
+// ---- Media forwarding (#151): which media kinds this node sends to a GPU node (owner only, off by default) ----
+const FORWARD_KINDS = [["images", () => t("Images")], ["video", () => t("Video")], ["music", () => t("Music")],
+  ["parts", () => t("3D part")]];
+
+/** A short stable hash of a name: ids stay unique when two names differ only in characters an id drops. */
+function nameHash(name) {
+  let h = 5381;
+  for (let i = 0; i < name.length; i++) h = ((h * 33) ^ name.charCodeAt(i)) >>> 0;
+  return h.toString(36);
+}
+
+/** The allow controls of one LocalMesh peer: one select per media kind (off / there / there, else here). */
+export function forwardControlsHtml(peerName, forward) {
+  if (!forward) return "";
+  const rules = forward.rules || {};
+  const disabled = forward.can_edit ? "" : " disabled";
+  const rows = FORWARD_KINDS.map(([kind, label]) => {
+    const rule = rules[kind];
+    const mine = rule && rule.peer === peerName ? rule.mode : "off";
+    const elsewhere = rule && rule.peer !== peerName ? rule.peer : "";
+    const id = `fwd-${kind}-${peerName.replace(/[^A-Za-z0-9_-]/g, "_")}-${nameHash(peerName)}`;
+    return `<div class="fwd-row">
+        <label for="${escapeHtml(id)}">${escapeHtml(label())}</label>
+        <select id="${escapeHtml(id)}" class="fwd-select" data-peer="${escapeHtml(peerName)}" data-kind="${kind}"${disabled}>
+          <option value="off"${mine === "off" ? " selected" : ""}>${escapeHtml(elsewhere ? t("Not here") : t("Off"))}</option>
+          <option value="on"${mine === "on" ? " selected" : ""}>${escapeHtml(t("Always there"))}</option>
+          <option value="prefer"${mine === "prefer" ? " selected" : ""}>${escapeHtml(t("There, else here"))}</option>
+        </select>
+      </div>`;
+  }).join("");
+  return `<details class="fwd-box"${Object.values(rules).some((r) => r.peer === peerName) ? " open" : ""}>
+      <summary>${escapeHtml(t("Send media jobs to this node"))}</summary>
+      <div class="hint">${escapeHtml(t("Off by default. Allowed jobs are made there and their files are copied back here; when it cannot be used the job is refused, unless you choose \"there, else here\"."))}</div>
+      ${forward.can_edit ? "" : `<div class="hint">${escapeHtml(t("Only the owner can change this."))}</div>`}
+      <div class="fwd-grid">${rows}</div>
+    </details>`;
+}
+
+/** Saves a changed select (PUT /api/mesh/forward), then `after()` redraws the list and the route line. */
+export function bindForwardControls(box, after) {
+  box.querySelectorAll(".fwd-select").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      sel.disabled = true;
+      try {
+        const res = await apiFetch("/api/mesh/forward", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ peer: sel.dataset.peer, kind: sel.dataset.kind, mode: sel.value }),
+        });
+        if (!res.ok) throw new Error(await errorMessage(res));
+        showToast(t("Saved"));
+      } catch (err) {
+        showToast(t("Could not save:") + " " + (err.message || err));
+      }
+      after();
+    });
+  });
+}
+
 /** This node's own capabilities, above the peers. */
 export function renderSelfCaps(el, self) {
   if (!el) return;

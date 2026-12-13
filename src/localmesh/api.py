@@ -865,11 +865,33 @@ def _scope_allows(scope: str, method: str, path: str) -> bool:
         return True  # the model APIs: every scope
     if scope == "api":  # the model APIs: OpenAI (/v1), the image worker (/flux), Ollama's chat endpoints, GPU leases
         return path.startswith("/flux/") or path in _OLLAMA_PATHS or path == "/api/gpu" or path.startswith("/api/gpu/leases")
-    if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs
-        return (method == "GET" and path in {"/api/system", "/api/diagnostics", "/api/tools/blender",
-                                             "/api/node/capabilities"}) or (
-            method == "POST" and path == "/api/tools/blender/run")
+    if scope == "peer":  # what another LocalMesh node calls: status, diagnostics, delegated Blender runs, and the
+        # media jobs it forwards here (#151): start them, follow them, stop them, fetch their files
+        return (method == "GET" and (path in {"/api/system", "/api/diagnostics", "/api/tools/blender",
+                                              "/api/node/capabilities"} or bool(_PEER_FORWARD_GET.match(path)))) or (
+            method == "POST" and (path == "/api/tools/blender/run" or bool(_PEER_FORWARD_POST.match(path))))
     return False
+
+
+#: what a peer-scope token may call for forwarded media jobs (#151): the status and the library files of the jobs
+#: it started (the routes check that: see request_origin), never the library's own pages (usage, lists)
+_PEER_FORWARD_GET = re.compile(r"^/api/(jobs/(image|video|music|part)/[\w-]{1,80}|library/(?!usage$)[\w-]{4,64}"
+                               r"(/files/[\w.-]{1,64})?)$", re.ASCII)
+
+#: who sent the request being handled when it is not the owner: "peer:<device id>" for a peer-scope device token
+#: (another node forwarding a media job here, #151). Jobs and library items it starts keep it; it sees only those.
+_REQUEST_ORIGIN: contextvars.ContextVar[str] = contextvars.ContextVar("localmesh_request_origin", default="")
+
+
+def request_origin() -> str:
+    return _REQUEST_ORIGIN.get()
+
+
+def origin_denied(owner: Any) -> bool:
+    """A request from another node asks for something it did not start (answered as not found)."""
+    caller = _REQUEST_ORIGIN.get()
+    return bool(caller) and str(owner or "") != caller
+_PEER_FORWARD_POST = re.compile(r"^/api/(music|cad/jobs|jobs/(image|video|music|part)/[\w-]{1,80}/cancel)$", re.ASCII)
 
 
 def is_request_authorized(request: Request, expected_token: Optional[str], devices=None) -> bool:
@@ -1458,6 +1480,7 @@ def create_app(
             if lan_responder is not None:
                 lan_responder.stop()
             state["pool"].close()
+            forwarder.close()
             job_log.close()  # this instance's jobs count as gone for the next start
 
     app = FastAPI(title="LocalMesh API & UI", version=__version__, lifespan=lifespan)
@@ -1490,6 +1513,12 @@ def create_app(
                 return JSONResponse(status_code=403, content={
                     "detail": f"The device token '{device.get('name')}' has scope '{device.get('scope')}', which does "
                               "not allow this. The owner can widen it: localmesh devices scope <id> --scope full"})
+            if device is not None and device.get("scope") == "peer":
+                mark = _REQUEST_ORIGIN.set(f"peer:{device.get('id')}")
+                try:
+                    return await call_next(request)
+                finally:
+                    _REQUEST_ORIGIN.reset(mark)
             return await call_next(request)
 
     def _require_admin(request: Request = None) -> None:
@@ -2456,6 +2485,9 @@ def create_app(
         "media_local": "Images, video, music and parts are made on this node.",
         "media_worker": "Images are made by the image worker on {peer}.",
         "on_device": "Runs in this browser, on your device.",
+        "media_forward": "Made on {peer} (allowed in Settings → Network and devices); the result is copied here.",
+        "media_forward_limited": "Made on {peer}, an older LocalMesh: progress and Stop are limited; the result "
+                                 "is copied here.",
     }
 
     def _peer_model_label(peer: MeshPeer, role: SpecialistRole) -> str:
@@ -2470,10 +2502,17 @@ def create_app(
         return role.value
 
     def _media_route(kind: str) -> dict[str, Any]:
+        fwd = forwarder.preview(kind)  # a rule for this kind (#151): made on the allowed GPU node, or refused
+        if fwd is not None and not fwd.get("fallback"):
+            return fwd
         caps = app.state.ctx.node_capabilities()  # routes_mesh sets it (GET /api/node/capabilities, cached)
         fn = (caps.get("functions") or {}).get({"image": "images", "part": "parts"}.get(kind, kind)) or {}
         out = {"where": "local", "node": _node_name(), "model": fn.get("model"), "reason": "media_local",
                "function_state": fn.get("state", "off"), "missing": fn.get("missing")}
+        if fwd is not None:  # "there, else here" and there cannot be used now: here, and the line says why
+            out.update(reason="media_forward_fallback", fallback=True, notice=fwd.get("notice"),
+                       forward_peer=fwd.get("forward_peer"), node_state=fwd.get("node_state"))
+            return out
         worker = app.state.ctx.images
         if kind == "image" and worker is not None:
             # the image worker may be another computer (serve --image-worker http://gpu-box:8100): name it
@@ -2529,7 +2568,7 @@ def create_app(
                 if last["where"] == "peer":
                     out["node_state"] = peer_catalogue.state_of(str(last["node"]))
         why = _ROUTE_WHY.get(out.get("reason") or "", "")
-        out["message"] = out["refusal"] or why.format(peer=out.get("node") or "")
+        out["message"] = out["refusal"] or out.get("notice") or why.format(peer=out.get("node") or "")
         return out
 
     def _forced_refusal(req: StreamRunRequest) -> Optional[str]:
@@ -3713,6 +3752,17 @@ def create_app(
         scope = hashlib.sha256(tok.strip().encode()).hexdigest()[:12] if tok.strip() else "local"
         return f"c:{scope}:{key}"
 
+    def _drop_session(req: Any, request: Optional[Request]) -> None:
+        """A request from another node never names a chat of this one (#151): its session_id is ignored."""
+        from localmesh.mesh.forward import is_hop
+
+        if not (_REQUEST_ORIGIN.get() or is_hop(request)):
+            return
+        if isinstance(getattr(req, "model_extra", None), dict):
+            req.model_extra.pop("session_id", None)
+        if getattr(req, "session_id", None) is not None:
+            req.session_id = None
+
     def _body_hash(req: Any) -> str:
         """The request a key was first used for (without the key itself): the same key with another body is refused."""
         import hashlib
@@ -3736,6 +3786,39 @@ def create_app(
             raise HTTPException(status_code=422, detail="This Idempotency-Key was already used for a different request.")
         return job_id if job_log.get(job_id) is not None else None
 
+    #: keys whose first submit is still starting its job: (kind, key) -> hash of its request. Held only in
+    #: memory (one LocalMesh per job log): a crash mid-start leaves no reservation behind
+    idem_pending: dict[tuple[str, str], str] = {}
+
+    def _idem_reserve(kind: str, key: str, body_hash: str, wait_s: float = 120.0) -> Optional[str]:
+        """The job an earlier submit with this key started, or None once this submit holds the key. The lock is
+        held only to check and reserve the key, never while a job starts (that may ask another node, #151): a
+        second submit with the same key waits for the first to settle; other keys go on."""
+        deadline = time.monotonic() + wait_s
+        while True:
+            with idem_lock:
+                pending = idem_pending.get((kind, key))
+                if pending is None:
+                    prev = _key_conflict(kind, key, body_hash)
+                    if prev is not None:
+                        return prev
+                    idem_pending[(kind, key)] = body_hash
+                    return None
+                if pending and body_hash and pending != body_hash:
+                    raise HTTPException(status_code=422,
+                                        detail="This Idempotency-Key was already used for a different request.")
+            if time.monotonic() > deadline:
+                raise HTTPException(status_code=409, detail="A request with this Idempotency-Key is still starting: "
+                                                            "try again in a moment.")
+            time.sleep(0.05)
+
+    def _idem_settle(kind: str, key: str, job_id: Optional[str], body_hash: str = "") -> None:
+        """The reserved key now names the job it started (or is let go: nothing was started)."""
+        with idem_lock:
+            if job_id:
+                job_log.claim_key(kind, key, job_id, body_hash)
+            idem_pending.pop((kind, key), None)
+
     def _idempotent(kind: str, key: Optional[str], lookup: Callable[[str], Any], create: Callable[[], Any],
                     body_hash: str = "") -> Any:
         """`create()` once per key: a second submit with the key (double tap, reconnect, Retry pressed twice) gets
@@ -3743,13 +3826,16 @@ def create_app(
         key go. The snapshot is read after the lock (it may ask a worker for its progress)."""
         if not key:
             return create()
-        with idem_lock:
-            prev = _key_conflict(kind, key, body_hash)
-            if prev is None:
+        prev = _idem_reserve(kind, key, body_hash)
+        if prev is None:
+            job_id: Optional[str] = None
+            try:
                 res = create()
                 if isinstance(res, dict) and res.get("id"):
-                    job_log.claim_key(kind, key, str(res["id"]), body_hash)
+                    job_id = str(res["id"])
                 return res
+            finally:
+                _idem_settle(kind, key, job_id, body_hash)
         old = lookup(prev)
         if isinstance(old, dict):
             return {**old, "idempotent_replay": True}
@@ -3783,12 +3869,15 @@ def create_app(
                    not_retryable_reason: str = "", title: Optional[str] = None, bucket: str = "") -> "LoggedJob":
         """A new job, written to the job log now and on each state change (the dict keeps its shape). `bucket`:
         its parameters as estimates compare them (same kind and bucket = comparable durations)."""
+        origin = _REQUEST_ORIGIN.get() or None  # started by another node: only it may follow it (#151)
         job_log.create(str(job["id"]), kind, state=_job_state(kind, job.get("status")),
                        title=(title if title is not None else str(job.get("title") or job.get("prompt") or ""))[:120],
                        session_id=job.get("session_id"), request=request, retryable=retryable and bool(request),
-                       not_retryable_reason=not_retryable_reason, created_at=job.get("created_at"), bucket=bucket)
+                       not_retryable_reason=not_retryable_reason, created_at=job.get("created_at"), bucket=bucket,
+                       origin=origin)
         logged = LoggedJob(job, log=job_log, kind=kind)
         logged._bucket = bucket
+        logged._origin = origin
         return logged
 
     import inspect as _inspect
@@ -3866,7 +3955,7 @@ def create_app(
                 phase("save", "")
             # kept in the library under the job's id: the clip outlives a restart and the job list
             stored = _library_add("video", job["prompt"], {"video.mp4": data}, item_id=job["id"],
-                                  session_id=job.get("session_id"),
+                                  session_id=job.get("session_id"), origin=getattr(job, "_origin", None),
                                   extra={"seconds": job["seconds"], "size": job["size"]})
             if stored is None:  # library unavailable: the old place
                 video_dir.mkdir(parents=True, exist_ok=True)
@@ -3904,12 +3993,22 @@ def create_app(
     def _music_tenant():
         return gov.tenants.get("music") if gov is not None else None
 
+    # -- media jobs forwarded to an allowed GPU node (#151, D8; see mesh/forward.py) ----------------------
+    from localmesh.mesh.forward import MediaForwarder
+
+    def _save_mesh_rules() -> None:
+        mesh_coord.save_state(mesh_state_path)
+
+    forwarder = MediaForwarder(coord=mesh_coord, catalogue=peer_catalogue, job_log=job_log, library=library,
+                               store_getter=lambda: app.state.ctx.store, save_rules=_save_mesh_rules,
+                               node_name=_node_name)
+
     # route groups kept in their own modules; registered last, when every helper they use exists
     from types import SimpleNamespace as _NS
 
     from localmesh import routes_media, routes_mesh, routes_ollama, routes_openai, routes_music, routes_tools, routes_voice
 
-    _ctx = _NS(**locals())
+    _ctx = _NS(**locals(), request_origin=request_origin, origin_denied=origin_denied)
     app.state.ctx = _ctx  # the shared helpers of the route modules (tests swap services on it)
     routes_ollama.register(app, _ctx)
     routes_tools.register(app, _ctx)
@@ -3918,5 +4017,7 @@ def create_app(
     routes_media.register(app, _ctx)
     routes_voice.register(app, _ctx)
     routes_music.register(app, _ctx)
+    # forwarded jobs a stopped LocalMesh left running: their node still renders them, so they are followed again
+    forwarder.resume(list(job_log.last_reconcile.get("forwarded") or []))
 
     return app
