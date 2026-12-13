@@ -25,6 +25,7 @@ tested with fakes and the real services live in their own classes below.
 
 from __future__ import annotations
 
+import logging
 import secrets
 import shlex
 import subprocess
@@ -32,11 +33,13 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from typing import Callable, Iterator, Optional, Protocol
+from typing import Any, Callable, Iterator, Optional, Protocol
 
 import httpx
 
 from localmesh.runtime.probe import probe_timeout
+
+_log = logging.getLogger("localmesh.gpu")
 
 
 class Tenant(Protocol):
@@ -191,19 +194,24 @@ class GpuGovernor:
     # -- leases --------------------------------------------------------------------------------
     @contextmanager
     def lease(self, name: str, *, cancel: Optional[threading.Event] = None, timeout_s: Optional[float] = None,
-              notify: Optional[Callable[[str], None]] = None) -> Iterator[None]:
-        self.acquire(name, cancel=cancel, timeout_s=timeout_s, notify=notify)
+              notify: Optional[Callable[[str], None]] = None,
+              on_phase: Optional[Callable[[str, str], None]] = None) -> Iterator[None]:
+        self.acquire(name, cancel=cancel, timeout_s=timeout_s, notify=notify, on_phase=on_phase)
         try:
             yield
         finally:
             self.release(name)
 
     def acquire(self, name: str, *, cancel: Optional[threading.Event] = None, timeout_s: Optional[float] = None,
-                notify: Optional[Callable[[str], None]] = None) -> None:
+                notify: Optional[Callable[[str], None]] = None,
+                on_phase: Optional[Callable[[str, str], None]] = None) -> None:
+        """Take the card for `name`. `on_phase(phase, detail)` hears the timed phases: "queue" (with what the
+        lease waits for, again when that changes), "gpu_switch" (the holder gives the card back) and "load"."""
         if name not in self.tenants:
             raise KeyError(f"unknown GPU tenant '{name}'")
         deadline = None if timeout_s is None else self.clock() + timeout_s
         told = False
+        said = ""  # the last wait reason on_phase heard
         with self._cv:
             self.waiting[name] += 1
         try:
@@ -219,20 +227,50 @@ class GpuGovernor:
                             self.active[name] += 1
                             self.last_used[name] = self.clock()
                             return
-                        if self.switching is None and self.holder != name and self._may_switch_to(name) \
-                                and not self._holder_busy_unlocked():
-                            switch_from = self.holder
-                            self.switching = (switch_from or "", name)
-                            break
+                        holder_busy: Optional[bool] = None  # probed only when the switch hinges on it
+                        if self.switching is None and self.holder != name and self._may_switch_to(name):
+                            holder_busy = self._holder_busy_unlocked()
+                            if not holder_busy:
+                                switch_from = self.holder
+                                self.switching = (switch_from or "", name)
+                                break
                         if notify is not None and not told:
                             told = True
                             notify(f"waiting for the GPU ({self.holder or 'nobody'} has it)")
+                        if on_phase is not None:
+                            reason = self._wait_reason(name, holder_busy)
+                            if reason != said:
+                                said = reason
+                                # never call out with the lock held: the hook writes to the job log
+                                self._cv.release()
+                                try:
+                                    _tell(on_phase, "queue", reason)
+                                finally:
+                                    self._cv.acquire()
+                                continue  # the state may have changed meanwhile: look again before waiting
                         self._cv.wait(1.0)
-                self._switch(switch_from, name, notify)
+                self._switch(switch_from, name, notify, on_phase)
         finally:
             with self._cv:
                 self.waiting[name] -= 1
                 self._cv.notify_all()
+
+    def _wait_reason(self, name: str, holder_busy: Optional[bool] = None) -> str:
+        """What a lease for `name` waits for, in words (called with the lock held). `holder_busy`: what the
+        acquire loop learnt from the holder this round (None: it did not ask); never probed here, under the lock."""
+        foreign = self.foreign_lock()
+        if foreign:
+            return f"another program holds the GPU lock ({foreign})"
+        if self.switching is not None:
+            return f"the GPU is switching from {self.switching[0] or 'nobody'} to {self.switching[1]}"
+        holder = self.holder
+        if holder == name:
+            return f"{name} lets the others take a turn first"
+        if holder is not None and holder_busy:
+            return f"{holder} is working on the GPU"
+        if holder is not None:
+            return f"{holder} has the GPU for its minimum turn"
+        return "waiting for the GPU"
 
     def _holder_busy_unlocked(self) -> bool:
         holder = self.holder
@@ -249,7 +287,8 @@ class GpuGovernor:
             self.last_used[name] = self.clock()
             self._cv.notify_all()
 
-    def _switch(self, frm: Optional[str], to: str, notify: Optional[Callable[[str], None]] = None) -> None:
+    def _switch(self, frm: Optional[str], to: str, notify: Optional[Callable[[str], None]] = None,
+                on_phase: Optional[Callable[[str, str], None]] = None) -> None:
         """Runs without the lock; `self.switching` keeps everybody else out."""
         t0 = self.clock()
         ok = False
@@ -257,10 +296,14 @@ class GpuGovernor:
             if notify is not None:
                 notify(f"switching the GPU from {frm or 'nobody'} to {to}")
             self.log(f"switch {frm or '-'} -> {to}")
+            if on_phase is not None:
+                _tell(on_phase, "gpu_switch", f"{frm or 'nobody'} → {to}")
             if frm:
                 self.tenants[frm].release()
             if self.janitor is not None:
                 self.janitor.free(everything=True)
+            if on_phase is not None:
+                _tell(on_phase, "load", to)
             self.tenants[to].prepare()
             ok = True
         finally:
@@ -732,6 +775,44 @@ class FluxTenant:
         return None  # the worker loads FLUX on its first /generate
 
 
+def _tell(on_phase: Optional[Callable[[str, str], None]], phase: str, detail: str) -> None:
+    """A timed phase for whoever listens: timing a job never fails it or the GPU's bookkeeping."""
+    if on_phase is None:
+        return
+    try:
+        on_phase(phase, detail)
+    except Exception as exc:  # pragma: no cover - a hook that broke
+        _log.debug("phase hook failed (%s): %s", phase, exc)
+
+
+def _post_timed(url: str, body: dict, timeout_s: float,
+                on_phase: Optional[Callable[[str, str], None]] = None) -> httpx.Response:
+    """POST and read the answer, telling `on_phase` when a finished file starts coming (generation over,
+    transfer on). An error answer is no transfer: the phase stays "generate" until the caller fails the job."""
+    if on_phase is None:  # nobody times the phases: one plain request
+        return httpx.post(url, json=body, timeout=timeout_s)
+    with httpx.stream("POST", url, json=body, timeout=timeout_s) as r:
+        if r.status_code == 200:
+            _tell(on_phase, "transfer", "")
+        r.read()
+    return r
+
+
+@contextmanager
+def _turn(lock: Any, on_phase: Optional[Callable[[str, str], None]], what: str) -> Iterator[None]:
+    """The worker's render turn; with `on_phase`, waiting for it is "queue" and "generate" starts once held."""
+    if on_phase is not None and not lock.acquire(blocking=False):
+        _tell(on_phase, "queue", f"another {what} is rendering on the worker")
+        lock.acquire()
+    elif on_phase is None:
+        lock.acquire()
+    try:
+        _tell(on_phase, "generate", "")
+        yield
+    finally:
+        lock.release()
+
+
 class VideoTenant:
     """LocalMesh's video worker (runtime/video_worker.py in its own Python environment): started when it gets
     the card, closed when it gives it back, so the VRAM is free for the others. MusicTenant reuses all of it."""
@@ -853,19 +934,21 @@ class VideoTenant:
         except (OSError, AttributeError):
             return ""
 
-    def generate(self, body: dict, timeout_s: float = 3600.0) -> bytes:
+    def generate(self, body: dict, timeout_s: float = 3600.0,
+                 on_phase: Optional[Callable[[str, str], None]] = None) -> bytes:
         """One clip. Clips asked together take turns: the worker renders one at a time (a second one got
-        "HTTP 409: a clip is already rendering" and failed), and the video lease lets them in together."""
-        with self._render_turn:
-            return self._generate(body, timeout_s)
+        "HTTP 409: a clip is already rendering" and failed), and the video lease lets them in together.
+        `on_phase("transfer", "")` when the worker starts sending the finished clip."""
+        with _turn(self._render_turn, on_phase, "clip"):
+            return self._generate(body, timeout_s, on_phase)
 
-    def _generate(self, body: dict, timeout_s: float) -> bytes:
+    def _generate(self, body: dict, timeout_s: float, on_phase: Optional[Callable[[str, str], None]] = None) -> bytes:
         if self.proc is not None and self.proc.poll() is not None:
             # the worker restarted itself after running out of memory (see video_worker): start a fresh one
             self.proc = None
             self.prepare()
         try:
-            r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
+            r = _post_timed(f"{self.url}/generate", body, timeout_s, on_phase)
         except httpx.HTTPError as exc:
             raise RuntimeError(f"the {self.what} worker stopped while rendering ({exc}); its log ends with: "
                                f"{self.log_tail(600)}") from exc
@@ -915,14 +998,16 @@ class MusicTenant(VideoTenant):
 
         return Path(self.model_dir).parent / "music-worker.log"
 
-    def generate_song(self, body: dict, timeout_s: float = 1800.0) -> tuple[bytes, str]:
-        """One song: (audio bytes, media type)."""
-        with self._render_turn:
+    def generate_song(self, body: dict, timeout_s: float = 1800.0,
+                      on_phase: Optional[Callable[[str, str], None]] = None) -> tuple[bytes, str]:
+        """One song: (audio bytes, media type). `on_phase` hears "queue" while another song renders, "generate"
+        once this one has the worker, "transfer" when the worker starts sending it."""
+        with _turn(self._render_turn, on_phase, "song"):
             if self.proc is not None and self.proc.poll() is not None:
                 self.proc = None
                 self.prepare()
             try:
-                r = httpx.post(f"{self.url}/generate", json=body, timeout=timeout_s)
+                r = _post_timed(f"{self.url}/generate", body, timeout_s, on_phase)
             except httpx.HTTPError as exc:
                 raise RuntimeError(f"the music worker stopped while composing ({exc}); its log ends with: "
                                    f"{self.log_tail(600)}") from exc

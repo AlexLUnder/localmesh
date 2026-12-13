@@ -17,6 +17,7 @@ from localmesh.runtime.media import MediaError, evict_finished, fit_size, parse_
 from localmesh.storage.jobs import kind_status
 from typing import Any, Optional
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
+from localmesh.storage.jobs import LoggedJob
 
 
 #: how long a resubmitted image request waits for the first one before answering "still running"
@@ -219,7 +220,8 @@ def register(app, ctx) -> None:
                   "session_id": job["session_id"]}
         if isinstance(negative, str) and negative.strip():
             stored["negative_prompt"] = negative.strip()[:2000]
-        job = ctx._track_job("video", job, stored, retryable=not req.input_reference_base64,
+        job = ctx._track_job("video", job, stored, bucket=f"{width}x{height}/{secs}s/{steps}steps",
+                             retryable=not req.input_reference_base64,
                              not_retryable_reason="The first image is not kept: start it again from the chat."
                              if req.input_reference_base64 else "")
         if not ctx._in_retry():  # a retry: the request is already in its chat
@@ -301,7 +303,8 @@ def register(app, ctx) -> None:
         # what Retry sends again after a restart (reference images are not kept: no Retry for those)
         stored = {"prompt": req.prompt, "n": req.n, "size": req.size, "quality": req.quality, "seed": req.seed,
                   "steps": req.steps, "guidance_scale": req.guidance_scale, "session_id": session_id}
-        job = ctx._track_job("image", job, stored, retryable=not req.reference_images_base64,
+        job = ctx._track_job("image", job, stored, bucket=f"{width}x{height}/{steps}steps/n{req.n}",
+                             retryable=not req.reference_images_base64,
                              not_retryable_reason="The reference images are not kept: start it again from the chat."
                              if req.reference_images_base64 else "")
         ctx.image_jobs[job["id"]] = job
@@ -320,12 +323,17 @@ def register(app, ctx) -> None:
             if job["_cancel"].is_set():  # Stop in Activity: the images already made stay
                 job["status"] = "cancelled"
                 break
+            phase = job.phase if isinstance(job, LoggedJob) else None
             try:
-                with ctx._flux_lease(job["_cancel"]):
+                with ctx._flux_lease(job["_cancel"], phase):
+                    timed = ctx._with_phases(ctx.images.generate, phase)
+                    if phase is not None and not timed:  # a worker that does not time itself: generate starts now
+                        phase("generate", "")
                     out = ctx.images.generate(req.prompt, width=width, height=height, steps=steps,
                                           guidance=req.guidance_scale if req.guidance_scale is not None else 3.5,
                                           seed=None if req.seed is None else req.seed + i,
-                                          references_b64=req.reference_images_base64)
+                                          references_b64=req.reference_images_base64,
+                                          **timed)
             except ctx._gg.GpuBusy as exc:
                 if job["_cancel"].is_set():
                     job["status"] = "cancelled"
@@ -346,6 +354,8 @@ def register(app, ctx) -> None:
             ctx._record_media("flux", "image", t0, wait_ms=max(0.0, out["waited_s"]) * 1000)
             b64 = base64.b64encode(out["png"]).decode("ascii")
             item: dict[str, Any] = {"revised_prompt": None}
+            if phase is not None:
+                phase("save", "")
             stored = ctx._library_add("image", req.prompt, {"image.png": out["png"]}, session_id=session_id,
                                   extra={"width": width, "height": height, "steps": steps})
             if stored is not None:

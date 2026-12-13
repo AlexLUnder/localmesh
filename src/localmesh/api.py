@@ -3083,11 +3083,11 @@ def create_app(
 
     from contextlib import nullcontext as _nullcontext
 
-    def _flux_lease(cancel: Optional[threading.Event] = None):
+    def _flux_lease(cancel: Optional[threading.Event] = None, on_phase: Optional[Callable[[str, str], None]] = None):
         """With the governor the image worker renders only in a flux turn LocalMesh prepared. `cancel` stops the
-        wait for that turn (Stop in Activity)."""
+        wait for that turn (Stop in Activity); `on_phase` hears the queue, the GPU switch and the model load."""
         if gov is not None and "flux" in gov.tenants:
-            return gov.lease("flux", timeout_s=900, cancel=cancel)
+            return gov.lease("flux", timeout_s=900, cancel=cancel, on_phase=on_phase)
         return _nullcontext()
 
 
@@ -3235,13 +3235,25 @@ def create_app(
         return {"status": stop.get("state") or "stop_requested", "kind": kind, "id": job_id, "stop": stop or None}
 
     def _track_job(kind: str, job: dict, request: Optional[dict] = None, *, retryable: bool = True,
-                   not_retryable_reason: str = "", title: Optional[str] = None) -> "LoggedJob":
-        """A new job, written to the job log now and on each state change (the dict keeps its shape)."""
-        job_log.create(str(job["id"]), kind, state=_job_state(kind, job.get("status")), phase=str(job.get("status") or ""),
+                   not_retryable_reason: str = "", title: Optional[str] = None, bucket: str = "") -> "LoggedJob":
+        """A new job, written to the job log now and on each state change (the dict keeps its shape). `bucket`:
+        its parameters as estimates compare them (same kind and bucket = comparable durations)."""
+        job_log.create(str(job["id"]), kind, state=_job_state(kind, job.get("status")),
                        title=(title if title is not None else str(job.get("title") or job.get("prompt") or ""))[:120],
                        session_id=job.get("session_id"), request=request, retryable=retryable and bool(request),
-                       not_retryable_reason=not_retryable_reason, created_at=job.get("created_at"))
-        return LoggedJob(job, log=job_log, kind=kind)
+                       not_retryable_reason=not_retryable_reason, created_at=job.get("created_at"), bucket=bucket)
+        logged = LoggedJob(job, log=job_log, kind=kind)
+        logged._bucket = bucket
+        return logged
+
+    import inspect as _inspect
+
+    def _with_phases(fn: Callable[..., Any], on_phase: Optional[Callable[[str, str], None]]) -> dict:
+        """{"on_phase": on_phase} when `fn` takes it (the real workers), else {} (older or test doubles)."""
+        try:
+            return {"on_phase": on_phase} if on_phase is not None and "on_phase" in _inspect.signature(fn).parameters else {}
+        except (TypeError, ValueError):
+            return {}
 
     def _startup_sweep() -> None:
         """Leftovers of earlier runs: agent workspaces (up to 200 MB each) and CAD folders nobody can reach any more."""
@@ -3276,6 +3288,9 @@ def create_app(
 
     def _video_snapshot(job: dict) -> dict:
         out = {k: v for k, v in job.items() if not k.startswith("_")}
+        if isinstance(job, LoggedJob):  # the chat card says what the queue waits for
+            view = job.phases_view()
+            out["phase"], out["phase_detail"] = view["phase"], view["phase_detail"]
         if job["status"] == "in_progress" and job.get("_rendering"):
             vt = _video_tenant()
             try:
@@ -3290,14 +3305,20 @@ def create_app(
         try:
             job["status"] = "in_progress"
             cancel = job.setdefault("_cancel", threading.Event())
-            with gov.lease("video", timeout_s=3600, cancel=cancel):
+            phase = job.phase if isinstance(job, LoggedJob) else None
+            with gov.lease("video", timeout_s=3600, cancel=cancel, on_phase=phase):
                 if cancel.is_set():
                     raise _gg.GpuBusy("cancelled")
                 job["_rendering"] = True
                 job_log.set_worker(job["id"], getattr(getattr(vt, "proc", None), "pid", None))  # LocalMesh started it
-                data = vt.generate(body)
+                timed = _with_phases(vt.generate, phase)
+                if phase is not None and not timed:  # a worker that does not time itself: generate starts now
+                    phase("generate", "")
+                data = vt.generate(body, **timed)
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")  # stopped while rendering: the partial clip is dropped
+            if phase is not None:
+                phase("save", "")
             # kept in the library under the job's id: the clip outlives a restart and the job list
             stored = _library_add("video", job["prompt"], {"video.mp4": data}, item_id=job["id"],
                                   session_id=job.get("session_id"),

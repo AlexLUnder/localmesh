@@ -38,7 +38,7 @@ from typing import Any, Callable, Iterable, Optional
 _log = logging.getLogger("localmesh.jobs")
 
 #: PRAGMA user_version of jobs.db; each version only adds tables or columns
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 #: states that need a live worker; the others are over
 ACTIVE_STATES = frozenset({"queued", "running"})
@@ -55,6 +55,16 @@ STOP_CONFIRM_DEFAULT_S = 120.0
 STOP_NO_CONFIRMATION = "No confirmation from the worker after {s} s: the job is still running."
 STOP_TOO_LATE = "The job finished before it could stop."
 STOP_ERROR_FIRST = "The job ended with an error before it could stop."
+
+#: the timed phases of a job (#147), in their usual order
+PHASES = ("prompt", "queue", "gpu_switch", "load", "generate", "transfer", "save")
+#: an estimate needs at least this many measured runs of the same kind and parameters bucket
+ESTIMATE_MIN_RUNS = 3
+#: the newest runs an estimate is drawn from
+ESTIMATE_WINDOW = 20
+#: phases an estimate leaves out: the queue depends on the other jobs, the GPU switch and the model load on what
+#: ran before (a warm run has neither)
+ESTIMATE_LEFT_OUT = ("queue", "gpu_switch", "load")
 
 INTERRUPTED_ERROR = "LocalMesh stopped while this job was running (a restart or a crash)."
 
@@ -355,6 +365,23 @@ class JobLog:
                 for col in ("stop_state", "stop_reason"):
                     if col not in cols:
                         conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
+            if version < 3:
+                # timed phases (#147): one row per phase of a job, and the parameters bucket estimates compare
+                conn.execute(
+                    """CREATE TABLE IF NOT EXISTS job_phases (
+                        job_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        phase TEXT NOT NULL,
+                        detail TEXT NOT NULL DEFAULT '',
+                        started_at REAL NOT NULL,
+                        ended_at REAL,
+                        duration_s REAL,
+                        PRIMARY KEY (job_id, seq)
+                    )""")
+                cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
+                if "bucket" not in cols:
+                    conn.execute("ALTER TABLE jobs ADD COLUMN bucket TEXT NOT NULL DEFAULT ''")
+                conn.execute("CREATE INDEX IF NOT EXISTS jobs_bucket ON jobs (kind, bucket, state)")
             if version < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -377,25 +404,25 @@ class JobLog:
     # -- writing -------------------------------------------------------------------------------
     def create(self, job_id: str, kind: str, *, state: str = "queued", phase: str = "", title: str = "",
                session_id: Optional[str] = None, request: Optional[dict] = None, retryable: bool = False,
-               not_retryable_reason: str = "", created_at: Optional[float] = None) -> None:
+               not_retryable_reason: str = "", created_at: Optional[float] = None, bucket: str = "") -> None:
         """A new job of this instance."""
         if self.closed:
             return
         now = self.clock()
         self._write(
             """INSERT OR REPLACE INTO jobs (id, kind, state, phase, node, title, session_id, request, retryable,
-               not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               not_retryable_reason, created_at, updated_at, owner_pid, owner_started, owner_instance, bucket)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (job_id, kind, state, phase, self.node, (title or "")[:200], session_id,
              json.dumps(request or {}, ensure_ascii=False, default=str), int(bool(retryable)), not_retryable_reason,
-             float(created_at or now), now, self.pid, self.started, self.instance))
+             float(created_at or now), now, self.pid, self.started, self.instance, bucket))
 
     def update(self, job_id: str, **fields: Any) -> None:
         """Changed fields of a job (state, phase, title, error, result, worker_pid, ...)."""
         if self.closed or not fields:
             return
         cols = {"state", "phase", "title", "error", "result", "worker_pid", "worker_started", "retried_by",
-                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason"}
+                "retry_of", "finished_at", "session_id", "stop_state", "stop_reason", "bucket"}
         sets, args = [], []
         for k, v in fields.items():
             if k not in cols:
@@ -444,6 +471,60 @@ class JobLog:
     def link_retry(self, old_id: str, new_id: str) -> None:
         self.update(old_id, retried_by=new_id)
         self.update(new_id, retry_of=old_id)
+
+    # -- timed phases ---------------------------------------------------------------------------
+    def phase_start(self, job_id: str, phase: str, detail: str, at: float, seq: int) -> None:
+        """Phase `seq` of a job begins (the caller closed the previous one)."""
+        if self.closed:
+            return
+        self._write("INSERT OR REPLACE INTO job_phases (job_id, seq, phase, detail, started_at) VALUES (?, ?, ?, ?, ?)",
+                    (job_id, seq, phase, (detail or "")[:300], at))
+        self._write("UPDATE jobs SET phase = ?, updated_at = ? WHERE id = ?", (phase, at, job_id))
+
+    def phase_detail(self, job_id: str, seq: int, detail: str) -> None:
+        """What a running phase waits for changed (e.g. the GPU's holder)."""
+        if not self.closed:
+            self._write("UPDATE job_phases SET detail = ? WHERE job_id = ? AND seq = ?", ((detail or "")[:300], job_id, seq))
+
+    def phase_end(self, job_id: str, seq: int, at: float, duration_s: Optional[float] = None) -> None:
+        """Phase `seq` ended at `at`; `duration_s` measured on a monotonic clock (a wall-clock step does not
+        change it), else the difference of the wall times."""
+        if self.closed:
+            return
+        if duration_s is None:
+            self._write("UPDATE job_phases SET ended_at = ?, duration_s = ROUND(? - started_at, 3) "
+                        "WHERE job_id = ? AND seq = ? AND ended_at IS NULL", (at, at, job_id, seq))
+        else:
+            self._write("UPDATE job_phases SET ended_at = ?, duration_s = ? WHERE job_id = ? AND seq = ? AND ended_at IS NULL",
+                        (at, round(max(0.0, duration_s), 3), job_id, seq))
+
+    def phases(self, job_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._exec("SELECT phase, detail, started_at, ended_at, duration_s FROM job_phases "
+                                            "WHERE job_id = ? ORDER BY seq", (job_id,))]
+
+    def estimate(self, kind: str, bucket: str) -> Optional[dict[str, Any]]:
+        """How long a job of this kind and parameters bucket usually takes once its model is on the GPU, from the
+        newest completed runs whose phases were all measured (no phase missing, none left open). The queue depends
+        on the others and the GPU switch and model load on what ran before (a warm run has neither), so all three
+        are left out. None with fewer than ESTIMATE_MIN_RUNS such runs: no number is ever made up."""
+        if not bucket:
+            return None
+        rows = self._exec(
+            f"""SELECT j.id, SUM(CASE WHEN p.phase NOT IN ({",".join("?" * len(ESTIMATE_LEFT_OUT))})
+                                     THEN p.duration_s ELSE 0 END) AS active_s,
+                      SUM(CASE WHEN p.ended_at IS NULL THEN 1 ELSE 0 END) AS open_phases, COUNT(p.seq) AS n
+               FROM jobs j JOIN job_phases p ON p.job_id = j.id
+               WHERE j.kind = ? AND j.bucket = ? AND j.state = 'completed' AND j.stop_state = ''
+               GROUP BY j.id HAVING COUNT(p.seq) = MAX(p.seq) + 1
+               ORDER BY j.created_at DESC LIMIT ?""", (*ESTIMATE_LEFT_OUT, kind, bucket, ESTIMATE_WINDOW))
+        runs = sorted(float(r["active_s"]) for r in rows if r["n"] and not r["open_phases"] and (r["active_s"] or 0) > 0)
+        if len(runs) < ESTIMATE_MIN_RUNS:
+            return None
+        if len(runs) >= 10:  # enough runs: the middle 80 %, so one odd run does not widen the interval
+            lo, hi = runs[int(len(runs) * 0.1)], runs[min(len(runs) - 1, int(round(len(runs) * 0.9)) - 1)]
+        else:
+            lo, hi = runs[0], runs[-1]
+        return {"low_s": round(lo), "high_s": round(hi), "runs": len(runs), "without": list(ESTIMATE_LEFT_OUT)}
 
     # -- resubmit keys --------------------------------------------------------------------------
     def key_job(self, kind: str, key: str) -> Optional[tuple[str, str]]:
@@ -578,6 +659,7 @@ class JobLog:
         self._exec(f"DELETE FROM jobs WHERE state IN ({marks}) AND created_at < ?", (*states, cutoff))
         self._exec(f"DELETE FROM jobs WHERE state IN ({marks}) AND id NOT IN "
                    "(SELECT id FROM jobs ORDER BY created_at DESC LIMIT ?)", (*states, KEEP_ROWS))
+        self._exec("DELETE FROM job_phases WHERE job_id NOT IN (SELECT id FROM jobs)")  # their job is gone
 
 
 #: keys of a job dict whose change is written through
@@ -628,6 +710,68 @@ def _error_text(err: Any) -> str:
 
 
 _GUARD = threading.Lock()
+
+
+class PhaseClock:
+    """The timed phases of one job: each start closes the previous phase; durations go to the job log."""
+
+    def __init__(self, log: Optional[JobLog], job_id: str, *, clock: Callable[[], float] = time.time,
+                 mono: Callable[[], float] = time.monotonic) -> None:
+        self.log = log
+        self.job_id = job_id
+        self.clock = clock  # wall time: when a phase began, as Activity shows it
+        self.mono = mono  # durations: a clock step (NTP, a sleeping laptop) does not stretch or shrink them
+        self.items: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def start(self, phase: str, detail: str = "") -> None:
+        with self._lock:
+            cur = self.items[-1] if self.items else None
+            if cur is not None and "ended_at" not in cur and cur["phase"] == phase:
+                if cur.get("detail") != detail:  # same phase, waiting for something else now
+                    cur["detail"] = detail
+                    self._tell(lambda log: log.phase_detail(self.job_id, len(self.items) - 1, detail))
+                return
+            now = self.clock()
+            self._close(now)
+            self.items.append({"phase": phase, "detail": detail, "started_at": now, "_t0": self.mono()})
+            self._tell(lambda log: log.phase_start(self.job_id, phase, detail, now, len(self.items) - 1))
+
+    def _tell(self, write: Callable[[JobLog], None]) -> None:
+        """A write to the job log: timing a job never fails the job."""
+        if self.log is None:
+            return
+        try:
+            write(self.log)
+        except Exception as exc:  # pragma: no cover - a full disk, a closed database
+            _log.debug("job phase not recorded for %s: %s", self.job_id, exc)
+
+    def end(self) -> None:
+        with self._lock:
+            self._close(self.clock())
+
+    def _close(self, now: float) -> None:
+        cur = self.items[-1] if self.items else None
+        if cur is not None and "ended_at" not in cur:
+            cur["ended_at"] = now
+            cur["duration_s"] = round(max(0.0, self.mono() - cur["_t0"]), 3)
+            self._tell(lambda log: log.phase_end(self.job_id, len(self.items) - 1, now, cur["duration_s"]))
+
+    def view(self, *, started_at: Optional[float] = None) -> dict[str, Any]:
+        """For Activity: the current phase, what it waits for, seconds in it and in the job, and each phase's time."""
+        now, mono = self.clock(), self.mono()
+        with self._lock:
+            items = [dict(x) for x in self.items]
+        cur = items[-1] if items and "ended_at" not in items[-1] else None
+        if started_at:
+            elapsed: Optional[float] = now - started_at
+        else:
+            elapsed = (mono - items[0]["_t0"]) if items else None
+        return {"phase": cur["phase"] if cur else None, "phase_detail": (cur or {}).get("detail") or None,
+                "phase_elapsed_s": round(mono - cur["_t0"]) if cur else None,
+                "elapsed_s": round(max(0.0, elapsed)) if elapsed is not None else None,
+                "phases": [{"phase": x["phase"], "seconds": round(x.get("duration_s", mono - x["_t0"]), 1),
+                            "done": "ended_at" in x} for x in items]}
 
 
 class StopMixin:
@@ -710,6 +854,22 @@ class LoggedJob(StopMixin, dict):
         super().__init__(data)
         self._log = log
         self._kind = kind
+        self._phases = PhaseClock(log, str(data.get("id") or ""))
+        self._bucket = ""  # the parameters bucket estimates compare (set by the route)
+
+    def set_bucket(self, bucket: str) -> None:
+        self._bucket = bucket
+        if self._log is not None:
+            self._log.update(str(self["id"]), bucket=bucket)
+
+    def phase(self, name: str, detail: str = "") -> None:
+        """The job enters a timed phase (prompt, queue, gpu_switch, load, generate, transfer, save)."""
+        if self._phases.log is None:
+            self._phases.log = self._log
+        self._phases.start(name, detail)
+
+    def phases_view(self) -> dict[str, Any]:
+        return self._phases.view()
 
     def __setitem__(self, key: str, value: Any) -> None:
         changed = key in _WATCHED and self.get(key) != value
@@ -728,6 +888,8 @@ class LoggedJob(StopMixin, dict):
         self._stop_resolved(state)
         if state == "failed" and self._log is not None:
             self._log.drop_keys(str(self["id"]))  # a failed job does not hold its resubmit key
+        if state in FINISHED_STATES:
+            self._phases.end()  # the last phase ends with the job
         self.sync()
 
     def _store_stop(self, rec: dict) -> None:
@@ -748,7 +910,7 @@ class LoggedJob(StopMixin, dict):
         ids = list(self.get("library_ids") or [])
         if self.get("library_id") and self.get("library_id") not in ids:
             ids.append(self.get("library_id"))
-        fields: dict[str, Any] = {"state": job_state(self._kind, self.get("status")), "phase": str(self.get("status") or ""),
+        fields: dict[str, Any] = {"state": job_state(self._kind, self.get("status")),
                                   "error": _error_text(self.get("error")), "result": {"library_ids": ids} if ids else {}}
         if self.get("title"):
             fields["title"] = str(self["title"])

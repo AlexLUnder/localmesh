@@ -111,8 +111,10 @@ class ImageWorker:
 
     def generate(self, prompt: str, *, width: int, height: int, steps: int = 18, guidance: float = 3.5,
                  seed: Optional[int] = None, references_b64: Optional[list[str]] = None,
-                 cancel: Optional[threading.Event] = None, on_wait: Optional[Callable[[str, int], None]] = None) -> dict[str, Any]:
-        """Render one PNG. Waits through GPU turns (503 + Retry-After) up to `max_wait_s`.
+                 cancel: Optional[threading.Event] = None, on_wait: Optional[Callable[[str, int], None]] = None,
+                 on_phase: Optional[Callable[[str, str], None]] = None) -> dict[str, Any]:
+        """Render one PNG. Waits through GPU turns (503 + Retry-After) up to `max_wait_s`. `on_phase` hears the
+        timed phases: "generate" (the request is sent), "queue" (the worker says the GPU is busy), "transfer".
 
         Returns {"png": bytes, "elapsed_s": render seconds, "waited_s": seconds spent waiting for the GPU}.
         """
@@ -123,14 +125,28 @@ class ImageWorker:
         }
         if seed is not None:
             body["seed"] = int(seed)
+        def say(phase: str, detail: str = "") -> None:  # timing never fails the render
+            if on_phase is not None:
+                try:
+                    on_phase(phase, detail)
+                except Exception:  # pragma: no cover - a hook that broke
+                    pass
+
         t0 = time.monotonic()
-        with self._lock:
+        if not self._lock.acquire(blocking=False):  # another picture of this LocalMesh is on the worker
+            say("queue", "another picture is rendering on the worker")
+            self._lock.acquire()
+        try:
             while True:
                 if cancel is not None and cancel.is_set():
                     raise MediaError(499, "Cancelled.")
+                say("generate")
                 try:
-                    r = httpx.post(f"{self.url}/generate", json=body, headers=self._headers(),
-                                   timeout=httpx.Timeout(self.render_timeout_s, connect=5.0))
+                    with httpx.stream("POST", f"{self.url}/generate", json=body, headers=self._headers(),
+                                      timeout=httpx.Timeout(self.render_timeout_s, connect=5.0)) as r:
+                        if r.status_code == 200:
+                            say("transfer")
+                        r.read()
                 except httpx.HTTPError as exc:
                     self.last_error = f"image worker unreachable: {exc}"
                     raise MediaError(503, f"The image worker at {self.url} is not reachable.") from exc
@@ -147,10 +163,13 @@ class ImageWorker:
                         raise MediaError(503, f"The GPU stayed busy for {int(waited)} s ({detail}).", retry_after_s=retry)
                     if on_wait is not None:
                         on_wait(detail, retry)
+                    say("queue", f"the image worker says the GPU is busy ({detail})")
                     self._sleep(max(2, min(retry, 20)))
                     continue
                 self.last_error = f"HTTP {r.status_code}: {detail}"
                 raise MediaError(400 if r.status_code in (400, 422) else 502, f"Image worker: {detail}")
+        finally:
+            self._lock.release()
 
 
 class SpeechService:

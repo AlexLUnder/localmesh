@@ -112,7 +112,7 @@ def test_a_job_running_at_a_restart_is_interrupted_listed_and_retried_through_th
         mid = client.post("/api/music", json={"prompt": "piano calmo sul mare", "session_id": "s1"}).json()["id"]
         assert started.wait(5)
         row = app.state.ctx.job_log.get(mid)
-        assert row["state"] == "running" and row["phase"] == "writing" and row["kind"] == "music"
+        assert row["state"] == "running" and row["phase"] == "prompt" and row["kind"] == "music"
         assert row["request"]["prompt"] == "piano calmo sul mare" and row["request"]["session_id"] == "s1"
         assert row["owner_instance"] == app.state.ctx.job_log.instance
     # the app is gone (its shutdown closed the log); its thread is stopped so it composes nothing later

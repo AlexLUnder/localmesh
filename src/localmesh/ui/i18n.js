@@ -15,6 +15,22 @@ const STORAGE_KEY = "lm_lang";
 export const SUPPORTED_LANGS = { en: "English", it: "Italiano" };
 
 const IT = {
+  // ---- 2026-12-13: timed job phases and measured estimates (#147)
+  "Writing the prompt": "Scrittura del prompt",
+  "Waiting for the GPU": "In attesa della GPU",
+  "Switching the GPU": "Cambio di modello sulla GPU",
+  "Loading the model": "Caricamento del modello",
+  "Generating": "Generazione",
+  "Transferring": "Trasferimento",
+  "Saving": "Salvataggio",
+  "in all": "in tutto",
+  "Usually": "Di solito",
+  "without the queue, the GPU switch and the model load": "senza la coda, il cambio di modello e il caricamento",
+  "measured runs": "esecuzioni misurate",
+  "Took": "Tempi",
+  "the chat model writes the lyrics": "il modello di chat scrive il testo",
+  "the model writes the part and OpenSCAD checks it": "il modello scrive la parte e OpenSCAD la controlla",
+  "waiting for the GPU": "in attesa della GPU",
   // ---- 2026-12-13: resubmit keys and Stop requested / stopped / failed (#146)
   "Stop requested": "Arresto richiesto",
   "Stop requested…": "Arresto richiesto…",
@@ -801,6 +817,14 @@ const IT = {
 };
 
 const IT_PATTERNS = [
+  // what a job waits for in the GPU queue (#147)
+  [/^another program holds the GPU lock \((.+)\)$/s, "un altro programma tiene il blocco della GPU ($1)"],
+  [/^the GPU is switching from (.+) to (.+)$/, "la GPU sta passando da $1 a $2"],
+  [/^(.+) lets the others take a turn first$/, "$1 lascia prima il turno agli altri"],
+  [/^(.+) is working on the GPU$/, "$1 sta lavorando sulla GPU"],
+  [/^(.+) has the GPU for its minimum turn$/, "$1 tiene la GPU per il suo turno minimo"],
+  [/^the image worker says the GPU is busy \((.+)\)$/s, "il worker delle immagini dice che la GPU è occupata ($1)"],
+  [/^another (clip|song|picture) is rendering on the worker$/, (m, w) => `${{ clip: "un altro video", song: "un'altra canzone", picture: "un'altra immagine" }[w]} è in lavorazione sul worker`],
   // Stop: no confirmation in time, a worker that refused or did not answer (#146)
   [/^No confirmation from the worker after (\d+) s: the job is still running\.$/, "Nessuna conferma dal worker dopo $1 s: il lavoro è ancora in corso."],
   [/^The (video|music) worker refused the stop \(HTTP (\d+)\)\.$/, (m, w, c) => `Il worker ${w === "video" ? "video" : "musicale"} ha rifiutato l'arresto (HTTP ${c}).`],

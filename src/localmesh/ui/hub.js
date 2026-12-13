@@ -17,6 +17,34 @@ const STATUS_LABEL = { running: "Running", queued: "Queued", completed: "Done", 
   discarded: "Discarded", applied: "Applied", interrupted: "Interrupted", stop_requested: "Stop requested",
   stopped: "Stopped", stop_failed: "Stop failed" };
 
+// the timed phases of a job (#147)
+const PHASE_LABEL = { prompt: "Writing the prompt", queue: "Waiting for the GPU", gpu_switch: "Switching the GPU",
+  load: "Loading the model", generate: "Generating", transfer: "Transferring", save: "Saving" };
+
+function secs(n) {
+  const v = Math.max(0, Math.round(n || 0));
+  return v < 60 ? `${v} s` : `${Math.floor(v / 60)} min ${v % 60} s`;
+}
+
+/** "Waiting for the GPU: llm is working on the GPU · 12 s · 1 min 4 s in all" for a running job. */
+function phaseLine(j) {
+  if (!j.phase) return "";
+  let line = t(PHASE_LABEL[j.phase] || j.phase);
+  if (j.phase_detail && j.phase !== "load") line += `: ${t(j.phase_detail)}`;
+  if (j.phase === "load" && j.phase_detail) line += ` (${j.phase_detail})`;
+  line += ` · ${secs(j.phase_elapsed_s)}`;
+  if (j.elapsed_s != null && j.elapsed_s > (j.phase_elapsed_s || 0)) line += ` · ${secs(j.elapsed_s)} ${t("in all")}`;
+  return line;
+}
+
+/** An estimate only from at least 3 measured runs (the server sends none otherwise): never a made-up number. The
+ * queue, the GPU switch and the model load are left out: they depend on the other jobs and on what ran before. */
+function estimateLine(e) {
+  if (!e) return "";
+  const range = e.low_s === e.high_s ? secs(e.low_s) : `${secs(e.low_s)} – ${secs(e.high_s)}`;
+  return `${t("Usually")} ${range} ${t("without the queue, the GPU switch and the model load")} (${e.runs} ${t("measured runs")})`;
+}
+
 function ago(ts) {
   if (!ts) return "";
   const s = Math.max(0, Date.now() / 1000 - ts);
@@ -80,12 +108,19 @@ export function initHub({ openChat, showToast, onOpenChange }) {
         <div class="hub-job-main">
           <div class="hub-job-title"></div>
           <div class="hub-job-meta">${escapeHtml(t(KIND_LABEL[j.kind] || j.kind))} · ${escapeHtml(t(STATUS_LABEL[j.status] || j.status))} · ${escapeHtml(ago(j.created_at))}${j.session_exists === false ? ` · ${escapeHtml(t("Chat deleted"))}` : ""}</div>
+          ${j.phase ? `<div class="hub-job-phase"></div>` : ""}
+          ${j.estimate ? `<div class="hub-job-meta hub-job-estimate"></div>` : ""}
+          ${!j.phase && j.status === "completed" && j.phases?.length ? `<div class="hub-job-meta hub-job-took"></div>` : ""}
           ${pct !== null ? `<div class="hub-bar"><div style="width:${Math.max(3, pct)}%"></div></div>` : ""}
           ${j.error ? `<div class="hub-job-err"></div>` : ""}
           ${j.stop?.state === "stop_failed" && j.stop.reason ? `<div class="hub-job-err hub-job-stop"></div>` : ""}
         </div>
         <div class="hub-job-actions"></div>`;
       li.querySelector(".hub-job-title").textContent = j.title || "";
+      if (j.phase) li.querySelector(".hub-job-phase").textContent = phaseLine(j);
+      if (j.estimate) li.querySelector(".hub-job-estimate").textContent = estimateLine(j.estimate);
+      const took = li.querySelector(".hub-job-took");
+      if (took) took.textContent = `${t("Took")}: ` + j.phases.map((p) => `${t(PHASE_LABEL[p.phase] || p.phase)} ${secs(p.seconds)}`).join(" · ");
       // an interrupted job says why (a restart), and why it cannot be sent again when that is the case
       if (j.error) li.querySelector(".hub-job-err").textContent = t(j.error) + (j.status === "interrupted" && !j.retryable && !j.retried_by && j.not_retryable_reason ? " " + t(j.not_retryable_reason) : "");
       if (j.stop?.state === "stop_failed" && j.stop.reason) li.querySelector(".hub-job-stop").textContent = `${t("Stop failed:")} ${t(j.stop.reason)}`;
