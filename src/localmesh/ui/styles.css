@@ -3060,6 +3060,8 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
 
 /* the project home's Sources tab (#153) */
 .ph-chats[hidden], .ph-sources[hidden] { display: none; }
+/* beside the Media/Results cards there is no room for a third column: "What I read" goes under the list */
+@container (min-width: 900px) { .ph-panel.ph-sources { grid-template-columns: minmax(0, 1fr); } }
 .ph-sources { display: grid; gap: 16px; min-width: 0; }
 .src-main { min-width: 0; }
 .src-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }

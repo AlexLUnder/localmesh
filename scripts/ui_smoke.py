@@ -797,7 +797,7 @@ with sync_playwright() as p:
     page.wait_for_selector(f'#sessionList .proj-row[data-pid="{media_pid}"] .proj-open', timeout=8000)
     page.locator(f'#sessionList .proj-row[data-pid="{media_pid}"] .proj-open').click()
     page.wait_for_selector(".app-shell.view-project .ph-tabs[role=tablist]", timeout=8000)
-    check(page.locator(".ph-tab[role=tab]").count() == 3, "the project home has the Chat, Media and Results tabs")
+    check(page.locator(".ph-tab[role=tab]").count() == 4, "the project home has the Chat, Media, Results and Sources tabs")
     page.locator('.ph-tab[data-tab="chat"]').focus()
     page.keyboard.press("ArrowRight")
     page.wait_for_timeout(200)

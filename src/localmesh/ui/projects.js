@@ -769,11 +769,12 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     main.appendChild(panel);
     if (homeTab === "media") renderMediaPanel(panel, pid, p);
     else if (homeTab === "results") renderResultsPanel(panel, pid, p);
-    else if (homeTab === "sources") { panel.classList.add("ph-sources"); sources.render(panel, pid); }
+    else if (homeTab === "sources") panel.classList.add("ph-sources"); // drawn once in the page (below)
     else renderChatPanel(panel, pid);
 
     grid.appendChild(sideColumn(pid, p));
     homeEl.appendChild(grid);
+    if (homeTab === "sources") sources.render(panel, pid); // it draws only into a panel that is in the page
     if (focusTab) homeEl.querySelector(`.ph-tab[data-tab="${focusTab}"]`)?.focus({ preventScroll: true });
     if (focusKey) homeEl.querySelector(`[data-focus-key="${CSS.escape(focusKey)}"]`)?.focus({ preventScroll: true });
     if (focusHead) homeEl.querySelector("h1")?.focus({ preventScroll: true });
