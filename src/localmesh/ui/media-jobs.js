@@ -154,6 +154,26 @@ function routeNotice(answer, job) {
   answer.prepend(note);
 }
 
+/** A bound of an estimate as the server rounded it: "45 s", "2 min" (whole minutes from 1 min up). */
+function estimateBound(s) {
+  return s >= 60 && s % 60 === 0 ? { n: s / 60, unit: "min" } : { n: s, unit: "s" };
+}
+
+/** "2–3 min", "40–55 s", "50 s – 2 min": the interval of an estimate (D12) in the units it was rounded to. */
+export function estimateRange(e) {
+  const lo = estimateBound(e.low_s), hi = estimateBound(e.high_s);
+  if (e.low_s === e.high_s) return `${hi.n} ${hi.unit}`;
+  return lo.unit === hi.unit ? `${lo.n}–${hi.n} ${hi.unit}` : `${lo.n} ${lo.unit} – ${hi.n} ${hi.unit}`;
+}
+
+/** " · Usually 2–3 min" while a job is queued or running and this node has timed at least 5 comparable jobs (the
+ * server sends no estimate otherwise: never a made-up number). Words, not a colour: read by screen readers too. */
+function estimateNote(job) {
+  const e = job?.estimate;
+  if (!e || !Number.isFinite(e.low_s) || !Number.isFinite(e.high_s)) return "";
+  return ` · ${t("Usually")} ${estimateRange(e)}`;
+}
+
 /** What a job waits for in the GPU queue, from the server's timed phases (#147). */
 function queueNote(job, mins) {
   if (String(job.phase_detail || "").startsWith("GPU lent to")) {
@@ -204,8 +224,8 @@ export async function sendCadPrompt(text) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       job = await r.json();
       const last = job.events[job.events.length - 1];
-      if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s` + stopNote(job, stopBtn);
-      else if (job.forwarded) ribbonText.textContent = t("Designing the part…") + ` · ${Math.round(job.elapsed_s)} s` + nodeNote(job) + stopNote(job, stopBtn);
+      if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s` + estimateNote(job) + stopNote(job, stopBtn);
+      else if (job.forwarded) ribbonText.textContent = t("Designing the part…") + ` · ${Math.round(job.elapsed_s)} s` + estimateNote(job) + nodeNote(job) + stopNote(job, stopBtn);
     }
     const partNotice = job.localmesh_route_notice;
     if (job.status === "cancelled") throw new Error(t("Stopped"));
@@ -279,7 +299,7 @@ export async function sendVideoPrompt(text, fields = {}) {
         : job.status === "queued" ? t("Video queued…")
         : job.progress > 0 ? `${t("Rendering the video")} · ${job.progress}% · ${mins} min`
         : `${t("Preparing the GPU and loading the video model (a few minutes)…")} · ${mins} min`;
-      ribbonText.textContent += nodeNote(job) + stopNote(job, stopBtn);
+      ribbonText.textContent += estimateNote(job) + nodeNote(job) + stopNote(job, stopBtn);
     }
     if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
@@ -302,7 +322,7 @@ export function musicStatus(job, secs) {
   return (job.phase === "queue" ? queueNote(job)
     : job.status === "writing" ? t("Writing the lyrics…")
     : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
-    : t("Composing the music…")) + ` · ${secs} s` + nodeNote(job);
+    : t("Composing the music…")) + ` · ${secs} s` + estimateNote(job) + nodeNote(job);
 }
 
 /** Poll a music job until it ends; `onTick(job)` after each answer. */

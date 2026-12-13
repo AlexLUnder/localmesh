@@ -11,6 +11,7 @@ import { t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { createGpuLend } from "/assets/gpu-lend.js";
 import { decorateSong } from "/assets/music-studio.js";
+import { estimateRange } from "/assets/media-jobs.js";
 import { createUrlPool, formatBytes, lazyImage, libFileUrl, needsAuth, onDemandMedia, resetLazy } from "/assets/library-media.js";
 
 const KIND_ICON = { image: "image", video: "film", music: "music", part: "cube", agent: "terminal", chat: "chat", export: "download", restore: "upload" };
@@ -43,12 +44,13 @@ function phaseLine(j) {
   return line;
 }
 
-/** An estimate only from at least 3 measured runs (the server sends none otherwise): never a made-up number. The
- * queue, the GPU switch and the model load are left out: they depend on the other jobs and on what ran before. */
+/** The estimate given when the job started (D12): only from at least 5 comparable jobs of this node (the server sends
+ * none otherwise), never a made-up number. It leaves out the wait for the GPU unless it could add the jobs ahead. */
 function estimateLine(e) {
   if (!e) return "";
-  const range = e.low_s === e.high_s ? secs(e.low_s) : `${secs(e.low_s)} – ${secs(e.high_s)}`;
-  return `${t("Usually")} ${range} ${t("without the queue, the GPU switch and the model load")} (${e.runs} ${t("measured runs")})`;
+  const range = estimateRange(e);
+  const what = e.covers === "queue" ? t("with the jobs ahead") : t("without the queue");
+  return `${t("Usually")} ${range} ${what} (${e.samples} ${t("measured runs")})`;
 }
 
 function ago(ts) {
