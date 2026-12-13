@@ -103,7 +103,11 @@ def test_a_failed_save_is_reported_and_leaves_no_half_turn(tmp_path) -> None:
     done = _turn(client)["done"]
     assert done["saved"] is False and "disk full" in done["save_error"]
     assert done["final_answer"]  # the answer still reaches the person
-    assert client.get("/api/sessions/s1").status_code == 404
+    # the question was kept when the run started (zero lost turns): it stays, its answer marked as not completed
+    msgs = client.get("/api/sessions/s1").json()["messages"]
+    assert [m["role"] for m in msgs] == ["user", "assistant"]
+    assert msgs[1]["telemetry"]["interrupted"]["reason"] == "error"
+    assert "disk full" in msgs[1]["telemetry"]["interrupted"]["error"]
     assert client.get("/api/run/status/s1").json()["saved"] is False
 
 

@@ -117,6 +117,21 @@ _CANVAS_MSG = "CAST(substr(ref, 1, instr(ref, ':') - 1) AS INTEGER)"
 PROJECT_ITEM_KINDS = ("media", "canvas", "agent")
 _SET_LIVE_PROJECT = ("UPDATE sessions SET project_id = ? WHERE session_id = ?"
                      " AND EXISTS (SELECT 1 FROM projects WHERE project_id = ? AND archived = 0)")
+#: why an answer did not complete (telemetry `interrupted.reason` of its assistant message): `restart` is written
+#: when the run starts and stays if LocalMesh stops (or is killed) before the answer is complete
+INTERRUPTED_REASONS = ("restart", "cancelled", "error")
+
+
+def is_interrupted(telemetry: Optional[dict]) -> bool:
+    """Whether an assistant message is the mark of an answer that did not complete (begin_turn)."""
+    return isinstance(telemetry, dict) and isinstance(telemetry.get("interrupted"), dict)
+
+
+def _interrupted_telemetry(run_id: str, reason: str, error: str = "") -> str:
+    mark: dict[str, Any] = {"reason": reason if reason in INTERRUPTED_REASONS else "restart"}
+    if error:
+        mark["error"] = str(error)[:300]
+    return json.dumps({"interrupted": mark, "run_id": run_id}, ensure_ascii=False)
 
 
 class SessionStore:
@@ -480,6 +495,105 @@ class SessionStore:
                 self._delete_messages(conn, to_delete)
             return len(to_delete)
 
+    @staticmethod
+    def _interrupted_exchange(conn: sqlite3.Connection, session_id: str, prompt: str) -> Optional[list[int]]:
+        """The ids of the last exchange when it is this question followed by the mark of an answer that did not
+        complete: a new send of the same question (Retry, Resend, Enter) takes its place."""
+        rows = conn.execute(
+            "SELECT id, role, content, telemetry_json FROM messages WHERE session_id = ? ORDER BY id DESC LIMIT 2",
+            (session_id,),
+        ).fetchall()
+        if len(rows) != 2 or rows[0][1] != "assistant" or rows[1][1] != "user" or rows[1][2] != prompt:
+            return None
+        if not is_interrupted(json.loads(rows[0][3] or "{}")):
+            return None
+        return [rows[0][0], rows[1][0]]
+
+    def begin_turn(
+        self,
+        session_id: str,
+        user: str,
+        *,
+        run_id: str,
+        title: str,
+        profile: str = "general",
+        project_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Keep the question as soon as its run starts (Integrity: zero lost turns): the question and, after it, an
+        assistant message marked as interrupted (reason `restart`), in one transaction. The run's end replaces the
+        mark: save_turn(pending=...) writes the answer into it, mark_interrupted says why it did not complete. If
+        LocalMesh stops first, the chat keeps the question and the mark (Retry sends it again).
+
+        A previous exchange that is this same question with an interrupted mark is replaced (a retry never
+        duplicates the question). A chat this call creates gets its title, work mode and project as save_turn
+        would give them.
+
+        Returns {"user_id", "answer_id", "run_id", "created"}: what save_turn and mark_interrupted take."""
+        now = self._now()
+        conn = self._connect()
+        try:
+            with conn:
+                ids = self._interrupted_exchange(conn, session_id, user)
+                if ids:
+                    self._delete_messages(conn, ids)
+                existing = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+                if existing:
+                    conn.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (now, session_id))
+                else:
+                    conn.execute(
+                        "INSERT INTO sessions (session_id, title, profile, compacted_turns, compacted_summary,"
+                        " created_at, updated_at) VALUES (?, ?, ?, 0, '', ?, ?)",
+                        (session_id, title.strip()[:64] or "New chat", profile, now, now),
+                    )
+                    if project_id:
+                        conn.execute(_SET_LIVE_PROJECT, (project_id, session_id, project_id))
+                insert = ("INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
+                          " VALUES (?, ?, ?, ?, '[]', ?)")
+                user_id = conn.execute(insert, (session_id, "user", user, "{}", now)).lastrowid
+                answer_id = conn.execute(
+                    insert, (session_id, "assistant", "", _interrupted_telemetry(run_id, "restart"), now)
+                ).lastrowid
+        finally:
+            conn.close()
+        return {"user_id": int(user_id or 0), "answer_id": int(answer_id or 0), "run_id": run_id,
+                "created": not existing}
+
+    def mark_interrupted(self, pending: dict[str, Any], reason: str, *, partial: str = "", error: str = "") -> bool:
+        """Say why the answer begun by begin_turn did not complete (cancelled, error, restart), with the text written
+        so far. Only that run's mark is changed: an answer saved meanwhile, or a mark already replaced by a retry,
+        is left alone. Returns whether the mark was written."""
+        answer_id, run_id = int(pending.get("answer_id") or 0), str(pending.get("run_id") or "")
+        with self._connect() as conn:
+            row = conn.execute("SELECT telemetry_json FROM messages WHERE id = ? AND role = 'assistant'",
+                               (answer_id,)).fetchone()
+            tm = json.loads(row[0] or "{}") if row else {}
+            if not is_interrupted(tm) or tm.get("run_id") != run_id:
+                return False
+            conn.execute("UPDATE messages SET content = ?, telemetry_json = ? WHERE id = ?",
+                         (partial or "", _interrupted_telemetry(run_id, reason, error), answer_id))
+            return True
+
+    def _pending_mark(self, conn: sqlite3.Connection, session_id: str, user: str,
+                      pending: Optional[dict[str, Any]]) -> Optional[int]:
+        """The id of the interrupted mark begin_turn wrote for this run, when it is still there after its question."""
+        if not pending:
+            return None
+        answer_id, user_id = int(pending.get("answer_id") or 0), int(pending.get("user_id") or 0)
+        rows = {r[0]: r for r in conn.execute(
+            "SELECT id, session_id, role, content, telemetry_json FROM messages WHERE id IN (?, ?)",
+            (user_id, answer_id)).fetchall()}
+        ans, usr = rows.get(answer_id), rows.get(user_id)
+        if ans is None:
+            return None
+        tm = json.loads(ans[4] or "{}")
+        if (ans[1] != session_id or ans[2] != "assistant" or not is_interrupted(tm)
+                or tm.get("run_id") != pending.get("run_id")):
+            return None
+        if usr is None or usr[1] != session_id or usr[2] != "user" or usr[3] != user:
+            self._delete_messages(conn, [answer_id])  # its question is gone: the answer is saved as a new turn
+            return None
+        return answer_id
+
     def save_turn(
         self,
         session_id: str,
@@ -497,6 +611,7 @@ class SessionStore:
         project_id: Optional[str] = None,
         context: Optional[list[dict]] = None,
         saved_ids: Optional[dict[str, int]] = None,
+        pending: Optional[dict[str, Any]] = None,
     ) -> bool:
         """Save one exchange in a single transaction: either the whole turn is stored or nothing changes.
 
@@ -515,6 +630,10 @@ class SessionStore:
 
         `saved_ids` (given): filled with `user_id` and `answer_id` once the turn is committed.
 
+        `pending` (begin_turn's result): the question is already stored with an interrupted mark after it; the answer
+        is written into that mark (same rows, nothing added), so a completed run leaves exactly one question and
+        one answer. If the mark is gone (a retry took its place, the chat was deleted) the turn is saved as before.
+
         Returns whether an exchange was replaced."""
         now = self._now()
         telemetry = dict(telemetry or {})
@@ -527,10 +646,16 @@ class SessionStore:
                     old = conn.execute(
                         "SELECT content, telemetry_json FROM messages WHERE id = ?", (ids[0],)
                     ).fetchone()
-                    earlier = json.loads(old[1] or "{}").get("previous_answers") or []
-                    telemetry["previous_answers"] = (list(earlier) + [old[0]])[-5:]
+                    old_tm = json.loads(old[1] or "{}")
+                    earlier = old_tm.get("previous_answers") or []
+                    if not is_interrupted(old_tm):  # an answer that never completed is not one to bring back
+                        earlier = list(earlier) + [old[0]]
+                    if earlier:
+                        telemetry["previous_answers"] = list(earlier)[-5:]
                     self._delete_messages(conn, ids)
                     replaced = True
+                mark_id = None if replace_last else self._pending_mark(conn, session_id, user, pending)
+                created = bool(mark_id and pending and pending.get("created"))
                 existing = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
                 if existing:
                     conn.execute(
@@ -545,7 +670,7 @@ class SessionStore:
                         (session_id, title.strip()[:64] or "New chat", profile, compacted_turns,
                          compacted_summary, now, now),
                     )
-                if not existing and not isinstance(model_pref, _Unset):
+                if (not existing or created) and not isinstance(model_pref, _Unset):
                     # only for the chat this turn creates: later changes go through update_session (PATCH), so a
                     # stale device or a turn still running cannot overwrite a newer choice
                     conn.execute("UPDATE sessions SET model_pref = ? WHERE session_id = ?", (model_pref, session_id))
@@ -553,12 +678,21 @@ class SessionStore:
                     conn.execute(_SET_LIVE_PROJECT, (project_id, session_id, project_id))
                 insert = ("INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
                           " VALUES (?, ?, ?, ?, ?, ?)")
-                user_id = conn.execute(insert, (session_id, "user", user, "{}", "[]", now)).lastrowid
-                answer_id = conn.execute(
-                    insert,
-                    (session_id, "assistant", assistant, json.dumps(telemetry, ensure_ascii=False),
-                     json.dumps(artifacts or [], ensure_ascii=False), now),
-                ).lastrowid
+                if mark_id is not None and pending is not None:
+                    user_id, answer_id = int(pending["user_id"]), mark_id
+                    conn.execute(
+                        "UPDATE messages SET content = ?, telemetry_json = ?, artifacts_json = ?, created_at = ?"
+                        " WHERE id = ?",
+                        (assistant, json.dumps(telemetry, ensure_ascii=False),
+                         json.dumps(artifacts or [], ensure_ascii=False), now, mark_id),
+                    )
+                else:
+                    user_id = conn.execute(insert, (session_id, "user", user, "{}", "[]", now)).lastrowid
+                    answer_id = conn.execute(
+                        insert,
+                        (session_id, "assistant", assistant, json.dumps(telemetry, ensure_ascii=False),
+                         json.dumps(artifacts or [], ensure_ascii=False), now),
+                    ).lastrowid
                 if context:
                     conn.executemany(
                         "INSERT INTO message_context (message_id, ord, kind, status, cite_n, ref, label, chunk_index,"

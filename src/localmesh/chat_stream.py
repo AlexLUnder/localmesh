@@ -9,6 +9,7 @@ import json
 import logging
 import queue
 import threading
+import uuid
 from typing import Any, Callable, Iterator, Optional, Sequence
 
 from fastapi import HTTPException
@@ -147,6 +148,35 @@ def iter_pipeline_sse(
     )
     event_queue: queue.Queue[Optional[str]] = queue.Queue()
 
+    # Integrity (zero lost turns): the question is kept from the start, with an interrupted mark the run's end
+    # replaces (the answer, or why it did not complete). Regenerate keeps its old exchange until the new answer is
+    # saved, so it writes nothing here. A store that fails here does not stop the turn: it is saved at its end.
+    pending: Optional[dict[str, Any]] = None
+    if store is not None and req.session_id and not req.regenerate:
+        run_id = str((run_state or {}).get("request_id") or uuid.uuid4().hex[:16])
+        try:
+            pending = store.begin_turn(req.session_id, req.prompt, run_id=run_id, title=req.prompt,
+                                       profile=work_profile.id, project_id=(project or {}).get("project_id"))
+        except Exception:
+            _log.warning("could not keep the question of chat %s before its answer", req.session_id, exc_info=True)
+    step_text = {"index": -1, "text": ""}  # the text of the step being written (what an interrupted mark keeps)
+    interrupt_lock = threading.Lock()
+
+    def _interrupt(reason: str, error: str = "") -> None:
+        """Say in the chat why the answer did not complete, with what was written so far (once per run)."""
+        nonlocal pending
+        with interrupt_lock:
+            mark, pending = pending, None
+        if mark is None or store is None:
+            return
+        try:
+            store.mark_interrupted(mark, reason, partial=step_text["text"], error=error)
+        except Exception:
+            _log.warning("could not mark the interrupted answer of chat %s", req.session_id, exc_info=True)
+    if pending is not None and run_state is not None:
+        # LocalMesh stopping while the answer is written (api.py lifespan) keeps the text written so far
+        run_state["interrupt_turn"] = _interrupt
+
     def _update_run_state(updates: dict[str, Any]) -> None:
         if run_state is None:
             return
@@ -157,6 +187,7 @@ def iter_pipeline_sse(
             run_state.update(updates)
 
     def worker() -> None:
+        nonlocal pending
         scope: Any = None
         try:
             def _on_start(idx: int, total: int, role: SpecialistRole, model_id: str) -> None:
@@ -174,6 +205,9 @@ def iter_pipeline_sse(
                 )
 
             def _on_token(idx: int, total: int, role: SpecialistRole, token: str) -> None:
+                if step_text["index"] != idx:
+                    step_text["index"], step_text["text"] = idx, ""
+                step_text["text"] += token
                 if run_state is not None:
                     if run_state_lock is not None:
                         with run_state_lock:
@@ -245,6 +279,7 @@ def iter_pipeline_sse(
 
             if cancel_event is not None and cancel_event.is_set():
                 _restore_dropped()
+                _interrupt("cancelled")
                 _update_run_state({"status": "cancelled"})
                 event_queue.put(_format_sse("cancelled", {"message": "Generation cancelled by user."}))
                 return
@@ -303,6 +338,8 @@ def iter_pipeline_sse(
             saved_ids: dict[str, int] = {}
             if store is not None and req.session_id:
                 try:
+                    with interrupt_lock:
+                        mark, pending = pending, None  # the answer takes the mark's place (or the save fails)
                     replaced = store.save_turn(
                         req.session_id,
                         req.prompt,
@@ -317,6 +354,7 @@ def iter_pipeline_sse(
                         project_id=(project or {}).get("project_id"),
                         context=context_rows,
                         saved_ids=saved_ids,
+                        pending=mark,
                         **save_pref,
                     )
                     saved = True
@@ -325,6 +363,10 @@ def iter_pipeline_sse(
                 except Exception as exc:
                     _log.exception("could not save the chat turn to the session store")
                     saved, save_error = False, f"{type(exc).__name__}: {exc}"[:300]
+                    if mark is not None:  # the question stays, said as not completed (when the store lets us)
+                        with interrupt_lock:
+                            pending = mark
+                        _interrupt("error", save_error)
             # a memory proposal (#152): kept pending, saved as an item only if the person accepts it
             memory_proposal: Optional[dict] = None
             if proposal_text and memory_proposals and personal_memory is not None and saved is not False:
@@ -399,9 +441,11 @@ def iter_pipeline_sse(
             _restore_dropped()
             if cancel_event is not None and cancel_event.is_set():
                 # Stop while the run waited (e.g. for the GPU): a cancelled run, not a failure
+                _interrupt("cancelled")
                 _update_run_state({"status": "cancelled"})
                 event_queue.put(_format_sse("cancelled", {"message": "Generation cancelled by user."}))
                 return
+            _interrupt("error", str(exc))
             _update_run_state({"status": "error", "error": str(exc)})
             err: dict[str, Any] = {"message": str(exc)}
             if scope is not None and scope.failed:
