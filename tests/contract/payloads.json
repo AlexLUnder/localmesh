@@ -1,0 +1,593 @@
+{
+ "export.preview": {
+  "body": {
+   "chats": {
+    "attachments": "number",
+    "bytes": "number",
+    "instructions": "number",
+    "messages": "number",
+    "sessions": "number"
+   },
+   "defaults": {
+    "folder_copies": "bool",
+    "media": "bool",
+    "memory": "bool",
+    "results": "bool",
+    "uploaded_files": "bool"
+   },
+   "findings": [],
+   "findings_total": "number",
+   "folder_copies": {
+    "bytes": "number",
+    "files": "number",
+    "folders": []
+   },
+   "media": {
+    "bytes": "number",
+    "count": "number"
+   },
+   "memory": {
+    "available": "bool",
+    "bytes": "number",
+    "count": "number"
+   },
+   "never": [
+    "str"
+   ],
+   "results": {
+    "agent": "number",
+    "bytes": "number",
+    "canvas": "number"
+   },
+   "scope": {
+    "kind": "str"
+   },
+   "uploaded_files": {
+    "bytes": "number",
+    "count": "number"
+   }
+  },
+  "status": 200
+ },
+ "health": {
+  "body": {
+   "active_jobs": "number",
+   "backend": "str",
+   "context": {
+    "handoff_token_budget": "number",
+    "max_doc_chars": "number",
+    "max_history_chars": "number",
+    "max_output_tokens": "number",
+    "max_turns": "number"
+   },
+   "gpu_util_pct": "number",
+   "loaded_models": [
+    "str"
+   ],
+   "loaded_roles": [
+    "str"
+   ],
+   "max_output_tokens": "number",
+   "media": {
+    "images": "bool",
+    "music": "bool",
+    "speech": "bool",
+    "video": "bool"
+   },
+   "mock": "bool",
+   "queued_requests": "number",
+   "safe_memory_budget_gb": "number",
+   "status": "str",
+   "tier": "str",
+   "tier_level": "number",
+   "turn": null,
+   "use_gpu": "bool",
+   "variant": {
+    "alt_model": null,
+    "available": "bool",
+    "default": "str"
+   },
+   "vram_free_gb": "number"
+  },
+  "status": 200
+ },
+ "jobs.list": {
+  "body": {
+   "gpu": null,
+   "jobs": [],
+   "recovery": {
+    "foreign": {},
+    "interrupted": "number",
+    "left_running": [],
+    "worker_processes": []
+   },
+   "running": "number"
+  },
+  "status": 200
+ },
+ "library.list": {
+  "body": {
+   "items": [],
+   "next_before": null
+  },
+  "status": 200
+ },
+ "library.usage": {
+  "body": {
+   "bytes": "number",
+   "items": "number",
+   "max_bytes": "number",
+   "max_items": "number",
+   "over_limit": "bool",
+   "protected": "number"
+  },
+  "status": 200
+ },
+ "memory.create": {
+  "body": {
+   "item": {
+    "created_at": "str",
+    "memory_id": "str",
+    "origin": "str",
+    "origin_title": null,
+    "project_id": null,
+    "project_name": null,
+    "text": "str",
+    "updated_at": "str"
+   },
+   "status": "str"
+  },
+  "status": 200
+ },
+ "memory.delete": {
+  "body": {
+   "status": "str"
+  },
+  "status": 200
+ },
+ "memory.get": {
+  "body": {
+   "enabled": "bool",
+   "items": [],
+   "proposals": [],
+   "text_max": "number"
+  },
+  "status": 200
+ },
+ "memory.patch": {
+  "body": {
+   "item": {
+    "created_at": "str",
+    "memory_id": "str",
+    "origin": "str",
+    "origin_title": null,
+    "project_id": null,
+    "project_name": null,
+    "text": "str",
+    "updated_at": "str"
+   },
+   "status": "str"
+  },
+  "status": 200
+ },
+ "memory.settings": {
+  "body": {
+   "enabled": "bool",
+   "status": "str"
+  },
+  "status": 200
+ },
+ "profiles": {
+  "body": {
+   "profiles": [
+    {
+     "description": "str",
+     "guidance": "str",
+     "icon": "str",
+     "id": "str",
+     "label": "str",
+     "preferred_roles": null
+    }
+   ]
+  },
+  "status": 200
+ },
+ "projects.create": {
+  "body": {
+   "project": {
+    "archived": "number",
+    "chat_count": "number",
+    "color": "str",
+    "created_at": "str",
+    "instructions": "str",
+    "name": "str",
+    "pinned": "number",
+    "project_id": "str",
+    "updated_at": "str"
+   },
+   "status": "str"
+  },
+  "status": 200
+ },
+ "projects.delete": {
+  "body": {
+   "deleted_sessions": [],
+   "project_id": "str",
+   "status": "str"
+  },
+  "status": 200
+ },
+ "projects.get": {
+  "body": {
+   "project": {
+    "archived": "number",
+    "chat_count": "number",
+    "color": "str",
+    "created_at": "str",
+    "instructions": "str",
+    "name": "str",
+    "pinned": "number",
+    "project_id": "str",
+    "sources": {
+     "missing": "number",
+     "partial": "number",
+     "pending": "number",
+     "ready": "number",
+     "total": "number",
+     "unreadable": "number"
+    },
+    "updated_at": "str"
+   }
+  },
+  "status": 200
+ },
+ "projects.list": {
+  "body": {
+   "projects": [
+    {
+     "archived": "number",
+     "chat_count": "number",
+     "color": "str",
+     "created_at": "str",
+     "instructions": "str",
+     "name": "str",
+     "pinned": "number",
+     "project_id": "str",
+     "updated_at": "str"
+    }
+   ]
+  },
+  "status": 200
+ },
+ "projects.patch": {
+  "body": {
+   "project": {
+    "archived": "number",
+    "chat_count": "number",
+    "color": "str",
+    "created_at": "str",
+    "instructions": "str",
+    "name": "str",
+    "pinned": "number",
+    "project_id": "str",
+    "updated_at": "str"
+   },
+   "status": "str"
+  },
+  "status": 200
+ },
+ "restore.inspect.empty": {
+  "body": {
+   "code": "str",
+   "detail": "str"
+  },
+  "status": 400
+ },
+ "route.preview": {
+  "body": {
+   "estimated_plan": "bool",
+   "mesh": "bool",
+   "message": "str",
+   "model": "str",
+   "node": "str",
+   "node_state": null,
+   "preferred_node": "str",
+   "reason": "str",
+   "refusal": null,
+   "refused": "bool",
+   "steps": [
+    {
+     "model": "str",
+     "node": "str",
+     "reason": "str",
+     "role": "str",
+     "where": "str"
+    }
+   ],
+   "where": "str"
+  },
+  "status": 200
+ },
+ "run.cancel": {
+  "body": {
+   "cancelled": "bool",
+   "session_id": "str",
+   "status": "str"
+  },
+  "status": 200
+ },
+ "run.status": {
+  "body": {
+   "compaction": {
+    "compacted_summary": "str",
+    "compacted_turns": "number",
+    "context_pct": "number",
+    "max_chars": "number",
+    "used_chars": "number"
+   },
+   "compressed_context": "str",
+   "context": null,
+   "error": "str",
+   "final_answer": "str",
+   "has_context": "bool",
+   "message_id": "number",
+   "model_id": "str",
+   "partial_text": "str",
+   "prompt": "str",
+   "regenerate": "bool",
+   "request_id": "str",
+   "role": "str",
+   "save_error": "str",
+   "saved": "bool",
+   "session_id": "str",
+   "status": "str",
+   "telemetry": {
+    "memory_budget_gb": "number",
+    "notices": [],
+    "peak_memory_gb": "number",
+    "plan_steps": [
+     "str"
+    ],
+    "swap_count": "number",
+    "total_generation_time_ms": "number",
+    "total_swap_time_ms": "number",
+    "web_search": "bool"
+   },
+   "ui_artifacts": []
+  },
+  "status": 200
+ },
+ "run.stream.done": {
+  "artifacts": {},
+  "compaction": {
+   "compacted_summary": "str",
+   "compacted_turns": "number",
+   "context_pct": "number",
+   "max_chars": "number",
+   "used_chars": "number"
+  },
+  "compressed_context": "str",
+  "context": null,
+  "final_answer": "str",
+  "has_context": "bool",
+  "memory_budget_gb": "number",
+  "memory_proposal": null,
+  "message_id": "number",
+  "model": null,
+  "model_pref": null,
+  "peak_memory_gb": "number",
+  "plan_steps": [
+   "str"
+  ],
+  "project_id": null,
+  "rationale": "str",
+  "replaced": null,
+  "save_error": "str",
+  "saved": "bool",
+  "swap_count": "number",
+  "total_generation_time_ms": "number",
+  "total_swap_time_ms": "number",
+  "ui_artifacts": []
+ },
+ "run.stream.events": [
+  "step_start",
+  "token",
+  "step_done",
+  "done"
+ ],
+ "run.stream.meta": null,
+ "session.reset": {
+  "body": {
+   "session_id": "str",
+   "status": "str"
+  },
+  "status": 200
+ },
+ "sessions.delete": {
+  "body": {
+   "session_id": "str",
+   "status": "str"
+  },
+  "status": 200
+ },
+ "sessions.get": {
+  "body": {
+   "archived": "number",
+   "attached_files": [],
+   "compacted_summary": "str",
+   "compacted_turns": "number",
+   "compaction": {
+    "compacted_summary": "str",
+    "compacted_turns": "number",
+    "context_pct": "number",
+    "max_chars": "number",
+    "used_chars": "number"
+   },
+   "created_at": "str",
+   "messages": [
+    {
+     "artifacts": [],
+     "content": "str",
+     "context": null,
+     "created_at": "str",
+     "has_context": "bool",
+     "id": "number",
+     "role": "str",
+     "telemetry": {}
+    }
+   ],
+   "model_pref": null,
+   "pinned": "number",
+   "profile": "str",
+   "project_id": null,
+   "session_id": "str",
+   "title": "str",
+   "updated_at": "str",
+   "variant_of": null,
+   "variant_of_title": null
+  },
+  "status": 200
+ },
+ "sessions.list": {
+  "body": {
+   "next_cursor": null,
+   "sessions": [
+    {
+     "archived": "number",
+     "compacted_turns": "number",
+     "message_count": "number",
+     "model_pref": null,
+     "pinned": "number",
+     "profile": "str",
+     "project_id": null,
+     "session_id": "str",
+     "title": "str",
+     "updated_at": "str",
+     "variant_of": null
+    }
+   ]
+  },
+  "status": 200
+ },
+ "sessions.message_context": {
+  "body": {
+   "excerpts": "number",
+   "kb_status": null,
+   "message_id": "number",
+   "rows": [],
+   "session_id": "str",
+   "web_search": "bool"
+  },
+  "status": 200
+ },
+ "sessions.missing": {
+  "body": {
+   "detail": "str"
+  },
+  "status": 404
+ },
+ "sessions.patch": {
+  "body": {
+   "session": {
+    "archived": "number",
+    "compacted_turns": "number",
+    "model_pref": null,
+    "pinned": "number",
+    "profile": "str",
+    "project_id": null,
+    "session_id": "str",
+    "title": "str",
+    "updated_at": "str"
+   },
+   "status": "str"
+  },
+  "status": 200
+ },
+ "sessions.search": {
+  "body": {
+   "query": "str",
+   "results": [
+    {
+     "archived": "number",
+     "message_id": "number",
+     "message_index": "number",
+     "pinned": "number",
+     "project_id": null,
+     "project_name": null,
+     "session_id": "str",
+     "snippet": "str",
+     "title": "str",
+     "title_marked": "str",
+     "updated_at": "str"
+    }
+   ]
+  },
+  "status": 200
+ },
+ "sessions.variant": {
+  "body": {
+   "session": {
+    "archived": "number",
+    "message_count": "number",
+    "model_pref": null,
+    "pinned": "number",
+    "profile": "str",
+    "project_id": null,
+    "session_id": "str",
+    "title": "str",
+    "updated_at": "str",
+    "variant_of": "str"
+   },
+   "status": "str"
+  },
+  "status": 200
+ },
+ "system": {
+  "body": [
+   "backend",
+   "build",
+   "chat_models",
+   "context_budget",
+   "context_preset",
+   "disk_free_gb",
+   "engine_installed",
+   "engine_path",
+   "gpu_busy",
+   "gpu_status",
+   "hardware",
+   "mode",
+   "models_dir",
+   "node_name",
+   "rpc_workers",
+   "security",
+   "specialists",
+   "variant"
+  ],
+  "status": 200
+ },
+ "upload": {
+  "body": {
+   "filename": "str",
+   "size_bytes": "number",
+   "status": "str",
+   "stored_name": "str",
+   "ui_artifact": {
+    "content": "str",
+    "filename": "str",
+    "id": "str",
+    "kind": "str",
+    "language": "str",
+    "title": "str"
+   }
+  },
+  "status": 200
+ },
+ "upload.remove": {
+  "body": {
+   "filename": "str",
+   "removed": "bool",
+   "status": "str"
+  },
+  "status": 200
+ }
+}
