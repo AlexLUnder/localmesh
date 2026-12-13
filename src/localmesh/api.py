@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import logging
 import base64
+import contextlib
+import contextvars
 import itertools
 import hmac
 import os
+import platform
 from contextlib import asynccontextmanager
 import ipaddress
 import json
@@ -45,7 +48,7 @@ from localmesh.orchestrator.memory import ConversationMemory
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.orchestrator.profiles import WORK_PROFILES, get_work_profile
 from localmesh.orchestrator.web_search import web_search_context
-from localmesh.registry.catalog import ModelRegistry, SpecialistRole
+from localmesh.registry.catalog import ModelRegistry, ModelSpec, SpecialistRole
 from localmesh.runtime.media import ImageWorker, MediaError, SpeechService
 from localmesh.runtime.backend import InferenceBackend, LlamaServerBackend, MockBackend
 from localmesh.runtime.downloader import DownloadCancelled, default_bin_dir, default_localmesh_dir, default_models_dir, download_model, find_llama_server
@@ -223,6 +226,9 @@ class StreamRunRequest(BaseModel):
     #: Regenerate: answer the last question again; the saved exchange is replaced only once the new answer is
     #: stored, and an interrupted regeneration leaves the old one in place
     regenerate: bool = False
+    #: the chat's own model (#149): an id from /api/system "chat_models", null for Auto. Left out: the one saved
+    #: with the chat. Used for this request only (never the node default); stored with the turn when given.
+    model_pref: Optional[str] = Field(default=None, max_length=200)
 
 
 class RoutePreviewRequest(BaseModel):
@@ -265,6 +271,8 @@ class SessionUpdateRequest(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     pinned: Optional[bool] = None
     archived: Optional[bool] = None
+    #: the chat's own model: an id from /api/system "chat_models", or null for Auto
+    model_pref: Optional[str] = Field(default=None, max_length=200)
 
 
 class RemoveUploadRequest(BaseModel):
@@ -468,8 +476,12 @@ def iter_pipeline_sse(
     run_state_lock: Optional[threading.Lock] = None,
     guidance: Optional[str] = None,
     answer_filter: Optional[Callable[[str], str]] = None,
+    model_scope: Optional[Callable[[], Any]] = None,
 ) -> Iterator[str]:
     """Run CollaborationPipeline in a worker thread and yield SSE-formatted events.
+
+    `model_scope` makes the chat's own model (#149) apply to this run only: a context manager entered in the worker
+    thread around the pipeline, whose `result(steps)` says which model answered and whether it fell back to Auto.
 
     `guidance` is put before the request for the model only (e.g. the voice mode's "answer for speech"): the
     saved chat and the memory keep the person's own words. `answer_filter` cleans the answer before it is saved
@@ -579,21 +591,23 @@ def iter_pipeline_sse(
                 if memory is not None and req.session_id
                 else req.prompt
             )
-            res = pipeline.run(
-                enriched_prompt,
-                routing_prompt=routing_text,
-                attached_files=raw_files,
-                attached_images=raw_images,
-                use_router_model=req.use_router_model,
-                explicit_roles=explicit_roles,
-                token_budget=token_budget,
-                max_tokens=req.max_tokens or default_max_tokens,
-                think_mode=req.think_mode,
-                cancel_event=cancel_event,
-                on_step_start=_on_start,
-                on_step_done=_on_done,
-                on_token=_on_token,
-            )
+            scope = model_scope() if model_scope is not None else None
+            with scope if scope is not None else contextlib.nullcontext():
+                res = pipeline.run(
+                    enriched_prompt,
+                    routing_prompt=routing_text,
+                    attached_files=raw_files,
+                    attached_images=raw_images,
+                    use_router_model=req.use_router_model,
+                    explicit_roles=explicit_roles,
+                    token_budget=token_budget,
+                    max_tokens=req.max_tokens or default_max_tokens,
+                    think_mode=req.think_mode,
+                    cancel_event=cancel_event,
+                    on_step_start=_on_start,
+                    on_step_done=_on_done,
+                    on_token=_on_token,
+                )
 
             if cancel_event is not None and cancel_event.is_set():
                 _restore_dropped()
@@ -621,7 +635,7 @@ def iter_pipeline_sse(
             )
             ui_artifacts_dicts = [a.model_dump() for a in ui_artifacts]
 
-            telemetry_payload = {
+            telemetry_payload: dict[str, Any] = {
                 "plan_steps": [r.value for r in res.plan.steps],
                 "total_generation_time_ms": res.total_generation_time_ms,
                 "total_swap_time_ms": res.total_swap_time_ms,
@@ -630,6 +644,16 @@ def iter_pipeline_sse(
                 "swap_count": res.pool_stats.swap_count,
                 "notices": [s.notice for s in res.steps if s.notice],
             }
+            # the chat's own model: which one answered, and a fallback to Auto said in the answer (never silent)
+            save_pref: dict[str, Any] = {}
+            if scope is not None:
+                model_info = scope.result(res.steps)
+                if model_info.get("pref") or model_info.get("notice"):
+                    telemetry_payload["model"] = model_info
+                if model_info.get("notice"):
+                    telemetry_payload["notices"].append(model_info["notice"])
+                if scope.persist:
+                    save_pref["model_pref"] = scope.pref
 
             # saved: True (stored), False (the store failed: the person must know the answer is not kept),
             # None (no store or no session)
@@ -649,6 +673,7 @@ def iter_pipeline_sse(
                         telemetry=telemetry_payload,
                         artifacts=ui_artifacts_dicts,
                         replace_last=req.regenerate,
+                        **save_pref,
                     )
                     saved = True
                     if not req.regenerate:
@@ -684,6 +709,7 @@ def iter_pipeline_sse(
                         "saved": saved,
                         "save_error": save_error,
                         "replaced": replaced,
+                        "model": telemetry_payload.get("model"),
                         "total_generation_time_ms": res.total_generation_time_ms,
                         "total_swap_time_ms": res.total_swap_time_ms,
                         "peak_memory_gb": res.pool_stats.peak_memory_gb,
@@ -1275,6 +1301,7 @@ def create_app(
         pool.on_generation = _record_metric
         pool.gpu_gate = _governor_gate
         pool.substitute = lambda model, has_images: _variant_for(model, has_images)  # noqa: E731
+        pool.substitute_failed = lambda model, exc: _chat_substitute_failed(model, exc)  # noqa: E731
         return pool
 
     state: dict = {
@@ -1727,10 +1754,10 @@ def create_app(
     def system_info() -> dict:
         from localmesh import build_info
 
-        import platform
-
         # node_name: the top bar shows it on Home ("home-pc · 6 models ready")
+        # chat_models: what a chat may choose in the composer (#149), "Auto" (null) besides; never the node default
         return {**_build_system_payload(), "build": build_info(), "variant": _variant_payload(),
+                "chat_models": [{k: v for k, v in m.items() if k != "filename"} for m in _chat_models()],
                 "node_name": (platform.node() or "").split(".")[0][:40]}
 
     @app.post("/api/models/import-local")
@@ -2113,7 +2140,17 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session storage unavailable.")
         if req.title is not None and not clean_title(req.title):  # blank or only zero-width characters
             raise HTTPException(status_code=422, detail="The title cannot be empty.")
-        row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived)
+        extra: dict[str, Any] = {}
+        if "model_pref" in req.model_fields_set:
+            # the chat's own model: one of this node's chat models, or null / "auto" for Auto
+            pref = (req.model_pref or "").strip()
+            if pref.lower() == "auto":
+                pref = ""
+            if pref and pref not in _chat_model_ids():
+                raise HTTPException(status_code=422, detail=f"Unknown chat model {pref!r}: choose one of "
+                                    f"{sorted(_chat_model_ids())} or null (Auto).")
+            extra["model_pref"] = pref or None
+        row = store.update_session(session_id, title=req.title, pinned=req.pinned, archived=req.archived, **extra)
         if row is None:
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
@@ -2514,6 +2551,18 @@ def create_app(
 
         # re-read per run: the external server may have come back (or gone), a mesh peer may write the answers
         budget = _effective_budget()
+        # the chat's own model (#149): the one the request carries (null = Auto), else the one saved with the chat
+        # (Regenerate, the voice mode); stored with the turn only when the request names a valid one or Auto
+        if "model_pref" in req.model_fields_set:
+            pref = (req.model_pref or "").strip()
+            pref = "" if pref.lower() == "auto" else pref
+            persist = bool(req.session_id) and (not pref or pref in _chat_model_ids())
+        else:
+            pref = (store.get_model_pref(req.session_id) or "") if store is not None and req.session_id else ""
+            persist = False
+
+        def _model_scope() -> "_ChatModelScope":
+            return _ChatModelScope(pref or None, persist=persist)
 
         def _guarded() -> Iterator[str]:
             """A run that fails before its worker starts (bad role, web search, KB) must not stay "running" and
@@ -2535,6 +2584,7 @@ def create_app(
                     run_state_lock=active_runs_lock,
                     guidance=guidance,
                     answer_filter=answer_filter,
+                    model_scope=_model_scope,
                 )
             except Exception as exc:
                 detail = exc.detail if isinstance(exc, HTTPException) else f"{type(exc).__name__}: {exc}"
@@ -2709,7 +2759,17 @@ def create_app(
             next((m for m in registry.models if m.filename in alt_filenames), None)
 
     def _variant_for(spec, has_images: bool):
-        """The alternate chat model in place of the main one, when the owner switched to it (it has no vision)."""
+        """The alternate chat model in place of the main one, when the owner switched to it (it has no vision).
+        Inside a chat run with its own model (#149) that one decides instead, for that run only."""
+        scope = _chat_scope.get()
+        if scope is not None and spec is not None:
+            chosen = scope.substitute(spec, has_images)
+            if chosen is not None:
+                return chosen
+        return _node_default_for(spec, has_images)
+
+    def _node_default_for(spec: Optional[ModelSpec], has_images: bool) -> Optional[ModelSpec]:
+        """The node default: what IDEs, the API and every chat on Auto get."""
         if alt_default["on"] and not has_images and spec is not None and spec.filename in external_map \
                 and spec.filename not in alt_filenames:
             alt = _alt_spec()
@@ -2721,6 +2781,134 @@ def create_app(
         alt = _alt_spec() if alt_filenames else None
         return {"available": alt is not None, "default": "alt" if alt_default["on"] and alt is not None else "main",
                 "alt_model": alt.id if alt is not None else None}
+
+    # ---- the chat's own model (#149): per chat, per request, never the node default ------------------------
+    #: the run's _ChatModelScope, set in the chat's worker thread only (IDE and API requests never see one)
+    _chat_scope: contextvars.ContextVar[Optional["_ChatModelScope"]] = contextvars.ContextVar("lm_chat_model",
+                                                                                              default=None)
+
+    def _spec_of_file(filename: str) -> Optional[ModelSpec]:
+        """The catalog entry for a weights file: its coder entry (the chat's), else the first one."""
+        same = [m for m in registry.models if m.filename == filename]
+        return next((m for m in same if m.role == SpecialistRole.CODER), same[0] if same else None)
+
+    def _main_chat_spec() -> Optional[ModelSpec]:
+        """The node's main chat model: the external server's (the "llm" GPU tenant), else the best local one."""
+        main_file = next((f for f in external_map if f not in alt_filenames), None)
+        if main_file is not None:
+            return _spec_of_file(main_file)
+        try:
+            return registry.select_best_model(SpecialistRole.CODER, state["profile"], prefer_available=True)
+        except Exception:
+            return None
+
+    def _short_model_name(spec: ModelSpec) -> str:
+        return re.sub(r"\s*\((coder|writer|reasoner|vision|router)\)\s*$", "", spec.name, flags=re.I).strip() or spec.id
+
+    def _chat_models() -> list[dict[str, Any]]:
+        """Every chat model a chat may choose on this node, main first, then each alternate (llm-alt, llm-alt-2,
+        ...). "default" marks the node default (Settings: also used by IDEs and the API)."""
+        from localmesh.runtime.external import _base_id
+
+        node = (platform.node() or "").split(".")[0][:40] or "this node"
+        out: list[dict[str, Any]] = []
+        main = _main_chat_spec()
+        alt_on = bool(alt_default["on"] and alt_filenames)
+        first_alt = _alt_spec() if alt_filenames else None
+        if main is not None:
+            out.append({"id": _base_id(main.id), "name": _short_model_name(main), "node": node,
+                        "tenant": "llm" if gov is not None else None, "filename": main.filename,
+                        "vision": bool(main.mmproj_filename), "default": not alt_on})
+        tenants = sorted({f: alt_tenant_of.get(f, "llm-alt") for f in alt_filenames}.items(),
+                         key=lambda ft: (len(ft[1]), ft[1]))
+        for fname, tname in tenants:
+            spec = _spec_of_file(fname)
+            if spec is None:
+                continue
+            out.append({"id": _base_id(spec.id), "name": _short_model_name(spec), "node": node, "tenant": tname,
+                        "filename": fname, "vision": bool(spec.mmproj_filename),
+                        "default": bool(alt_on and first_alt is not None and first_alt.filename == fname)})
+        return out
+
+    def _chat_model_ids() -> set[str]:
+        return {m["id"] for m in _chat_models()}
+
+    class _ChatModelScope:
+        """One chat run with the chat's own model. Every text generation of the run (each step of the pipeline)
+        goes to the chosen one, through the GPU governor tenant of that model (the pool's gate); a step with images
+        stays on the node default when the chosen model cannot read them (said in the answer). If it is gone or cannot be loaded, the run falls
+        back to Auto (the node default) and says so in the answer: never silently."""
+
+        def __init__(self, pref: Optional[str], *, persist: bool = False) -> None:
+            self.pref = pref or None
+            self.persist = persist
+            self.entry: Optional[dict[str, Any]] = None
+            self.spec: Optional[ModelSpec] = None
+            self.failed = ""
+            self.used = False
+            self.notes: list[str] = []
+            self._token: Optional[contextvars.Token] = None
+            if self.pref:
+                self.entry = next((m for m in _chat_models() if m["id"] == self.pref), None)
+                self.spec = _spec_of_file(self.entry["filename"]) if self.entry else None
+                if self.spec is None:
+                    self.failed = (f"The model chosen for this chat ({self.pref}) is not available on this node "
+                                   "any more: answered with Auto.")
+                elif gov is not None and self.entry and self.entry.get("tenant") and self.entry["tenant"] not in gov.tenants:
+                    self.failed = (f"The model chosen for this chat ({self.entry['name']}) is not configured on "
+                                   "this node's GPU: answered with Auto.")
+
+        def __enter__(self) -> "_ChatModelScope":
+            self._token = _chat_scope.set(self)
+            return self
+
+        def __exit__(self, *exc: Any) -> None:
+            if self._token is not None:
+                _chat_scope.reset(self._token)
+                self._token = None
+
+        def _label(self) -> str:
+            return self.entry["name"] if self.entry else str(self.pref)
+
+        def substitute(self, spec: ModelSpec, has_images: bool) -> Optional[ModelSpec]:
+            """The model that answers for `spec` in this run; None leaves it to the node default (Auto)."""
+            if not self.pref or self.failed or self.spec is None:
+                return None
+            if spec.filename == self.spec.filename:
+                self.used = True
+                return spec  # already the chosen weights (keeps the step's own role entry)
+            if has_images and not self.spec.mmproj_filename:
+                note = f"{self._label()} cannot read images: this step used the node's default model."
+                if note not in self.notes:
+                    self.notes.append(note)
+                return None
+            self.used = True
+            return self.spec
+
+        def load_failed(self, model: ModelSpec, exc: BaseException) -> bool:
+            """The chosen model could not be brought up: Auto from here on, said in the answer."""
+            if not self.pref or self.failed or self.spec is None or model.filename != self.spec.filename:
+                return False
+            reason = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
+            self.failed = f"The model chosen for this chat ({self._label()}) could not be loaded ({reason}): answered with Auto."
+            _log.warning("chat model %s unavailable, falling back to Auto: %s", self.pref, reason)
+            return True
+
+        def result(self, steps: list) -> dict[str, Any]:
+            used_ids = list(dict.fromkeys(str(getattr(st, "model_id", "") or "") for st in steps if getattr(st, "model_id", "")))
+            notice = self.failed
+            if self.pref and not self.failed and not self.used and steps:
+                notice = (f"The model chosen for this chat ({self._label()}) did not answer this request: "
+                          f"it was answered by {', '.join(used_ids) or 'another model'} (Auto).")
+            if not notice and self.notes:
+                notice = " ".join(self.notes)
+            return {"pref": self.pref, "name": self._label() if self.pref else None,
+                    "node": (self.entry or {}).get("node"), "used": used_ids,
+                    "fallback": bool(self.pref and (self.failed or not self.used)), "notice": notice}
+
+    def _chat_substitute_failed(model: ModelSpec, exc: BaseException) -> bool:
+        scope = _chat_scope.get()
+        return scope.load_failed(model, exc) if scope is not None else False
 
     def _resolve_direct_model(model_name: str, has_images: bool):
         return _variant_for(_resolve_direct_model_main(model_name, has_images), has_images)

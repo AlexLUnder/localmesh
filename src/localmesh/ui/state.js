@@ -4,6 +4,10 @@
 export const state = {
   /** the open chat */
   sessionId: "sess-" + Math.random().toString(36).slice(2, 10),
+  /** the open chat's own model (#149): an id from /api/system chat_models, null for Auto (a new chat) */
+  chatModelPref: null,
+  /** the chat models this node offers (/api/system chat_models): [{id, name, node, tenant, vision, default}] */
+  chatModels: [],
   /** the chat whose answer is being written (null when none) */
   activeRunSid: null,
   /** files attached to the open chat: [{name, size}] */

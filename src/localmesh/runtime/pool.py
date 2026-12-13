@@ -93,6 +93,9 @@ class ModelPoolManager:
         self.gpu_gate: Optional[GpuGate] = None
         #: the model that really answers for one asked for (the owner's alternate chat model), else None
         self.substitute: Optional[Callable[[ModelSpec, bool], ModelSpec]] = None
+        #: a substituted model could not be brought up (e.g. a chat's own model whose server does not start): True
+        #: means "asked for again" (substitute picks the fallback), False lets the error through
+        self.substitute_failed: Optional[Callable[[ModelSpec, BaseException], bool]] = None
         # per-server request queue: weights key -> requests running / tickets waiting (FIFO)
         self._running: dict[str, int] = {}
         self._waiting: dict[str, list[object]] = {}
@@ -371,10 +374,18 @@ class ModelPoolManager:
         on_queue: Optional[Callable[[int], None]] = None,
     ) -> tuple[GenerationResult, float]:
         """Acquire the model (hot-swapping if necessary), wait for a free server slot, and run inference."""
+        asked = model
         if self.substitute is not None:
             model = self.substitute(model, bool(images))
         t_checkout = time.perf_counter()
-        load_ms = self._checkout(model)
+        try:
+            load_ms = self._checkout(model)
+        except Exception as exc:
+            if self.substitute is None or model is asked or self.substitute_failed is None \
+                    or not self.substitute_failed(model, exc):
+                raise
+            model = self.substitute(asked, bool(images))
+            load_ms = self._checkout(model)
         try:
             slot_cm = self.slot(model, cancel_event=cancel_event, on_queue=on_queue)
             got_slot = slot_cm.__enter__()

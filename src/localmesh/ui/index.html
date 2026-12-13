@@ -206,7 +206,7 @@
             </div>
           </div>
 
-          <!-- The work-mode chip: Mode (#profileSelect, moved here at start) and Model (#variantSelect in Settings) -->
+          <!-- The work-mode chip: Mode (#profileSelect, moved here at start) and the chat's own Model (#149; the node default stays in Settings) -->
           <div id="workModeMenu" class="tools-popover work-mode-menu" role="menu" aria-label="Mode and model"></div>
 
           <!-- above the input, so that hiding it never moves the send button under a second click -->
@@ -329,13 +329,13 @@
           <div id="contextBudgetInfo" style="font-size:var(--fs-xs);color:var(--muted);margin-bottom:12px;"></div>
           <div id="variantRow" class="variant-row" hidden>
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">
-              <span class="hint-md">Chat model:</span>
-              <select id="variantSelect" aria-label="Chat model">
+              <span class="hint-md">Default for this node:</span>
+              <select id="variantSelect" aria-label="Default chat model for this node">
                 <option value="main">Main model</option>
                 <option value="alt">Alternate model</option>
               </select>
             </div>
-            <div class="variant-hint">For the chat and for apps and agents. Requests with images stay on the main model. The switch takes the GPU for about a minute.</div>
+            <div class="variant-hint">Also used by IDEs and the API, and by chats on Auto. Each chat can choose its own model in the composer. Requests with images stay on the main model. The switch takes the GPU for about a minute.</div>
           </div>
           <div id="gpuStatusNote" class="gpu-status-note" data-announce hidden></div>
           <div id="gpuBusyNote" class="gpu-busy-note" data-announce hidden></div>

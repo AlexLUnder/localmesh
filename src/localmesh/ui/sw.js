@@ -1,5 +1,5 @@
 // Lightweight PWA Service Worker for instant mobile shell loading
-const CACHE = "localmesh-shell-v95";
+const CACHE = "localmesh-shell-v96";
 const ASSETS = ["/", "/manifest.json", "/assets/styles.css", "/assets/app.js", "/assets/api.js", "/assets/i18n.js", "/assets/onboarding.js", "/assets/canvas.js", "/assets/visuals.js", "/assets/icons.js", "/assets/ondevice.js", "/assets/hub.js", "/assets/settings-panels.js", "/assets/media-jobs.js", "/assets/dictation.js", "/assets/palette.js", "/assets/voice.js", "/assets/state.js", "/assets/library-media.js", "/assets/sessions.js", "/assets/layout.js", "/assets/home.js", "/assets/composer.js", "/assets/route-line.js", "/assets/marked.min.js", "/assets/purify.min.js", "/assets/highlight.min.js", "/assets/icon.svg", "/assets/icon-192.png", "/assets/icon-512.png"];
 
 self.addEventListener("install", (event) => {

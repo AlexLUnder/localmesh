@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Union
 
 from localmesh.runtime.downloader import default_localmesh_dir
 
@@ -49,6 +49,16 @@ _FTS_SCHEMA = (
 )
 _FTS_TRIGGERS = ("messages_fts_ai", "messages_fts_ad", "messages_fts_au", "sessions_fts_ai", "sessions_fts_ad",
                  "sessions_fts_au")
+
+
+class _Unset:
+    """A keyword left out (a chat's model preference: None is a value, "Auto")."""
+
+    def __repr__(self) -> str:
+        return "UNSET"
+
+
+UNSET = _Unset()
 #: zero-width characters (space, non-joiner, joiner, BOM): a title made only of them is empty
 _ZERO_WIDTH_RE = re.compile("[\u200b-\u200d\ufeff]")
 
@@ -123,6 +133,13 @@ class SessionStore:
                         except sqlite3.OperationalError as exc:  # added meanwhile by an older, unlocked opener
                             if "duplicate column" not in str(exc).lower():
                                 raise
+                if "model_pref" not in columns:
+                    # the chat's own model (#149): NULL is Auto, otherwise the id of one of the node's chat models
+                    try:
+                        conn.execute("ALTER TABLE sessions ADD COLUMN model_pref TEXT")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions (archived, pinned, updated_at, session_id)"
                 )
@@ -296,6 +313,7 @@ class SessionStore:
         telemetry: Optional[dict] = None,
         artifacts: Optional[list[dict]] = None,
         replace_last: bool = False,
+        model_pref: Union[str, None, _Unset] = UNSET,
     ) -> bool:
         """Save one exchange in a single transaction: either the whole turn is stored or nothing changes.
 
@@ -303,6 +321,9 @@ class SessionStore:
         the old answer disappears only once the new one is written; its text is kept in the new answer's
         telemetry (`previous_answers`) so it can be brought back. Only a plain exchange with the same question is
         replaced; if the chat changed meanwhile the turn is appended and nothing is deleted.
+
+        `model_pref` (given): the chat's model preference is stored with the turn (a brand-new chat whose model was
+        chosen before its first message exists only from here).
 
         Returns whether an exchange was replaced."""
         now = self._now()
@@ -334,6 +355,8 @@ class SessionStore:
                         (session_id, title.strip()[:64] or "New chat", profile, compacted_turns,
                          compacted_summary, now, now),
                     )
+                if not isinstance(model_pref, _Unset):
+                    conn.execute("UPDATE sessions SET model_pref = ? WHERE session_id = ?", (model_pref, session_id))
                 conn.executemany(
                     "INSERT INTO messages (session_id, role, content, telemetry_json, artifacts_json, created_at)"
                     " VALUES (?, ?, ?, ?, ?, ?)",
@@ -378,7 +401,7 @@ class SessionStore:
             rows = conn.execute(
                 f"""
                 SELECT s.session_id, s.title, s.profile, s.compacted_turns, s.updated_at, s.pinned, s.archived,
-                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count
+                       s.model_pref, (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.session_id) AS message_count
                 FROM sessions s
                 WHERE {' AND '.join(where)}
                 ORDER BY s.pinned DESC, s.updated_at DESC, s.session_id DESC
@@ -404,9 +427,11 @@ class SessionStore:
         title: Optional[str] = None,
         pinned: Optional[bool] = None,
         archived: Optional[bool] = None,
+        model_pref: Union[str, None, _Unset] = UNSET,
     ) -> Optional[dict]:
-        """Rename, pin or archive a chat (only the fields given change). Returns the updated row, None if the
-        chat does not exist. The order of the list does not move: updated_at is left alone."""
+        """Rename, pin or archive a chat, or set its model (None: Auto); only the fields given change. Returns the
+        updated row, None if the chat does not exist. The order of the list does not move: updated_at is left
+        alone."""
         sets: list[str] = []
         params: list = []
         if title is not None:
@@ -420,12 +445,15 @@ class SessionStore:
         if archived is not None:
             sets.append("archived = ?")
             params.append(1 if archived else 0)
+        if not isinstance(model_pref, _Unset):
+            sets.append("model_pref = ?")
+            params.append(model_pref)
         with self._connect() as conn:
             if sets:
                 conn.execute(f"UPDATE sessions SET {', '.join(sets)} WHERE session_id = ?", (*params, session_id))
             row = conn.execute(
-                "SELECT session_id, title, profile, compacted_turns, updated_at, pinned, archived FROM sessions"
-                " WHERE session_id = ?",
+                "SELECT session_id, title, profile, compacted_turns, updated_at, pinned, archived, model_pref"
+                " FROM sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
         return dict(row) if row else None
@@ -595,6 +623,12 @@ class SessionStore:
                 ).fetchall()
                 found.update(r[0] for r in rows)
         return found
+
+    def get_model_pref(self, session_id: str) -> Optional[str]:
+        """The chat's model preference: None for Auto (and for a chat that does not exist)."""
+        with self._connect() as conn:
+            row = conn.execute("SELECT model_pref FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+        return row[0] if row and row[0] else None
 
     def get_session(self, session_id: str) -> Optional[dict]:
         with self._connect() as conn:
