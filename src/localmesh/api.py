@@ -503,6 +503,10 @@ class _GpuSwitchError(RuntimeError):
 PROJECT_INSTRUCTIONS_PROMPT_MAX = PROJECT_INSTRUCTIONS_MAX
 
 
+#: the longest excerpt kept in a `message_context` row (docs/design/0.10.0.md)
+CONTEXT_EXCERPT_MAX = 2000
+
+
 def project_instructions_context(project: Optional[dict]) -> tuple[str, Optional[dict]]:
     """The prompt block for a project's instructions and its `message_context` row (#152): ("", None) for a chat
     with no project or a project with no instructions. Longer instructions are cut at the cap, on a word, and the
@@ -522,7 +526,7 @@ def project_instructions_context(project: Optional[dict]) -> tuple[str, Optional
         "status": status,
         "ref": str(project.get("project_id") or ""),
         "label": str(project.get("name") or ""),
-        "excerpt": text,
+        "excerpt": text[:CONTEXT_EXCERPT_MAX],  # the design's cap for a stored excerpt; the hash covers it all
         "content_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
         "tokens": estimate_tokens(block),
     }

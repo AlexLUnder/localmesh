@@ -238,3 +238,14 @@ def test_a_failed_context_write_saves_nothing(tmp_path: Path) -> None:
     except KeyError:
         pass
     assert store.get_session("s") is None  # the turn and its context commit together
+
+
+def test_the_stored_excerpt_is_capped_but_the_hash_covers_all() -> None:
+    import hashlib
+
+    from localmesh.api import CONTEXT_EXCERPT_MAX, project_instructions_context
+
+    text = ("parola " * 1000).strip()
+    block, row = project_instructions_context({"project_id": "p1", "name": "P", "instructions": text})
+    assert row is not None and len(row["excerpt"]) == CONTEXT_EXCERPT_MAX
+    assert text in block and row["content_hash"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
