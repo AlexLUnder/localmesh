@@ -122,16 +122,37 @@ export function newIdempotencyKey() {
   return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 }
 
-/** POST a long job (image, video, music, part) with an Idempotency-Key. A dropped connection is retried once
- * with the same key: the server answers with the job the first attempt started, never a second one. */
-export async function submitJob(url, body, key = newIdempotencyKey()) {
+const PENDING_KEYS = "lm_pending_job_keys";
+
+function pendingKeys() {
+  try { return JSON.parse(sessionStorage.getItem(PENDING_KEYS) || "{}"); } catch (_) { return {}; }
+}
+
+function savePendingKeys(map) {
+  try { sessionStorage.setItem(PENDING_KEYS, JSON.stringify(map)); } catch (_) {}
+}
+
+/** POST a long job (image, video, music, part) with an Idempotency-Key. The key stays with the pending request
+ * (this tab's sessionStorage) until the server answered, so a resend after a reload or a dropped connection
+ * reuses it: the server answers with the job the first attempt started, never a second one. A dropped
+ * connection is retried a few times with a growing pause. */
+export async function submitJob(url, body, key) {
+  const id = `${url} ${JSON.stringify(body)}`;
+  const pending = pendingKeys();
+  key = key || pending[id] || newIdempotencyKey();
+  pending[id] = key;
+  savePendingKeys(pending);
   const init = { method: "POST", headers: { "Content-Type": "application/json", "Idempotency-Key": key }, body: JSON.stringify(body) };
-  try {
-    return await apiFetch(url, init);
-  } catch (err) {
-    if (!(err instanceof TypeError)) throw err; // network errors only
-    await new Promise((r) => setTimeout(r, 1500));
-    return apiFetch(url, init);
+  const done = () => { const m = pendingKeys(); delete m[id]; savePendingKeys(m); };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const res = await apiFetch(url, init);
+      done(); // answered (also with an error): the next send is a new request
+      return res;
+    } catch (err) {
+      if (!(err instanceof TypeError) || attempt >= 3) throw err; // network errors only, 4 tries in all
+      await new Promise((r) => setTimeout(r, 1000 * 2 ** attempt));
+    }
   }
 }
 

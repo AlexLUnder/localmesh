@@ -3151,26 +3151,64 @@ def create_app(
     idem_lock = threading.RLock()
 
     def _idem_key(request: Optional[Request], extra: Optional[dict] = None) -> Optional[str]:
+        """The resubmit key of a request. A client's key is scoped to its token (or "local" without one), so two
+        devices cannot collide and no client can reach LocalMesh's own "retry:<id>" keys (request None)."""
         key = (request.headers.get("idempotency-key") if request is not None else None) \
             or (extra or {}).get("idempotency_key")
         key = str(key or "").strip()[:200]
-        return key or None
+        if not key:
+            return None
+        if request is None:
+            return key  # LocalMesh's own (Retry)
+        import hashlib
 
-    def _idempotent(kind: str, key: Optional[str], lookup: Callable[[str], Any], create: Callable[[], Any]) -> Any:
+        auth = request.headers.get("authorization", "")
+        tok = (auth[7:] if auth.lower().startswith("bearer ") else "") or request.headers.get("x-localmesh-token", "") \
+            or request.headers.get("x-api-key", "") or request.query_params.get("token", "")
+        scope = hashlib.sha256(tok.strip().encode()).hexdigest()[:12] if tok.strip() else "local"
+        return f"c:{scope}:{key}"
+
+    def _body_hash(req: Any) -> str:
+        """The request a key was first used for (without the key itself): the same key with another body is refused."""
+        import hashlib
+        import json as _json
+
+        try:
+            body = req.model_dump(mode="json")
+        except Exception:
+            body = dict(req)
+        body.pop("idempotency_key", None)
+        return hashlib.sha256(_json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+    def _key_conflict(kind: str, key: str, body_hash: str) -> Optional[str]:
+        """The job an earlier submit with this key started, or None; HTTP 422 when the key came with another
+        request (called with idem_lock held)."""
+        prev = job_log.key_job(kind, key)
+        if prev is None:
+            return None
+        job_id, old_hash = prev
+        if old_hash and body_hash and old_hash != body_hash:
+            raise HTTPException(status_code=422, detail="This Idempotency-Key was already used for a different request.")
+        return job_id if job_log.get(job_id) is not None else None
+
+    def _idempotent(kind: str, key: Optional[str], lookup: Callable[[str], Any], create: Callable[[], Any],
+                    body_hash: str = "") -> Any:
         """`create()` once per key: a second submit with the key (double tap, reconnect, Retry pressed twice) gets
-        the existing job's current snapshot instead of a second job. Keys expire after a day."""
+        the existing job's current snapshot instead of a second job. Keys expire after a day; a failed job lets its
+        key go. The snapshot is read after the lock (it may ask a worker for its progress)."""
         if not key:
             return create()
         with idem_lock:
-            prev = job_log.key_job(kind, key)
-            if prev is not None:
-                old = lookup(prev)
-                if isinstance(old, dict):
-                    return {**old, "idempotent_replay": True}
-            res = create()
-            if isinstance(res, dict) and res.get("id"):
-                job_log.claim_key(kind, key, str(res["id"]))
-            return res
+            prev = _key_conflict(kind, key, body_hash)
+            if prev is None:
+                res = create()
+                if isinstance(res, dict) and res.get("id"):
+                    job_log.claim_key(kind, key, str(res["id"]), body_hash)
+                return res
+        old = lookup(prev)
+        if isinstance(old, dict):
+            return {**old, "idempotent_replay": True}
+        return JSONResponse(status_code=409, content={"detail": "The job of this Idempotency-Key is no longer known."})
 
     from localmesh.storage.jobs import JobFinished as _JobFinished
 

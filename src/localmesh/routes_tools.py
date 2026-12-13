@@ -22,8 +22,8 @@ from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
-from localmesh.storage.jobs import (JobFinished, LoggedJob, StopMixin, job_state, kind_status, resolve_stop,
-                                    snapshot_from_row, stop_status)
+from localmesh.storage.jobs import (JobFinished, LoggedJob, StopMixin, job_state, kind_status, snapshot_from_row,
+                                    stop_status)
 
 
 class LibraryPatchRequest(BaseModel):
@@ -108,12 +108,15 @@ def register(app, ctx) -> None:
         def _set_stop(self, rec: dict) -> None:
             self.stop = rec
 
+        def _store_stop(self, rec: dict) -> None:
+            object.__setattr__(self, "stop", rec)
+
         def __setattr__(self, name: str, value: Any) -> None:
             super().__setattr__(name, value)
             if name == "status":
-                resolved = resolve_stop(self.__dict__.get("stop"), job_state("part", value))
-                if resolved is not None:
-                    object.__setattr__(self, "stop", resolved)
+                self._stop_resolved(job_state("part", value))
+                if value == "failed":
+                    ctx.job_log.drop_keys(self.id)  # a failed part does not hold its resubmit key
             if name in ("status", "error", "library_id", "stop") and self.__dict__.get("_logged"):
                 lib = self.__dict__.get("library_id")
                 stop = self.__dict__.get("stop") or {}
@@ -151,7 +154,8 @@ def register(app, ctx) -> None:
     @app.post("/api/cad/jobs")
     def cad_start(req: CadJobRequest, request: Request) -> dict:
         """A part. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
-        return ctx._idempotent("part", ctx._idem_key(request, req.model_extra), _cad_lookup, lambda: _cad_start(req))
+        return ctx._idempotent("part", ctx._idem_key(request, req.model_extra), _cad_lookup, lambda: _cad_start(req),
+                               ctx._body_hash(req))
 
     def _cad_start(req: CadJobRequest) -> dict:
         if not req.prompt.strip() and not (req.code or "").strip():
@@ -223,7 +227,8 @@ def register(app, ctx) -> None:
 
     def _cad_submit(stored: dict) -> Any:
         req = CadJobRequest(**stored)
-        return ctx._idempotent("part", ctx._idem_key(None, req.model_extra), _cad_lookup, lambda: _cad_start(req))
+        return ctx._idempotent("part", ctx._idem_key(None, req.model_extra), _cad_lookup, lambda: _cad_start(req),
+                               ctx._body_hash(req))
 
     ctx.job_submitters["part"] = _cad_submit
 

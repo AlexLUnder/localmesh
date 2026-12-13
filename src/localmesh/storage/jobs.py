@@ -346,9 +346,11 @@ class JobLog:
                         kind TEXT NOT NULL,
                         key TEXT NOT NULL,
                         job_id TEXT NOT NULL,
+                        body_hash TEXT NOT NULL DEFAULT '',
                         created_at REAL NOT NULL,
                         PRIMARY KEY (kind, key)
                     )""")
+                conn.execute("CREATE INDEX IF NOT EXISTS idempotency_job ON idempotency (job_id)")
                 cols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)")}
                 for col in ("stop_state", "stop_reason"):
                     if col not in cols:
@@ -444,20 +446,24 @@ class JobLog:
         self.update(new_id, retry_of=old_id)
 
     # -- resubmit keys --------------------------------------------------------------------------
-    def key_job(self, kind: str, key: str) -> Optional[str]:
-        """The job a resubmit key started (within IDEMPOTENCY_TTL_S), or None."""
-        rows = self._exec("SELECT job_id FROM idempotency WHERE kind = ? AND key = ? AND created_at >= ?",
+    def key_job(self, kind: str, key: str) -> Optional[tuple[str, str]]:
+        """(job id, hash of its request) a resubmit key started within IDEMPOTENCY_TTL_S, or None."""
+        rows = self._exec("SELECT job_id, body_hash FROM idempotency WHERE kind = ? AND key = ? AND created_at >= ?",
                           (kind, key, self.clock() - IDEMPOTENCY_TTL_S))
-        return str(rows[0]["job_id"]) if rows else None
+        return (str(rows[0]["job_id"]), str(rows[0]["body_hash"] or "")) if rows else None
 
-    def claim_key(self, kind: str, key: str, job_id: str) -> None:
-        """Remember which job this key started (expired keys are dropped first). The caller holds its own lock
-        between key_job() and claim_key(), so two submits with one key cannot both start a job."""
+    def claim_key(self, kind: str, key: str, job_id: str, body_hash: str = "") -> None:
+        """Remember which job this key started, and for which request (expired keys are dropped first). The caller
+        holds its own lock between key_job() and claim_key(), so two submits with one key cannot both start a job."""
         if self.closed:
             return
         self._exec("DELETE FROM idempotency WHERE created_at < ?", (self.clock() - IDEMPOTENCY_TTL_S,))
-        self._exec("INSERT OR REPLACE INTO idempotency (kind, key, job_id, created_at) VALUES (?, ?, ?, ?)",
-                   (kind, key, job_id, self.clock()))
+        self._exec("INSERT OR REPLACE INTO idempotency (kind, key, job_id, body_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                   (kind, key, job_id, body_hash, self.clock()))
+
+    def drop_keys(self, job_id: str) -> None:
+        """A job that failed does not hold its key: sending the same request again starts a new job."""
+        self._write("DELETE FROM idempotency WHERE job_id = ?", (job_id,))
 
     def close(self) -> None:
         """This app instance is over (shutdown): queued writes land, its lock is released (its jobs count as gone
@@ -590,9 +596,12 @@ def resolve_stop(stop: Optional[dict], state: str) -> Optional[dict]:
     now = time.time()
     if state == "cancelled" and stop.get("state") != STOPPED:
         return {**stop, "state": STOPPED, "reason": None, "confirmed_at": now}
-    if state in ("completed", "failed") and stop.get("state") == STOP_REQUESTED:
-        return {**stop, "state": STOP_FAILED, "reason": STOP_TOO_LATE if state == "completed" else STOP_ERROR_FIRST,
-                "failed_at": now}
+    if state in ("completed", "failed") and stop.get("state") in (STOP_REQUESTED, STOP_FAILED):
+        # finishing anyway decides it, also over an earlier reason (no confirmation in time, a refusal)
+        reason = STOP_TOO_LATE if state == "completed" else STOP_ERROR_FIRST
+        if stop.get("state") == STOP_FAILED and stop.get("reason") == reason:
+            return None
+        return {**stop, "state": STOP_FAILED, "reason": reason, "failed_at": now}
     return None
 
 
@@ -618,6 +627,9 @@ def _error_text(err: Any) -> str:
     return "" if err is None else str(err)
 
 
+_GUARD = threading.Lock()
+
+
 class StopMixin:
     """Stop: requested, then confirmed by the worker's own end or failed with the reason. Never says "stopped" by
     itself. Used by job dicts (LoggedJob) and the part jobs (objects)."""
@@ -633,29 +645,62 @@ class StopMixin:
     def _set_stop(self, rec: dict) -> None:
         raise NotImplementedError
 
+    def _stop_guard(self) -> threading.RLock:
+        lock = self.__dict__.get("_stop_lk")
+        if lock is None:
+            with _GUARD:
+                lock = self.__dict__.setdefault("_stop_lk", threading.RLock())
+        return lock
+
+    def _cancel_stop_timer(self) -> None:
+        timer = self.__dict__.pop("_stop_timer", None)
+        if timer is not None:
+            timer.cancel()
+
     def request_stop(self, confirm_s: Optional[float] = None) -> dict:
         """Mark the stop as requested (the caller then signals the worker); without the worker's confirmation
-        after `confirm_s` the stop is reported as failed."""
-        if job_state(self._kind, self._stop_status_value()) not in ACTIVE_STATES:
-            raise JobFinished("This job has already finished.")
-        rec = dict(self._stop_value() or {})
-        if rec.get("state") != STOP_REQUESTED:
-            self._set_stop({"state": STOP_REQUESTED, "requested_at": time.time(), "reason": None})
-            wait = stop_confirm_s(self._kind) if confirm_s is None else confirm_s
-            timer = threading.Timer(wait, self._stop_timeout, args=(wait,))
-            timer.daemon = True
-            timer.start()
-        return dict(self._stop_value() or {})
+        after `confirm_s` the stop is reported as failed. One confirmation timer per job: a new Stop replaces it."""
+        with self._stop_guard():
+            if job_state(self._kind, self._stop_status_value()) not in ACTIVE_STATES:
+                raise JobFinished("This job has already finished.")
+            rec = dict(self._stop_value() or {})
+            if rec.get("state") != STOP_REQUESTED:
+                self._cancel_stop_timer()
+                self._set_stop({"state": STOP_REQUESTED, "requested_at": time.time(), "reason": None})
+                wait = stop_confirm_s(self._kind) if confirm_s is None else confirm_s
+                timer = threading.Timer(wait, self._stop_timeout, args=(wait,))
+                timer.daemon = True
+                timer.kwargs = {"timer": timer}
+                self.__dict__["_stop_timer"] = timer
+                timer.start()
+            return dict(self._stop_value() or {})
 
     def stop_failed(self, reason: str) -> None:
         """The worker refused or could not be reached: the job goes on, and the user is told why."""
-        rec = self._stop_value() or {}
-        if rec.get("state") == STOP_REQUESTED:
-            self._set_stop({**rec, "state": STOP_FAILED, "reason": reason, "failed_at": time.time()})
+        with self._stop_guard():
+            rec = self._stop_value() or {}
+            if rec.get("state") == STOP_REQUESTED:
+                self._cancel_stop_timer()
+                self._set_stop({**rec, "state": STOP_FAILED, "reason": reason, "failed_at": time.time()})
 
-    def _stop_timeout(self, waited: float) -> None:
-        if job_state(self._kind, self._stop_status_value()) in ACTIVE_STATES:
-            self.stop_failed(STOP_NO_CONFIRMATION.format(s=int(waited)))
+    def _stop_timeout(self, waited: float, timer: Any = None) -> None:
+        with self._stop_guard():
+            if timer is not None and self.__dict__.get("_stop_timer") is not timer:
+                return  # replaced by a newer Stop, or the stop was resolved
+            if job_state(self._kind, self._stop_status_value()) in ACTIVE_STATES:
+                self.stop_failed(STOP_NO_CONFIRMATION.format(s=int(waited)))
+
+    def _stop_resolved(self, state: str) -> None:
+        """The job reached `state`: settle the stop (stopped, or failed because it finished anyway)."""
+        with self._stop_guard():
+            resolved = resolve_stop(self._stop_value(), state)
+            if resolved is not None:
+                self._cancel_stop_timer()
+                self._store_stop(resolved)
+
+    def _store_stop(self, rec: dict) -> None:
+        """Set the stop record without starting another change notification."""
+        raise NotImplementedError
 
 
 class LoggedJob(StopMixin, dict):
@@ -679,10 +724,14 @@ class LoggedJob(StopMixin, dict):
             self._changed()
 
     def _changed(self) -> None:
-        resolved = resolve_stop(self.get("stop"), job_state(self._kind, self.get("status")))
-        if resolved is not None:
-            super().__setitem__("stop", resolved)
+        state = job_state(self._kind, self.get("status"))
+        self._stop_resolved(state)
+        if state == "failed" and self._log is not None:
+            self._log.drop_keys(str(self["id"]))  # a failed job does not hold its resubmit key
         self.sync()
+
+    def _store_stop(self, rec: dict) -> None:
+        dict.__setitem__(self, "stop", rec)
 
     def _stop_status_value(self) -> Any:
         return self.get("status")

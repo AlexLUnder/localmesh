@@ -226,7 +226,8 @@ def register(app, ctx) -> None:
     @app.post("/api/music")
     def create_music(req: MusicRequest, request: Request) -> Any:
         """A song. The same Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
-        return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup, lambda: _create_music(req))
+        return ctx._idempotent("music", ctx._idem_key(request, req.model_extra), _lookup, lambda: _create_music(req),
+                               ctx._body_hash(req))
 
     def _create_music(req: MusicRequest) -> Any:
         mt = ctx._music_tenant()
@@ -257,7 +258,8 @@ def register(app, ctx) -> None:
 
     def _submit(stored: dict) -> Any:
         req = MusicRequest(**stored)
-        return ctx._idempotent("music", ctx._idem_key(None, req.model_extra), _lookup, lambda: _create_music(req))
+        return ctx._idempotent("music", ctx._idem_key(None, req.model_extra), _lookup, lambda: _create_music(req),
+                               ctx._body_hash(req))
 
     ctx.job_submitters["music"] = _submit
 
@@ -296,5 +298,10 @@ def register(app, ctx) -> None:
     @app.post("/api/music/{music_id}/cancel")
     def cancel_music(music_id: str) -> dict:
         """Stop: answered with the stop state ("stop_requested", or "stop_failed" when the worker refused)."""
-        out = ctx._stop_job("music", jobs.get(music_id), music_id)
+        job = jobs.get(music_id)
+
+        def tell_worker() -> Any:  # as in Activity: a song being composed is stopped on the worker too
+            mt = ctx._music_tenant()
+            return mt.cancel() if mt is not None and job is not None and job.get("status") == "in_progress" else None
+        out = ctx._stop_job("music", job, music_id, tell_worker)
         return {**out, "cancelling": out["status"] == "stop_requested"}

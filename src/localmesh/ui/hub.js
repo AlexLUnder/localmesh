@@ -101,6 +101,7 @@ export function initHub({ openChat, showToast, onOpenChange }) {
           stopBtn.disabled = true;
           try {
             const res = await apiFetch(cancelUrl, { method: "POST" });
+            if (res.status === 409) { renderActivity(); return; } // it finished meanwhile: nothing to stop
             if (!res.ok) throw new Error(await errorMessage(res));
             const out = await res.json();
             if (out.stop?.state === "stop_failed") throw new Error(t(out.stop.reason || "Stop failed"));

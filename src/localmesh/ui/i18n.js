@@ -21,6 +21,7 @@ const IT = {
   "Stopped": "Fermato",
   "Stop failed": "Arresto non riuscito",
   "Stop failed:": "Arresto non riuscito:",
+  "The job is still starting: try Stop again in a moment.": "Il lavoro sta ancora partendo: premi di nuovo Stop tra un momento.",
   "The job finished before it could stop.": "Il lavoro è finito prima di potersi fermare.",
   "The job ended with an error before it could stop.": "Il lavoro è terminato con un errore prima di potersi fermare.",
   // ---- 2026-12-13: job log, interrupted jobs and Retry (#145)

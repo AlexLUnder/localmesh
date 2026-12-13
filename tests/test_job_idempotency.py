@@ -206,3 +206,141 @@ def test_the_video_tenant_reports_a_refused_stop() -> None:
     vt = VideoTenant("video", "python", "/nonexistent/model", port=9)  # nothing listens on port 9
     reason = vt.cancel()
     assert isinstance(reason, str) and "did not answer the stop" in reason
+
+
+# -- review fixes ------------------------------------------------------------------------------------------
+
+
+def test_a_failed_job_lets_its_key_go(tmp_path) -> None:
+    from localmesh.runtime.media import MediaError
+
+    log: list[str] = []
+    flux = FakeTenant("flux", log)
+    app = _app(tmp_path, _gov(log, flux=flux))
+
+    class Flaky(FakeImages):
+        calls = 0
+
+        def generate(self, prompt, **kw):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise MediaError(503, "worker busy, retry", retry_after_s=5)
+            return super().generate(prompt, **kw)
+
+    app.state.ctx.images = Flaky(flux)
+    client = TestClient(app)
+    hdr = {"Idempotency-Key": "img-again"}
+    first = client.post("/v1/images/generations", json={"prompt": "fox", "size": "512x512"}, headers=hdr)
+    assert first.status_code == 503
+    second = client.post("/v1/images/generations", json={"prompt": "fox", "size": "512x512"}, headers=hdr)
+    assert second.status_code == 200 and Flaky.calls == 2  # a new job, not the failed one replayed
+    # a completed job keeps its key
+    third = client.post("/v1/images/generations", json={"prompt": "fox", "size": "512x512"}, headers=hdr)
+    assert third.json()["idempotent_replay"] is True and Flaky.calls == 2
+
+
+def test_the_same_key_with_another_request_is_refused(tmp_path) -> None:
+    log: list[str] = []
+    app = _app(tmp_path, _gov(log, music=FakeMusic(log)), _plan)
+    client = TestClient(app)
+    a = client.post("/api/music", json={"prompt": "piano"}, headers={"Idempotency-Key": "k"})
+    b = client.post("/api/music", json={"prompt": "death metal"}, headers={"Idempotency-Key": "k"})
+    assert a.status_code == 200 and b.status_code == 422 and "different request" in b.json()["detail"]
+    assert len(app.state.ctx.music_jobs) == 1
+
+
+def test_keys_are_scoped_to_the_device_and_cannot_reach_retry_keys(tmp_path) -> None:
+    log: list[str] = []
+    app = _app(tmp_path, _gov(log, music=FakeMusic(log)), _plan)
+    client = TestClient(app)
+    seed = JobLog(tmp_path / "jobs.db")
+    seed.create("music_old", "music", state="running", request={"prompt": "x"}, retryable=True)
+    seed.close()
+    app.state.ctx.job_log.reconcile()
+    retried = client.post("/api/jobs/music/music_old/retry").json()["id"]
+    # a client sending LocalMesh's own retry key gets its own job, not the retry's
+    mine = client.post("/api/music", json={"prompt": "x"}, headers={"Idempotency-Key": "retry:music_old"}).json()["id"]
+    assert mine != retried
+    a = client.post("/api/music", json={"prompt": "y"}, headers={"Idempotency-Key": "same", "X-LocalMesh-Token": "dev-a"})
+    b = client.post("/api/music", json={"prompt": "y"}, headers={"Idempotency-Key": "same", "X-LocalMesh-Token": "dev-b"})
+    assert a.json()["id"] != b.json()["id"]  # two devices, one key: two jobs
+
+
+def test_one_stop_timer_per_job_and_a_new_stop_replaces_it() -> None:
+    job = LoggedJob({"id": "x", "status": "running"}, log=None, kind="music")
+    job.request_stop(confirm_s=0.3)
+    job.stop_failed("worker refused")
+    time.sleep(0.15)
+    job.request_stop(confirm_s=5.0)  # the second Stop: its own, full wait
+    time.sleep(0.3)  # the first timer's deadline has passed: it must not fail the second stop
+    assert job["stop"]["state"] == "stop_requested"
+    threads_before = threading.active_count()
+    stops: list[dict] = []
+    ts = [threading.Thread(target=lambda: stops.append(job.request_stop(confirm_s=5.0))) for _ in range(5)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join()
+    assert threading.active_count() <= threads_before  # no extra timers for a stop already requested
+    job.update(status="cancelled")
+    assert job["stop"]["state"] == "stopped" and "_stop_timer" not in job.__dict__  # resolved: its timer is gone
+
+
+def test_a_stale_stop_failed_reason_is_rewritten_when_the_job_completes() -> None:
+    job = LoggedJob({"id": "x", "status": "running"}, log=None, kind="video")
+    job.request_stop(confirm_s=5.0)
+    job.stop_failed("No confirmation from the worker after 120 s: the job is still running.")
+    job.update(status="completed")
+    assert job["stop"] == {**job["stop"], "state": "stop_failed", "reason": STOP_TOO_LATE}
+
+
+def test_the_music_cancel_route_tells_the_worker_too(tmp_path) -> None:
+    log: list[str] = []
+    rendering, release = threading.Event(), threading.Event()
+
+    class Music(FakeMusic):
+        told = 0
+
+        def generate_song(self, body):
+            rendering.set()
+            release.wait(5)
+            return super().generate_song(body)
+
+        def cancel(self):
+            Music.told += 1
+
+    app = _app(tmp_path, _gov(log, music=Music(log)), _plan)
+    client = TestClient(app)
+    mid = client.post("/api/music", json={"prompt": "x"}).json()["id"]
+    assert rendering.wait(5)
+    assert client.post(f"/api/music/{mid}/cancel").json()["status"] == "stop_requested" and Music.told == 1
+    release.set()
+    assert _until(lambda: _entry(client, mid)["status"] == "stopped")
+
+
+def test_an_image_replay_does_not_wait_for_the_whole_render(tmp_path, monkeypatch) -> None:
+    import localmesh.routes_media as rm
+
+    monkeypatch.setattr(rm, "REPLAY_WAIT_S", 0.2)
+    log: list[str] = []
+    flux = FakeTenant("flux", log)
+    drawing, release = threading.Event(), threading.Event()
+
+    class Slow(FakeImages):
+        def generate(self, prompt, **kw):
+            drawing.set()
+            release.wait(5)
+            return super().generate(prompt, **kw)
+
+    app = _app(tmp_path, _gov(log, flux=flux))
+    app.state.ctx.images = Slow(flux)
+    client = TestClient(app)
+    hdr = {"Idempotency-Key": "slow"}
+    t = threading.Thread(target=lambda: client.post("/v1/images/generations", json={"prompt": "fox", "size": "512x512"},
+                                                    headers=hdr))
+    t.start()
+    assert drawing.wait(5)
+    r = client.post("/v1/images/generations", json={"prompt": "fox", "size": "512x512"}, headers=hdr)
+    assert r.status_code == 409 and r.json()["localmesh_job_id"] == next(iter(app.state.ctx.image_jobs))
+    release.set()
+    t.join(5)

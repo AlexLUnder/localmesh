@@ -103,21 +103,23 @@ async function cadFile(jobId, name) {
 
 /** Stop on a chat media card: "Stop requested…" until the job's own end confirms it; a refusal (or no confirmation
  * in time) is shown with its reason and the button comes back. Never an optimistic "stopped". */
-function stopButton(kind, getId) {
+function stopButton(kind, getId, onRequested) {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.className = "msg-act-btn cad-stop-btn";
   btn.textContent = t("Stop");
   btn.addEventListener("click", async () => {
     const id = getId();
-    if (!id) return;
+    if (!id) { app.showToast(t("The job is still starting: try Stop again in a moment.")); return; }
     btn.disabled = true;
+    btn.textContent = t("Stop requested…"); // said at once; corrected below if the server refuses
     try {
       const res = await apiFetch(`/api/jobs/${kind}/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      if (res.status === 409) return; // it finished meanwhile: the card shows its result
       if (!res.ok) throw new Error(await errorMessage(res));
       const out = await res.json();
       if (out.stop?.state === "stop_failed") throw new Error(t(out.stop.reason || "Stop failed"));
-      btn.textContent = t("Stop requested…");
+      if (onRequested) onRequested();
     } catch (err) {
       btn.disabled = false;
       btn.textContent = t("Stop");
@@ -234,7 +236,7 @@ export async function sendVideoPrompt(text) {
   const answer = botEl.querySelector(".answer");
   const t0 = performance.now();
   let job = null;
-  const stopBtn = stopButton("video", () => job?.id);
+  const stopBtn = stopButton("video", () => job?.id, () => { ribbonText.textContent += ` · ${t("Stop requested…")}`; });
   botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
     const res = await submitJob("/v1/videos", { prompt: text, seconds: "5", session_id: app.sessionId() });

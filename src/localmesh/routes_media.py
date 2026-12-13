@@ -19,6 +19,9 @@ from typing import Any, Optional
 from localmesh.api import ImagesRequest, SpeechRequest, VideoRequest, _log  # noqa: F401  (api is loaded: create_app calls register)
 
 
+#: how long a resubmitted image request waits for the first one before answering "still running"
+REPLAY_WAIT_S = 60.0
+
 #: the 720p pixel budget the model is trained and measured at (704x1280); sides are multiples of 32
 VIDEO_PIXELS = 704 * 1280
 
@@ -174,7 +177,8 @@ def register(app, ctx) -> None:
         Asynchronous like OpenAI's video API: poll GET /v1/videos/{id}, download /v1/videos/{id}/content.
         An Idempotency-Key (header or `idempotency_key`) sent again answers with the job it started."""
         key = ctx._idem_key(request, req.model_extra)
-        return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req))
+        return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req),
+                               ctx._body_hash(req))
 
     def _create_video(req: VideoRequest) -> Any:
         if ctx._video_tenant() is None:
@@ -364,19 +368,20 @@ def register(app, ctx) -> None:
         """(the job an earlier submit with this key started, None) or (None, what _start_images gave)."""
         if not key:
             return None, _start_images(req)
+        body_hash = ctx._body_hash(req)
         with ctx.idem_lock:
-            prev = ctx.job_log.key_job("image", key)
+            prev = ctx._key_conflict("image", key, body_hash)
             if prev is not None:
                 return prev, None
             started = _start_images(req)
             if isinstance(started, tuple):
-                ctx.job_log.claim_key("image", key, started[0]["id"])
+                ctx.job_log.claim_key("image", key, started[0]["id"], body_hash)
             return None, started
 
     def _image_replay(job_id: str, req: ImagesRequest) -> Any:
         """A second submit with the same key: the first job's images (waiting for it while it still runs)."""
         job = ctx.image_jobs.get(job_id)
-        deadline = time.monotonic() + 1800
+        deadline = time.monotonic() + REPLAY_WAIT_S  # a reconnect waits a little, not the whole render
         while job is not None and job.get("status") == "running" and time.monotonic() < deadline:
             time.sleep(0.5)
         if job is not None:
@@ -387,7 +392,9 @@ def register(app, ctx) -> None:
                 return JSONResponse(status_code=404, content=openai_error("That request is no longer known.", status=404))
             state, ids, error = row["state"], (row.get("result") or {}).get("library_ids") or [], row.get("error")
         if state == "running":
-            return JSONResponse(status_code=409, content=openai_error("The first request is still running.", status=409))
+            return JSONResponse(status_code=409, content={**openai_error(
+                f"The first request is still running (job {job_id}): its images will be in the library.", status=409),
+                "localmesh_job_id": job_id})
         if state == "interrupted":
             return JSONResponse(status_code=409, content=openai_error(
                 "This request was interrupted by a restart: use Retry in Activity.", status=409))
@@ -442,7 +449,8 @@ def register(app, ctx) -> None:
 
     def _submit_video(stored: dict) -> Any:
         req = VideoRequest(**stored)
-        return ctx._idempotent("video", ctx._idem_key(None, req.model_extra), _video_lookup, lambda: _create_video(req))
+        return ctx._idempotent("video", ctx._idem_key(None, req.model_extra), _video_lookup, lambda: _create_video(req),
+                               ctx._body_hash(req))
 
     ctx.job_submitters.update(image=_submit_images, video=_submit_video)
 
