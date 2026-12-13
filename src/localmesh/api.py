@@ -484,6 +484,7 @@ _ALLOWED_UI_ASSETS = {
     "sessions.js": "application/javascript; charset=utf-8",
     "projects.js": "application/javascript; charset=utf-8",
     "project-sources.js": "application/javascript; charset=utf-8",
+    "export-dialog.js": "application/javascript; charset=utf-8",
     "layout.js": "application/javascript; charset=utf-8",
     "home.js": "application/javascript; charset=utf-8",
     "voice.js": "application/javascript; charset=utf-8",
@@ -4386,8 +4387,8 @@ def create_app(
     # route groups kept in their own modules; registered last, when every helper they use exists
     from types import SimpleNamespace as _NS
 
-    from localmesh import (routes_media, routes_mesh, routes_ollama, routes_openai, routes_music, routes_sources,
-                           routes_tools, routes_voice)
+    from localmesh import (routes_export, routes_media, routes_mesh, routes_ollama, routes_openai, routes_music,
+                           routes_sources, routes_tools, routes_voice)
 
     _ctx = _NS(**locals(), request_origin=request_origin, origin_denied=origin_denied)
     app.state.ctx = _ctx  # the shared helpers of the route modules (tests swap services on it)
@@ -4399,6 +4400,7 @@ def create_app(
     routes_voice.register(app, _ctx)
     routes_music.register(app, _ctx)
     routes_sources.register(app, _ctx)
+    routes_export.register(app, _ctx)
     # forwarded jobs a stopped LocalMesh left running: their node still renders them, so they are followed again
     forwarder.resume(list(job_log.last_reconcile.get("forwarded") or []))
 
