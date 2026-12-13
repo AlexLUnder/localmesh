@@ -140,6 +140,11 @@ function stopNote(job, btn) {
   return st === "stop_requested" ? ` · ${t("Stop requested…")}` : "";
 }
 
+/** What a job waits for in the GPU queue, from the server's timed phases (#147). */
+function queueNote(job, mins) {
+  return `${t("Waiting for the GPU")}${job.phase_detail ? ": " + t(job.phase_detail) : ""}` + (mins != null ? ` · ${mins} min` : "");
+}
+
 export async function sendCadPrompt(text) {
   app.setEmptyState("none");
   const userEl = document.createElement("div");
@@ -248,7 +253,8 @@ export async function sendVideoPrompt(text) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       job = await r.json();
       const mins = Math.floor((performance.now() - t0) / 60000);
-      ribbonText.textContent = job.status === "queued" ? t("Video queued…")
+      ribbonText.textContent = job.phase === "queue" ? queueNote(job, mins)
+        : job.status === "queued" ? t("Video queued…")
         : job.progress > 0 ? `${t("Rendering the video")} · ${job.progress}% · ${mins} min`
         : `${t("Preparing the GPU and loading the video model (a few minutes)…")} · ${mins} min`;
       ribbonText.textContent += stopNote(job, stopBtn);
@@ -300,7 +306,8 @@ export async function sendMusicPrompt(text) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       job = await r.json();
       const secs = Math.round((performance.now() - t0) / 1000);
-      ribbonText.textContent = (job.status === "writing" ? t("Writing the lyrics…")
+      ribbonText.textContent = (job.phase === "queue" ? queueNote(job)
+        : job.status === "writing" ? t("Writing the lyrics…")
         : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
         : t("Composing the music…")) + ` · ${secs} s` + stopNote(job, stopBtn);
     }

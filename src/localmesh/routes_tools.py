@@ -22,8 +22,8 @@ from localmesh.compat import anthropic_error, openai_error
 from localmesh.mcp.server import LocalMeshMCPServer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.downloader import default_localmesh_dir
-from localmesh.storage.jobs import (JobFinished, LoggedJob, StopMixin, job_state, kind_status, snapshot_from_row,
-                                    stop_status)
+from localmesh.storage.jobs import (JobFinished, LoggedJob, PhaseClock, StopMixin, job_state, kind_status,
+                                    snapshot_from_row, stop_status)
 
 
 class LibraryPatchRequest(BaseModel):
@@ -98,6 +98,8 @@ def register(app, ctx) -> None:
         """A part job whose state changes are written to the job log (see storage/jobs.py), with the Stop states."""
 
         _kind = "part"
+        _phases: PhaseClock
+        _bucket: str = ""
 
         def _stop_status_value(self) -> Any:
             return self.__dict__.get("status")
@@ -179,9 +181,12 @@ def register(app, ctx) -> None:
         job.session_id = chat_sid
         stored = {"prompt": req.prompt, "code": req.code, "check_size": req.check_size, "max_rounds": req.max_rounds,
                   "session_id": chat_sid}
-        ctx.job_log.create(job_id, "part", state="queued", phase=job.status, title=(req.prompt.strip() or "OpenSCAD part")[:120],
-                           session_id=chat_sid, request=stored, retryable=True, created_at=job.started)
+        bucket = f"rounds{req.max_rounds}" + ("/code" if req.code else "")
+        ctx.job_log.create(job_id, "part", state="queued", title=(req.prompt.strip() or "OpenSCAD part")[:120],
+                           session_id=chat_sid, request=stored, retryable=True, created_at=job.started, bucket=bucket)
         job._logged = True
+        job._bucket = bucket
+        job._phases = PhaseClock(ctx.job_log, job_id)
         # the chat exists before the job: a first request in a new chat creates it (with the request in it)
         if not ctx._in_retry():  # a retry: the request is already in its chat
             media_chat.start(ctx.store, chat_sid, "part", req.prompt.strip() or "OpenSCAD part")
@@ -191,13 +196,16 @@ def register(app, ctx) -> None:
             shutil.rmtree(old.out_dir, ignore_errors=True)  # its files are in the library
 
         def _run_and_keep() -> None:
+            job._phases.start("generate", "the model writes the part and OpenSCAD checks it")
             job.run(chat)
             if job.status == "done" and job.files:
+                job._phases.start("save", "")
                 files = {n: job.out_dir / n for n in job.files if (job.out_dir / n).is_file()}
                 stored = ctx._library_add("part", job.request or "OpenSCAD part", files, item_id=f"part_{job_id}",
                                       session_id=getattr(job, "session_id", None),
                                       extra={"report": job.report, "summary": getattr(job, "summary", "")})
                 job.library_id = stored["id"] if stored else None
+            job._phases.end()
             if job.status == "done":
                 media_chat.done(ctx.store, chat_sid, "part", job.request or "OpenSCAD part",
                                 [getattr(job, "library_id", None)])
@@ -370,6 +378,24 @@ def register(app, ctx) -> None:
         for x in out:  # Stop: requested, stopped (confirmed), or failed with the reason
             if x.get("stop"):
                 x["status"] = stop_status(x["status"], x["stop"])
+        # timed phases: the current one, what it waits for, how long; an estimate only from measured runs
+        clocks: dict[str, Any] = {j["id"]: j for j in (*ctx.image_jobs.values(), *ctx.video_jobs.values(),
+                                                        *ctx.music_jobs.values()) if isinstance(j, LoggedJob)}
+        clocks.update({j.id: j for j in cad_jobs.values() if hasattr(j, "_phases")})
+        estimates: dict[tuple[str, str], Any] = {}
+        for x in out:
+            src = clocks.get(x["id"])
+            if src is None:
+                continue
+            view = src.phases_view() if isinstance(src, LoggedJob) else src._phases.view()
+            bucket = getattr(src, "_bucket", "")
+            if x["status"] in {"running", "queued", "pending", "stop_requested", "stop_failed"}:
+                x.update(view)
+                if (x["kind"], bucket) not in estimates:
+                    estimates[(x["kind"], bucket)] = ctx.job_log.estimate(x["kind"], bucket)
+                x["estimate"] = estimates[(x["kind"], bucket)]
+            else:
+                x["phases"] = view["phases"]
         # jobs of earlier runs from the job log: interrupted by a restart (with Retry), or finished before it
         seen = {x["id"] for x in out}
         out.extend(snapshot_from_row(r) for r in ctx.job_log.earlier(30) if r["id"] not in seen)

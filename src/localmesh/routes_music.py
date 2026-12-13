@@ -23,6 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from localmesh import media_chat
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.runtime.media import evict_finished
+from localmesh.storage.jobs import LoggedJob
 
 _log = logging.getLogger("localmesh.music")
 
@@ -134,6 +135,8 @@ def register(app, ctx) -> None:
         expects words gets a second try first, and the caller says so when that fails too."""
         if req.caption and (req.lyrics is not None or req.instrumental):
             return {}, True
+        if isinstance(job, LoggedJob):
+            job.phase("prompt", "the chat model writes the lyrics")
         tries = 1 if wants_instrumental(req) else 2
         for attempt in range(1, tries + 1):
             if job["_cancel"].is_set():
@@ -164,20 +167,27 @@ def register(app, ctx) -> None:
                 # the person asked for a song with words: never hand back an instrumental without saying so
                 song["notice"] = NO_LYRICS_NOTICE
             job.update(song)
+            phase = job.phase if isinstance(job, LoggedJob) else None
+            if isinstance(job, LoggedJob):  # songs of about the same length and kind are comparable
+                job.set_bucket(f"{int(round(song['duration'] / 30) * 30)}s/{'instrumental' if song['instrumental'] else 'sung'}")
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
             job["status"] = "queued"
             body = {k: song[k] for k in ("caption", "lyrics", "language", "duration", "bpm", "instrumental")}
             body["seed"] = req.seed
-            with ctx.gov.lease("music", timeout_s=3600, cancel=cancel):
+            with ctx.gov.lease("music", timeout_s=3600, cancel=cancel, on_phase=phase):
                 if cancel.is_set():
                     raise _gg.GpuBusy("cancelled")
                 job["status"] = "in_progress"
                 job["_t_render"] = time.perf_counter()
                 ctx.job_log.set_worker(job["id"], getattr(getattr(mt, "proc", None), "pid", None))  # LocalMesh started it
-                data, media_type = mt.generate_song(body)
+                if phase is not None:
+                    phase("generate", "")
+                data, media_type = mt.generate_song(body, **ctx._with_phases(mt.generate_song, phase))
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
+            if phase is not None:
+                phase("save", "")
             name = "song.mp3" if media_type == "audio/mpeg" else "song.flac"
             stored = ctx._library_add("music", job["prompt"] or song["title"], {name: data}, item_id=job["id"],
                                       session_id=job.get("session_id"),
