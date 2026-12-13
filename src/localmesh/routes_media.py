@@ -5,6 +5,7 @@
 import asyncio
 import base64
 import os
+import secrets
 import sys
 import threading
 import time
@@ -13,6 +14,8 @@ from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from localmesh import media_chat
 from localmesh.compat import openai_error
+from localmesh.runtime.video_crop import (ASPECT_NAMES, QUALITIES, CropError, aspect_ratio, clip_size, first_frame,
+                                          open_photo, quality_params)
 from localmesh.runtime.media import MediaError, evict_finished, fit_size, parse_multipart
 from localmesh.storage.jobs import kind_status
 from typing import Any, Optional
@@ -30,16 +33,7 @@ VIDEO_PIXELS = 704 * 1280
 
 def video_size(w: int, h: int) -> tuple[int, int]:
     """The asked shape at about 720p (a 4:5 portrait is 832x1024, not stretched to 704x1280)."""
-    w, h = max(1, w), max(1, h)
-    if abs(w / h - 704 / 1280) < 0.02:
-        return 704, 1280  # the native 720p shapes stay exact
-    if abs(w / h - 1280 / 704) < 0.06:
-        return 1280, 704
-    import math
-
-    k = math.sqrt(VIDEO_PIXELS / (w * h))
-    snap = lambda v: max(256, min(1280, int(v * k) // 32 * 32))  # noqa: E731
-    return snap(w), snap(h)
+    return clip_size(max(1, w), max(1, h))
 
 
 def register(app, ctx) -> None:
@@ -270,71 +264,179 @@ def register(app, ctx) -> None:
         return ctx._idempotent("video", key, _video_lookup, lambda: _create_video(req, hop=hop),
                                ctx._body_hash(req))
 
-    def _create_video(req: VideoRequest, hop: bool = False) -> Any:
+    def _video_error(msg: str, status: int = 400) -> JSONResponse:
+        return JSONResponse(status_code=status, content=openai_error(msg, status=status))
+
+    def _video_max_seconds() -> int:
+        # 720p clips longer than ~5 s run out of memory on a 24 GB card (measured on omen, 2026-12-05: 8 s and 10 s
+        # failed at the first denoising step), so the default ceiling is 5 s; a bigger GPU can raise it
+        return max(1, min(10, int(os.environ.get("LOCALMESH_VIDEO_MAX_SECONDS") or 5)))
+
+    def _reference_bytes(req: VideoRequest) -> tuple[Optional[bytes], Optional[str]]:
+        """The photo a clip starts from (raw bytes) and the Library image it came from, if any (#155). At most one
+        source: a photo sent inline, a Library image, or a photo kept for an earlier clip."""
+        sources = [x for x in (req.input_reference_base64, req.input_reference_library_id, req.input_reference_id) if x]
+        if len(sources) > 1:
+            raise CropError("Send one reference: input_reference_base64, input_reference_library_id or input_reference_id.")
+        if req.input_reference_base64:
+            raw = req.input_reference_base64
+            if raw.startswith("data:") and "," in raw:
+                raw = raw.split(",", 1)[1]  # a data URL as the browser gives it
+            try:
+                return base64.b64decode("".join(raw.split()), validate=True), None  # line-wrapped Base64 too
+            except (ValueError, TypeError):
+                raise CropError("input_reference_base64 is not valid Base64.") from None
+        if req.input_reference_library_id:
+            lib_id = req.input_reference_library_id
+            try:
+                meta = ctx.library.get(lib_id)
+                if meta is None or meta.get("kind") != "image" or (ctx.request_origin() and ctx.origin_denied(meta.get("origin"))):
+                    raise ctx.LibraryError("missing")
+                return ctx.library.file_path(lib_id, "image.png").read_bytes(), lib_id
+            except (ctx.LibraryError, OSError):
+                raise CropError("No such image in the library.") from None
+        if req.input_reference_id:
+            source = (req.model_extra or {}).get("source_library_id")
+            return ctx.video_refs.get(req.input_reference_id), source if isinstance(source, str) else None
+        return None, None
+
+    def _video_plan(req: VideoRequest) -> Any:
+        """The effective parameters of a clip (#155), or the 400 that refuses it: format, crop applied to the
+        photo, quality as steps and size, an effective seed (so Retry and "same settings again" give the same clip).
+        Nothing here needs the GPU, so bad input is refused before anything is queued."""
+        try:
+            steps, native, quality = quality_params(req.quality)
+            aspect = (req.aspect or "").strip().lower() or None
+            if aspect == "original":
+                aspect = "source"
+            if aspect is not None and aspect not in ASPECT_NAMES:
+                raise CropError("aspect must be 16:9, 9:16, 1:1 or source.")
+            if req.crop is not None and aspect is None:
+                raise CropError("A crop needs its format (aspect).")
+            data, source_library_id = _reference_bytes(req)
+            if data is None and req.crop is not None:
+                raise CropError("A crop needs a photo.")
+            if data is None and aspect == "source":
+                raise CropError("The photo's own format needs a photo.")
+            if data is not None and len(data) > 12 * 1024 * 1024:
+                raise CropError("The photo is larger than 12 MB.")
+            frame: Optional[bytes] = data
+            applied: dict = {}
+            if data is not None and aspect is not None:
+                frame, applied = first_frame(data, aspect, req.crop)  # the part of the photo the preview showed
+            elif data is not None:
+                open_photo(data)  # a reference that is not an image is refused here, not by the GPU worker
+        except CropError as exc:
+            return _video_error(str(exc))
+        if applied:
+            width, height = clip_size(applied["crop_px"][0], applied["crop_px"][1], native)
+        elif aspect is not None:
+            r = aspect_ratio(aspect)
+            assert r is not None
+            width, height = clip_size(r, 1, native)
+        elif req.size:
+            try:
+                w, h = (int(x) for x in req.size.lower().split("x"))
+                if w <= 0 or h <= 0:
+                    raise ValueError
+            except ValueError:
+                return _video_error("size must look like 1280x720.")
+            width, height = clip_size(w, h, native)
+        else:
+            width, height = (native[1], native[0])  # the model's native landscape size
+        ref_id: Optional[str] = None
+        if data is not None:
+            try:
+                ref_id = ctx.video_refs.put(data)
+            except OSError:
+                ref_id = None  # not kept: the clip is still made, without Retry
+        seed = req.seed if req.seed is not None else secrets.randbelow(2**31)
         negative = (req.model_extra or {}).get("negative_prompt")
+        negative = negative.strip()[:2000] if isinstance(negative, str) and negative.strip() else None
+        settings = {"prompt": req.prompt, "aspect": aspect, "crop": applied.get("crop"), "seconds": None,
+                    "quality": quality, "steps": steps, "seed": seed, "size": f"{width}x{height}",
+                    "model": "wan2.2-ti2v-5b", "input_reference_id": ref_id, "source_library_id": source_library_id}
+        if negative:
+            settings["negative_prompt"] = negative
+        return {"width": width, "height": height, "steps": steps, "seed": seed, "negative": negative,
+                "frame_b64": base64.b64encode(frame).decode() if frame is not None else None,
+                "had_reference": data is not None, "ref_id": ref_id, "settings": settings}
+
+    def _stored_video_request(req: VideoRequest, plan: dict, secs: Any, session_id: Any) -> dict:
+        """What Retry sends again: the request as asked, with the effective seed and crop and the kept photo."""
+        st = plan["settings"]
+        stored = {"prompt": req.prompt, "seconds": secs, "size": req.size, "quality": req.quality, "seed": plan["seed"],
+                  "session_id": session_id}
+        if st["aspect"]:
+            stored["aspect"] = st["aspect"]
+        if st["crop"]:
+            stored["crop"] = st["crop"]
+        if plan["ref_id"]:
+            stored["input_reference_id"] = plan["ref_id"]
+            if st["source_library_id"]:
+                stored["source_library_id"] = st["source_library_id"]
+        if plan["negative"]:
+            stored["negative_prompt"] = plan["negative"]
+        return stored
+
+    def _create_video(req: VideoRequest, hop: bool = False) -> Any:
         session_id = (req.model_extra or {}).get("session_id")
-        # an allowed GPU node makes it (#151): the request as asked goes there; its own limits apply
-        stored = {"prompt": req.prompt, "seconds": req.seconds, "size": req.size, "quality": req.quality,
-                  "seed": req.seed, "session_id": session_id}
-        if isinstance(negative, str) and negative.strip():
-            stored["negative_prompt"] = negative.strip()[:2000]
+        plan = _video_plan(req)
+        if not isinstance(plan, dict):
+            return plan
+        retryable = not plan["had_reference"] or bool(plan["ref_id"])
+        reason = "" if retryable else "The first image is not kept: start it again from the chat."
+        # an allowed GPU node makes it (#151): the request as asked goes there, with the photo already cropped and
+        # the size it gives; its own limits apply
+        stored = _stored_video_request(req, plan, req.seconds, session_id)
+        fields = {k: v for k, v in req.model_dump().items()
+                  if k not in ("aspect", "crop", "input_reference_library_id", "input_reference_id", "source_library_id")}
+        fields.update(seed=plan["seed"], negative_prompt=plan["negative"], input_reference_base64=plan["frame_b64"])
+        if plan["settings"]["aspect"] or plan["had_reference"]:
+            fields["size"] = f"{plan['width']}x{plan['height']}"
         fj, refused, notice = fwd_mod.route(
-            ctx.forwarder, "video", hop=hop, fields={**req.model_dump(), "negative_prompt": stored.get("negative_prompt")},
-            session_id=session_id, prompt=req.prompt, stored=stored, retryable=not req.input_reference_base64,
-            not_retryable_reason="The first image is not kept: start it again from the chat."
-            if req.input_reference_base64 else "", in_retry=ctx._in_retry(), project_id=media_chat.project_of(req))
+            ctx.forwarder, "video", hop=hop, fields=fields,
+            session_id=session_id, prompt=req.prompt, stored=stored, retryable=retryable,
+            not_retryable_reason=reason, in_retry=ctx._in_retry(), project_id=media_chat.project_of(req))
         if refused is not None:
             return refused
         if fj is not None:
             return ctx.forwarder.kind_snapshot(fj)
-        out = _create_video_here(req)
+        out = _create_video_here(req, plan)
         if notice and isinstance(out, dict):
             out["localmesh_route_notice"] = notice  # "there, else here": made here, and the answer says so
         return out
 
-    def _create_video_here(req: VideoRequest) -> Any:
+    def _create_video_here(req: VideoRequest, plan: dict) -> Any:
         if ctx._video_tenant() is None:
-            return JSONResponse(status_code=404, content=openai_error(
-                "Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
-                "LOCALMESH_VIDEO_MODEL).", status=404))
-        # 720p clips longer than ~5 s run out of memory on a 24 GB card (measured on omen, 2026-12-05: 8 s and 10 s
-        # failed at the first denoising step), so the default ceiling is 5 s; a bigger GPU can raise it
-        max_secs = max(1, min(10, int(os.environ.get("LOCALMESH_VIDEO_MAX_SECONDS") or 5)))
+            return _video_error("Video is not set up on this node (serve --gpu-governor with LOCALMESH_VIDEO_PYTHON and "
+                                "LOCALMESH_VIDEO_MODEL).", status=404)
+        max_secs = _video_max_seconds()
         try:
             secs = int(str(req.seconds).strip() or 5)
         except ValueError:
-            return JSONResponse(status_code=400, content=openai_error(f"seconds must be a number from 1 to {max_secs}."))
+            return _video_error(f"seconds must be a number from 1 to {max_secs}.")
         if not 1 <= secs <= max_secs:
-            return JSONResponse(status_code=400, content=openai_error(
-                f"Clips can last 1 to {max_secs} seconds on this node (longer 720p clips do not fit in its GPU memory)."))
-        width, height = 1280, 704  # the model's native 720p size
-        if req.size:
-            try:
-                w, h = (int(x) for x in req.size.lower().split("x"))
-            except ValueError:
-                return JSONResponse(status_code=400, content=openai_error("size must look like 1280x720."))
-            width, height = video_size(w, h)
-        steps = {"low": 20, "fast": 20, "high": 50}.get((req.quality or "").lower(), 30)
+            return _video_error(
+                f"Clips can last 1 to {max_secs} seconds on this node (longer 720p clips do not fit in its GPU memory).")
+        width, height, steps = plan["width"], plan["height"], plan["steps"]
         body = {"prompt": req.prompt, "width": width, "height": height, "num_frames": 24 * secs + 1, "steps": steps,
-                "seed": req.seed, "image_base64": req.input_reference_base64}
-        negative = (req.model_extra or {}).get("negative_prompt")
-        if isinstance(negative, str) and negative.strip():
+                "seed": plan["seed"], "image_base64": plan["frame_b64"]}
+        if plan["negative"]:
             # what the clip must not show, as its own list (the model follows it far better than "no X" in the prompt)
             from localmesh.runtime.video_worker import NEGATIVE
 
-            body["negative_prompt"] = f"{negative.strip()[:2000]}, {NEGATIVE}"  # on top of the usual quality list
+            body["negative_prompt"] = f"{plan['negative']}, {NEGATIVE}"  # on top of the usual quality list
+        settings = {**plan["settings"], "seconds": secs}
         job = {"id": f"video_{uuid.uuid4().hex[:20]}", "object": "video", "model": "wan2.2-ti2v-5b", "status": "queued",
                "progress": 0, "created_at": int(time.time()), "seconds": str(secs), "size": f"{width}x{height}",
-               "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id")}
-        # what Retry sends again after a restart: the request as asked (a first image is not kept: no Retry then)
-        stored = {"prompt": req.prompt, "seconds": secs, "size": req.size, "quality": req.quality, "seed": req.seed,
-                  "session_id": job["session_id"]}
-        if isinstance(negative, str) and negative.strip():
-            stored["negative_prompt"] = negative.strip()[:2000]
+               "prompt": req.prompt, "error": None, "session_id": (req.model_extra or {}).get("session_id"),
+               "settings": settings}
+        retryable = not plan["had_reference"] or bool(plan["ref_id"])
+        stored = _stored_video_request(req, plan, secs, job["session_id"])
         job = ctx._track_job("video", job, stored, bucket=f"{width}x{height}/{secs}s/{steps}steps",
-                             retryable=not req.input_reference_base64,
-                             not_retryable_reason="The first image is not kept: start it again from the chat."
-                             if req.input_reference_base64 else "")
+                             retryable=retryable,
+                             not_retryable_reason="" if retryable else "The first image is not kept: start it again from the chat.")
         if not ctx._in_retry():  # a retry: the request is already in its chat
             # a new chat is created here, in the project it was asked from (#152)
             media_chat.start(ctx.store, job["session_id"], "video", req.prompt, media_chat.project_of(req))
@@ -409,7 +511,10 @@ def register(app, ctx) -> None:
             out["speech"] = ctx.speech.status()
         if ctx.whisper is not None and ctx.whisper.installed():  # dictation also uses the local Whisper
             out["speech"] = {**(out["speech"] or {}), "transcription": ctx.whisper.model_id}
-        out["video"] = {"model": "wan2.2-ti2v-5b"} if ctx._video_tenant() is not None else None
+        # what the photo-to-clip sheet offers (#155): the formats, the qualities and the longest clip this GPU can make
+        out["video"] = {"model": "wan2.2-ti2v-5b", "max_seconds": _video_max_seconds(), "aspects": list(ASPECT_NAMES),
+                        "qualities": {q: {"steps": v["steps"], "size": "x".join(map(str, v["native"][::-1]))}
+                                      for q, v in QUALITIES.items()}} if ctx._video_tenant() is not None else None
         mt = ctx._music_tenant()
         out["music"] = {"model": mt.model} if mt is not None else None
         from localmesh.routes_voice import voice_status

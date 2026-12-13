@@ -244,7 +244,7 @@ export async function sendCadPrompt(text) {
 }
 
 /** A short clip from the server's video worker (Wan 2.2). Minutes, not seconds: progress is shown live. */
-export async function sendVideoPrompt(text) {
+export async function sendVideoPrompt(text, fields = {}) {
   app.setEmptyState("none");
   const userEl = document.createElement("div");
   userEl.className = "msg user";
@@ -265,7 +265,7 @@ export async function sendVideoPrompt(text) {
   const stopBtn = stopButton("video", () => job?.id, () => { ribbonText.textContent += ` · ${t("Stop requested…")}`; });
   botEl.querySelector(".ribbon-row").appendChild(stopBtn);
   try {
-    const res = await submitJob("/v1/videos", app.chatJobBody({ prompt: text, seconds: "5" }));
+    const res = await submitJob("/v1/videos", app.chatJobBody({ seconds: "5", ...fields, prompt: text }));
     if (!res.ok) { let m = `HTTP ${res.status}`; try { m = (await res.json()).error?.message || m; } catch (_) {} throw new Error(m); }
     job = await res.json();
     const videoNotice = job.localmesh_route_notice;

@@ -3622,3 +3622,48 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
   .gl-actions .gl-act { flex: 1 1 auto; justify-content: center; }
   .hub-lend .gl-btn { align-self: stretch; justify-content: center; }
 }
+
+/* photo to clip (#155): the sheet (format, crop preview, duration, quality, seed) */
+.pdlg-backdrop:has(.pdlg-clip) { z-index: 1000; } /* above the Library panel (900) it opens from */
+.pdlg.pdlg-clip { width: min(560px, 100%); }
+.clip-prompt { min-height: 76px; resize: vertical; line-height: 1.4; }
+.clip-field { margin: 0; padding: 0; border: none; min-width: 0; }
+.clip-field > legend { margin-bottom: 6px; }
+.clip-seg { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; }
+.clip-seg-btn, .clip-nudge-btn {
+  min-height: 44px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-md);
+  font-weight: 700;
+  cursor: pointer;
+}
+.clip-seg-btn { overflow-wrap: anywhere; line-height: 1.2; }
+.clip-seg-btn[aria-checked="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
+.clip-seg-btn:focus-visible, .clip-nudge-btn:focus-visible, .clip-range:focus-visible, .chip-clip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.clip-crop { display: flex; flex-direction: column; gap: 6px; }
+.clip-stage-wrap { display: flex; justify-content: center; padding: 8px; background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--r-md); }
+.clip-stage { position: relative; display: inline-block; max-width: 100%; overflow: hidden; line-height: 0; touch-action: none; user-select: none; -webkit-user-select: none; cursor: grab; }
+.clip-stage.dragging { cursor: grabbing; }
+.clip-photo { display: block; max-width: 100%; max-height: min(38vh, 340px); width: auto; height: auto; pointer-events: none; }
+.clip-loading { display: grid; place-items: center; min-height: 120px; padding: 0 16px; font-size: var(--fs-sm); line-height: 1.4; color: var(--muted); }
+.clip-frame { position: absolute; box-sizing: border-box; border: 2px solid var(--accent); box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.58); outline: none; }
+.clip-frame[hidden] { display: none; }
+.clip-frame:focus-visible { border-color: var(--text); box-shadow: inset 0 0 0 2px var(--accent), 0 0 0 9999px rgba(0, 0, 0, 0.58); }
+.clip-pos { text-align: center; }
+.clip-nudge { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; }
+.clip-nudge-btn { display: inline-grid; place-items: center; min-width: 44px; }
+.clip-nudge-btn:disabled { opacity: 0.45; cursor: default; }
+.clip-crop-failed .clip-nudge, .clip-crop-failed .clip-pos { display: none; }
+.clip-range { width: 100%; min-height: 44px; margin: 0; accent-color: var(--accent); }
+.clip-secs-out { margin-left: 6px; font-weight: 800; color: var(--accent); }
+/* the film button on an attached photo: 32 px drawn, 44 px to touch */
+.chip-clip { position: relative; color: var(--accent); }
+.chip-clip::after { content: ""; position: absolute; inset: -6px; }
