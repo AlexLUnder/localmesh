@@ -250,6 +250,11 @@ class SessionUpdateRequest(BaseModel):
     archived: Optional[bool] = None
 
 
+class RemoveUploadRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    filename: str = Field(min_length=1, max_length=512)
+
+
 class SessionResetRequest(BaseModel):
     session_id: str = Field(min_length=1)
     #: /api/run/cancel: stop only this turn (a stale Stop must not cancel a newer turn in the same chat)
@@ -399,6 +404,7 @@ _ALLOWED_UI_ASSETS = {
     "voice.js": "application/javascript; charset=utf-8",
     "state.js": "application/javascript; charset=utf-8",
     "library-media.js": "application/javascript; charset=utf-8",
+    "composer.js": "application/javascript; charset=utf-8",
     "qrcode.js": "application/javascript; charset=utf-8",
     "marked.min.js": "application/javascript; charset=utf-8",
     "purify.min.js": "application/javascript; charset=utf-8",
@@ -2144,6 +2150,7 @@ def create_app(
             return {
                 "status": "ok",
                 "filename": req.filename,
+                "stored_name": req.filename,
                 "size_bytes": len(raw_bytes),
                 "ui_artifact": artifact.model_dump(),
             }
@@ -2170,6 +2177,8 @@ def create_app(
         return {
             "status": "ok",
             "filename": req.filename,
+            # the name the chat keeps it under (a workbook becomes .csv): the composer removes it by this name
+            "stored_name": doc_name,
             "size_bytes": len(raw_bytes),
             "ui_artifact": artifact.model_dump(),
         }
@@ -2196,9 +2205,22 @@ def create_app(
         return {
             "status": "ok",
             "filename": doc.name,
+            "stored_name": doc.name,
             "size_bytes": doc.size_bytes,
             "ui_artifact": artifact.model_dump(),
         }
+
+    @app.post("/api/upload/remove")
+    def remove_upload(req: RemoveUploadRequest) -> dict:
+        """Take an attachment out of a chat before the next message (the × on its chip in the composer)."""
+        removed = memory.remove_document(req.session_id, req.filename)
+        removed = memory.remove_image(req.session_id, req.filename) or removed
+        if store is not None:
+            try:
+                removed = store.delete_session_file(req.session_id, req.filename) or removed
+            except OSError:
+                _log.exception("could not remove the uploaded file")
+        return {"status": "ok", "filename": req.filename, "removed": removed}
 
     @app.post("/api/session/rewind")
     def rewind_session(req: SessionResetRequest) -> dict:

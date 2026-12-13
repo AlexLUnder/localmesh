@@ -217,3 +217,22 @@ def test_a_run_whose_response_never_started_does_not_block_the_chat(tmp_path) ->
                              "started_at": time.time() - 60}
     ctx.active_cancels["s1"] = threading.Event()
     assert client.post("/api/run/stream", json={"prompt": "ciao", "session_id": "s1"}).status_code == 200
+
+
+def test_an_attachment_can_be_removed_before_sending(tmp_path) -> None:
+    client, ctx = _app(tmp_path)
+    client.post("/api/upload", json={"session_id": "s1", "filename": "note.txt", "content": "appunti"})
+    up = client.post("/api/upload/binary", json={"session_id": "s1", "filename": "foto.png", "content_base64": PNG})
+    assert up.json()["stored_name"] == "foto.png"
+    assert (tmp_path / "uploads" / "s1" / "note.txt").exists()
+    assert client.post("/api/upload/remove", json={"session_id": "s1", "filename": "note.txt"}).json()["removed"] is True
+    assert client.post("/api/upload/remove", json={"session_id": "s1", "filename": "foto.png"}).json()["removed"] is True
+    assert ctx.memory.document_names("s1") == [] and ctx.memory.get_images("s1") == []
+    # gone from disk too: after a restart the chat does not bring it back
+    assert not (tmp_path / "uploads" / "s1" / "note.txt").exists()
+    # a name that is not attached (or tries to leave the folder) removes nothing
+    r = client.post("/api/upload/remove", json={"session_id": "s1", "filename": "../db.sqlite"})
+    assert r.status_code == 200 and r.json()["removed"] is False
+    assert (tmp_path / "db.sqlite").exists()
+    assert client.post("/api/upload/remove", json={"session_id": "nope", "filename": "x.txt"}).json()["removed"] is False
+    assert "nope" not in ctx.memory._sessions

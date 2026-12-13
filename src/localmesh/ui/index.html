@@ -132,79 +132,121 @@
           <span data-ico="download" data-ico-size="15"></span>
         </button>
         <form id="composer" class="composer">
-          <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" style="display:none;" />
+          <input type="file" id="fileInput" accept=".txt,.md,.csv,.pdf,.xlsx,.png,.jpg,.jpeg,.webp,.gif,.py,.json,.js,.ts,.yaml,.yml,.log,.html,.sql" hidden />
+          <input type="file" id="photoInput" accept="image/*" capture="environment" hidden />
 
-          <!-- Floating Tools & Modes Popover (ChatGPT / Claude style) -->
+          <!-- The + menu: Attach / Search / Create / Tools. The checkboxes keep the state the rest of the app reads;
+               the menu items are buttons that flip them (one Create mode at a time, Search and Tools combine). -->
+          <div class="composer-state" hidden>
+            <input type="checkbox" id="webSearchToggle" />
+            <input type="checkbox" id="useKbToggle" />
+            <input type="checkbox" id="imageModeToggle" />
+            <input type="checkbox" id="videoModeToggle" />
+            <input type="checkbox" id="musicModeToggle" />
+            <input type="checkbox" id="cadModeToggle" />
+            <input type="checkbox" id="deepThinkToggle" />
+            <input type="checkbox" id="onDeviceToggle" />
+            <button id="voiceModeBtn" type="button" tabindex="-1" style="display:none;">Voice conversation</button>
+            <button id="compactBtn" type="button" tabindex="-1">Compact Context <span id="ctxPct">0%</span></button>
+          </div>
           <div id="toolsPopover" class="tools-popover" role="menu" aria-label="Tools and modes">
-            <button id="attachBtn" class="tool-row tool-btn" type="button">
-              <span class="tool-row-left"><span data-ico="paperclip" data-ico-size="15"></span> Attach file or image</span>
-              <span class="tool-row-hint">CSV, PDF, Image</span>
-            </button>
-            <label class="tool-row" title="Sends your question to DuckDuckGo, an external service, to search the web. Off by default: nothing leaves your devices unless you turn it on.">
-              <span class="tool-row-left"><span data-ico="globe" data-ico-size="15"></span><span class="tool-row-stack">Web Search<span class="tool-row-hint">external service: DuckDuckGo</span></span></span>
-              <span class="switch-pill"><input type="checkbox" id="webSearchToggle" /><span class="switch-track"></span></span>
-            </label>
-            <label id="onDeviceLabel" class="tool-row" title="Run a compact AI model directly on this device via WebGPU (offline)">
-              <span class="tool-row-left"><span data-ico="cpu" data-ico-size="15"></span> On-Device (WebGPU)</span>
-              <span class="switch-pill"><input type="checkbox" id="onDeviceToggle" /><span class="switch-track"></span></span>
-            </label>
-            <button id="voiceModeBtn" class="tool-row tool-btn" type="button" style="display:none;" title="Talk and listen: the answer is spoken sentence by sentence">
-              <span class="tool-row-left"><span data-ico="mic" data-ico-size="15"></span> Voice conversation</span>
-              <span class="tool-row-hint">›</span>
-            </button>
-            <label id="cadModeLabel" class="tool-row" title="Design a 3D-printable part (OpenSCAD, checked and exported as STL/3MF)">
-              <span class="tool-row-left"><span data-ico="layout" data-ico-size="15"></span> Printable part</span>
-              <span class="switch-pill"><input type="checkbox" id="cadModeToggle" /><span class="switch-track"></span></span>
-            </label>
-            <label id="videoModeLabel" class="tool-row" title="Turn the message into a short video clip (Wan 2.2 on the GPU node)" style="display:none;">
-              <span class="tool-row-left"><span data-ico="zap" data-ico-size="15"></span> Create video</span>
-              <span class="switch-pill"><input type="checkbox" id="videoModeToggle" /><span class="switch-track"></span></span>
-            </label>
-            <label id="musicModeLabel" class="tool-row" title="Turn the message into a song or an instrumental (ACE-Step on the GPU node)" style="display:none;">
-              <span class="tool-row-left"><span data-ico="music" data-ico-size="15"></span> Create music</span>
-              <span class="switch-pill"><input type="checkbox" id="musicModeToggle" /><span class="switch-track"></span></span>
-            </label>
-            <label id="imageModeLabel" class="tool-row" title="Turn the message into an image (FLUX on the GPU node)" style="display:none;">
-              <span class="tool-row-left"><span data-ico="image" data-ico-size="15"></span> Create image</span>
-              <span class="switch-pill"><input type="checkbox" id="imageModeToggle" /><span class="switch-track"></span></span>
-            </label>
-            <label class="tool-row pro-only" title="Deep Think allows longer reasoning chains (off = Fast mode)">
-              <span class="tool-row-left"><span data-ico="brain" data-ico-size="15"></span> Deep Think</span>
-              <span class="switch-pill"><input type="checkbox" id="deepThinkToggle" /><span class="switch-track"></span></span>
-            </label>
-            <label class="tool-row pro-only" title="Search your indexed local folders (manage them in System &amp; Models → Knowledge Base)">
-              <span class="tool-row-left"><span data-ico="book" data-ico-size="15"></span> Knowledge Base</span>
-              <span class="switch-pill"><input type="checkbox" id="useKbToggle" /><span class="switch-track"></span></span>
-            </label>
-            <button id="compactBtn" class="tool-row tool-btn pro-only" type="button" title="Compact earlier turns">
-              <span class="tool-row-left"><span data-ico="minimize" data-ico-size="15"></span> Compact Context</span>
-              <span class="tool-row-hint"><span id="ctxPct">0%</span></span>
-            </button>
-            <button id="openSettingsBtn" class="tool-row tool-btn" type="button">
-              <span class="tool-row-left"><span data-ico="sliders" data-ico-size="15"></span> Settings</span>
-              <span class="tool-row-hint">›</span>
-            </button>
+            <div class="tools-group" role="group" aria-labelledby="toolsGroupAttach">
+              <div id="toolsGroupAttach" class="tools-group-title">Attach</div>
+              <div class="tools-tiles">
+                <button id="attachBtn" class="tool-tile" type="button" role="menuitem" title="CSV, PDF, Excel, code, images">
+                  <span data-ico="paperclip" data-ico-size="18"></span><span>File</span>
+                </button>
+                <button id="photoBtn" class="tool-tile" type="button" role="menuitem">
+                  <span data-ico="camera" data-ico-size="18"></span><span>Photo</span>
+                </button>
+              </div>
+            </div>
+            <div class="tools-group" role="group" aria-labelledby="toolsGroupSearch">
+              <div id="toolsGroupSearch" class="tools-group-title">Search</div>
+              <button class="tool-row" type="button" role="menuitemcheckbox" aria-checked="false" data-toggle="webSearchToggle"
+                title="Sends your question to DuckDuckGo, an external service, to search the web. Off by default: nothing leaves your devices unless you turn it on.">
+                <span class="tool-row-left"><span data-ico="globe" data-ico-size="16"></span><span>Web</span></span>
+                <span class="tool-row-tag">external service</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </button>
+              <button class="tool-row" type="button" role="menuitemcheckbox" aria-checked="false" data-toggle="useKbToggle"
+                title="Search your indexed local folders (manage them in System &amp; Models → Knowledge Base)">
+                <span class="tool-row-left"><span data-ico="book" data-ico-size="16"></span><span>Knowledge base</span></span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </button>
+            </div>
+            <div id="toolsGroupCreateWrap" class="tools-group" role="group" aria-labelledby="toolsGroupCreate">
+              <div id="toolsGroupCreate" class="tools-group-title">Create</div>
+              <div class="tools-tiles tools-tiles-4">
+                <button id="imageModeLabel" class="tool-tile" type="button" role="menuitemradio" aria-checked="false" data-toggle="imageModeToggle" title="Turn the message into an image (FLUX on the GPU node)" style="display:none;">
+                  <span data-ico="image" data-ico-size="18"></span><span>Image</span>
+                </button>
+                <button id="videoModeLabel" class="tool-tile" type="button" role="menuitemradio" aria-checked="false" data-toggle="videoModeToggle" title="Turn the message into a short video clip (Wan 2.2 on the GPU node)" style="display:none;">
+                  <span data-ico="film" data-ico-size="18"></span><span>Video</span>
+                </button>
+                <button id="musicModeLabel" class="tool-tile" type="button" role="menuitemradio" aria-checked="false" data-toggle="musicModeToggle" title="Turn the message into a song or an instrumental (ACE-Step on the GPU node)" style="display:none;">
+                  <span data-ico="music" data-ico-size="18"></span><span>Music</span>
+                </button>
+                <button id="cadModeLabel" class="tool-tile" type="button" role="menuitemradio" aria-checked="false" data-toggle="cadModeToggle" title="Design a 3D-printable part (OpenSCAD, checked and exported as STL/3MF)">
+                  <span data-ico="cube" data-ico-size="18"></span><span>3D part</span><span id="cadModeHint" class="tool-tile-hint" hidden>Needs Node.js</span>
+                </button>
+              </div>
+            </div>
+            <div class="tools-group" role="group" aria-labelledby="toolsGroupTools">
+              <div id="toolsGroupTools" class="tools-group-title">Tools</div>
+              <button class="tool-row" type="button" role="menuitemcheckbox" aria-checked="false" data-toggle="deepThinkToggle"
+                title="Deep thinking allows longer reasoning chains (off = Fast mode)">
+                <span class="tool-row-left"><span data-ico="brain" data-ico-size="16"></span><span>Deep thinking</span></span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </button>
+              <button id="onDeviceLabel" class="tool-row" type="button" role="menuitemcheckbox" aria-checked="false" data-toggle="onDeviceToggle"
+                title="Run a compact AI model directly on this device via WebGPU (offline)">
+                <span class="tool-row-left"><span data-ico="smartphone" data-ico-size="16"></span><span>On this device</span></span>
+                <span class="tool-row-hint">offline</span>
+                <span class="switch-track" aria-hidden="true"></span>
+              </button>
+              <button id="compactMenuBtn" class="tool-row" type="button" role="menuitem" hidden
+                title="Summarize earlier turns to free conversation memory">
+                <span class="tool-row-left"><span data-ico="minimize" data-ico-size="16"></span><span>Compact context</span></span>
+                <span id="compactMenuPct" class="tool-row-hint" data-no-i18n></span>
+              </button>
+            </div>
           </div>
 
-          <div id="activeModeChips" class="active-mode-chips"></div>
-          <div id="attachments" class="attachments"></div>
-          <div id="ctxMeter" class="ctx-meter" role="meter" aria-label="Conversation memory" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden
-            title="Conversation memory used. Past the limit, older turns are summarized automatically.">
-            <div class="ctx-meter-bar"><span id="ctxMeterFill"></span></div>
-            <span id="ctxMeterText" class="ctx-meter-text"></span>
+          <!-- The work-mode chip: Mode (#profileSelect, moved here at start) and Model (#variantSelect in Settings) -->
+          <div id="workModeMenu" class="tools-popover work-mode-menu" role="menu" aria-label="Mode and model"></div>
+
+          <!-- above the input, so that hiding it never moves the send button under a second click -->
+          <div id="composerResend" class="composer-resend" role="status" hidden>
+            <span id="composerResendText">Not sent.</span>
+            <button id="resendBtn" class="btn-pull" type="button">Resend</button>
           </div>
+          <div id="composerChips" class="composer-chips">
+            <div id="activeModeChips" class="active-mode-chips"></div>
+            <div id="attachments" class="attachments"></div>
+          </div>
+          <textarea id="promptInput" rows="1" placeholder="Ask anything..." aria-label="Message"></textarea>
           <div class="composer-row">
-            <button id="toolsMenuBtn" class="composer-circle-btn" type="button" title="Tools, files &amp; modes" aria-expanded="false">
-              <span data-ico="plus" data-ico-size="17"></span>
+            <button id="toolsMenuBtn" class="composer-circle-btn" type="button" title="Tools, files &amp; modes" aria-label="Tools, files &amp; modes"
+              aria-haspopup="menu" aria-controls="toolsPopover" aria-expanded="false">
+              <span data-ico="plus" data-ico-size="18"></span>
             </button>
-            <textarea id="promptInput" rows="1" placeholder="Ask anything..."></textarea>
-            <button id="micBtn" class="composer-circle-btn" type="button" title="Voice dictation">
+            <button id="workModeBtn" class="work-mode-chip" type="button" aria-haspopup="menu" aria-controls="workModeMenu" aria-expanded="false" title="Mode and model">
+              <span data-ico="sparkles" data-ico-size="14"></span><span id="workModeLabel">Auto</span><span data-ico="chevronDown" data-ico-size="14"></span>
+            </button>
+            <span class="composer-spacer"></span>
+            <div id="ctxMeter" class="ctx-meter" role="meter" aria-label="Conversation memory" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" hidden
+              title="Conversation memory used. Past the limit, older turns are summarized automatically.">
+              <div class="ctx-meter-bar"><span id="ctxMeterFill"></span></div>
+              <span id="ctxMeterText" class="ctx-meter-text"></span>
+            </div>
+            <button id="micBtn" class="composer-circle-btn" type="button" title="Voice dictation" aria-label="Voice dictation">
               <span data-ico="mic" data-ico-size="16"></span>
             </button>
             <button id="voiceModeQuickBtn" class="composer-circle-btn voice-quick-btn" type="button" title="Voice conversation" aria-label="Voice conversation" style="display:none;">
               <span data-ico="waveform" data-ico-size="17"></span>
             </button>
-            <button id="sendBtn" class="btn-send" type="submit" title="Send">
+            <button id="sendBtn" class="btn-send" type="submit" title="Send" aria-label="Send">
               <span data-ico="send" data-ico-size="16"></span>
             </button>
           </div>

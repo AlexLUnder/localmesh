@@ -651,6 +651,18 @@ class SessionStore:
                 loaded[p.name] = p.read_text(encoding="utf-8", errors="replace")
         return loaded
 
+    def delete_session_file(self, session_id: str, filename: str) -> bool:
+        """Remove one attachment of a chat (the composer's × before sending). Only a plain name inside the
+        chat's own uploads folder is removed."""
+        safe_name = Path(filename).name
+        if not safe_name or safe_name in {".", ".."}:
+            return False
+        dest = self.uploads_dir / self._safe_session_key(session_id) / safe_name
+        if not dest.is_file():
+            return False
+        dest.unlink()
+        return True
+
     def delete_session(self, session_id: str) -> None:
         with self._connect() as conn:
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
