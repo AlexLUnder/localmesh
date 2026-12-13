@@ -241,3 +241,21 @@ def test_a_project_chat_is_created_in_its_project_when_the_run_starts(tmp_path) 
     ctx.store.save_turn("p1", "q", "a", title="q", pending=pending, model_pref=None)
     msgs = ctx.store.get_session("p1")["messages"]
     assert [(m["role"], m["content"]) for m in msgs] == [("user", "q"), ("assistant", "a")]
+
+
+def test_the_text_kept_with_a_stopped_answer_is_cleaned_as_a_saved_answer(tmp_path) -> None:
+    client, ctx = _app(tmp_path)
+    ctx.personal_memory.set_enabled(True)
+    pipeline = ctx.state["pipeline"]
+    real_run = pipeline.run
+
+    def stopped(*a, on_token=None, cancel_event=None, **k):
+        from localmesh.registry.catalog import SpecialistRole
+
+        on_token(0, 1, SpecialistRole.WRITER, "Risposta parziale\n[[ricorda: il mio ca")
+        cancel_event.set()
+        return real_run(*a, on_token=lambda *x: None, cancel_event=cancel_event, **k)
+
+    pipeline.run = stopped
+    assert "cancelled" in _turn(client, "Domanda")
+    assert _messages(client)[1]["content"] == "Risposta parziale"  # the proposal marker is never saved

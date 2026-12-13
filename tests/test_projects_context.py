@@ -215,7 +215,16 @@ def test_a_failed_context_save_fails_the_turn(tmp_path) -> None:
     done = _turn(client, "preventivo?", "c1", project_id=pid)
     assert done["saved"] is False and "disk full" in done["save_error"] and done["message_id"] is None
     assert done["final_answer"]  # the answer still reaches the person, as with any failed save (#129)
-    assert client.get("/api/sessions/c1").status_code == 404  # no half turn: no message without its context
+    # no half turn: no answer without its context. The question was kept when the run started (zero lost turns),
+    # in its project, with its answer marked as not completed (and no context rows: it is not a saved answer)
+    sess = client.get("/api/sessions/c1").json()
+    assert sess["project_id"] == pid
+    # (the text written so far is kept with the mark, as for Stop)
+    assert [(m["role"], m["content"]) for m in sess["messages"]] == [("user", "preventivo?"),
+                                                                     ("assistant", done["final_answer"])]
+    assert sess["messages"][1]["telemetry"]["interrupted"]["reason"] == "error"
+    with sqlite3.connect(tmp_path / "db.sqlite") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM message_context").fetchone()[0] == 0
 
 
 def test_regenerate_replaces_the_context_only_when_the_new_answer_is_saved(tmp_path) -> None:

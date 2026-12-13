@@ -162,15 +162,21 @@ def iter_pipeline_sse(
     step_text = {"index": -1, "text": ""}  # the text of the step being written (what an interrupted mark keeps)
     interrupt_lock = threading.Lock()
 
-    def _interrupt(reason: str, error: str = "") -> None:
-        """Say in the chat why the answer did not complete, with what was written so far (once per run)."""
+    def _interrupt(reason: str, error: str = "", text: Optional[str] = None) -> None:
+        """Say in the chat why the answer did not complete, with what was written so far (once per run), cleaned as a
+        saved answer is (voice expression tags, a memory proposal line)."""
         nonlocal pending
         with interrupt_lock:
             mark, pending = pending, None
         if mark is None or store is None:
             return
         try:
-            store.mark_interrupted(mark, reason, partial=step_text["text"], error=error)
+            partial = step_text["text"] if text is None else text
+            if text is None and answer_filter is not None:
+                partial = answer_filter(partial)
+            if text is None and memory_on:
+                partial, _ = extract_proposal(partial)
+            store.mark_interrupted(mark, reason, partial=partial, error=error)
         except Exception:
             _log.warning("could not mark the interrupted answer of chat %s", req.session_id, exc_info=True)
     if pending is not None and run_state is not None:
@@ -366,7 +372,7 @@ def iter_pipeline_sse(
                     if mark is not None:  # the question stays, said as not completed (when the store lets us)
                         with interrupt_lock:
                             pending = mark
-                        _interrupt("error", save_error)
+                        _interrupt("error", save_error, final_answer)
             # a memory proposal (#152): kept pending, saved as an item only if the person accepts it
             memory_proposal: Optional[dict] = None
             if proposal_text and memory_proposals and personal_memory is not None and saved is not False:
