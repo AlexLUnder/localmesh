@@ -98,9 +98,10 @@ def test_a_v1_database_opens_with_every_chat_and_no_project(tmp_path) -> None:
         assert conn.execute("SELECT * FROM messages ORDER BY id").fetchall() == messages
         assert conn.execute("SELECT COUNT(*) FROM projects").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM sessions_fts WHERE session_id = 'marker'").fetchone()[0] == 1
-        # only step 1's tables: the later steps add theirs
+        # step 1's tables and step 3's message_context (empty: no answer was given yet); the later steps add theirs
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        assert not tables & {"project_sources", "project_items", "message_context", "memory_items"}
+        assert not tables & {"project_sources", "project_items", "memory_items"}
+        assert conn.execute("SELECT COUNT(*) FROM message_context").fetchone()[0] == 0
 
     assert {r["session_id"] for r in store.list_sessions(10)} == {"c1", "c3"}
     assert {r["session_id"] for r in store.list_sessions(10, archived=True)} == {"c2"}
