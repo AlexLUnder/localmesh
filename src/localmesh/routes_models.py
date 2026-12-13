@@ -4,18 +4,26 @@ one). Moved out of api.create_app (#159)."""
 
 from __future__ import annotations
 
-import httpx
 import threading
 import time
+from pathlib import Path
+from typing import Any, Iterator, Optional
+
+import httpx
 from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
-from localmesh.api_models import ContextConfigRequest, CustomModelAddRequest, CustomModelInspectRequest, PullModelRequest, TierSwitchRequest
+
+from localmesh.api_models import (
+    ContextConfigRequest,
+    CustomModelAddRequest,
+    CustomModelInspectRequest,
+    PullModelRequest,
+    TierSwitchRequest,
+)
 from localmesh.chat_stream import _format_sse
 from localmesh.hardware.profiler import HardwareProfiler, HardwareTier
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.runtime.downloader import DownloadCancelled, download_model
-from pathlib import Path
-from typing import Any, Iterator, Optional
 
 
 def register(app: Any, ctx: Any) -> None:

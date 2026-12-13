@@ -6,19 +6,25 @@ from __future__ import annotations
 import base64
 import json
 import uuid
-from fastapi import HTTPException
-from localmesh.orchestrator.artifacts import UIArtifact
-from localmesh.orchestrator.doc_parser import parse_binary_document
-from localmesh.orchestrator.profiles import WORK_PROFILES
-from localmesh.storage.db import ProjectNotFound, UNSET, VariantTooLarge, clean_title
-from localmesh.storage.knowledge import PROJECT_SOURCE_PREFIX
 from pathlib import Path
 from typing import Any, Optional
 
-from localmesh.api import (  # noqa: F401  (api is loaded: create_app calls register)
-    RemoveUploadRequest, SessionResetRequest, SessionUpdateRequest, UploadBinaryRequest, UploadDocumentRequest,
-    VariantRequest, _log,
+from fastapi import HTTPException
+
+from localmesh.api import _log  # noqa: F401  (api is loaded: create_app calls register)
+from localmesh.api_models import (
+    RemoveUploadRequest,
+    SessionResetRequest,
+    SessionUpdateRequest,
+    UploadBinaryRequest,
+    UploadDocumentRequest,
+    VariantRequest,
 )
+from localmesh.orchestrator.artifacts import UIArtifact
+from localmesh.orchestrator.doc_parser import parse_binary_document
+from localmesh.orchestrator.profiles import WORK_PROFILES
+from localmesh.storage.db import UNSET, ProjectNotFound, VariantTooLarge, clean_title
+from localmesh.storage.knowledge import PROJECT_SOURCE_PREFIX
 
 
 def register(app: Any, ctx: Any) -> None:

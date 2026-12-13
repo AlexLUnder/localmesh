@@ -5,13 +5,12 @@ switch included) is owner-only (D9), like export and restore. Moved out of api.c
 
 from __future__ import annotations
 
-from fastapi import HTTPException, Request
-from localmesh.storage.memory import MEMORY_TEXT_MAX, MemoryFull, MemoryStore, clean_memory_text
 from typing import Any, Optional
 
-from localmesh.api import (  # noqa: F401  (api is loaded: create_app calls register)
-    MemoryAcceptRequest, MemoryCreateRequest, MemorySettingsRequest, MemoryUpdateRequest,
-)
+from fastapi import HTTPException, Request
+
+from localmesh.api_models import MemoryAcceptRequest, MemoryCreateRequest, MemorySettingsRequest, MemoryUpdateRequest
+from localmesh.storage.memory import MEMORY_TEXT_MAX, MemoryFull, MemoryStore, clean_memory_text
 
 
 def register(app: Any, ctx: Any) -> None:

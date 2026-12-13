@@ -5,12 +5,11 @@ Same access as the chats: the main token or a full-scope device token. Moved out
 from __future__ import annotations
 
 from typing import Any
-from fastapi import HTTPException
-from localmesh.storage.db import PROJECT_COLORS, PROJECT_NAME_MAX, SessionStore, clean_project_name
 
-from localmesh.api import (  # noqa: F401  (api is loaded: create_app calls register)
-    ProjectCreateRequest, ProjectUpdateRequest,
-)
+from fastapi import HTTPException
+
+from localmesh.api_models import ProjectCreateRequest, ProjectUpdateRequest
+from localmesh.storage.db import PROJECT_COLORS, PROJECT_NAME_MAX, SessionStore, clean_project_name
 
 
 def register(app: Any, ctx: Any) -> None:

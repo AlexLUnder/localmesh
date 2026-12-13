@@ -8,17 +8,17 @@ from __future__ import annotations
 import threading
 import time
 import uuid
+from typing import Any, Callable, Iterator, Optional
+
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
+
+from localmesh.api import _log  # noqa: F401  (api is loaded: create_app calls register)
+from localmesh.api_models import RoutePreviewRequest, SessionResetRequest, StreamRunRequest
+from localmesh.chat_stream import _format_sse, iter_pipeline_sse, resolve_explicit_roles
 from localmesh.mesh.coordinator import MeshPeer
 from localmesh.registry.catalog import SpecialistRole
 from localmesh.storage.jobs import LoggedJob
-from typing import Any, Callable, Iterator, Optional
-
-from localmesh.api import (  # noqa: F401  (api is loaded: create_app calls register)
-    RoutePreviewRequest, SessionResetRequest, StreamRunRequest, _format_sse, _log, iter_pipeline_sse,
-    resolve_explicit_roles,
-)
 
 
 def register(app: Any, ctx: Any) -> None:

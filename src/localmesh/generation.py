@@ -21,19 +21,26 @@ import re
 import threading
 import time
 import uuid
+from typing import Any, Callable, Iterator, Optional
 
 import httpx as _httpx
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
-from localmesh.compat import AnthropicStreamTranslator, anthropic_error, anthropic_error_type, estimate_tokens, flatten_text, is_context_overflow, openai_error, sse
+
+from localmesh.api import _DIRECT_PASSTHROUGH, _NEIGHBOR_TURN_S, _REASONING_OFF, _GpuSwitchError, _log  # noqa: F401  (api is loaded: create_app calls register)
+from localmesh.compat import (
+    AnthropicStreamTranslator,
+    anthropic_error,
+    anthropic_error_type,
+    estimate_tokens,
+    flatten_text,
+    is_context_overflow,
+    openai_error,
+    sse,
+)
 from localmesh.orchestrator.pipeline import CollaborationPipeline
 from localmesh.registry.catalog import ModelSpec, SpecialistRole
 from localmesh.runtime import gpu_governor as _gg
-from typing import Any, Callable, Iterator, Optional
-
-from localmesh.api import (  # noqa: F401  (api is loaded: create_app calls register)
-    _DIRECT_PASSTHROUGH, _GpuSwitchError, _NEIGHBOR_TURN_S, _REASONING_OFF, _log,
-)
 
 
 def register(app: Any, ctx: Any) -> None:

@@ -5,10 +5,12 @@ Moved out of api.create_app (#159)."""
 from __future__ import annotations
 
 import threading
+from typing import Any, Optional
+
 from fastapi import HTTPException, Request
+
 from localmesh.api_models import BenchRunRequest
 from localmesh.benchmark.model_bench import bench_candidates, bench_model
-from typing import Any, Optional
 
 
 def register(app: Any, ctx: Any) -> None:
