@@ -14,6 +14,20 @@ in Settings), and downloads of models and the engine.
 
 ---
 
+## Highlights (v0.11.0)
+
+Media and voice ([1.0 plan](docs/PLAN_1.0.md), milestone 6).
+
+- **Photo to clip.** Pick a photo, choose 9:16, 1:1 or 16:9 or keep the source shape, move the crop, then make a
+  short draft or a final clip. The clip keeps the settings it was made with, so "Again" repeats them.
+- **Music studio.** Write or generate the lyrics before composing, then get two takes of the same song (A/B) with
+  different seeds. Keep one and the other goes; "Again" and "Another style" reuse the stored parameters.
+- **Live voice that survives a bad network.** Voice chunks are numbered and retried, a lost chunk is sent again
+  once, and `?debug=voice` shows timings; `docs/VOICE_TEST.md` is the phone test.
+- **Lend the GPU to another app.** Settings → GPU frees the card for a 3D render or a game: LocalMesh unloads
+  its own models, writes the shared GPU lock, and takes the card back when you press Resume or after the idle
+  time you chose. It never stops another program's model.
+
 ## Highlights (v0.10.0)
 
 Projects ([1.0 plan](docs/PLAN_1.0.md), milestone 5).
