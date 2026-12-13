@@ -45,6 +45,186 @@ _log = logging.getLogger("localmesh.gpu")
 #: owner name of the shared GPU lock file while a program outside LocalMesh holds a lease (#197): the node's own
 #: guards (e.g. a chat model turn guard) see the card is taken and leave the chat model alone
 LEASE_LOCK_PREFIX = "localmesh-lease-"
+#: owner name of the shared GPU lock file while the chat model is released for inactivity (`localmesh-park-<pid>`):
+#: the node's turn guard sees the card is taken on purpose and does not start the chat model again
+PARK_LOCK_PREFIX = "localmesh-park-"
+#: an empty lock file older than this was left by a writer that crashed before writing its name: removed at start
+EMPTY_LOCK_STALE_S = 600.0
+
+
+class GpuLockFile:
+    """The shared GPU lock file (`gpu.lock`) that LocalMesh and the user's other programs take in turn.
+
+    LocalMesh writes it under its own names only and never removes or overwrites a lock that is not its own:
+
+    * taking it publishes the name atomically: the content goes to a temp file first, which is then hard-linked to
+      the lock path (`os.link` fails when the lock exists), so a crash never leaves an empty lock behind; where
+      links are not supported, an exclusive create plus write;
+    * removing it moves the lock to a unique temp name first and reads it there: only a lock that still names us
+      is deleted, anything else (a writer that does not create exclusively replaced it meanwhile) is put back
+      without overwriting a newer lock; when one is there already, the moved lock stays aside and is put back later;
+    * a removal that fails (on Windows a lock another process has open cannot be moved) is retried by `retry()`,
+      called from the governor's and the lease reaper's checks, until it succeeds or the lock is not ours any more.
+    """
+
+    def __init__(self, path: str, log: Callable[[str], None]) -> None:
+        self.path = str(path)
+        self.log = log
+        self._mu = threading.RLock()
+        self.pending: set[str] = set()  # our owner names whose removal failed: retried
+        self.aside: set[str] = set()  # temp files holding a lock that is not ours, to be put back
+
+    def _tmp(self, kind: str) -> str:
+        d, base = os.path.split(self.path)
+        return os.path.join(d, f".{base}.{kind}-{os.getpid()}-{secrets.token_hex(4)}")
+
+    def owner(self) -> Optional[str]:
+        """Who the lock names now ("" when it is empty or unreadable), None when there is none."""
+        return _read_owner(self.path)
+
+    def take(self, name: str, *, quiet: bool = False) -> bool:
+        """Make the lock name `name` if nobody holds it. True when it names `name`."""
+        with self._mu:
+            owner = self.owner()
+            if owner == name:
+                self.pending.discard(name)
+                return True
+            if owner is not None:
+                return False
+            tmp = self._tmp("new")
+            try:
+                with open(tmp, "x", encoding="utf-8") as fh:
+                    fh.write(name)
+                try:
+                    os.link(tmp, self.path)  # atomic and exclusive, with the content already in place
+                except FileExistsError:
+                    return False
+                except (OSError, NotImplementedError, AttributeError) as exc:
+                    if isinstance(exc, PermissionError) and os.path.exists(self.path):
+                        return False
+                    return self._take_excl(name)  # a file system without hard links
+            except OSError as exc:
+                if not quiet:
+                    self.log(f"could not write the GPU lock {name}: {exc}")
+                return False
+            finally:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            self.pending.discard(name)
+            return True
+
+    def _take_excl(self, name: str) -> bool:
+        try:
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        except FileExistsError:
+            return False
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(name)
+        return True
+
+    def drop(self, name: str) -> bool:
+        """Remove the lock if it names `name`. True when it no longer does (removed, or somebody else's now);
+        False when it could not be removed now: kept in `pending` and retried."""
+        with self._mu:
+            done = self._remove_if(lambda owner: owner == name)
+            if done:
+                self.pending.discard(name)
+            else:
+                self.pending.add(name)
+            return done
+
+    def clear_empty(self, min_age_s: float = EMPTY_LOCK_STALE_S) -> bool:
+        """Remove an EMPTY lock older than `min_age_s` (a writer crashed before writing its name). Startup only."""
+        with self._mu:
+            try:
+                st = os.stat(self.path)
+            except OSError:
+                return False
+            if st.st_size or time.time() - st.st_mtime < min_age_s:
+                return False
+            tmp = self._tmp("drop")
+            try:
+                os.rename(self.path, tmp)
+            except OSError:
+                return False
+            try:
+                empty = os.path.getsize(tmp) == 0
+            except OSError:
+                empty = False
+            if empty:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return True
+            self.aside.add(tmp)  # written meanwhile: somebody's lock, put back
+            self._put_back(tmp)
+            return False
+
+    def _remove_if(self, pred: Callable[[str], bool]) -> bool:
+        owner = self.owner()
+        if owner is None or not pred(owner):
+            return True  # not there, or not ours: nothing to do
+        tmp = self._tmp("drop")
+        try:
+            os.rename(self.path, tmp)  # unique target: never overwrites; fails while another process has it open
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            self.log(f"could not remove the GPU lock {owner} (retried): {exc}")
+            return False
+        moved = _read_owner(tmp)
+        if moved is not None and pred(moved):
+            try:
+                os.remove(tmp)
+            except OSError as exc:  # ours, set aside under a temp name: the lock path is already free
+                self.log(f"could not delete {tmp}: {exc}")
+            return True
+        # somebody else's lock replaced ours between the read and the move: put it back, never over a newer one
+        self.aside.add(tmp)
+        self._put_back(tmp)
+        return True
+
+    def _put_back(self, tmp: str) -> None:
+        try:
+            try:
+                os.link(tmp, self.path)
+            except FileExistsError:
+                self.log(f"a GPU lock appeared while another one was set aside: {tmp} is put back later")
+                return
+            except (OSError, NotImplementedError, AttributeError):
+                if os.path.exists(self.path):
+                    self.log(f"a GPU lock appeared while another one was set aside: {tmp} is put back later")
+                    return
+                os.rename(tmp, self.path)  # no hard links here: rename only onto a path that is free
+                self.aside.discard(tmp)
+                return
+            os.remove(tmp)
+            self.aside.discard(tmp)
+        except FileNotFoundError:
+            self.aside.discard(tmp)
+        except OSError as exc:
+            self.log(f"could not put the GPU lock back from {tmp} (retried): {exc}")
+
+    def retry(self) -> None:
+        """Finish removals and put-backs that failed before."""
+        with self._mu:
+            for name in list(self.pending):
+                self.drop(name)
+            for tmp in list(self.aside):
+                self._put_back(tmp)
+
+
+def _read_owner(path: str) -> Optional[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read().strip()
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ""  # there, but unreadable: somebody's, never ours to touch
 
 
 class Tenant(Protocol):
@@ -106,6 +286,11 @@ class GpuGovernor:
         #: (the setting "release the card after N minutes of chat inactivity", off by default)
         self.default_idle_release_s = default_idle_release_s
         self.parked = False  # the default tenant was released for inactivity: nobody holds the card on purpose
+        #: the shared GPU lock file; while parked it names `park_owner`, so the node's own guards (a turn guard that
+        #: restarts the chat model when no lock exists) leave the chat model stopped
+        self.lockfile: Optional[GpuLockFile] = GpuLockFile(lock_path, log) if lock_path else None
+        self.park_owner = PARK_LOCK_PREFIX + str(os.getpid())
+        self.park_lock = False
         self.clock = clock
         self.log = log
         self._cv = threading.Condition()
@@ -117,11 +302,57 @@ class GpuGovernor:
         self.turn_started = now
         self.turn_ended: dict[str, float] = {}  # when each tenant last lost the card
         self.streak = {n: 0 for n in tenants}  # turns of a tenant that came back soon after the previous one
+        self._clear_stale_locks()
         self.holder: Optional[str] = self._detect_holder()
         self.history: list[dict] = []  # recent switches, for the UI
         self._stop = threading.Event()
         if background:
             threading.Thread(target=self._loop, name="gpu-governor", daemon=True).start()
+
+    # -- the shared GPU lock file --------------------------------------------------------------
+    def _clear_stale_locks(self) -> None:
+        """At start LocalMesh holds no lock: a park lock left by a previous run is removed, and so is an empty lock
+        older than `EMPTY_LOCK_STALE_S` (a writer crashed before writing its name). Lease locks: ExternalLeases."""
+        lf = self.lockfile
+        if lf is None:
+            return
+        owner = lf.owner()
+        if owner and owner.startswith(PARK_LOCK_PREFIX):
+            lf.drop(owner)  # retried by tick if it cannot be removed now
+            self.log(f"removed the GPU lock of a previous run's idle release ({owner})")
+        elif owner == "" and lf.clear_empty():
+            self.log(f"removed an empty GPU lock older than {EMPTY_LOCK_STALE_S / 60:.0f} min")
+
+    def _drop_park_lock(self) -> None:
+        """The card is not parked any more: give the lock back (only while it still names us; retried if it fails)."""
+        self.park_lock = False
+        if self.lockfile is not None:
+            self.lockfile.drop(self.park_owner)
+
+    def _check_parked(self) -> None:
+        """While parked, look again who is on the card: the node's own guard (or the user) may have started the
+        chat model again. Then it holds the card and the governor stops it before anyone else takes it."""
+        with self._cv:
+            if not self.parked or self.switching is not None:
+                return
+        found = self._detect_holder()  # probes over HTTP: without the lock
+        with self._cv:
+            if not self.parked or self.switching is not None:
+                return
+            if found is None:
+                if self.lockfile is not None and not self.park_lock:
+                    # somebody held the lock when the card was parked: take it once it is free (under the lock, so
+                    # a switch that starts now drops it after this)
+                    self.park_lock = self.lockfile.take(self.park_owner, quiet=True)
+                return
+            self.log(f"{found} came back on the GPU while it was released for inactivity: it holds the card again")
+            now = self.clock()
+            self.holder = found
+            self.parked = False
+            self.turn_started = now
+            self.last_used[found] = now
+            self._drop_park_lock()
+            self._cv.notify_all()
 
     # -- state ---------------------------------------------------------------------------------
     def foreign_lock(self) -> Optional[str]:
@@ -332,6 +563,19 @@ class GpuGovernor:
             if notify is not None:
                 notify(f"switching the GPU from {frm or 'nobody'} to {to}")
             self.log(f"switch {frm or '-'} -> {to}")
+            if frm is None:
+                # nobody holds it as far as the governor knows (parked, a failed switch): look again, a service
+                # started outside LocalMesh (the node's turn guard) must leave the card before `to` is loaded
+                found = self._detect_holder()
+                if found is not None and found != to:
+                    self.log(f"{found} is on the GPU although nobody took it: it is stopped first")
+                    frm = found
+                    with self._cv:
+                        self.switching = (frm, to)
+            if self.parked or self.park_lock:
+                with self._cv:
+                    self._drop_park_lock()
+                    self.parked = False
             if on_phase is not None:
                 _tell(on_phase, "gpu_switch", f"{frm or 'nobody'} → {to}")
             if frm:
@@ -369,8 +613,11 @@ class GpuGovernor:
     # -- background ----------------------------------------------------------------------------
     def tick(self) -> None:
         """Give the card back to the default tenant after an idle non-default turn; keep Ollama in check."""
+        if self.lockfile is not None:
+            self.lockfile.retry()  # removals of our locks that failed (Windows: the file was open elsewhere)
         if self.foreign_lock():
             return  # another program owns the card (and its own lock): leave everything as it is
+        self._check_parked()
         go = None
         park = False
         with self._cv:
@@ -413,6 +660,12 @@ class GpuGovernor:
             if self.janitor is not None:
                 self.janitor.free(everything=True)
             ok = True
+            if self.lockfile is not None:
+                # `switching` keeps every switch out until this is written: the lock never outlives the park
+                self.park_lock = self.lockfile.take(self.park_owner)
+                if not self.park_lock:
+                    self.log(f"the GPU lock is held by {self.lockfile.owner() or 'another program'}: "
+                             "the idle release takes it once it is free")
         except Exception as exc:
             self.log(f"could not release {self.default} after inactivity: {exc}")
         finally:
@@ -510,6 +763,8 @@ class ExternalLeases:
         self._mu = threading.Lock()
         self.leases: dict[str, dict] = {}
         self._stop = threading.Event()
+        #: when a lend that a previous run had going was found cut by the restart (wall clock), until it is told
+        self.interrupted_at: Optional[float] = None
         self._clear_stale_lock()
         if background:
             threading.Thread(target=self._loop, name="gpu-leases", daemon=True).start()
@@ -517,55 +772,34 @@ class ExternalLeases:
     # -- the shared GPU lock file --------------------------------------------------------------
     def _lock_owner(self) -> Optional[str]:
         """Who the lock file names now ("" when it is empty), None when there is none (or no lock is configured)."""
-        if not self.gov.lock_path:
-            return None
-        try:
-            with open(self.gov.lock_path, encoding="utf-8", errors="replace") as fh:
-                return fh.read().strip()
-        except FileNotFoundError:
-            return None
-        except OSError:
-            return ""  # there, but unreadable: somebody's, never ours to touch
+        lf = self.gov.lockfile
+        return lf.owner() if lf is not None else None
 
     def _clear_stale_lock(self) -> None:
-        """At start no lease exists: a lock naming one was left by a LocalMesh that crashed or was killed."""
-        owner = self._lock_owner()
-        if owner and owner.startswith(LEASE_LOCK_PREFIX):
-            try:
-                os.remove(str(self.gov.lock_path))
-                self.gov.log(f"removed a stale GPU lock of a previous run ({owner})")
-            except OSError as exc:
-                self.gov.log(f"could not remove the stale GPU lock {owner}: {exc}")
+        """At start no lease exists: a lock naming one was left by a LocalMesh that crashed, was killed or was
+        restarted while it lent the card. It is removed, and the web app hears once that the lend ended."""
+        lf = self.gov.lockfile
+        owner = lf.owner() if lf is not None else None
+        if lf is None or not owner or not owner.startswith(LEASE_LOCK_PREFIX):
+            return
+        self.interrupted_at = self.wall()
+        _log.warning("a GPU lend was interrupted by a LocalMesh restart (stale lock %s)", owner)
+        if lf.drop(owner):
+            self.gov.log(f"removed a stale GPU lock of a previous run ({owner}): its lend ended with the restart")
+        else:
+            self.gov.log(f"could not remove the stale GPU lock {owner} yet: retried")
 
     def _hold_lock(self, lease_id: str, *, quiet: bool = False) -> bool:
         """Make the lock file name this lease; never overwrite anybody else's. True when it names the lease.
         `quiet`: the reaper's retry every few seconds, which does not log the same failure again."""
-        if not self.gov.lock_path:
-            return False
-        me = LEASE_LOCK_PREFIX + lease_id
-        owner = self._lock_owner()
-        if owner == me:
-            return True
-        if owner is not None:
-            return False  # another program's lock (or a governed worker's): the card is theirs too, keep out
-        try:
-            fd = os.open(str(self.gov.lock_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
-        except FileExistsError:
-            return False  # somebody took it a moment ago
-        except OSError as exc:
-            if not quiet:
-                self.gov.log(f"could not write the GPU lock for lease {lease_id}: {exc}")
-            return False
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(me)
-        return True
+        lf = self.gov.lockfile
+        return lf.take(LEASE_LOCK_PREFIX + lease_id, quiet=quiet) if lf is not None else False
 
     def _drop_lock(self, lease_id: str) -> None:
-        if self._lock_owner() == LEASE_LOCK_PREFIX + lease_id:
-            try:
-                os.remove(str(self.gov.lock_path))
-            except OSError as exc:
-                self.gov.log(f"could not remove the GPU lock of lease {lease_id}: {exc}")
+        """Remove the lease's lock if it still names it; a removal that fails now is retried by every check."""
+        lf = self.gov.lockfile
+        if lf is not None:
+            lf.drop(LEASE_LOCK_PREFIX + lease_id)
 
     # -- leases --------------------------------------------------------------------------------
     def _clamp(self, value: Optional[float], default: float, top: float) -> float:
@@ -578,7 +812,9 @@ class ExternalLeases:
     def _view(self, lease_id: str, lease: dict) -> dict:
         now = self.clock()
         out = {"lease_id": lease_id, "program": lease["program"], "held_s": round(now - lease["started"]),
-               "expires_in_s": max(0, round(lease["expires"] - now)), "lock": bool(lease.get("lock"))}
+               "expires_in_s": max(0, round(lease["expires"] - now)),
+               # None: no lock file on this node; False: another program holds it (the node's guard may act)
+               "lock": bool(lease.get("lock")) if self.gov.lockfile is not None else None}
         if lease.get("until") is not None:
             ends_in = max(0.0, lease["until"] - now)
             out.update(ends_in_s=round(ends_in), ends_at=round(self.wall() + ends_in),
@@ -676,6 +912,8 @@ class ExternalLeases:
         return True
 
     def reap(self) -> None:
+        if self.gov.lockfile is not None:
+            self.gov.lockfile.retry()
         now = self.clock()
         with self._mu:
             for lease in self.leases.values():
@@ -799,6 +1037,10 @@ class GpuLend:
         with self._mu:
             out: dict[str, Any] = {"state": "idle", "waiting_jobs": waiting, "error": self.last_error,
                                    "durations": list(self.DURATIONS), "max_hold_s": ExternalLeases.MAX_HOLD_S}
+            if self.leases.interrupted_at is not None:
+                # told once: "The GPU lend ended when LocalMesh restarted"
+                out["interrupted_at"] = round(self.leases.interrupted_at)
+                self.leases.interrupted_at = None
             if self.pending is not None:
                 others = [v["program"] for v in self.leases.status()]
                 out.update(state="waiting", program=self.pending["program"], duration=self.pending["duration"],

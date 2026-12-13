@@ -10,7 +10,9 @@ none, and drives the web app in headless Chromium:
     rewritten when nothing changed, Extend and Take it back now (44 px), and no horizontal scroll;
   - the Activity panel shows the same state, and Take it back now gives the card back;
   - the chat's wait line reads "GPU lent to <program>, back at HH:MM";
-  - Italian strings on the cover screen.
+  - Italian strings on the cover screen;
+  - after a restart that cut a lend, the note "The GPU lend ended when LocalMesh restarted"; while lent without the
+    shared lock file (another program holds it), the warning that the node's guard may restart the chat model.
 Exit code 1 on any failure with --check.
 """
 
@@ -70,7 +72,9 @@ class FakeChat:
         self.loaded = True
 
 
-def start_server(tmp: Path) -> str:
+def start_server(tmp: Path, lock_owner: str = "") -> str:
+    if lock_owner:
+        (tmp / "gpu.lock").write_text(lock_owner)
     gov = GpuGovernor({"llm": FakeChat(), "external": ExternalProgramTenant()}, "llm", min_default_s=0, quiet_s=0,
                       lock_path=str(tmp / "gpu.lock"), log=lambda m: None)
     app = create_app(mock=True, db_path=tmp / "db.sqlite", models_dir=tmp / "models", bin_dir=tmp / "bin", governor=gov)
@@ -189,6 +193,42 @@ def run(browser, base: str, name: str, size: tuple[int, int], lang: str = "en") 
     ctx.close()
 
 
+def run_notes(browser, tmp: Path, name: str, size: tuple[int, int]) -> None:
+    """A LocalMesh restarted while it lent the card (a stale lease lock), then a lend while a governed worker
+    holds the lock file: the restart note, then the lock warning."""
+    base = start_server(tmp, lock_owner="localmesh-lease-deadbeef")
+    w, h = size
+    ctx = browser.new_context(viewport={"width": w, "height": h}, has_touch=w < 1024)
+    page = ctx.new_page()
+    errors: list[str] = []
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(base + "/", wait_until="networkidle")
+    tag = f"[{name} notes]"
+    open_diag(page)
+    note = page.locator("#gpuLendDiag .gl-restart")
+    page.wait_for_selector("#gpuLendDiag .gl-restart:not([hidden])", timeout=5000)
+    check("LocalMesh restarted" in note.inner_text(), f"{tag} the restart that ended a lend is told ({note.inner_text()})")
+    check(page.evaluate(OVERFLOW_JS), f"{tag} no horizontal scroll with the restart note")
+    page.screenshot(path=f"{OUT}/{name}-restart-note.png")
+    (tmp / "gpu.lock").write_text("localmesh-video-7")  # a governed worker holds the lock: the lend cannot write it
+    page.locator("#gpuLendDiag").locator("xpath=..").locator(".gl-btn").click()
+    page.wait_for_selector(".pdlg-gpulend")
+    page.fill("#glProgram", "Blender")
+    page.locator('.pdlg-gpulend [data-action="lend"]').click()
+    page.wait_for_selector('#gpuLendDiag .gl-box[data-state="lent"]', timeout=10000)
+    warn = page.locator("#gpuLendDiag .gl-warn")
+    check(warn.is_visible() and "guard may restart the chat model" in warn.inner_text(),
+          f"{tag} without the lock file the lend warns that the chat model may be restarted")
+    check(not note.is_visible(), f"{tag} the restart note goes once the card is lent again")
+    check(page.evaluate(OVERFLOW_JS), f"{tag} no horizontal scroll with the lock warning")
+    page.screenshot(path=f"{OUT}/{name}-lock-warning.png")
+    page.locator("#gpuLendDiag .gl-act.primary").click()
+    page.wait_for_selector("#gpuLendDiag .gl-warn[hidden]", state="attached", timeout=5000)
+    check((tmp / "gpu.lock").read_text() == "localmesh-video-7", f"{tag} the worker's lock is never touched")
+    check(not errors, f"{tag} no page errors {errors[:2]}")
+    ctx.close()
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         base = start_server(Path(d))
@@ -197,6 +237,9 @@ def main() -> int:
             for name, size in VIEWPORTS.items():
                 run(browser, base, name, size)
             run(browser, base, "fold-cover", VIEWPORTS["fold-cover"], lang="it")
+            for name in ("fold-cover", "desktop"):
+                with tempfile.TemporaryDirectory() as d2:
+                    run_notes(browser, Path(d2), name, VIEWPORTS[name])
             browser.close()
     print(f"\n{len(failures)} failure(s)")
     return 1 if (CHECK and failures) else 0

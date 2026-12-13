@@ -3581,7 +3581,8 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
 .gl-btn, .gl-act { min-height: 44px; padding: 0 14px; display: inline-flex; align-items: center; gap: 6px; }
 .gl-act.primary { border-color: var(--accent); color: var(--accent); }
 .gl-box { display: flex; flex-direction: column; gap: 8px; }
-.gl-btn[hidden], .gl-box[hidden], .gl-state[hidden], .gl-idle[hidden], .gl-err[hidden] { display: none; }
+.gl-btn[hidden], .gl-box[hidden], .gl-state[hidden], .gl-idle[hidden], .gl-err[hidden], .gl-warn[hidden],
+.gl-restart[hidden] { display: none; }
 /* after `.modal .btn-ghost` (36 px): the lend controls keep the 44 px touch target in Settings too */
 .modal .gl-btn, .modal .gl-act, .modal .gl-idle-select { min-height: 44px; }
 #gpuLendDiag .gl-box.gl-has-state { margin-bottom: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--r-lg); background: var(--surface); }
@@ -3595,6 +3596,9 @@ body[data-ux="pro"] .ctx-meter { cursor: pointer; }
 .gl-note { margin: 0; font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 .gl-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
 .gl-err { margin: 0; font-size: var(--fs-sm); color: var(--err); overflow-wrap: anywhere; }
+.gl-warn { margin: 0; font-size: var(--fs-sm); color: var(--text); line-height: 1.45; overflow-wrap: anywhere;
+  padding-left: 8px; border-left: 3px solid var(--warn); }
+.gl-restart { margin: 0; font-size: var(--fs-sm); color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
 .gl-idle { display: flex; flex-direction: column; gap: 4px; }
 .gl-idle-label { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--fs-md); }
 .gl-idle-select { min-height: 44px; max-width: 100%; }

@@ -262,3 +262,187 @@ def test_without_the_governor_lend_is_unavailable(tmp_path) -> None:
     assert c.get("/api/gpu/lend").json() == {"available": False}
     assert c.post("/api/gpu/lend", json={"duration": "1h"}).status_code == 404
     assert c.get("/api/gpu/settings").json()["available"] is False
+
+
+# -- review of #200: the park lock, retried removals, safe removal, atomic publish, restart notice ----------
+
+
+def _parked(lock):
+    gov, leases, t, log, clock = make(lock, default_idle_release_s=600)
+    clock.t += 601
+    gov.tick()
+    assert gov.parked and gov.holder is None
+    return gov, leases, t, log, clock
+
+
+def test_parking_holds_a_lock_so_the_turn_guard_leaves_the_chat_model_stopped(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = _parked(lock)
+    assert lock.read_text() == gov.park_owner and gov.park_owner.startswith("localmesh-park-")
+    assert gov.foreign_lock() is None  # our own: the governor keeps working
+    clock.t += 3600
+    gov.tick()
+    assert lock.read_text() == gov.park_owner and gov.parked  # still parked, still held
+    with gov.lease("flux"):  # the next job takes the card: the park lock goes before it runs
+        assert not lock.exists() and not gov.parked and gov.holder == "flux"
+
+
+def test_a_chat_model_restarted_while_parked_is_noticed_by_tick(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = _parked(lock)
+    t["llm"].loaded = True  # the node's guard (or the user) started it again
+    gov.tick()
+    assert gov.holder == "llm" and not gov.parked and not lock.exists()
+
+
+def test_a_switch_from_nobody_stops_a_chat_model_that_came_back(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = _parked(lock)
+    t["llm"].loaded = True  # came back between two ticks
+    log.clear()
+    with gov.lease("flux"):
+        assert log == ["release llm", "prepare flux"] and not t["llm"].loaded  # never both on the card
+    assert gov.history[-1]["from"] == "llm" and not lock.exists()
+
+
+def test_park_takes_the_lock_once_another_holder_lets_go(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = make(lock, default_idle_release_s=600)
+    lock.write_text("living-table-render-3")  # a governed worker's lock (not foreign): parking goes ahead
+    clock.t += 601
+    gov.tick()
+    assert gov.parked and not gov.park_lock and lock.read_text() == "living-table-render-3"
+    lock.unlink()
+    gov.tick()
+    assert gov.park_lock and lock.read_text() == gov.park_owner
+
+
+def test_a_stale_park_lock_is_removed_at_start_and_a_foreign_one_is_kept(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    lock.write_text("localmesh-park-1")
+    make(lock)
+    assert not lock.exists()
+    lock.write_text("other-app-park")
+    make(lock)
+    assert lock.read_text() == "other-app-park"
+
+
+def test_a_lock_removal_that_fails_is_retried(tmp_path, monkeypatch) -> None:
+    import os
+
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = make(lock)
+    lease = leases.acquire("blender", ttl_s=100)
+    real = os.rename
+
+    def busy(*a, **k):  # Windows: another process has the file open
+        raise PermissionError("in use")
+
+    monkeypatch.setattr(os, "rename", busy)
+    leases.release(lease["lease_id"])
+    assert lock.read_text() == LEASE_LOCK_PREFIX + lease["lease_id"]
+    leases.reap()  # still open elsewhere
+    assert lock.exists() and gov.lockfile.pending
+    monkeypatch.setattr(os, "rename", real)
+    leases.reap()
+    assert not lock.exists() and not gov.lockfile.pending
+    # the governor's own check retries too, and stops once the file is not ours any more
+    lease = leases.acquire("blender", ttl_s=100)
+    monkeypatch.setattr(os, "rename", busy)
+    leases.release(lease["lease_id"])
+    monkeypatch.setattr(os, "rename", real)
+    lock.write_text("other-app-1")  # somebody replaced it meanwhile
+    gov.tick()
+    assert lock.read_text() == "other-app-1" and not gov.lockfile.pending
+
+
+def test_removal_never_deletes_a_lock_that_replaced_ours(tmp_path, monkeypatch) -> None:
+    import os
+
+    lock = tmp_path / "gpu.lock"
+    gov, leases, t, log, clock = make(lock)
+    lease = leases.acquire("blender", ttl_s=100)
+    real = os.rename
+    calls = {"n": 0}
+
+    def racy(src, dst, *a, **k):
+        if str(src) == str(lock) and calls["n"] == 0:
+            calls["n"] += 1
+            lock.write_text("other-app-1")  # a writer without exclusive create replaced ours after our read
+            real(src, dst, *a, **k)
+            lock.write_text("other-app-2")  # and another one took the free path before ours went back
+            return
+        real(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "rename", racy)
+    leases.release(lease["lease_id"])
+    assert lock.read_text() == "other-app-2"  # never overwritten
+    assert len(gov.lockfile.aside) == 1  # other-app-1 waits aside to be put back
+    gov.tick()
+    assert lock.read_text() == "other-app-2"
+    lock.unlink()  # other-app-2 lets go
+    gov.tick()
+    assert lock.read_text() == "other-app-1" and not gov.lockfile.aside
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["gpu.lock"]  # no temp file left behind
+
+
+def test_the_lock_is_published_with_its_content_or_not_at_all(tmp_path, monkeypatch) -> None:
+    import builtins
+    import os
+
+    from localmesh.runtime.gpu_governor import GpuLockFile
+
+    lock = tmp_path / "gpu.lock"
+    lf = GpuLockFile(str(lock), lambda m: None)
+    real_open = builtins.open
+
+    def crash(path, mode="r", *a, **k):  # the process dies while it writes the name
+        if "x" in mode:
+            raise OSError("disk full")
+        return real_open(path, mode, *a, **k)
+
+    monkeypatch.setattr(builtins, "open", crash)
+    assert not lf.take("localmesh-lease-1") and not lock.exists()
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert lf.take("localmesh-lease-1") and lock.read_text() == "localmesh-lease-1"
+    assert not lf.take("localmesh-lease-2") and lock.read_text() == "localmesh-lease-1"  # exclusive
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["gpu.lock"]
+    assert lf.drop("localmesh-lease-1") and not lock.exists()
+
+    def no_links(*a, **k):  # a file system without hard links: exclusive create plus write
+        raise OSError(95, "Operation not supported")
+
+    monkeypatch.setattr(os, "link", no_links)
+    assert lf.take("localmesh-lease-3") and lock.read_text() == "localmesh-lease-3"
+    assert not lf.take("localmesh-lease-4")
+    assert lf.drop("localmesh-lease-3") and not lock.exists()
+
+
+def test_an_old_empty_lock_is_removed_at_start_but_not_a_fresh_one(tmp_path) -> None:
+    import os
+
+    lock = tmp_path / "gpu.lock"
+    lock.write_text("")
+    make(lock)
+    assert lock.exists()  # might be a writer between its create and its write
+    old = time.time() - 11 * 60
+    os.utime(lock, (old, old))
+    make(lock)
+    assert not lock.exists()
+    lock.write_text("other-app")
+    os.utime(lock, (old, old))
+    make(lock)
+    assert lock.read_text() == "other-app"
+
+
+def test_a_lend_cut_by_a_restart_is_told_once(tmp_path) -> None:
+    lock = tmp_path / "gpu.lock"
+    lock.write_text(LEASE_LOCK_PREFIX + "cafe")
+    gov, leases, *_ = make(lock)
+    assert not lock.exists()
+    lend = GpuLend(leases, background=False)
+    first = lend.status()
+    assert first["state"] == "idle" and first["interrupted_at"] > 0
+    assert "interrupted_at" not in lend.status()
+    gov2, leases2, *_ = make(lock)  # a clean start says nothing
+    assert "interrupted_at" not in GpuLend(leases2, background=False).status()

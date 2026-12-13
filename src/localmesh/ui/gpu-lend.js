@@ -7,6 +7,8 @@
 // * While lent: who has the card, when it comes back (a countdown, rewritten at most once a minute), Extend (+30 min) and Take it back now. The countdown is read through the app's one polite
 //   live region (layout.js announce), only when its text changes and never more than once a minute.
 // * Owner only: for anyone else (403) and on nodes without the GPU governor the widget stays hidden.
+// * When the lend could not write the shared GPU lock file (another program holds it), a short warning says the
+//   node's own guard may restart the chat model; after a LocalMesh restart cut a lend, a note says so (once).
 // * Optional (Diagnostics only): release the card after N minutes without chats (off by default).
 import { apiFetch, errorMessage } from "/assets/api.js";
 import { currentLang, t } from "/assets/i18n.js";
@@ -67,8 +69,10 @@ export function createGpuLend({ openDialog, toast = () => {}, settings = false, 
       <p class="gl-line"><span class="gl-ico" aria-hidden="true"></span><strong class="gl-title"></strong></p>
       <p class="gl-count"></p>
       <p class="gl-note"></p>
+      <p class="gl-warn" hidden></p>
       <div class="gl-actions"></div>
     </div>
+    <p class="gl-restart" hidden></p>
     <p class="gl-err" hidden></p>
     <div class="gl-idle" hidden>
       <label class="gl-idle-label"><span></span>
@@ -81,12 +85,15 @@ export function createGpuLend({ openDialog, toast = () => {}, settings = false, 
   const noteEl = box.querySelector(".gl-note");
   const actionsEl = box.querySelector(".gl-actions");
   const errEl = box.querySelector(".gl-err");
+  const warnEl = box.querySelector(".gl-warn");
+  const restartEl = box.querySelector(".gl-restart");
   box.querySelector(".gl-ico").innerHTML = icon("cpu", 16);
 
   let st = null;
   let lastCount = { text: "", at: 0, key: "" };
   let pollTimer = 0;
   let busy = false;
+  let interrupted = false; // the server said once that a restart ended the lend: shown until the next lend
 
   function actionButton(label, ico, kind, run) {
     const b = document.createElement("button");
@@ -134,6 +141,14 @@ export function createGpuLend({ openDialog, toast = () => {}, settings = false, 
     button.hidden = !lendable;
     box.hidden = !(st && st.available);
     showError(st?.error ? t(`The GPU could not be lent: ${st.error}`) : "");
+    if (st?.interrupted_at) interrupted = true;
+    if (st && st.state !== "idle") interrupted = false;
+    restartEl.textContent = interrupted ? t("The GPU lend ended when LocalMesh restarted.") : "";
+    restartEl.hidden = !interrupted;
+    // lent, but the shared lock file names another program: the node's own guard does not see the lend
+    const noLock = st?.state === "lent" && st.lock === false;
+    warnEl.textContent = noLock ? t("Another program holds the GPU lock file: the node's own guard may restart the chat model during the lend.") : "";
+    warnEl.hidden = !noLock;
     actionsEl.replaceChildren();
     if (!st || !st.available || st.state === "idle") {
       stateEl.hidden = true;
@@ -156,7 +171,8 @@ export function createGpuLend({ openDialog, toast = () => {}, settings = false, 
       actionsEl.append(actionButton(t("Extend 30 min"), "plus", "", extend),
         actionButton(t("Take it back now"), "refresh", "primary", stop));
     }
-    box.classList.toggle("gl-has-state", !stateEl.hidden || !errEl.hidden || !box.querySelector(".gl-idle").hidden);
+    box.classList.toggle("gl-has-state", !stateEl.hidden || !errEl.hidden || !restartEl.hidden
+      || !box.querySelector(".gl-idle").hidden);
   }
 
   async function call(path, opts) {

@@ -1273,6 +1273,9 @@ const IT = {
   "After 30 minutes": "Dopo 30 minuti",
   "After 1 hour": "Dopo 1 ora",
   "After 2 hours": "Dopo 2 ore",
+  "The GPU lend ended when LocalMesh restarted.": "Il prestito della GPU è terminato al riavvio di LocalMesh.",
+  "Another program holds the GPU lock file: the node's own guard may restart the chat model during the lend.":
+    "Un altro programma tiene il file di blocco della GPU: il controllo del nodo potrebbe riavviare il modello di chat durante il prestito.",
 };
 
 const IT_PATTERNS = [
