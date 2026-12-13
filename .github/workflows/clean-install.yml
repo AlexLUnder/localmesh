@@ -1,0 +1,83 @@
+name: Clean install
+
+# The README one-liners on fresh Windows, Linux and macOS runners: install, start in mock mode (no model
+# downloads), /health, /api/system version, the web UI, `localmesh update --check`, then uninstall (data kept).
+# The installer comes from this checkout (docs/install.*, what GitHub Pages serves after merge) and installs this
+# commit (LOCALMESH_REPO_URL + LOCALMESH_REF) instead of the newest release, so a PR tests its own code.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: clean-install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: Clean install on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # tags too: the installer and the updater look for release tags
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Name the commit under test (the installer clones from this checkout)
+        shell: bash
+        run: git branch -f ci-install HEAD
+
+      - name: One-liner install (Linux / macOS, piped to bash like curl | bash)
+        if: runner.os != 'Windows'
+        env:
+          LOCALMESH_REPO_URL: ${{ github.workspace }}
+          LOCALMESH_REF: ci-install
+        run: cat docs/install.sh | bash
+
+      - name: One-liner install (Windows PowerShell 5.1, piped to iex like irm | iex)
+        if: runner.os == 'Windows'
+        shell: powershell
+        env:
+          LOCALMESH_REPO_URL: ${{ github.workspace }}
+          LOCALMESH_REF: ci-install
+        run: Get-Content -Raw docs/install.ps1 | Invoke-Expression
+
+      - name: Start in mock mode, /health, /api/system version, web UI, update check
+        shell: bash
+        run: python scripts/install_check.py installed
+
+      - name: Running the installer again updates in place (pinned ref, no reclone)
+        if: runner.os != 'Windows'
+        env:
+          LOCALMESH_REPO_URL: ${{ github.workspace }}
+          LOCALMESH_REF: ci-install
+        run: cat docs/install.sh | bash
+
+      - name: Uninstall (Linux / macOS)
+        if: runner.os != 'Windows'
+        run: cat docs/uninstall.sh | bash
+
+      - name: Uninstall (Windows)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: Get-Content -Raw docs/uninstall.ps1 | Invoke-Expression
+
+      - name: App removed, user data kept
+        shell: bash
+        run: python scripts/install_check.py uninstalled
+
+      - name: Upload the server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clean-install-${{ matrix.os }}
+          path: ~/.localmesh/install-check-serve.log
+          if-no-files-found: ignore

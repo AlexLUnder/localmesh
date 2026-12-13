@@ -1206,7 +1206,16 @@ unloadVramBtn.addEventListener("click", async () => {
 });
 
 const updateAppBtn = document.getElementById("updateAppBtn");
+const appUpdateHelp = document.getElementById("appUpdateHelp");
 export let appUpdateState = null;
+
+// What to do by hand (a desktop bundle, a pip package, a Docker image, a jobs-running refusal): it stays on screen
+// and can be selected, since it holds a command or a download link.
+function showAppUpdateHelp(text) {
+  if (!appUpdateHelp) return;
+  appUpdateHelp.textContent = text || "";
+  appUpdateHelp.hidden = !text;
+}
 
 export async function checkAppUpdateStatus(notifyIfUpToDate = false) {
   if (!updateAppBtn) return null;
@@ -1215,7 +1224,14 @@ export async function checkAppUpdateStatus(notifyIfUpToDate = false) {
     if (!res.ok) return null;
     const d = await res.json();
     appUpdateState = d;
-    if (d.update_available) {
+    if (d.update_available && !d.can_self_update) {
+      // a desktop bundle, a pip package or a Docker image: LocalMesh says how, it does not replace itself
+      updateAppBtn.innerHTML = `${icon("download", 14)} ${escapeHtml(t("How to update"))} (${escapeHtml(d.latest_version || "new")})`;
+      updateAppBtn.style.borderColor = "var(--accent)";
+      updateAppBtn.style.color = "var(--accent)";
+      updateAppBtn.title = d.instructions || d.message || "";
+      showAppUpdateHelp(d.instructions || d.message);
+    } else if (d.update_available) {
       updateAppBtn.innerHTML = `${icon("download", 14)} Update App (${escapeHtml(d.latest_version || d.latest_commit || "new")})`;
       updateAppBtn.style.borderColor = "var(--accent)";
       updateAppBtn.style.color = "var(--accent)";
@@ -1238,6 +1254,10 @@ if (updateAppBtn) {
     try {
       const status = appUpdateState?.update_available ? appUpdateState : await checkAppUpdateStatus(true);
       if (!status || !status.update_available) return;
+      if (!status.can_self_update) {
+        showAppUpdateHelp(status.instructions || status.message);
+        return;
+      }
       updateAppBtn.textContent = "Updating app...";
       showToast("Pulling latest LocalMesh update...");
       const res = await apiFetch("/api/app/update", { method: "POST" });
@@ -1248,6 +1268,7 @@ if (updateAppBtn) {
         updateAppBtn.innerHTML = `${icon("check", 14)} Restart to apply (${escapeHtml(status.latest_version || d.current_commit || "new")})`;
       } else {
         showToast(d.detail || "App update failed");
+        if (res.status === 409) showAppUpdateHelp(d.detail || "");
       }
     } catch (err) {
       showToast("App update error: " + err);

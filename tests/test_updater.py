@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
+
 import localmesh.updater as upd
+
+
+@pytest.fixture(autouse=True)
+def _offline_no_jobs(monkeypatch):
+    """No test reaches GitHub; the release tag comes from the (fake) checkout's tags."""
+    monkeypatch.setattr(upd, "fetch_latest_release", lambda *a, **k: None)
+    monkeypatch.setattr(upd, "_busy", lambda jobs_path: [])  # job checks: tests/test_update_channel.py
 
 
 def _fake_git(changed_files: str, *, prev: str = "aaaaaaa", new: str = "bbbbbbb"):
@@ -35,7 +44,7 @@ def test_code_only_update_does_not_run_pip(tmp_path, monkeypatch):
 
 def test_packaging_change_on_windows_never_reinstalls_while_running(tmp_path, monkeypatch):
     monkeypatch.setattr(upd, "_run_git", _fake_git("pyproject.toml\nsrc/x.py\n"))
-    monkeypatch.setattr(upd.os, "name", "nt")
+    monkeypatch.setattr(upd, "_on_windows", lambda: True)
     pip_calls = []
     monkeypatch.setattr(upd.subprocess, "run", lambda *a, **k: pip_calls.append(a) or subprocess.CompletedProcess(a, 0, "", ""))
     res = upd.apply_app_update(tmp_path, channel="main")
@@ -45,7 +54,7 @@ def test_packaging_change_on_windows_never_reinstalls_while_running(tmp_path, mo
 
 def test_packaging_change_on_posix_installs_with_dependencies(tmp_path, monkeypatch):
     monkeypatch.setattr(upd, "_run_git", _fake_git("pyproject.toml\n"))
-    monkeypatch.setattr(upd.os, "name", "posix")
+    monkeypatch.setattr(upd, "_on_windows", lambda: False)
     cmds = []
     monkeypatch.setattr(upd.subprocess, "run", lambda cmd, **k: cmds.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", ""))
     res = upd.apply_app_update(tmp_path, channel="main")
@@ -59,7 +68,7 @@ def test_missing_git_is_a_clean_failure(tmp_path, monkeypatch):
         raise FileNotFoundError("git")
 
     monkeypatch.setattr(upd.subprocess, "run", boom)
-    res = upd._run_git(tmp_path, ["status"])
+    res = upd._run_git(tmp_path, ["rev-parse", "HEAD"])
     assert res.returncode == 127 and "git is not installed" in res.stderr
 
 
@@ -125,9 +134,27 @@ def test_stable_apply_fast_forwards_to_the_tag_not_main(tmp_path, monkeypatch):
         return run_git(repo_dir, args, timeout_s)
 
     monkeypatch.setattr(upd, "_run_git", wrapped)
+    monkeypatch.setattr(upd, "fetch_latest_release", lambda *a, **k: upd.Release(tag="v0.10.0"))
     res = upd.apply_app_update(tmp_path, channel="stable")
     assert res.updated and ["merge", "--ff-only", "v0.10.0"] in calls
     assert not any(c[0] == "pull" for c in calls)
+
+
+def test_stable_apply_never_moves_to_a_local_tag_when_github_gives_no_release(tmp_path, monkeypatch):
+    """Review of #204: a local tag may not be a published release yet (its release workflow still running or failed)."""
+    head, tag = "a" * 40, "b" * 40
+    run_git, calls = _stable_git(head=head, tag_sha=tag, ancestors={(head, tag)})
+
+    def wrapped(repo_dir, args, timeout_s=8.0):
+        if args[0] == "merge":
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        return run_git(repo_dir, args, timeout_s)
+
+    monkeypatch.setattr(upd, "_run_git", wrapped)
+    monkeypatch.setattr(upd, "fetch_latest_release", lambda *a, **k: None)
+    res = upd.apply_app_update(tmp_path, channel="stable")
+    assert not res.updated and not any(c[0] == "merge" for c in calls)
 
 
 def test_channel_env_and_default(monkeypatch):

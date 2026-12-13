@@ -137,3 +137,38 @@ are deleted. `KnowledgeBase.search()`/`format_context()` gain a scope and return
 "Project agent" is renamed "Code agent". Export and restore are owner-only and run as jobs. Rules out: chats in
 several projects, citations the server cannot back with a saved excerpt, credentials or search indexes in an
 archive, and a restore that overwrites.
+
+## D10 · 2026-12-13 · One update channel: GitHub releases (1.0.0, decided by Claude, delegated by the owner)
+
+**Decision.** Every LocalMesh updates to the newest published GitHub release: the tag `releases/latest` returns
+(`vX.Y.Z`; drafts and pre-releases are never offered). The in-app Check Updates (`/api/app/update`),
+`localmesh update` and the one-line installers all ask that one question; the installers, run again on an
+existing install, hand over to `localmesh update`. Each install knows how it was made (`updater.detect_install`):
+a git checkout (what the installers create) fast-forwards to the release tag; a desktop bundle, a pip install and
+a Docker image cannot safely replace themselves, so LocalMesh says exactly what to do (which file, which command).
+Versions are compared as numbers (`0.10.0` is newer than `0.9.9`). An update is refused (409 in the API) while the
+job log has a job queued or running whose LocalMesh is alive. The updater only runs a short list of git commands
+(fetch, merge `--ff-only`, read-only queries), never `reset`, `clean`, `checkout` or `stash`, and never reads or
+writes `~/.localmesh`. `LOCALMESH_UPDATE_CHANNEL=main` stays as a developer override for checkouts (every commit
+on `main`), documented as such. A Clean install workflow runs the one-liners on fresh Windows, Linux and macOS
+runners on every PR: install this commit, start in mock mode, check `/health`, the version in `/api/system` and the
+web UI, then uninstall (new `uninstall.sh`/`uninstall.ps1`, which keep the data folder).
+
+**Alternatives considered.** Keep two equal channels, stable and main (two answers to "am I up to date?", and the
+nodes deployed from `main` reported "newer than the release", which reads like an error). PyPI as the channel (no
+package is published there, and a checkout or a bundle would still need their own path). A self-replacing bundle
+(the running executable is locked on Windows, and an unsigned download that rewrites itself is a worse trust story
+than "download this file"). Comparing the installed version against the newest local tag only (the old updater: a
+checkout that never fetched tags never saw a release).
+
+**Why.** The plan's 1.0 criterion is "one update channel", and the 0.6.2 audit found the installer and the updater
+following different things. A release is what is tested (the release workflow runs the suite and smoke-tests the
+bundles) and what has notes; a commit on `main` is not. Telling a bundle or pip user what to do is honest and safe,
+and keeps the in-app button useful on every install. Refusing during a job uses the job log that already survives
+restarts (0.8.0), so an update cannot cut a render.
+
+**Consequences.** `updater.py` holds the channel, the install detection and the version comparison;
+`storage/jobs.running_jobs()` reads the job log without opening it for writing. The installers accept
+`LOCALMESH_REF` and `LOCALMESH_REPO_URL` (testing only; CI installs the PR's own commit with them). A release must
+be published (not left as a draft) for anyone to get it. Rules out: updating while a job runs, an updater that
+deletes or rewrites files it did not create, and a second "channel" for users.
