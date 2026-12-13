@@ -689,6 +689,51 @@ class JobLog:
         self._exec("DELETE FROM job_phases WHERE job_id NOT IN (SELECT id FROM jobs)")  # their job is gone
 
 
+def running_jobs(path: Optional[Path] = None) -> list[dict[str, Any]]:
+    """Jobs still queued or running whose LocalMesh is alive, read from the job log without opening it for writing.
+
+    For callers outside a running app (``localmesh update``, the updater): the same liveness rules as
+    :meth:`JobLog.owner_alive` (the instance's OS lock first, then pid and start time). A job whose owner cannot be
+    told counts as running. A missing or unreadable log means no jobs."""
+    db = Path(path) if path is not None else default_jobs_path()
+    if not db.exists():
+        return []
+    marks = ",".join("?" * len(ACTIVE_STATES))
+    try:
+        conn = sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = [dict(r) for r in conn.execute(
+                f"SELECT id, kind, state, phase, title, owner_instance, owner_pid, owner_started FROM jobs "
+                f"WHERE state IN ({marks})", tuple(sorted(ACTIVE_STATES)))]
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return []
+    lock_dir = db.parent / "jobs.d"
+    out = []
+    for row in rows:
+        alive: Optional[bool] = None
+        inst = row.get("owner_instance") or ""
+        lock = lock_dir / f"{inst}.lock"
+        if inst and not lock.exists():
+            alive = False
+        elif inst:
+            try:
+                with open(lock, "a+b") as fh:
+                    alive = not _try_lock(fh)
+                    if not alive:
+                        _unlock(fh)
+            except OSError:
+                alive = None
+        if alive is None:
+            started = row.get("owner_started")
+            alive = False if started is None else process_alive(row.get("owner_pid"), started)
+        if alive is not False:
+            out.append(row)
+    return out
+
+
 #: keys of a job dict whose change is written through
 _WATCHED = frozenset({"status", "error", "library_id", "library_ids", "done", "title", "stop"})
 

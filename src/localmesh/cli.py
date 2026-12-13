@@ -700,21 +700,27 @@ def serve(
 def update_cmd(
     check: bool = typer.Option(False, "--check", help="Only check for updates without modifying files."),
     channel: Optional[str] = typer.Option(
-        None, "--channel", help="stable (newest release tag, default) or main (every commit). Env: LOCALMESH_UPDATE_CHANNEL."
+        None, "--channel", help="Git checkouts only: main follows every commit (developer use). Default: GitHub releases."
     ),
 ) -> None:
-    """Check for LocalMesh updates on GitHub and apply fast-forward updates in 1 command."""
+    """Update LocalMesh to the newest GitHub release (the one update channel), the right way for this install."""
+    _INSTALL_LABELS = {"git": "git checkout", "bundle": "desktop bundle", "pip": "pip package", "docker": "Docker image"}
     status = check_app_update(channel=channel)
+    console.print(f"[dim]LocalMesh {status.installed_version} · {_INSTALL_LABELS.get(status.install_type, status.install_type)}"
+                  f" · channel {status.channel}[/dim]")
     if check:
         if status.update_available:
-            console.print(f"[bold yellow]{status.message}[/bold yellow]\nRun [cyan]localmesh update[/cyan] to install.")
+            how = "Run [cyan]localmesh update[/cyan] to install." if status.can_self_update else status.instructions
+            console.print(f"[bold yellow]{status.message}[/bold yellow]\n{how}")
         else:
             console.print(f"[green]{status.message}[/green]")
         return
 
     if not status.can_self_update:
         console.print(f"[yellow]{status.message}[/yellow]")
-        raise typer.Exit(code=1)
+        if status.instructions and status.instructions not in status.message:
+            console.print(status.instructions)
+        raise typer.Exit(code=0 if not status.update_available and status.install_type != "git" else 1)
 
     if not status.update_available and status.latest_commit:
         console.print(f"[green]{status.message}[/green]")
@@ -724,7 +730,7 @@ def update_cmd(
     res = apply_app_update(channel=channel)
     if res.updated:
         console.print(f"[bold green]{res.message}[/bold green]")
-    elif "Could not" in res.message:
+    elif res.refused or "Could not" in res.message:
         console.print(f"[bold red]{res.message}[/bold red]")
         raise typer.Exit(code=1)
     else:

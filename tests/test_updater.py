@@ -4,7 +4,16 @@ from __future__ import annotations
 
 import subprocess
 
+import pytest
+
 import localmesh.updater as upd
+
+
+@pytest.fixture(autouse=True)
+def _offline_no_jobs(monkeypatch):
+    """No test reaches GitHub; the release tag comes from the (fake) checkout's tags."""
+    monkeypatch.setattr(upd, "fetch_latest_release", lambda *a, **k: None)
+    monkeypatch.setattr(upd, "_busy", lambda jobs_path: [])  # job checks: tests/test_update_channel.py
 
 
 def _fake_git(changed_files: str, *, prev: str = "aaaaaaa", new: str = "bbbbbbb"):
@@ -59,7 +68,7 @@ def test_missing_git_is_a_clean_failure(tmp_path, monkeypatch):
         raise FileNotFoundError("git")
 
     monkeypatch.setattr(upd.subprocess, "run", boom)
-    res = upd._run_git(tmp_path, ["status"])
+    res = upd._run_git(tmp_path, ["rev-parse", "HEAD"])
     assert res.returncode == 127 and "git is not installed" in res.stderr
 
 

@@ -356,7 +356,12 @@ def register(app, ctx) -> None:
     @app.post("/api/app/update")
     def app_update_apply(request: Request = None) -> dict:
         ctx._require_owner(request)
-        res = apply_app_update()
+        job_log = getattr(ctx, "job_log", None)
+        if job_log is not None:
+            job_log.flush()  # a job created a moment ago must count
+        res = apply_app_update(jobs_path=getattr(job_log, "path", None))
+        if res.refused:  # jobs running, or an install the user updates by hand: nothing was changed
+            raise HTTPException(status_code=409, detail=res.message)
         if not res.updated and "Could not" in res.message:
             raise HTTPException(status_code=500, detail=res.message)
         return res.model_dump()
