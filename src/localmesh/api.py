@@ -57,14 +57,11 @@ from localmesh.runtime.mlx_backend import HybridAppleBackend, MLXBackend, is_mlx
 from localmesh.runtime.pool import ModelPoolManager
 from localmesh.runtime.tuner import RuntimeTuner
 from localmesh.storage.db import (
-    PROJECT_COLORS,
     PROJECT_INSTRUCTIONS_MAX,
-    PROJECT_NAME_MAX,
     UNSET,
     ProjectNotFound,
     SessionStore,
     VariantTooLarge,
-    clean_project_name,
     clean_title,
 )
 from localmesh.storage.knowledge import PROJECT_SOURCE_PREFIX, KnowledgeBase, KnowledgeContext
@@ -2640,85 +2637,11 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session not found.")
         return {"status": "ok", "session": row}
 
-    # ---- projects (#152): a named container of chats in sessions.db. Same access as the chats: the main token
-    # or a full-scope device token (the scope middleware keeps peer and api tokens out of /api/projects).
-
-    def _project_name(raw: str) -> str:
-        name = clean_project_name(raw)
-        if not name:
-            raise HTTPException(status_code=422, detail="The project name cannot be empty.")
-        if len(name) > PROJECT_NAME_MAX:
-            raise HTTPException(status_code=422, detail=f"The project name is longer than {PROJECT_NAME_MAX} characters.")
-        return name
-
-    def _project_color(raw: str) -> str:
-        color = raw.strip().lower()
-        if color not in PROJECT_COLORS:
-            raise HTTPException(status_code=422, detail=f"Unknown colour {raw!r}: choose one of {list(PROJECT_COLORS)}.")
-        return color
-
-    def _project_store() -> SessionStore:
-        if store is None:
-            raise HTTPException(status_code=404, detail="Session storage unavailable.")
-        return store
-
-    @app.get("/api/projects")
-    def list_projects(archived: int = 0, q: str = "") -> dict:
-        if store is None:
-            return {"projects": []}
-        return {"projects": store.list_projects(archived=bool(archived), q=q[:200])}
-
-    @app.post("/api/projects")
-    def create_project(req: ProjectCreateRequest) -> dict:
-        st = _project_store()
-        name = _project_name(req.name)
-        color = _project_color(req.color) if req.color is not None else "em"
-        return {"status": "ok", "project": st.create_project(name, color=color, instructions=req.instructions or "")}
-
-    @app.get("/api/projects/{project_id}")
-    def get_project(project_id: str) -> dict:
-        row = _project_store().get_project(project_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
-        if project_sources is not None:
-            row["sources"] = project_sources.summary(project_id)  # a count per state (#153)
-        return {"project": row}
-
-    @app.patch("/api/projects/{project_id}")
-    def update_project(project_id: str, req: ProjectUpdateRequest) -> dict:
-        st = _project_store()
-        row = st.update_project(
-            project_id,
-            name=_project_name(req.name) if req.name is not None else None,
-            color=_project_color(req.color) if req.color is not None else None,
-            instructions=req.instructions,
-            pinned=req.pinned,
-            archived=req.archived,
-        )
-        if row is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
-        return {"status": "ok", "project": row}
-
-    @app.delete("/api/projects/{project_id}")
-    def delete_project(project_id: str, chats: str = "keep") -> dict:
-        """Delete a project. `chats=keep` (the default): its chats go back to no project; `chats=delete`: they
-        are deleted with it."""
-        if chats not in {"keep", "delete"}:
-            raise HTTPException(status_code=422, detail="chats must be 'keep' or 'delete'.")
-        deleted = _project_store().delete_project(project_id, delete_chats=chats == "delete")
-        if deleted is None:
-            raise HTTPException(status_code=404, detail="Project not found.")
-        if project_sources is not None:
-            project_sources.drop_project(project_id)  # its uploads and their chunks (the rows went with the project)
-        for sid in deleted:
-            memory.clear(sid)
-        return {"status": "ok", "project_id": project_id, "deleted_sessions": deleted}
-
     @app.post("/api/sessions/{session_id}/variant")
     def make_variant(session_id: str, req: VariantRequest) -> dict:
         """A variant (#152): the chat copied (up to `up_to_message_id`) into the same project, with `variant_of`
         set to the original. Deleting the original later keeps the variant."""
-        st = _project_store()
+        st = app.state.ctx._project_store()
         try:
             row = st.create_variant(session_id, up_to_message_id=req.up_to_message_id, title=req.title)
         except VariantTooLarge as exc:
@@ -4557,12 +4480,14 @@ def create_app(
     from types import SimpleNamespace as _NS
 
     from localmesh import routes_memory
+    from localmesh import routes_projects
     from localmesh import (routes_export, routes_media, routes_mesh, routes_ollama, routes_openai, routes_music,
                            routes_restore, routes_sources, routes_tools, routes_voice)
 
     _ctx = _NS(**locals(), request_origin=request_origin, origin_denied=origin_denied)
     app.state.ctx = _ctx  # the shared helpers of the route modules (tests swap services on it)
     routes_memory.register(app, _ctx)
+    routes_projects.register(app, _ctx)
     routes_ollama.register(app, _ctx)
     routes_tools.register(app, _ctx)
     routes_mesh.register(app, _ctx)
