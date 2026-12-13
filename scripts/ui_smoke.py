@@ -54,7 +54,15 @@ with sync_playwright() as p:
     page.on("dialog", on_dialog)
     # the composer's model chip must never change the node default (#149)
     variant_posts: list[str] = []
-    page.on("request", lambda r: variant_posts.append(r.url) if "/api/gpu/variant" in r.url else None)
+    stream_bodies: list[str] = []
+
+    def on_request(r):
+        if "/api/gpu/variant" in r.url:
+            variant_posts.append(r.url)
+        if r.url.endswith("/api/run/stream"):
+            stream_bodies.append(r.post_data or "")
+
+    page.on("request", on_request)
 
     page.goto(BASE + "/", wait_until="networkidle")
     page.wait_for_timeout(1500)
@@ -403,6 +411,12 @@ with sync_playwright() as p:
             return (await (await apiFetch('/api/sessions/' + encodeURIComponent(sid))).json()).model_pref; }""", new_sid)
         check(saved_new == model_id and page.evaluate(f"localStorage.getItem('lm_model_pref:{new_sid}')") is None,
               f"the first turn saves the new chat's model ({saved_new!r})")
+        check('"model_pref"' in stream_bodies[-1], "the first request carries the new chat's pending model")
+        page.fill("#promptInput", "second message, model already saved")
+        page.keyboard.press("Enter")
+        page.wait_for_selector(".msg .ribbon-row.done >> nth=-1", timeout=30000)
+        page.wait_for_timeout(300)
+        check('"model_pref"' not in stream_bodies[-1], "once saved, the server's choice applies (not this device's copy)")
         page.evaluate("document.getElementById('appShell').classList.remove('canvas-open')")  # the sidebar back
         page.locator(f'#sessionList .session-item[data-sid="{draft_sid}"] .session-open, #sessionList [data-sid="{draft_sid}"]').first.click()
         page.wait_for_function("document.getElementById('workModeLabel').textContent.trim() === 'Auto'", timeout=5000)

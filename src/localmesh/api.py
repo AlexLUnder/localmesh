@@ -461,6 +461,10 @@ def resolve_explicit_roles(roles: Optional[list[str]], profile: str) -> Optional
     return list(work_profile.preferred_roles) if work_profile.preferred_roles else None
 
 
+class _GpuSwitchError(RuntimeError):
+    """The GPU could not change hands because the previous holder did not let go (not the new model's fault)."""
+
+
 def iter_pipeline_sse(
     pipeline: CollaborationPipeline,
     req: StreamRunRequest,
@@ -611,6 +615,7 @@ def iter_pipeline_sse(
                     on_step_done=_on_done,
                     on_token=_on_token,
                     on_plan=scope.planned if scope is not None else None,
+                    on_last_generated=scope.drop_lease if scope is not None else None,
                 )
 
             if cancel_event is not None and cancel_event.is_set():
@@ -714,6 +719,8 @@ def iter_pipeline_sse(
                         "save_error": save_error,
                         "replaced": replaced,
                         "model": telemetry_payload.get("model"),
+                        # the chat's model as this run read it (the web app's chip follows another device's change)
+                        "model_pref": scope.pref if scope is not None else None,
                         "total_generation_time_ms": res.total_generation_time_ms,
                         "total_swap_time_ms": res.total_swap_time_ms,
                         "peak_memory_gb": res.pool_stats.peak_memory_gb,
@@ -1165,20 +1172,31 @@ def create_app(
         assert gov is not None
         try:
             gov.acquire(tenant, cancel=cancel, notify=notify, timeout_s=_chat_gpu_wait["s"])
+        except _gg.TenantStartError:
+            raise
         except _gg.GpuBusy as exc:
             if cancel is not None and cancel.is_set():
                 raise
             raise _gg.GpuBusy(f"The GPU did not become free for {tenant} within {_chat_gpu_wait['s']:.0f} s "
                               f"({exc}): stop the other job or try again later.") from exc
+        except Exception as exc:  # the previous holder did not stop (its own start is a TenantStartError)
+            raise _GpuSwitchError(str(exc) or type(exc).__name__) from exc
 
-    def _governor_bring_llm(notify=None, cancel=None, role=None) -> None:
+    def _governor_bring_llm(notify=None, cancel=None, role=None, tenant: Optional[str] = None) -> None:
         """Make sure the chat model this request will use holds the card before a model is picked (it may be
         stopped for a turn): the tenant that will really run the step (the chat's own model, the node-default
-        alternate, the main model for images). A chat's own model is taken once and kept for the whole run."""
+        alternate, the main model for images), or `tenant` when the caller knows it (an API request).
+        A chat's own model is taken once and kept for the whole run."""
         if gov is None:
             return
-        tenant = _chat_target_tenant(role)
         scope = _chat_scope.get()
+        if tenant is not None:
+            if gov.holder == tenant and not gov.switching:
+                return
+            gov.acquire(tenant, cancel=cancel, notify=notify)
+            gov.release(tenant)
+            return
+        tenant = _chat_target_tenant(role)
         if scope is not None:
             if scope.holding and tenant == scope.tenant:
                 return
@@ -2755,7 +2773,15 @@ def create_app(
                 return _UpstreamError(503, f"The GPU is in use by {holder}, so {label} is paused. Retry in about {retry} s.",
                                       err_type="gpu_turn", extra={"holder": holder, "model": label, "retry_after_s": retry})
             try:
-                _governor_bring_llm()  # idle holder: switch now (about a minute) and serve the request
+                # idle holder: switch now (about a minute) and serve the request, on the model it will really use
+                # (an image stays on the main model even with the alternate as the node default)
+                need = None
+                try:
+                    need = _governor_gate._tenant(_resolve_direct_model(model_name, has_images)) \
+                        if _governor_gate is not None else None
+                except Exception:
+                    need = None
+                _governor_bring_llm(tenant=need or "llm")
             except _gg.GpuBusy as exc:
                 return _UpstreamError(503, str(exc), err_type="gpu_turn", extra={"holder": gov.holder or "other", "retry_after_s": 60})
             return None
@@ -3029,10 +3055,12 @@ def create_app(
             return self._pick(spec, has_images, False)
 
         def _switch_failed(self, exc: BaseException) -> None:
-            """The switch to the chosen model failed. Only its own start failing puts it in the cool-down (and
+            """The switch to the chosen model failed. Its own start or load failing puts it in the cool-down (and
             names it); the previous holder failing to stop says what happened without blaming the chosen model."""
             reason = str(exc).strip().splitlines()[0][:160] if str(exc).strip() else type(exc).__name__
-            if isinstance(exc, _gg.TenantStartError) and exc.tenant == self.tenant and self.spec is not None:
+            own = not isinstance(exc, _GpuSwitchError) and not (
+                isinstance(exc, _gg.TenantStartError) and exc.tenant != self.tenant)
+            if own and self.spec is not None:  # its server did not start, or its weights did not load
                 _load_failures[self.spec.filename] = (time.time(), reason)
                 self.failed = (f"The model chosen for this chat ({self._label()}) could not be loaded ({reason}): "
                                "answered with Auto.")

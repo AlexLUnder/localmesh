@@ -3149,9 +3149,12 @@ async function sendChatPrompt(text, regenerate, previous) {
     web_search: Boolean(webSearchToggle && webSearchToggle.checked),
     use_kb: Boolean(useKbToggle && useKbToggle.checked),
     think_mode: deepThinkToggle && deepThinkToggle.checked ? "deep" : "fast",
-    // the chat's own model, for this request only (null: Auto, the node default); Regenerate sends it too
-    model_pref: state.chatModelPref || null,
   };
+  // the chat's own model: sent only while the choice is not saved on the server yet (a chat with no turn); once
+  // saved the server uses the chat's stored one, so a device with an old choice never applies it (another device
+  // may have changed it). Regenerate goes the same way.
+  const pendingPref = pendingModelPrefs.get(state.sessionId);
+  if (pendingPref !== undefined) body.model_pref = pendingPref || null;
 
   const chips = {};
   let streamedText = "";
@@ -3333,7 +3336,13 @@ async function sendChatPrompt(text, regenerate, previous) {
             <span class="nerd-only">VRAM: <strong>${payload.peak_memory_gb.toFixed(2)} / ${payload.memory_budget_gb.toFixed(2)} GB</strong></span>
           `;
           renderModelNotice(botEl, timeline, payload.model);
-          if (payload.saved) settlePendingModel(body.session_id, body.model_pref);
+          if (payload.saved && "model_pref" in body) settlePendingModel(body.session_id, body.model_pref);
+          // the model the chat really has now (another device may have changed it): the chip follows it
+          if ("model_pref" in payload && state.sessionId === body.session_id
+              && pendingModelPrefs.get(body.session_id) === undefined && (payload.model_pref || null) !== state.chatModelPref) {
+            state.chatModelPref = payload.model_pref || null;
+            renderWorkModeChip();
+          }
 
           if (payload.compaction) {
             updateContextMeter(payload.compaction);

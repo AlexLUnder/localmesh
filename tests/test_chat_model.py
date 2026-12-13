@@ -539,3 +539,55 @@ def test_node_default_alternate_with_an_image_brings_the_model_that_runs_the_ste
         assert "done" in out["ev"] and time.time() - t0 < 10
         assert _switches(log) == [] and used == ["qwen4-35b-a3b-vision"], (log, used)
         used.clear()
+
+
+def test_an_api_image_request_keeps_the_main_model_with_the_alternate_as_node_default(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path)
+    ctx.alt_default["on"] = True
+    gov = ctx.test_gov
+    assert ctx._gpu_turn("qwen4-35b-a3b", True) is None
+    assert gov.holder == "llm" and _switches(log) == []  # no switch to the alternate (no vision) and back
+    with gov.lease("llm-alt"):  # the alternate answered someone meanwhile
+        pass
+    log.clear()
+    assert ctx._gpu_turn("qwen4-35b-a3b", True) is None
+    assert gov.holder == "llm" and _switches(log) == ["prepare llm"]  # one switch, to the model that reads it
+
+
+def test_a_model_whose_weights_do_not_load_falls_back_to_auto_and_cools_down(tmp_path) -> None:
+    client, ctx, log, used = _gov_app(tmp_path)
+    pool = ctx.state["pool"]
+    real_load = pool.backend.load
+    tried: list[str] = []
+
+    def load(model, profile):
+        if model.id.startswith("qwen4-abliterated"):
+            tried.append(model.id)
+            raise RuntimeError("alt server not reachable after start")
+        return real_load(model, profile)
+
+    pool.backend.load = load
+    ev = _turn(client, "a", prompt="ciao", model_pref="qwen4-abliterated")
+    info = ev["done"]["model"]
+    assert info["fallback"] is True and "could not be loaded" in info["notice"] and "not reachable" in info["notice"]
+    assert used and "qwen4-abliterated" not in used and ctx._load_failures
+    assert all(v == 0 for v in ctx.test_gov.active.values())
+    tried.clear()
+    ev = _turn(client, "a", prompt="ancora", model_pref="qwen4-abliterated")  # cool-down: not tried again
+    assert tried == [] and ev["done"]["model"]["fallback"] is True
+
+
+def test_the_run_lease_ends_after_the_last_generation(tmp_path) -> None:
+    """Tests of a generated app, fixes and tools run without keeping the GPU from others."""
+    client, ctx, log, used = _gov_app(tmp_path)
+    gov = ctx.test_gov
+    seen: list[dict] = []
+
+    def smoke(html: str):
+        seen.append(dict(gov.active))
+        return None
+
+    ctx.state["pipeline"].html_smoke_test = smoke
+    ev = _turn(client, "a", prompt="Crea un gioco snake in HTML", model_pref="qwen4-abliterated", roles=["coder"])
+    assert "done" in ev and set(used) == {"qwen4-abliterated"}
+    assert seen and seen[0]["llm-alt"] == 0, seen
