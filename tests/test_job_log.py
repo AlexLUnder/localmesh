@@ -254,6 +254,7 @@ def test_foreign_processes_and_locks_are_only_reported(tmp_path, monkeypatch) ->
 def test_two_apps_in_one_process_keep_each_others_jobs(tmp_path) -> None:
     first = JobLog(tmp_path / "jobs.db")
     first.create("music_a", "music", state="running", request={"prompt": "a"}, retryable=True)
+    first.flush()  # writes are queued: make the row visible to the other connection
     second = JobLog(tmp_path / "jobs.db")
     assert second.reconcile()["interrupted"] == [] and second.get("music_a")["state"] == "running"
     first.close()
