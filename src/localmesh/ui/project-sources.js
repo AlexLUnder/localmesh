@@ -6,15 +6,18 @@
 //   Replace and Remove), Reading, Not found.
 // * Each row's ⋯ menu: Read again, Remove. Additions and removals go through the one polite live region.
 import { apiFetch, errorMessage } from "/assets/api.js";
-import { t } from "/assets/i18n.js";
+import { currentLang, t } from "/assets/i18n.js";
 import { icon } from "/assets/icons.js";
 import { announce } from "/assets/layout.js";
 
 const ACCEPT = ".md,.txt,.py,.js,.ts,.json,.yaml,.yml,.csv,.sql,.html,.css,.toml,.ini,.rst,.sh,.ps1,.pdf,.xlsx";
 const STATE_ORDER = ["ready", "partial", "unreadable", "pending", "missing"];
+// the server's limit per file (it says so in the list answer); this is only the value before the first answer
+const DEFAULT_MAX_UPLOAD = 20 * 1024 * 1024;
 
+/** A number in the language of the UI (5,000 in English, 5.000 in Italian), not the browser's. */
 function num(n) {
-  return Number(n || 0).toLocaleString(document.documentElement.lang || undefined);
+  return Number(n || 0).toLocaleString(currentLang() || undefined);
 }
 
 /** The bold label and the detail line of a source's state. */
@@ -29,7 +32,9 @@ export function stateText(src) {
       const parts = [];
       if (d.rows_total) {
         if ((d.sheets_read || []).length === 1) parts.push(t(`only the sheet «${d.sheets_read[0]}»`));
-        parts.push(t(`${num(d.rows_read)} rows of ${num(d.rows_total)}`));
+        parts.push(d.rows_total_more
+          ? t(`${num(d.rows_read)} rows of more than ${num(d.rows_total)}`)
+          : t(`${num(d.rows_read)} rows of ${num(d.rows_total)}`));
       } else if (d.pages_total) {
         parts.push(t(`${num(d.pages_read)} pages of ${num(d.pages_total)}`));
       } else if (folder) {
@@ -46,6 +51,7 @@ export function stateText(src) {
         encrypted: t("Encrypted file"),
         empty: t("Empty file"),
         unsupported: t("File type not supported"),
+        too_large: t("Too large to read"),
       }[d.reason] || t("The file could not be read");
       return { ico: "file-x", label: t("Unreadable"), detail: why };
     }
@@ -64,7 +70,7 @@ export function createProjectSources({ toast, openDialog, popupMenu, onChange })
   const cache = new Map(); // pid -> { sources, summary, folders, loading, error }
   let target = null; // { el, pid }: where the panel is drawn now
 
-  const entry = (pid) => cache.get(pid) || { sources: [], summary: null, folders: [], loading: true, error: "" };
+  const entry = (pid) => cache.get(pid) || { sources: [], summary: null, folders: [], maxUpload: 0, loading: true, error: "" };
   const base = (pid) => `/api/projects/${encodeURIComponent(pid)}/sources`;
 
   async function load(pid) {
@@ -75,7 +81,8 @@ export function createProjectSources({ toast, openDialog, popupMenu, onChange })
       const res = await apiFetch(base(pid));
       if (!res.ok) throw new Error(await errorMessage(res));
       const data = await res.json();
-      cache.set(pid, { sources: data.sources || [], summary: data.summary || null, folders: data.folders || [], loading: false, error: "" });
+      cache.set(pid, { sources: data.sources || [], summary: data.summary || null, folders: data.folders || [],
+        maxUpload: Number(data.max_upload_bytes) || 0, loading: false, error: "" });
       onChange?.(pid, data.summary);
     } catch (exc) {
       cache.set(pid, { ...entry(pid), loading: false, error: exc.message || "" });
@@ -215,6 +222,7 @@ export function createProjectSources({ toast, openDialog, popupMenu, onChange })
       pick.addEventListener("change", async () => {
         if (!pick.files.length) return;
         const added = await upload(pid, [pick.files[0]], { quiet: true });
+        if (!added.length) return; // the upload failed and said why: the old source stays, nothing was replaced
         // the same bytes give back this very source: nothing to remove then
         if (added.some((a) => a.source_ref !== s.source_ref)) await remove(pid, s, { quiet: true });
         announce(t("Source replaced"));
@@ -225,30 +233,42 @@ export function createProjectSources({ toast, openDialog, popupMenu, onChange })
     return li;
   }
 
+  /** Upload `files` one request each (the server takes one file per request), after checking each one's size
+   * here so a file that is too large is named at once and never sent. Gives back the sources added. */
   async function upload(pid, files, { quiet = false } = {}) {
     if (!files.length) return [];
     const data = entry(pid);
+    const max = data.maxUpload || DEFAULT_MAX_UPLOAD;
+    const mb = Math.floor(max / (1024 * 1024));
+    const fits = [];
+    files.forEach((f) => {
+      if (f.size > max) toast(`${f.name}: ${t(`larger than ${mb} MB, not uploaded`)}`);
+      else fits.push(f);
+    });
+    if (!fits.length) return [];
     // the files being sent show as Reading rows until the answer comes
-    const temp = files.map((f, i) => ({ source_ref: `tmp${i}`, display_name: f.name, kind: "file", state: "pending", detail: {} }));
+    const temp = fits.map((f, i) => ({ source_ref: `tmp${i}`, display_name: f.name, kind: "file", state: "pending", detail: {} }));
     cache.set(pid, { ...data, sources: [...temp, ...data.sources] });
     draw();
-    announce(files.length === 1 ? t("Reading 1 file") : t(`Reading ${files.length} files`));
-    const form = new FormData();
-    files.forEach((f) => form.append("file", f, f.name));
-    let added = [];
-    try {
-      const res = await apiFetch(base(pid), { method: "POST", body: form });
-      if (!res.ok) throw new Error(await errorMessage(res));
-      const out = await res.json();
-      (out.errors || []).forEach((e) => toast(`${e.name}: ${e.detail}`));
-      added = out.sources || [];
-      if (!quiet && added.length) {
-        const bad = added.filter((s) => s.state === "unreadable").length;
-        announce(added.length === 1 ? t("1 source added") : t(`${added.length} sources added`));
-        if (bad) toast(bad === 1 ? t("1 file could not be read") : t(`${bad} files could not be read`));
+    announce(fits.length === 1 ? t("Reading 1 file") : t(`Reading ${fits.length} files`));
+    const added = [];
+    for (const f of fits) {
+      const form = new FormData();
+      form.append("file", f, f.name);
+      try {
+        const res = await apiFetch(base(pid), { method: "POST", body: form });
+        if (!res.ok) throw new Error(await errorMessage(res));
+        const out = await res.json();
+        (out.errors || []).forEach((e) => toast(`${e.name}: ${e.detail}`));
+        added.push(...(out.sources || []));
+      } catch (exc) {
+        toast(`${t("Could not upload:")} ${f.name}: ${exc.message || ""}`);
       }
-    } catch (exc) {
-      toast(`${t("Could not upload:")} ${exc.message || ""}`);
+    }
+    if (!quiet && added.length) {
+      const bad = added.filter((s) => s.state === "unreadable").length;
+      announce(added.length === 1 ? t("1 source added") : t(`${added.length} sources added`));
+      if (bad) toast(bad === 1 ? t("1 file could not be read") : t(`${bad} files could not be read`));
     }
     await load(pid);
     return added;
@@ -330,8 +350,8 @@ export function createProjectSources({ toast, openDialog, popupMenu, onChange })
         if (!folders.length) ul.hidden = true;
         body.querySelector(".pdlg-label").textContent = t("Or a folder path on this node");
         pathInput = body.querySelector("#srcFolderPath");
-        pathInput.placeholder = t("e.g. Documents/Kitchen");
-        body.querySelector(".pdlg-hint").textContent = t("It is indexed now. A whole disk or your home folder is refused.");
+        pathInput.placeholder = t("e.g. ~/Documents/Kitchen");
+        body.querySelector(".pdlg-hint").textContent = t("It is indexed now and also joins the Knowledge base of this node. A path that does not start with / or a drive starts from your home folder. A whole disk, your home folder or the LocalMesh data folder is refused.");
       },
       actions: [
         { id: "cancel", label: t("Cancel") },

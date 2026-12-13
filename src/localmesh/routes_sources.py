@@ -1,7 +1,8 @@
 """Project sources (#153, 0.10.0): list, upload, link a KB folder, rescan, remove.
 
 Same access as the projects: the main token or a full-scope device token (the scope middleware keeps peer and api
-tokens out of /api/projects). Indexing a folder by its path also needs what /api/kb/index needs."""
+tokens out of /api/projects). Indexing a folder by its path needs the owner (the main token): it reads a path of
+this machine."""
 
 # no `from __future__ import annotations`: FastAPI must resolve the route signatures at runtime
 
@@ -15,8 +16,9 @@ from fastapi import HTTPException, Request
 from localmesh.runtime.media import MediaError, parse_multipart
 from localmesh.storage.project_sources import MAX_UPLOAD_BYTES, ProjectSources, SourceError
 
-#: one request may carry a few files: the body is refused past this, before it is parsed
-_MAX_BODY = MAX_UPLOAD_BYTES * 4 + 64 * 1024
+#: one file per request (the UI sends them one by one): the body is refused past this, on its declared length before
+#: anything is read and while it streams in, so a request never holds more than one file in memory
+_MAX_BODY = MAX_UPLOAD_BYTES + 64 * 1024
 _MAX_FILES = 8
 
 
@@ -30,15 +32,15 @@ def register(app: Any, ctx: Any) -> None:
     def _fail(exc: SourceError) -> HTTPException:
         return HTTPException(status_code=exc.status, detail=exc.message)
 
-    async def _read_body(request: Request, cap: int) -> bytes:
-        declared = request.headers.get("content-length")
-        if declared and declared.isdigit() and int(declared) > cap:
-            raise HTTPException(status_code=413, detail=f"Upload larger than {cap // (1024 * 1024)} MB.")
+    async def _read_body(request: Request, cap: int, what: str) -> bytes:
+        declared = request.headers.get("content-length", "").strip()
+        if declared.isdigit() and int(declared) > cap:
+            raise HTTPException(status_code=413, detail=what)
         buf = bytearray()
         async for part in request.stream():
             buf.extend(part)
             if len(buf) > cap:
-                raise HTTPException(status_code=413, detail=f"Upload larger than {cap // (1024 * 1024)} MB.")
+                raise HTTPException(status_code=413, detail=what)
         return bytes(buf)
 
     @app.get("/api/projects/{project_id}/sources")
@@ -61,7 +63,8 @@ def register(app: Any, ctx: Any) -> None:
         ps = _sources()
         ctype = request.headers.get("content-type", "")
         if ctype.lower().startswith("multipart/form-data"):
-            body = await _read_body(request, _MAX_BODY)
+            body = await _read_body(request, _MAX_BODY, f"Send one file of at most {MAX_UPLOAD_BYTES // (1024 * 1024)} MB"
+                                                                  " per request.")
             try:
                 _fields, files = await asyncio.to_thread(parse_multipart, body, ctype)
             except MediaError as exc:
@@ -81,7 +84,7 @@ def register(app: Any, ctx: Any) -> None:
                         raise _fail(exc) from None
                     errors.append({"name": filename[:160], "status": exc.status, "detail": exc.message})
             return {"status": "ok", "sources": added, "errors": errors, "summary": ps.summary(project_id)}
-        raw = await _read_body(request, 64 * 1024)
+        raw = await _read_body(request, 64 * 1024, "The request is too large.")
         try:
             req = json.loads(raw or b"{}")
         except ValueError:
@@ -91,7 +94,7 @@ def register(app: Any, ctx: Any) -> None:
         root_id, path = req.get("folder_root_id"), req.get("path")
         try:
             if isinstance(path, str) and path.strip():
-                ctx._require_admin(request)  # indexing a path of this machine, as /api/kb/index
+                ctx._require_owner(request)  # reading a path of this machine: not for a device token
                 row = await asyncio.to_thread(ps.link_folder, project_id, path=Path(path.strip()))
             elif isinstance(root_id, str) and root_id.strip():
                 row = await asyncio.to_thread(ps.link_folder, project_id, root_id=root_id.strip())

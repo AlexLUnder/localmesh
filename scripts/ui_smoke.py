@@ -617,6 +617,29 @@ with sync_playwright() as p:
             check(True, "Sources: a scanned PDF is Unreadable, with Replace and Remove")
         except Exception as exc:  # noqa: BLE001
             check(False, f"Sources: a scanned PDF is Unreadable ({exc})")
+    if scanned:
+        # Replace with a file over the limit: refused here, before sending; the old source stays and nothing is
+        # announced as replaced
+        too_big = b"a" * (int(page.evaluate(api_json, f"/api/projects/{pid}/sources").get("max_upload_bytes", 0)) + 1)
+        page.locator('#phPanelSources .src-row.src-unreadable .src-row-actions input[type="file"]').set_input_files(
+            files=[{"name": "troppo.txt", "mimeType": "text/plain", "buffer": too_big}])
+        page.wait_for_timeout(600)
+        toasts = page.locator("#toastWrap .toast").all_inner_texts()
+        check(any("troppo.txt" in x and "MB" in x for x in toasts), f"Sources: a file over the limit is named, not sent ({toasts[-1:]})")
+        check("replaced" not in page.inner_text("#liveRegion").lower()
+              and page.locator("#phPanelSources .src-row.src-unreadable").count() == 1,
+              "Sources: a failed Replace keeps the old source and announces nothing")
+    # numbers follow the UI language, not the page's lang attribute
+    nums = page.evaluate("""async () => { const m = await import('/assets/project-sources.js');
+        const old = document.documentElement.lang; document.documentElement.lang = 'de';
+        try { return m.stateText({ state: 'partial', kind: 'file', detail: { rows_read: 5000, rows_total: 7200 } }).detail; }
+        finally { document.documentElement.lang = old; } }""")
+    check(nums == "5,000 rows of 7,200", f"Sources: numbers in the UI language ({nums})")
+    # a project chat searches its sources, always: the Knowledge base switch is replaced by a fixed chip
+    check(page.locator('#activeModeChips [data-mode="projectSources"]').count() == 1
+          and page.locator('#activeModeChips [data-mode="useKbToggle"]').count() == 0
+          and page.get_attribute('[data-toggle="useKbToggle"]', "aria-disabled") == "true",
+          "project chat: 'Project sources (always on)' in place of the Knowledge base switch")
     srcs = page.evaluate(api_json, f"/api/projects/{pid}/sources")
     states = sorted(x["state"] for x in srcs.get("sources", []))
     check(states == (["ready", "unreadable"] if scanned else ["ready"]), f"Sources: the server agrees ({states})")

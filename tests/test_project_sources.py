@@ -162,7 +162,8 @@ def test_a_removed_file_is_missing_and_leaves_no_stale_chunks(tmp_path) -> None:
     _turn(client, "quando arrivano le ante dal falegname?", "c1", project_id=pid)
     assert "marzo" not in prompts[-1]
 
-    # a linked folder that is gone: missing, and its chunks go too
+    # a linked folder that is gone: missing, so the project no longer searches it (the node's KB keeps its index:
+    # a project never deletes it, /api/kb/index reconciles it)
     docs = tmp_path / "linked"
     docs.mkdir()
     (docs / "a.txt").write_text("Misure della parete nord: 312 cm.", encoding="utf-8")
@@ -174,20 +175,22 @@ def test_a_removed_file_is_missing_and_leaves_no_stale_chunks(tmp_path) -> None:
     docs.rmdir()
     r = client.post(f"/api/projects/{pid}/sources/{folder['source_ref']}/rescan").json()
     assert r["source"]["state"] == "missing"
-    assert _chunks(tmp_path) == 0
+    assert _chunks(tmp_path) == 1 and ctx.project_sources.scope(pid) == set()
+    _turn(client, "misure parete nord", "c3", project_id=pid)
+    assert "312 cm" not in prompts[-1]
     # a file removed from a folder that is still there: the folder stays ready, the file's chunks go
     docs.mkdir()
     (docs / "b.txt").write_text("Uno.", encoding="utf-8")
     (docs / "c.txt").write_text("Due.", encoding="utf-8")
     r = client.post(f"/api/projects/{pid}/sources/{folder['source_ref']}/rescan").json()
-    assert r["source"]["state"] == "ready" and _chunks(tmp_path) == 2
+    assert r["source"]["state"] == "ready" and _chunks(tmp_path) == 2  # a.txt reconciled away by the full scan
     (docs / "c.txt").unlink()
     r = client.post(f"/api/projects/{pid}/sources/{folder['source_ref']}/rescan").json()
     assert r["source"]["state"] == "ready" and r["source"]["detail"]["files_removed"] == 1 and _chunks(tmp_path) == 1
 
 
 @pytest.mark.parametrize("name", ["../evil.txt", "..\\evil.txt", "a/b.txt", "/etc/x.txt", "C:evil.txt", "..",
-                                  "ok\x00.txt", "..txt"])
+                                  "ok\x00.txt", "."])
 def test_path_traversal_in_upload_names_is_refused(tmp_path, name) -> None:
     with pytest.raises(SourceError) as exc:
         clean_upload_name(name)
@@ -296,3 +299,219 @@ def test_the_schema_step_runs_again_without_changes(tmp_path) -> None:
     SessionStore(db)
     with sqlite3.connect(db) as conn:
         assert conn.execute("SELECT state FROM project_sources").fetchall() == [("pending",)]
+
+
+def test_names_that_only_start_with_two_dots_are_fine() -> None:
+    assert clean_upload_name("..txt") == "..txt"
+    assert clean_upload_name("...appunti.md") == "...appunti.md"
+
+
+def _link_path(client, pid, path, status=200, headers=None):
+    r = client.post(f"/api/projects/{pid}/sources", json={"path": str(path)}, headers=headers or {})
+    assert r.status_code == status, r.text
+    return r.json()
+
+
+def test_a_rescan_in_one_project_never_wipes_a_shared_folder_from_the_node_kb(tmp_path) -> None:
+    client, ctx, prompts = _app(tmp_path)
+    c, d = _project(client, "C"), _project(client, "D")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "n.txt").write_text("Il quokka vive sull'isola di Rottnest.", encoding="utf-8")
+    rc = _link_path(client, c, shared)["sources"][0]
+    root_id = [f for f in client.get(f"/api/projects/{c}/sources").json()["folders"] if f["name"] == "shared"][0]["root_id"]
+    rd = client.post(f"/api/projects/{d}/sources", json={"folder_root_id": root_id}).json()["sources"][0]
+    assert rc["state"] == rd["state"] == "ready"
+
+    shared.rename(tmp_path / "moved")
+    r = client.post(f"/api/projects/{c}/sources/{rc['source_ref']}/rescan").json()
+    assert r["source"]["state"] == "missing"
+    # the node's KB keeps the folder; both projects see it missing and neither searches it
+    assert _chunks(tmp_path) == 1 and [f["name"] for f in ctx.kb.roots()] == ["shared"]
+    assert client.get(f"/api/projects/{d}/sources").json()["sources"][0]["state"] == "missing"
+    assert ctx.project_sources.scope(c) == ctx.project_sources.scope(d) == set()
+    _turn(client, "dove vive il quokka?", "cd", project_id=d)
+    assert "Rottnest" not in prompts[-1]
+
+    # back in place: a rescan from D makes it ready again for both
+    (tmp_path / "moved").rename(shared)
+    r = client.post(f"/api/projects/{d}/sources/{rd['source_ref']}/rescan").json()
+    assert r["source"]["state"] == "ready"
+    assert client.get(f"/api/projects/{c}/sources").json()["sources"][0]["state"] == "ready"
+
+
+def test_a_folder_on_an_unmounted_drive_is_missing_and_nothing_is_removed(tmp_path) -> None:
+    client, ctx, _p = _app(tmp_path)
+    pid = _project(client)
+    drive = tmp_path / "drive"
+    docs = drive / "docs"
+    docs.mkdir(parents=True)
+    (docs / "a.txt").write_text("Uno.", encoding="utf-8")
+    (docs / "b.txt").write_text("Due.", encoding="utf-8")
+    row = _link_path(client, pid, docs)["sources"][0]
+    (docs / "a.txt").unlink()
+    (docs / "b.txt").unlink()
+    docs.rmdir()
+    drive.rmdir()  # the parent is gone too, as with a drive that is not mounted
+    r = client.post(f"/api/projects/{pid}/sources/{row['source_ref']}/rescan").json()
+    assert r["source"]["state"] == "missing" and _chunks(tmp_path) == 2
+
+
+def test_the_upload_body_is_capped_at_one_file(tmp_path) -> None:
+    from localmesh.routes_sources import _MAX_BODY
+
+    assert _MAX_BODY == MAX_UPLOAD_BYTES + 64 * 1024
+    client, _ctx, _p = _app(tmp_path)
+    pid = _project(client)
+    # refused on its declared length, before the body is read
+    r = client.post(f"/api/projects/{pid}/sources", content=b"x",
+                    headers={"Content-Type": "multipart/form-data; boundary=B", "Content-Length": str(_MAX_BODY + 1)})
+    assert r.status_code == 413
+    # two large files in one request: refused (the UI sends them one by one)
+    big = b"riga di testo\n" * (6 * 1024 * 1024 // 14)
+    r = client.post(f"/api/projects/{pid}/sources", files=[("file", ("a.txt", big + b"a", "text/plain")),
+                                                           ("file", ("b.txt", big + b"b", "text/plain")),
+                                                           ("file", ("c.txt", big + b"c", "text/plain")),
+                                                           ("file", ("d.txt", big + b"d", "text/plain"))])
+    assert r.status_code == 413, r.text
+
+
+def test_five_files_of_17_mb_all_upload_one_by_one(tmp_path) -> None:
+    client, _ctx, _p = _app(tmp_path)
+    pid = _project(client)
+    size = 17 * 1024 * 1024
+    for i in range(5):
+        data = (f"file {i} ".encode() + b"x" * 60 + b"\n") * (size // 69)
+        assert len(data) > 16 * 1024 * 1024
+        row = _upload(client, pid, f"f{i}.txt", data)["sources"][0]
+        assert row["state"] in ("ready", "partial"), row
+    assert client.get(f"/api/projects/{pid}/sources").json()["summary"]["total"] == 5
+
+
+def _bomb_xlsx(rows: int) -> bytes:
+    """A workbook written by hand: one sheet of `rows` identical rows, which deflates to almost nothing."""
+    import zipfile
+
+    ns = "http://schemas.openxmlformats.org/"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="' + ns + 'package/2006/'
+                   'content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.'
+                   'relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/'
+                   'xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.'
+                   'main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxml'
+                   'formats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="' + ns + 'package/2006/'
+                   'relationships"><Relationship Id="rId1" Type="' + ns + 'officeDocument/2006/relationships/'
+                   'officeDocument" Target="xl/workbook.xml"/></Relationships>')
+        z.writestr("xl/workbook.xml", '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="' + ns + 'spreadsheetml/'
+                   '2006/main" xmlns:r="' + ns + 'officeDocument/2006/relationships"><sheets><sheet name="S" '
+                   'sheetId="1" r:id="rId1"/></sheets></workbook>')
+        z.writestr("xl/_rels/workbook.xml.rels", '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="' + ns
+                   + 'package/2006/relationships"><Relationship Id="rId1" Type="' + ns + 'officeDocument/2006/'
+                   'relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
+        with z.open("xl/worksheets/sheet1.xml", "w") as f:
+            f.write(b'<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="' + ns.encode()
+                    + b'spreadsheetml/2006/main"><sheetData>')
+            row = b'<row><c t="inlineStr"><is><t>x</t></is></c></row>'
+            for _ in range(rows // 10000):
+                f.write(row * 10000)
+            f.write(b"</sheetData></worksheet>")
+    return buf.getvalue()
+
+
+def test_an_xlsx_that_unpacks_too_large_is_refused_before_it_is_opened(tmp_path, monkeypatch) -> None:
+    from localmesh.orchestrator import doc_parser
+
+    data = _bomb_xlsx(4_500_000)  # ~220 MB of sheet XML in well under 1 MB
+    assert len(data) < 2 * 1024 * 1024
+    opened: list[int] = []
+    monkeypatch.setattr("openpyxl.load_workbook", lambda *a, **k: opened.append(1))
+    client, _ctx, _p = _app(tmp_path)
+    pid = _project(client)
+    row = _upload(client, pid, "bomba.xlsx", data)["sources"][0]
+    assert row["state"] == "unreadable" and row["detail"]["reason"] == "too_large" and opened == []
+    with pytest.raises(doc_parser.UnreadableDocument):
+        doc_parser.parse_document_coverage("bomba.xlsx", data)
+
+
+def test_xlsx_row_counting_stops_at_a_ceiling(tmp_path, monkeypatch) -> None:
+    from localmesh.orchestrator import doc_parser
+
+    monkeypatch.setattr(doc_parser, "MAX_XLSX_SCAN_ROWS", 6000)
+    _text, _kind, cov = doc_parser.parse_document_coverage("big.xlsx", _big_xlsx(7200))
+    assert cov is not None
+    assert cov["rows_read"] == MAX_XLSX_ROWS and cov["rows_total"] == 6000 and cov["rows_total_more"] is True
+    assert "more than 6000 rows" in _text
+    # under the ceiling the count is exact, as before
+    monkeypatch.setattr(doc_parser, "MAX_XLSX_SCAN_ROWS", 200_000)
+    _text, _kind, cov = doc_parser.parse_document_coverage("big.xlsx", _big_xlsx(7200))
+    assert cov is not None and cov["rows_total"] == 7200 and "rows_total_more" not in cov
+
+
+def test_the_global_kb_still_indexes_an_ordinary_workbook(tmp_path) -> None:
+    _client, ctx, _p = _app(tmp_path)
+    docs = tmp_path / "fogli"
+    docs.mkdir()
+    (docs / "listino.xlsx").write_bytes(_big_xlsx(50))
+    stats = ctx.kb.index_folder(docs)
+    assert stats["files_indexed"] == 1 and stats["files_failed"] == 0 and stats["chunks_indexed"] > 0
+
+
+def test_a_relative_path_starts_from_home(tmp_path, monkeypatch) -> None:
+    client, _ctx, _p = _app(tmp_path)
+    pid = _project(client)
+    home = tmp_path / "casa"
+    (home / "Documenti" / "Cucina").mkdir(parents=True)
+    (home / "Documenti" / "Cucina" / "x.txt").write_text("Bozza.", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.chdir(tmp_path)  # the server's working folder must play no part
+    row = _link_path(client, pid, "Documenti/Cucina")["sources"][0]
+    assert row["state"] == "ready" and row["display_name"] == "Cucina"
+
+
+def test_linking_by_path_checks_the_project_and_its_room_before_indexing(tmp_path, monkeypatch) -> None:
+    from localmesh.storage import project_sources
+
+    client, ctx, _p = _app(tmp_path)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "x.txt").write_text("Bozza.", encoding="utf-8")
+    _link_path(client, "p_0000000000000000", docs, status=404)
+    assert ctx.kb.roots() == [] and _chunks(tmp_path) == 0
+    pid = _project(client)
+    monkeypatch.setattr(project_sources, "MAX_SOURCES", 1)
+    _upload(client, pid, "a.txt", b"uno")
+    _link_path(client, pid, docs, status=409)
+    assert ctx.kb.roots() == [] and _chunks(tmp_path, "proj:%") == _chunks(tmp_path)
+
+
+def test_linking_by_path_needs_the_owner(tmp_path) -> None:
+    devices = DeviceTokens(tmp_path / "devices.json")
+    _, phone = devices.add("Phone")  # a full-scope device token
+    client, ctx, _p = _app(tmp_path, auth_token="owner-secret", devices_path=tmp_path / "devices.json")
+    owner = {"Authorization": "Bearer owner-secret"}
+    pid = client.post("/api/projects", json={"name": "P"}, headers=owner).json()["project"]["project_id"]
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "x.txt").write_text("Bozza.", encoding="utf-8")
+    _link_path(client, pid, docs, status=403, headers={"Authorization": f"Bearer {phone}"})
+    assert ctx.kb.roots() == []
+    _link_path(client, pid, docs, headers=owner)
+
+
+def test_the_localmesh_data_folder_and_its_parents_are_never_indexed(tmp_path) -> None:
+    from localmesh.storage.knowledge import KnowledgeBase
+
+    data = tmp_path / "home" / ".localmesh"
+    data.mkdir(parents=True)
+    (data / "devices.json").write_text("{}", encoding="utf-8")
+    kb = KnowledgeBase(db_path=data / "knowledge.db")
+    for folder in (data, data.parent, tmp_path):
+        with pytest.raises(ValueError, match="LocalMesh data folder"):
+            kb.index_folder(folder)
+    # a sibling folder is fine
+    other = tmp_path / "home" / "Documenti"
+    other.mkdir()
+    (other / "a.txt").write_text("Uno.", encoding="utf-8")
+    assert kb.index_folder(other)["files_indexed"] == 1

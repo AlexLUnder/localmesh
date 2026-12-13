@@ -1265,6 +1265,7 @@ details.think-block summary {
   border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
   color: var(--accent);
 }
+.mode-chip-fixed { padding-right: 10px; }
 .mode-chip.ext { border-color: var(--warn); color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
 .att-chip { background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
 .att-chip > .ui-ico { color: var(--warn); flex-shrink: 0; }

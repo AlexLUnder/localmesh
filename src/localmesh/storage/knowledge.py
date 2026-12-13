@@ -320,6 +320,10 @@ class KnowledgeBase:
         if old == chunks:
             cls._delete_source(conn, name)
 
+    def _data_dirs(self) -> set[Path]:
+        """The LocalMesh data folders: the one that holds this KB's database, and the default one."""
+        return {self.db_path.parent.expanduser().resolve(), default_localmesh_dir().expanduser().resolve()}
+
     def index_folder(self, folder: Path, *, max_files: int = 500) -> dict[str, Any]:
         """Recursively index supported documents inside `folder`, then reconcile.
 
@@ -335,6 +339,11 @@ class KnowledgeBase:
             raise ValueError(
                 f"Refusing to index '{root}' as a whole: pick a project or documents folder instead."
             )
+        for data in self._data_dirs():
+            if root == data or data.is_relative_to(root):
+                raise ValueError(
+                    f"Refusing to index '{root}': it holds the LocalMesh data folder (tokens, chats, uploads)."
+                )
 
         root_id = root_identity(root)
         files_indexed = 0

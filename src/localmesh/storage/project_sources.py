@@ -7,7 +7,9 @@ that project's chats search. A linked folder is a folder of the node's KB: the p
 
 States: `ready` (indexed completely), `partial` (a limit cut it short; the coverage is kept), `unreadable` (no text:
 a scanned or encrypted PDF, an empty file; the reason is kept), `pending` (being read), `missing` (gone at the last
-rescan; its chunks are removed in the same step, so nothing stale stays searchable)."""
+rescan; it drops out of the project's search at once). A missing upload's chunks go in the same step; a missing
+linked folder stays in the node's KB (it belongs to the node, and other projects may link it: /api/kb/index
+reconciles it), and every project that links it sees it as missing."""
 
 from __future__ import annotations
 
@@ -60,7 +62,7 @@ def clean_upload_name(raw: str) -> str:
     name = unicodedata.normalize("NFC", (raw or "").strip())
     if not name:
         raise SourceError(400, "The file has no name.")
-    if _BAD_NAME_RE.search(name) or name in {".", ".."} or name.startswith(".."):
+    if _BAD_NAME_RE.search(name) or name in {".", ".."}:
         raise SourceError(400, "The file name cannot contain a path, '..' or control characters.")
     if len(name) > MAX_NAME_CHARS:
         raise SourceError(400, f"The file name is longer than {MAX_NAME_CHARS} characters.")
@@ -129,6 +131,12 @@ class ProjectSources:
         with self.store._connect() as conn:
             conn.execute("UPDATE project_sources SET state = ?, state_detail = ? WHERE source_ref = ?",
                          (state, json.dumps(detail, ensure_ascii=False), ref))
+
+    def _set_folder_state(self, kb_key: str, state: str, detail: dict[str, Any]) -> None:
+        """The same state on every project's link to one KB folder: the folder is one, so is its state."""
+        with self.store._connect() as conn:
+            conn.execute("UPDATE project_sources SET state = ?, state_detail = ? WHERE kind = 'folder' AND kb_key = ?",
+                         (state, json.dumps(detail, ensure_ascii=False), kb_key))
 
     def _one(self, project_id: str, ref: str) -> dict[str, Any]:
         with self.store._connect() as conn:
@@ -236,6 +244,17 @@ class ProjectSources:
         its source (`duplicate`)."""
         stats: Optional[dict[str, Any]] = None
         if path is not None:
+            if not path.expanduser().is_absolute():  # never relative to the server's working folder
+                path = Path.home() / path
+            # the project and its room first: nothing is indexed for a request that is refused anyway
+            with self.store._connect() as conn:
+                self._require_project(conn, project_id)
+                dup = conn.execute("SELECT 1 FROM project_sources WHERE project_id = ? AND kind = 'folder'"
+                                   " AND kb_key = ?", (project_id, root_identity(path.expanduser().resolve()))).fetchone()
+                n = int(conn.execute("SELECT COUNT(*) FROM project_sources WHERE project_id = ?",
+                                     (project_id,)).fetchone()[0])
+            if dup is None and n >= MAX_SOURCES:
+                raise SourceError(409, f"A project holds at most {MAX_SOURCES} sources: remove one first.")
             try:
                 stats = self.kb.index_folder(path)
             except FileNotFoundError as exc:
@@ -263,7 +282,8 @@ class ProjectSources:
         return self._one(project_id, ref)
 
     def _folder_state(self, ref: str, root_id: str, stats: Optional[dict[str, Any]], folder: Path) -> None:
-        """`_path` is kept (server side only) so a rescan finds the folder again after it went missing."""
+        """`_path` is kept (server side only) so a rescan finds the folder again after it went missing. After the
+        folder was indexed (`stats`), every project that links it gets the new state."""
         if stats is None:
             files = [r for r in self.kb.roots() if r["root_id"] == root_id]
             if not files:
@@ -276,12 +296,14 @@ class ProjectSources:
                   "files_failed": int(stats.get("files_failed", 0)), "files_skipped": int(stats.get("files_skipped", 0)),
                   "files_removed": int(stats.get("files_removed", 0)), "truncated": bool(stats.get("truncated"))}
         partial = not stats.get("complete") or detail["files_failed"] or detail["files_skipped"]
-        self._set_state(ref, "partial" if partial else "ready", detail)
+        self._set_folder_state(root_id, "partial" if partial else "ready", detail)
 
     # ---- rescan, remove ----
 
     def rescan(self, project_id: str, ref: str) -> dict[str, Any]:
-        """Read a source again. A file or folder that is gone becomes `missing` and its chunks go in the same step."""
+        """Read a source again. An upload whose file is gone becomes `missing` and its chunks go in the same step. A
+        linked folder that is gone (or on a drive that is not mounted) becomes `missing` in every project that
+        links it, so none of them searches it; the node's KB keeps its index (a project never deletes it)."""
         with self.store._connect() as conn:
             row = self._get(conn, project_id, ref)
         if row is None:
@@ -302,8 +324,8 @@ class ProjectSources:
                 saved = None
             folder = self.kb.root_path(key) or (Path(saved) if saved else None)
             if folder is None or not folder.is_dir():
-                self.kb.remove_root(key)
-                self._set_state(ref, "missing", {"reason": "folder_gone", **({"_path": str(folder)} if folder else {})})
+                self._set_folder_state(key, "missing",
+                                       {"reason": "folder_gone", **({"_path": str(folder)} if folder else {})})
             else:
                 try:
                     stats = self.kb.index_folder(folder)

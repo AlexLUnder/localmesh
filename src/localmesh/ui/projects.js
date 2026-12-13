@@ -206,8 +206,9 @@ export function popupMenu(btn, items) {
  * `appShell`: the shell (view classes go on it). `newChat({projectId})`: start a new chat (the project home is
  * the empty state of a new chat in a project); returns false when a running answer keeps the page where it is.
  * `openSession(sid)`, `toast(text)`, `focusPrompt()`, `renderTopbar()`; `getSessionList()` gives sessions.js.
+ * `onChatProject()` is called when the composer's chat may have moved in or out of a project (chatProject()).
  */
-export function initProjects({ appShell, newChat, openSession, toast, focusPrompt, renderTopbar, getSessionList }) {
+export function initProjects({ appShell, newChat, openSession, toast, focusPrompt, renderTopbar, getSessionList, onChatProject }) {
   const homeEl = document.getElementById("projectHome");
   const pageEl = document.getElementById("projectsPage");
   const chipBox = document.getElementById("projectChip");
@@ -413,6 +414,13 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
       promptInput?.setAttribute("placeholder", t(placeholder));
     }
     if (hadFocus && !chipBox.contains(document.activeElement)) focusPrompt();
+    onChatProject?.();
+  }
+
+  /** The project the composer's chat is in, or will be created in (the chip): its chats search only the
+   * project's sources, so the Knowledge base switch does not apply there. */
+  function chatProject() {
+    return pendingProject(state.sessionId) || state.chatProjectId || null;
   }
 
   // ---- the top bar breadcrumb ----
@@ -422,6 +430,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
     const p = hasMessages && state.view === "chat" && state.chatProjectId ? byId(state.chatProjectId) : null;
     crumbBtn.hidden = !p;
     appShell.classList.toggle("has-crumb", Boolean(p));
+    onChatProject?.();
     if (!p) return;
     crumbBtn.querySelector(".topbar-crumb-name").textContent = p.name;
     crumbBtn.setAttribute("aria-label", `${t("Project")}: ${p.name}. ${t("Open the project")}`);
@@ -943,6 +952,7 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
             const wasHome = state.view === "project" && state.viewProjectId === p.project_id;
             if (state.chatProjectId === p.project_id) state.chatProjectId = null;
             if (pendingProject(state.sessionId) === p.project_id) state.newChatProject = null;
+            renderChip();
             if (gone.has(state.sessionId)) await newChat({ projectId: null, force: true });
             if (wasHome) await openList({ focus: true });
             await getSessionList()?.load();
@@ -1041,6 +1051,6 @@ export function initProjects({ appShell, newChat, openSession, toast, focusPromp
   return {
     refresh, renderNav, openList, openProject, moveChat, newProjectDialog,
     onNewChat, onChatOpened, onEmptyState, pendingProject, settled, confirm,
-    topbarTitle, renderChip, renderCrumb, byId,
+    topbarTitle, renderChip, renderCrumb, byId, chatProject,
   };
 }
