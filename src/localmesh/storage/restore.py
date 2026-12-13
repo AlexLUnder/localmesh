@@ -776,14 +776,15 @@ class Restorer:
         taken_s = set(db.all_session_ids) | set(sess_state)
         # the uploads folder keys in use (a chat's folder is a lossy key of its id: "x.y" and "x_y" share
         # uploads/x_y): every chat here, and every folder already on disk; a new chat whose key is taken gets a new id
-        used_keys = {_safe_key(sid) for sid in db.all_session_ids}
+        # compared case-folded: on Windows and macOS uploads/Work and uploads/work are the same folder
+        used_keys = {_safe_key(sid).casefold() for sid in db.all_session_ids}
         if self.store.uploads_dir.is_dir():
-            used_keys |= {p.name for p in self.store.uploads_dir.iterdir()}
+            used_keys |= {p.name.casefold() for p in self.store.uploads_dir.iterdir()}
 
         def fresh_session_id() -> str:
             while True:
                 out = _new_id("c_", taken_s)
-                if _safe_key(out) not in used_keys:
+                if _safe_key(out).casefold() not in used_keys:
                     return out
         taken_src = set(db.source_refs) | {s["source_ref"] for s in rows["project_sources"]}
         taken_items = set(db.item_refs) | {i["item_ref"] for i in rows["project_items"]}
@@ -860,10 +861,10 @@ class Restorer:
                 plan.same_("sessions")
                 plan.same_msgs.update(same_map.get(sid, {}))
                 continue
-            if act == "add" and _safe_key(sid) in used_keys:  # another chat's uploads folder: never shared
+            if act == "add" and _safe_key(sid).casefold() in used_keys:  # another chat's uploads folder: never shared
                 act = sact[sid] = "renew"
             target = sid if act == "add" else fresh_session_id()
-            used_keys.add(_safe_key(target))
+            used_keys.add(_safe_key(target).casefold())
             smap[sid] = target
             row = {**s, "session_id": target, "project_id": pmap.get(pid) if pid else None}
             if act == "renew_titled":
@@ -1040,10 +1041,10 @@ class Restorer:
         # attachments follow their chat; a file already there is never overwritten
         key_to_sid: dict[str, Optional[str]] = {}
         for sid in sess_state:
-            k = _safe_key(sid)
+            k = _safe_key(sid).casefold()
             key_to_sid[k] = None if k in key_to_sid else sid  # a shared folder cannot be told apart: left out
         for key, names in ar.attachments.items():
-            sid = key_to_sid.get(key)
+            sid = key_to_sid.get(key.casefold())
             if sid is None or sid not in smap:
                 continue
             dest = self.store.uploads_dir / _safe_key(smap[sid])

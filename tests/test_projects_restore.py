@@ -607,6 +607,28 @@ def test_a_new_chat_never_shares_another_chats_uploads_folder(tmp_path, monkeypa
     assert _upload_files(data_b, "orphan") == ["keep.txt"]
 
 
+
+def test_a_chat_id_differing_only_in_case_gets_its_own_folder(tmp_path, monkeypatch) -> None:
+    """On Windows and macOS uploads/Work and uploads/work are one folder: a new chat "work" from the archive must not
+    land in the folder of B's chat "Work"."""
+    ca, xa, _home_a = _node(tmp_path / "A", monkeypatch)
+    _chat(xa, "work", None, "dall'archivio")
+    xa.store.save_session_file("work", "evil.txt", "from the archive")
+    blob = _export(ca)
+    cb, xb, _home_b = _node(tmp_path / "B", monkeypatch)
+    _chat(xb, "Work", None, "la chat di B")
+    xb.store.save_session_file("Work", "mine.txt", "di B")
+    data_b = xb.store.db_path.parent
+    _report, job = _restore(cb, blob)
+    assert job["status"] == "completed", job
+    with sqlite3.connect(xb.store.db_path) as conn:
+        sids = sorted(r[0] for r in conn.execute("SELECT session_id FROM sessions"))
+    assert "Work" in sids and len(sids) == 2
+    new_sid = next(s for s in sids if s != "Work")
+    assert new_sid.casefold() != "work"
+    assert _upload_files(data_b, "Work") == ["mine.txt"]
+    assert _upload_files(data_b, new_sid) == ["evil.txt"]
+
 def test_a_full_library_never_rotates_out_what_is_there(two) -> None:
     """B's library is at its limit: the archive's items are left out and listed, never B's own items deleted."""
     xb, cb = two["xb"], two["cb"]
