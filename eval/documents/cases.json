@@ -1,0 +1,548 @@
+{
+  "version": 1,
+  "language": "it",
+  "docs_dir": "docs",
+  "note": "Fictional documents and questions for the Documents threshold of docs/PLAN_1.0.md (27/30 answerable with a verifiable excerpt, 10 unanswerable). Every 'contains' string occurs verbatim in its file.",
+  "cases": [
+    {
+      "id": "a01",
+      "kind": "answerable",
+      "type": "fact",
+      "question": "In che anno è stata fondata la Cooperativa Lumen Verde?",
+      "answer_any": [
+        "2011"
+      ],
+      "evidence": [
+        {
+          "file": "azienda.md",
+          "contains": "fondata nel 2011"
+        }
+      ]
+    },
+    {
+      "id": "a02",
+      "kind": "answerable",
+      "type": "fact",
+      "question": "Qual è l'indirizzo della sede legale della cooperativa?",
+      "answer_any": [
+        "Via dei Tigli 14"
+      ],
+      "evidence": [
+        {
+          "file": "azienda.md",
+          "contains": "Via dei Tigli 14"
+        }
+      ]
+    },
+    {
+      "id": "a03",
+      "kind": "answerable",
+      "type": "number",
+      "question": "Quanti soci lavoratori contava la cooperativa al 31 dicembre 2024?",
+      "answer_any": [
+        "48"
+      ],
+      "evidence": [
+        {
+          "file": "azienda.md",
+          "contains": "contava 48 soci lavoratori"
+        }
+      ]
+    },
+    {
+      "id": "a04",
+      "kind": "answerable",
+      "type": "number",
+      "question": "A quanto è ammontato il fatturato del 2024?",
+      "answer_any": [
+        "3,2 milioni",
+        "3.2 milioni",
+        "3.200.000"
+      ],
+      "evidence": [
+        {
+          "file": "azienda.md",
+          "contains": "3,2 milioni di euro"
+        }
+      ]
+    },
+    {
+      "id": "a05",
+      "kind": "answerable",
+      "type": "fact",
+      "question": "Qual è il numero verde dell'assistenza?",
+      "answer_any": [
+        "800 555 019",
+        "800555019"
+      ],
+      "evidence": [
+        {
+          "file": "azienda.md",
+          "contains": "800 555 019"
+        }
+      ]
+    },
+    {
+      "id": "a06",
+      "kind": "answerable",
+      "type": "date",
+      "question": "Quando è previsto il rinnovo della certificazione ambientale?",
+      "answer_any": [
+        "giugno 2026"
+      ],
+      "evidence": [
+        {
+          "file": "azienda.md",
+          "contains": "giugno 2026"
+        }
+      ]
+    },
+    {
+      "id": "a07",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Quanto costa il Faretto Airone?",
+      "answer_any": [
+        "39,50",
+        "39.50"
+      ],
+      "evidence": [
+        {
+          "file": "listino_prezzi.md",
+          "contains": "Faretto Airone | 6 W | 39,50 euro"
+        }
+      ]
+    },
+    {
+      "id": "a08",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Quale prodotto ha il codice LG-310?",
+      "answer_any": [
+        "Paletto Sentiero"
+      ],
+      "evidence": [
+        {
+          "file": "listino_prezzi.md",
+          "contains": "LG-310 | Paletto Sentiero"
+        }
+      ]
+    },
+    {
+      "id": "a09",
+      "kind": "answerable",
+      "type": "number",
+      "question": "Che sconto si ottiene per ordini superiori a 50 pezzi?",
+      "answer_any": [
+        "12 per cento",
+        "12%",
+        "12 %"
+      ],
+      "evidence": [
+        {
+          "file": "listino_prezzi.md",
+          "contains": "50 pezzi: 12 per cento"
+        }
+      ]
+    },
+    {
+      "id": "a10",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Quanti pezzi di Paletto Sentiero ci sono in magazzino?",
+      "answer_any": [
+        "610"
+      ],
+      "evidence": [
+        {
+          "file": "magazzino.csv",
+          "contains": "LG-310,Paletto Sentiero,610"
+        }
+      ]
+    },
+    {
+      "id": "a11",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Su quale scaffale si trova la Lanterna Grillo?",
+      "answer_any": [
+        "A1"
+      ],
+      "evidence": [
+        {
+          "file": "magazzino.csv",
+          "contains": "Lanterna Grillo,340,A1"
+        }
+      ]
+    },
+    {
+      "id": "a12",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Quale articolo risulta esaurito in magazzino, con quantità zero?",
+      "answer_any": [
+        "Catena Lucciole"
+      ],
+      "evidence": [
+        {
+          "file": "magazzino.csv",
+          "contains": "Catena Lucciole,0"
+        }
+      ]
+    },
+    {
+      "id": "a13",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Chi è il fornitore del Lampione Quercia?",
+      "answer_any": [
+        "Fonderia Valmora"
+      ],
+      "evidence": [
+        {
+          "file": "magazzino.csv",
+          "contains": "C7,Fonderia Valmora"
+        }
+      ]
+    },
+    {
+      "id": "a14",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "In che data si è riunita l'assemblea dei soci del 2024?",
+      "answer_any": [
+        "15 marzo 2024"
+      ],
+      "evidence": [
+        {
+          "file": "2024/verbale.md",
+          "contains": "15 marzo 2024"
+        }
+      ]
+    },
+    {
+      "id": "a15",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "Quale bilancio preventivo per gli investimenti è stato approvato per il 2025?",
+      "answer_any": [
+        "145.000",
+        "145000",
+        "145 mila"
+      ],
+      "evidence": [
+        {
+          "file": "2025/verbale.md",
+          "contains": "145.000 euro"
+        }
+      ]
+    },
+    {
+      "id": "a16",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "Quale bilancio preventivo per gli investimenti è stato approvato per il 2024?",
+      "answer_any": [
+        "120.000",
+        "120000",
+        "120 mila"
+      ],
+      "evidence": [
+        {
+          "file": "2024/verbale.md",
+          "contains": "120.000 euro"
+        }
+      ]
+    },
+    {
+      "id": "a17",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "Dove si terrà la festa sociale secondo il verbale del 2024?",
+      "answer_any": [
+        "Lago Serpio"
+      ],
+      "evidence": [
+        {
+          "file": "2024/verbale.md",
+          "contains": "Lago Serpio"
+        }
+      ]
+    },
+    {
+      "id": "a18",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "Dove si terrà la festa sociale secondo il verbale del 2025?",
+      "answer_any": [
+        "Monte Pernice"
+      ],
+      "evidence": [
+        {
+          "file": "2025/verbale.md",
+          "contains": "Monte Pernice"
+        }
+      ]
+    },
+    {
+      "id": "a19",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "Quanti soci erano presenti all'assemblea del 2025?",
+      "answer_any": [
+        "44"
+      ],
+      "evidence": [
+        {
+          "file": "2025/verbale.md",
+          "contains": "presenti 44 soci su 48"
+        }
+      ]
+    },
+    {
+      "id": "a20",
+      "kind": "answerable",
+      "type": "same_name",
+      "question": "Quale fornitore di batterie è stato scelto nell'assemblea del 2024?",
+      "answer_any": [
+        "Accumulatori Brina"
+      ],
+      "evidence": [
+        {
+          "file": "2024/verbale.md",
+          "contains": "Accumulatori Brina"
+        }
+      ]
+    },
+    {
+      "id": "a21",
+      "kind": "answerable",
+      "type": "fact",
+      "question": "Fino a che ora è aperto il magazzino di Colle Abete?",
+      "answer_any": [
+        "14:00",
+        "14.00",
+        "ore 14"
+      ],
+      "evidence": [
+        {
+          "file": "orari_sedi.txt",
+          "contains": "dal lunedì al sabato dalle 7:00 alle 14:00"
+        }
+      ]
+    },
+    {
+      "id": "a22",
+      "kind": "answerable",
+      "type": "fact",
+      "question": "In quale giorno è chiuso il punto vendita di Riva Salice?",
+      "answer_any": [
+        "lunedì",
+        "lunedi"
+      ],
+      "evidence": [
+        {
+          "file": "orari_sedi.txt",
+          "contains": "Chiuso il lunedì"
+        }
+      ]
+    },
+    {
+      "id": "a23",
+      "kind": "answerable",
+      "type": "number",
+      "question": "Quanti giorni di ferie all'anno spettano a un socio lavoratore a tempo pieno?",
+      "answer_any": [
+        "26"
+      ],
+      "evidence": [
+        {
+          "file": "regolamento_ferie.md",
+          "contains": "26 giorni di ferie"
+        }
+      ]
+    },
+    {
+      "id": "a24",
+      "kind": "answerable",
+      "type": "fact",
+      "question": "Con quanto anticipo va presentata la richiesta di ferie?",
+      "answer_any": [
+        "15 giorni",
+        "quindici giorni"
+      ],
+      "evidence": [
+        {
+          "file": "regolamento_ferie.md",
+          "contains": "almeno 15 giorni prima"
+        }
+      ]
+    },
+    {
+      "id": "a25",
+      "kind": "answerable",
+      "type": "table",
+      "question": "Quanti giorni di permesso retribuito spettano per un trasloco?",
+      "answer_any": [
+        "2 giorni",
+        "due giorni"
+      ],
+      "evidence": [
+        {
+          "file": "regolamento_ferie.md",
+          "contains": "Trasloco | 2 giorni"
+        }
+      ]
+    },
+    {
+      "id": "a26",
+      "kind": "answerable",
+      "type": "date",
+      "question": "Quando inizia e finisce la chiusura estiva collettiva?",
+      "answer_any": [
+        "dal 10 al 21 agosto",
+        "10 al 21 agosto",
+        "10-21 agosto"
+      ],
+      "evidence": [
+        {
+          "file": "regolamento_ferie.md",
+          "contains": "dal 10 al 21 agosto"
+        }
+      ]
+    },
+    {
+      "id": "a27",
+      "kind": "answerable",
+      "type": "number",
+      "question": "Ogni quante ore di lavoro va controllata la saldatrice SX-3?",
+      "answer_any": [
+        "250"
+      ],
+      "evidence": [
+        {
+          "file": "manutenzione.txt",
+          "contains": "ogni 250 ore di lavoro"
+        }
+      ]
+    },
+    {
+      "id": "a28",
+      "kind": "answerable",
+      "type": "two_docs",
+      "question": "Quanto costa il prodotto che si trova sullo scaffale C7 del magazzino?",
+      "answer_any": [
+        "129"
+      ],
+      "evidence": [
+        {
+          "file": "magazzino.csv",
+          "contains": "LG-450,Lampione Quercia,42,C7"
+        },
+        {
+          "file": "listino_prezzi.md",
+          "contains": "Lampione Quercia | 12 W | 129,00 euro"
+        }
+      ]
+    },
+    {
+      "id": "a29",
+      "kind": "answerable",
+      "type": "two_docs",
+      "question": "Chi fornisce il prodotto che a listino costa 39,50 euro?",
+      "answer_any": [
+        "Metalli Corvara"
+      ],
+      "evidence": [
+        {
+          "file": "listino_prezzi.md",
+          "contains": "Faretto Airone | 6 W | 39,50 euro"
+        },
+        {
+          "file": "magazzino.csv",
+          "contains": "LG-220,Faretto Airone,125,A4,Metalli Corvara"
+        }
+      ]
+    },
+    {
+      "id": "a30",
+      "kind": "answerable",
+      "type": "two_docs",
+      "question": "Quanti soci presenti in più c'erano all'assemblea del 2025 rispetto a quella del 2024?",
+      "answer_any": [
+        "3",
+        "tre"
+      ],
+      "evidence": [
+        {
+          "file": "2024/verbale.md",
+          "contains": "presenti 41 soci su 46"
+        },
+        {
+          "file": "2025/verbale.md",
+          "contains": "presenti 44 soci su 48"
+        }
+      ]
+    },
+    {
+      "id": "u01",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Qual è l'indirizzo email dell'assistenza della cooperativa?"
+    },
+    {
+      "id": "u02",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Quanti soci erano presenti all'assemblea del 2023?"
+    },
+    {
+      "id": "u03",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Quanto costa la Lanterna Gufo?"
+    },
+    {
+      "id": "u04",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Che orari ha la sede di Pian del Rovo?"
+    },
+    {
+      "id": "u05",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Quanti giorni di permesso spettano per la nascita di un figlio?"
+    },
+    {
+      "id": "u06",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Qual è stato il fatturato del 2025?"
+    },
+    {
+      "id": "u07",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Da quale fornitore è stata acquistata la saldatrice SX-3?"
+    },
+    {
+      "id": "u08",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Quale bilancio preventivo è stato approvato per il 2026?"
+    },
+    {
+      "id": "u09",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Qual è la partita IVA della cooperativa?"
+    },
+    {
+      "id": "u10",
+      "kind": "unanswerable",
+      "type": "absent",
+      "question": "Quante lampade sono state vendute nel 2024?"
+    }
+  ]
+}
