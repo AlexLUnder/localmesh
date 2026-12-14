@@ -90,7 +90,7 @@ and never printed; `--json FILE` also writes the scored jobs. Exit code 0 when t
 a setup error. `--mock` starts its own server on a port in 18200-18299 with stand-in engines (about a second per
 job) and a temporary home under `~/.cache/lm-eta`, deleted afterwards: it checks the plumbing, not a real GPU.
 
-**Result on the GPU node:** to be added by the maintainer (music and video, 10 jobs each).
+**Result on the GPU node (2026-12-14):** music, 15 real 30 s instrumental songs submitted one at a time: the first 5 built the samples, then 9 of 10 real times fell inside the interval shown (target 8/10). The first intervals were wide (30 s-4 min) because one sample included a model load; once five load-free samples were in, the interval was 30-40 s and every song (33-38 s) fell inside. Video not measured yet.
 
 ## Thresholds not measured by these scripts
 
