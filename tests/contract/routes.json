@@ -34,6 +34,7 @@
  "GET /api/gpu/lend -> gpu_lend_status",
  "GET /api/gpu/settings -> gpu_settings_get",
  "GET /api/jobs -> jobs_overview",
+ "GET /api/jobs/estimates -> job_estimates",
  "GET /api/jobs/{kind}/{job_id} -> job_status",
  "GET /api/kb/status -> kb_status",
  "GET /api/library -> library_list",

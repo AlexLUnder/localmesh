@@ -39,6 +39,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import base64
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -121,6 +122,35 @@ def safe_name(name: Any, kind: str) -> Optional[str]:
     if os.path.splitext(base)[1].lower() not in FILE_TYPES.get(kind, {}):
         return None
     return base
+
+
+#: the longest a peer's estimate may say (a week): anything above is not an estimate but a broken or hostile peer
+_ESTIMATE_MAX_S = 7 * 86400
+
+
+def _estimate(raw: Any) -> Optional[dict[str, Any]]:
+    """A peer's estimate (D12) in its known shape, or None: {low_s, high_s, samples, covers}. A peer's JSON can hold
+    Infinity or NaN (Python reads them as floats): such a bound, a negative or an absurd one gives None, never an
+    error that would end the forwarded job while the peer still renders it."""
+    if not isinstance(raw, dict):
+        return None
+
+    def num(v: Any) -> Optional[float]:
+        if isinstance(v, bool) or not isinstance(v, (int, float, str)):
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return f if math.isfinite(f) else None
+
+    lo, hi = num(raw.get("low_s")), num(raw.get("high_s"))
+    if lo is None or hi is None or lo < 0 or hi < lo or hi > _ESTIMATE_MAX_S:
+        return None
+    n = num(raw.get("samples") or 0)
+    samples = int(min(max(n or 0.0, 0.0), 1_000_000))
+    return {"low_s": int(lo), "high_s": int(hi), "samples": samples,
+            "covers": "queue" if raw.get("covers") == "queue" else "render"}
 
 
 def _short(text: Any, limit: int = 300) -> str:
@@ -228,6 +258,7 @@ class ForwardedJob(StopMixin):
         self.error = ""
         self.library_ids: list[str] = []
         self.extra: dict[str, Any] = {}
+        self.estimate: Optional[dict[str, Any]] = None  # the peer's estimate of its render (D12)
         self.files: list[str] = []
         self.inline: list[bytes] = []  # a limited peer's image answer (the bytes came with it)
         self.phases = PhaseClock(fw.job_log, job_id)
@@ -682,7 +713,8 @@ class MediaForwarder:
                     "detail": _short(raw.get("phase_detail"), 120), "progress": raw.get("progress"),
                     "stop": raw.get("stop") if isinstance(raw.get("stop"), dict) else None,
                     "error": _short(raw.get("error"), 300), "files": files,
-                    "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {}}
+                    "extra": raw.get("extra") if isinstance(raw.get("extra"), dict) else {},
+                    "estimate": _estimate(raw.get("estimate"))}
         if job.kind == "image":
             raise _CopyError(f"an older LocalMesh on {job.peer} cannot send the image again")
         path = {"video": f"/v1/videos/{rid}", "music": f"/api/music/{rid}", "part": f"/api/cad/jobs/{rid}"}[job.kind]
@@ -701,14 +733,17 @@ class MediaForwarder:
         extra = {k: raw.get(k) for k in EXTRA_KEYS[job.kind] if raw.get(k) is not None}
         return {"state": state, "phase": _short(raw.get("phase"), 30), "detail": _short(raw.get("phase_detail"), 120),
                 "progress": raw.get("progress"), "stop": raw.get("stop") if isinstance(raw.get("stop"), dict) else None,
-                "error": _short(err_text, 300), "files": names, "extra": extra}
+                "error": _short(err_text, 300), "files": names, "extra": extra,
+                "estimate": _estimate(raw.get("estimate"))}
 
     def _mirror(self, job: ForwardedJob, snap: dict[str, Any]) -> None:
         if snap["phase"]:
             detail = f"on {job.peer}" + (f": {snap['detail']}" if snap["detail"] else "")
             job.phases.start(snap["phase"], detail)
+        if snap.get("estimate"):
+            job.estimate = snap["estimate"]
         prog = snap.get("progress")
-        if isinstance(prog, (int, float)) and not isinstance(prog, bool):
+        if isinstance(prog, (int, float)) and not isinstance(prog, bool) and math.isfinite(prog):  # no Infinity, NaN
             job.progress = max(0, min(100, int(prog)))
         rstop = snap.get("stop") or {}
         if rstop.get("state") == "stop_failed" and (job.stop or {}).get("state") == STOP_REQUESTED:
@@ -1069,7 +1104,7 @@ class MediaForwarder:
                 "title": job.title(), "created_at": int(job.created_at), "progress": job.progress,
                 "session_id": job.session_id, "library_id": job.library_ids[0] if job.library_ids else None,
                 "error": job.error or None, "stop": job.stop, "node": job.peer, "forwarded": job.view(),
-                "estimate": None}
+                "estimate": job.estimate}
             if entry["status"] in ("running", "queued", "stop_requested", "stop_failed"):
                 entry.update(view)
             else:
@@ -1090,7 +1125,7 @@ class MediaForwarder:
         lib = job.library_ids[0] if job.library_ids else None
         common = {"id": job.id, "created_at": int(job.created_at), "session_id": job.session_id, "library_id": lib,
                   "stop": job.stop, "phase": view["phase"], "phase_detail": view["phase_detail"],
-                  "forwarded": job.view(), "node": job.peer}
+                  "forwarded": job.view(), "node": job.peer, "estimate": job.estimate}
         if job.kind == "video":
             word = {"running": "in_progress", "copying": "in_progress"}.get(status, status)
             return {**common, "object": "video", "status": word, "progress": job.progress or 0,

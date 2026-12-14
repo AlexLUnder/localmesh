@@ -329,6 +329,15 @@ def _refuse_bad_lyrics(req: "MusicRequest", *, required: bool = False) -> None:
         raise HTTPException(status_code=400, detail=report["errors"][0]["message"])
 
 
+
+def song_bucket(duration: Any, instrumental: bool, steps: Optional[int] = None) -> str:
+    """The settings bucket songs are compared in for estimates (D12): the length to the nearest 30 s with explicit
+    edges (15-44 s -> 30 s, 45-74 s -> 60 s; never Python's round, whose half-to-even puts both 45 s and 75 s in
+    60 s), sung or instrumental, and the steps when the request sets them (the worker renders with them)."""
+    secs = int((max(0.0, float(duration or 0)) + 15) // 30 * 30)
+    out = f"{secs}s/{'instrumental' if instrumental else 'sung'}"
+    return out + (f"/s{int(steps)}" if steps is not None else "")
+
 def register(app: Any, ctx: Any) -> None:
     jobs: dict[str, dict] = ctx.music_jobs
     jobs_lock = threading.Lock()
@@ -390,7 +399,8 @@ def register(app: Any, ctx: Any) -> None:
             job.update(song)
             phase = job.phase if isinstance(job, LoggedJob) else None
             if isinstance(job, LoggedJob):  # songs of about the same length and kind are comparable
-                job.set_bucket(f"{int(round(song['duration'] / 30) * 30)}s/{'instrumental' if song['instrumental'] else 'sung'}")
+                job.set_bucket(song_bucket(song["duration"], song["instrumental"], req.steps))
+                ctx._give_estimate("music", job)  # the song's length is known now: its estimate is shown from here
             if cancel.is_set():
                 raise _gg.GpuBusy("cancelled")
             job["status"] = "queued"

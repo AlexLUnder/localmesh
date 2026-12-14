@@ -4,6 +4,7 @@ import { apiFetch, errorMessage, newIdempotencyKey, submitJob } from "/assets/ap
 import { currentLang, t } from "/assets/i18n.js";
 import { escapeHtml } from "/assets/canvas.js";
 import { icon } from "/assets/icons.js";
+import { estimateNote } from "/assets/job-estimate.js";
 
 let app = {};
 /** { media, showToast, sessionId(), chatJobBody(fields), scrollFeedToBottom, setEmptyState } from app.js. */
@@ -204,8 +205,8 @@ export async function sendCadPrompt(text) {
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       job = await r.json();
       const last = job.events[job.events.length - 1];
-      if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s` + stopNote(job, stopBtn);
-      else if (job.forwarded) ribbonText.textContent = t("Designing the part…") + ` · ${Math.round(job.elapsed_s)} s` + nodeNote(job) + stopNote(job, stopBtn);
+      if (last) ribbonText.textContent = t(labels[last.kind] || "Designing the part…") + ` · ${t("round")} ${last.round || ""} · ${Math.round(job.elapsed_s)} s` + estimateNote(job) + stopNote(job, stopBtn);
+      else if (job.forwarded) ribbonText.textContent = t("Designing the part…") + ` · ${Math.round(job.elapsed_s)} s` + estimateNote(job) + nodeNote(job) + stopNote(job, stopBtn);
     }
     const partNotice = job.localmesh_route_notice;
     if (job.status === "cancelled") throw new Error(t("Stopped"));
@@ -279,7 +280,7 @@ export async function sendVideoPrompt(text, fields = {}) {
         : job.status === "queued" ? t("Video queued…")
         : job.progress > 0 ? `${t("Rendering the video")} · ${job.progress}% · ${mins} min`
         : `${t("Preparing the GPU and loading the video model (a few minutes)…")} · ${mins} min`;
-      ribbonText.textContent += nodeNote(job) + stopNote(job, stopBtn);
+      ribbonText.textContent += estimateNote(job) + nodeNote(job) + stopNote(job, stopBtn);
     }
     if (job.status === "cancelled") throw new Error(t("Stopped"));
     if (job.status !== "completed") throw new Error(job.error?.message || job.status);
@@ -302,7 +303,7 @@ export function musicStatus(job, secs) {
   return (job.phase === "queue" ? queueNote(job)
     : job.status === "writing" ? t("Writing the lyrics…")
     : job.status === "queued" ? t("Preparing the GPU and loading the music model…")
-    : t("Composing the music…")) + ` · ${secs} s` + nodeNote(job);
+    : t("Composing the music…")) + ` · ${secs} s` + estimateNote(job) + nodeNote(job);
 }
 
 /** Poll a music job until it ends; `onTick(job)` after each answer. */
