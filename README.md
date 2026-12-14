@@ -51,6 +51,23 @@ machine runs the small tier, or uses a GPU node in the mesh.
 
 ---
 
+## Highlights (v1.0.0)
+
+The first stable release ([1.0 plan](docs/PLAN_1.0.md), milestone 7).
+
+- **Install, update and uninstall on Windows, Linux and macOS.** The one-line installers are tested on fresh
+  machines in CI on every change. Every install updates from one place, the newest GitHub release, and an update
+  waits while a job is running.
+- **Nothing you type is lost.** A question is saved when its answer starts, so a restart, Stop or error leaves it
+  in the chat with the answer marked as interrupted and a Retry that does not repeat the question.
+- **Time estimates for GPU jobs.** After five similar jobs a node shows "Usually 2–3 min" for videos, songs and
+  3D parts, learned from its own past jobs.
+- **Benchmark results you can trust.** A result counts only for the weights, engine, test version and node it was
+  measured on; older results say "measured earlier".
+- **Measured.** Search answers 95% of queries in well under 300 ms over 10,000 chats; 20 of 20 recovery cycles
+  without duplicates; 29 of 30 document questions answered with the right excerpt, 10 of 10 unanswerable ones
+  declined ([measures](docs/MEASURES.md)).
+
 ## Highlights (v0.11.0)
 
 Media and voice ([1.0 plan](docs/PLAN_1.0.md), milestone 6).

@@ -89,6 +89,34 @@ only the other take; a 9:16 draft clip from a photo (544x960); all test items de
 POST `/api/voice/stats` accepts any signed-in user (admin-only would be stricter); a retried chunk can be counted
 twice in the stats; a forwarded clip does not yet carry the crop to the peer's library item.
 
+## Released: 1.0.0 (milestone 7)
+
+| Issue | Change | Status |
+|---|---|---|
+| #158 | Clean installs on Windows, Linux, macOS (CI on every PR); one update channel, GitHub releases (D10) | done (PR #204) |
+| #159 | api.py and app.js split into modules behind contract tests | done (PR #207) |
+| #160 | Benchmark results keyed by weights, engine, test version and node (D11) | done (PR #205) |
+| - | Docs and site match the product; no machine or project names in the repository | done (PR #211) |
+| - | A question is kept when a restart, Stop or error cuts its answer (zero lost turns) | done (PR #212) |
+| - | Time estimates for GPU jobs, learned per node (D12) | done (PR #213) |
+
+Measures ([MEASURES.md](MEASURES.md), [MEASURES_DOCUMENTS.md](MEASURES_DOCUMENTS.md)):
+
+| Measure | Threshold | Result |
+|---|---|---|
+| Integrity | zero foreign overwrites and lost turns in the regression cases | met: the regression suite on every change; a cut answer now keeps its question (#212) |
+| Recovery | 20/20 without duplicate jobs or orphan results | met: 20/20 (`scripts/measure_recovery.py`, mock engines) |
+| Search | 95% under 300 ms, 10,000 chats | met: 100% under 300 ms, p95 32 ms on the reference node (Linux, CPU) |
+| Documents | 27/30 with a verifiable excerpt, 10 unanswerable | met: 29/30 and 10/10 on the GPU node with Qwen4 |
+| GPU queue | 8 of 10 real times inside the interval shown | met: 9/10 on the GPU node, 15 real 30 s songs (the first 5 build the samples; the first intervals were wide, 30 s-4 min, because one sample included a model load; the last five were 30-40 s, all inside) |
+| First use | 4 of 5 people under 3 minutes | for the owner (observed sessions) |
+| Voice | median and p95 to the first useful sentence | for the owner (30 Italian sentences on the Fold, [VOICE_TEST.md](VOICE_TEST.md)) |
+
+Follow-ups, not blocking: a two-document question whose answer is in a CSV missed retrieval (Documents a29); a
+model changed during a new chat's first run can be overwritten when that run saves; after a live server error the
+page keeps the unanswered question in its on-device context; the GPU turn is not strictly first come, first served
+(D12); voice stats accept any signed-in user.
+
 ## For the owner
 
 Things only the owner can do; work does not wait for them.
@@ -123,14 +151,7 @@ Things only the owner can do; work does not wait for them.
 
 ## Later releases
 
-| Milestone | Issues |
-|---|---|
-| 1.0.0 | #158-#160 (#158 one update channel and clean-install CI: in review); Documents measure: eval set and runner ([MEASURES_DOCUMENTS.md](MEASURES_DOCUMENTS.md)), real run on the GPU node pending |
-
-1.0 measures: [MEASURES.md](MEASURES.md). The Search and Recovery thresholds now have scripts
-(`scripts/measure_search.py`, `scripts/measure_recovery.py`) and numbers from the reference node. First use and
-Voice are for the owner; Documents needs the GPU node. GPU queue: estimates learned per node (D12) and
-`scripts/measure_gpu_queue.py`; the real run on the GPU node is pending.
+Nothing planned after 1.0.0 yet; post-1.0 ideas are GitHub issues (for example #199, image to 3D).
 
 ## Log
 
@@ -183,3 +204,4 @@ Voice are for the owner; Documents needs the GPU node. GPU queue: estimates lear
   second install (project, source indexed, memory equal; a second restore adds nothing; no token or home path in
   the archive; test data deleted). Backups `pre-0.10.0c/d/e-*`.
 - 2026-12-13: 0.11.0 released (#155-#157, #197); deployed on both nodes after backups; real A/B music and photo-to-clip check on the GPU node.
+- 2026-12-14: 1.0.0 released (#158-#160, #211-#213); both nodes deployed after backups; on the GPU node a project chat cited its source, the export checksums matched, and 9 of 10 song times fell inside the interval shown.
